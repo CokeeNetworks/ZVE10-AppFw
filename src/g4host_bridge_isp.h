@@ -9,9 +9,10 @@
  *   1. 根治调色 Worker（TID 490）在 0x60e420 处因等待 0x0059000e 队列 ACK 陷入
  *      COND_WAIT_SLOW 导致的参数挂起与超时死等问题；
  *   2. 实现五代「创意外观 (Creative Look)」至四代「创意风格 (Creative Style / COLOR_MODE)」
- *      的降级转译器（线性缩放微调参数并透传）；
- *   3. 实现五代白平衡（色温 K 值、AB 轴调谐、GM 轴调谐）至四代 MSGID_SET_WB_MODE_CMD 的穿透分发；
- *   4. 3D LUT 加载桩：安全放行五代 LUT 加载调用，防止 MPR 报异常导致录制中断。
+ *      的协议线码转译器（PID_SET_COLOR_MODE 0x4039，对齐四代 0 起始 VALUEID_COLOR_* 枚举）；
+ *   3. 白平衡（色温 K 值、AB 轴调谐、GM 轴调谐）经由 CamUserIf 0x00030001 透传。
+ *   注：经逆向验证，ZV-1M2 (Gen 5) appFw.so .rel.plt 未导入 mpr::SetLutData（rodata 中的
+ *       "mpr_setLutData" 仅为调试枚举名 0x56），故无需安装失效的 3D LUT 桩。
  * ========================================================================= */
 
 #define _GNU_SOURCE
@@ -19,7 +20,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
-#include <math.h>
+#include <sys/time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,12 +41,31 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
  * ------------------------------------------------------------------------- */
 
 /* VDF 视觉处理子系统与停靠下行队列 */
-#define G4ISP_QUEUE_VDF_DN              0x0059000eu  /* 四代 grm_dn_vdf_if 停靠队列 */
+#define G4ISP_QUEUE_VDF_DN              0x0059000eu  /* 四代 grm_dn_vdf_if 队列 */
 #define G4ISP_SUBSYS_VDF                0x2001u      /* VDF 子系统标识 */
+#define G4ISP_CMD_VDF_GET_DEVICE_INFO   0x0121u      /* 五代独有命令 (四代 midConvTableToVdf 不存在) */
+#define G4ISP_CMD_VDF_SET_HISTOGRAM     0x0204u      /* VDF_SRVC_SET_HISTOGRAM (直方图控制) */
 #define G4ISP_CMD_VDF_SET               0x0211u      /* VDF 画质/矩阵设置命令 */
 #define G4ISP_PARAM_SPOT_BOOST          0x02d1u      /* BKID_APP_MR_setting_custom_spot_boost_set (721) */
+#define G4ISP_VDF_BL_MAX                32u          /* 动态超时的五代独有 VDF 命令黑名单容量 */
+#define G4ISP_VDF_BL_THRESHOLD            2u         /* 普通命令连续超时阈值，防止偶发抖动误拉黑 */
+#define G4ISP_VDF_BL_PROTECTED_THRESHOLD  4u         /* 已知四代原生命令(如 0x0204 直方图)保护阈值 */
 
-/* 四代 DefObjCamera 消息 ID */
+/* P0 次级下行阻塞队列 (enter_rec_movie_mode_proc / enter_rec_still_mode_proc) */
+#define G4ISP_QUEUE_ADF_DN              0x0058003fu  /* ADF (subsys=0x2004) 下行队列 */
+#define G4ISP_SUBSYS_ADF                0x2004u
+#define G4ISP_CMD_ADF_SET_MIC_DIR       0x0455u      /* 五代独有麦克风指向性设置 (四代 0 命中，超时 3000ms) */
+#define G4ISP_CMD_ADF_0122              0x0122u      /* 0x2b27aa8 内联检查 resp[8]，绕过 0x2b22290 */
+
+#define G4ISP_QUEUE_STILL_EX_DN         0x009a015au  /* enter_rec_still_mode_proc 0x2b2db60 (timeout=-1 无限等待!) */
+#define G4ISP_SUBSYS_STILL_EX           0x2500u
+#define G4ISP_CMD_STILL_EX_0102         0x0102u
+
+#define G4ISP_QUEUE_STILL_AUX_DN        0x005a0048u  /* enter_rec_still_mode_proc 0x2b2513c (subsys=0x2002) */
+#define G4ISP_SUBSYS_STILL_AUX          0x2002u
+
+/* 四代 DefObjCamera 消息 ID 与 CamUserIf COLOR_MODE PID */
+#define G4ISP_PID_SET_COLOR_MODE        0x4039u      /* CamUserIf PID_SET_COLOR_MODE */
 #define G4ISP_MSGID_SET_WB_MODE_CMD     95u          /* 0x5f: 设置白平衡模式 */
 #define G4ISP_MSGID_SET_WB_MODE_CMP     96u          /* 0x60: 设置白平衡完成 */
 #define G4ISP_MSGID_SET_WB_SHIFT_CMD    97u          /* 0x61: 设置白平衡偏移 */
@@ -53,63 +73,36 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4ISP_MSGID_SET_COLOR_MODE_CMD  135u         /* 0x87: 设置创意风格 (COLOR_MODE) */
 #define G4ISP_MSGID_SET_COLOR_MODE_CMP  136u         /* 0x88: 设置创意风格完成 */
 
-/* 五代创意外观 (Creative Look) 枚举 */
-enum G4IspG5LookId {
-    G4ISP_G5_LOOK_ST  = 0,  /* Standard */
-    G4ISP_G5_LOOK_PT  = 1,  /* Portrait */
-    G4ISP_G5_LOOK_NT  = 2,  /* Neutral */
-    G4ISP_G5_LOOK_VV  = 3,  /* Vivid */
-    G4ISP_G5_LOOK_VV2 = 4,  /* Vivid 2 */
-    G4ISP_G5_LOOK_FL  = 5,  /* Film (胶片) */
-    G4ISP_G5_LOOK_IN  = 6,  /* Instant (拍立得) */
-    G4ISP_G5_LOOK_SH  = 7,  /* Soft Highkey (柔和高调) */
-    G4ISP_G5_LOOK_BW  = 8,  /* Black & White (黑白) */
-    G4ISP_G5_LOOK_SE  = 9,  /* Sepia (怀旧复古) */
-    G4ISP_G5_LOOK_MAX = 10
+/* 五代独有创意外观 (Creative Look) PID_SET_COLOR_MODE(0x4039) 线码 (appFw.so + 0x02b464da TBB) */
+enum G4IspG5LookWireId {
+    G4ISP_G5_WIRE_FL  = 0x0fu, /* Film (胶片) */
+    G4ISP_G5_WIRE_VV2 = 0x10u, /* Vivid 2 */
+    G4ISP_G5_WIRE_IN  = 0x11u, /* Instant (拍立得) */
+    G4ISP_G5_WIRE_SH  = 0x12u  /* Soft Highkey (柔和高调) */
 };
 
-/* 四代创意风格 (Creative Style / COLOR_MODE) 枚举 (VALUEID_COLOR_*) */
+/* 四代创意风格 (Creative Style / COLOR_MODE) 0 起始线码 (libObj.so VALUEID_COLOR_*) */
 enum G4IspG4ColorModeId {
-    G4ISP_G4_COLOR_STD         = 1,   /* VALUEID_COLOR_STD */
-    G4ISP_G4_COLOR_VIVID       = 2,   /* VALUEID_COLOR_VIVID */
-    G4ISP_G4_COLOR_NEUTRAL     = 3,   /* VALUEID_COLOR_NEUTRAL */
-    G4ISP_G4_COLOR_CLEAR       = 4,   /* VALUEID_COLOR_CLEAR */
-    G4ISP_G4_COLOR_DEEP        = 5,   /* VALUEID_COLOR_DEEP */
-    G4ISP_G4_COLOR_LIGHT       = 6,   /* VALUEID_COLOR_LIGHT */
-    G4ISP_G4_COLOR_PORTRAIT    = 7,   /* VALUEID_COLOR_PORTRAIT */
-    G4ISP_G4_COLOR_LANDSCAPE   = 8,   /* VALUEID_COLOR_LANDSCAPE */
-    G4ISP_G4_COLOR_SUNSET      = 9,   /* VALUEID_COLOR_SUNSET */
-    G4ISP_G4_COLOR_NIGHT       = 10,  /* VALUEID_COLOR_NIGHT */
-    G4ISP_G4_COLOR_RED_LEAVES  = 11,  /* VALUEID_COLOR_RED_LEAVES */
-    G4ISP_G4_COLOR_BW          = 12,  /* VALUEID_COLOR_BW */
-    G4ISP_G4_COLOR_SEPIA       = 13   /* VALUEID_COLOR_SEPIA */
+    G4ISP_G4_COLOR_STD        = 0x00u, /* VALUEID_COLOR_STD */
+    G4ISP_G4_COLOR_VIVID      = 0x01u, /* VALUEID_COLOR_VIVID */
+    G4ISP_G4_COLOR_NEUTRAL    = 0x02u, /* VALUEID_COLOR_NEUTRAL */
+    G4ISP_G4_COLOR_PORTRAIT   = 0x03u, /* VALUEID_COLOR_PORTRAIT */
+    G4ISP_G4_COLOR_LANDSCAPE  = 0x04u, /* VALUEID_COLOR_LANDSCAPE */
+    G4ISP_G4_COLOR_BW         = 0x05u, /* VALUEID_COLOR_BW */
+    G4ISP_G4_COLOR_CLEAR      = 0x06u, /* VALUEID_COLOR_CLEAR */
+    G4ISP_G4_COLOR_DEEP       = 0x07u, /* VALUEID_COLOR_DEEP */
+    G4ISP_G4_COLOR_LIGHT      = 0x08u, /* VALUEID_COLOR_LIGHT */
+    G4ISP_G4_COLOR_SUNSET     = 0x09u, /* VALUEID_COLOR_SUNSET */
+    G4ISP_G4_COLOR_NIGHT      = 0x0au, /* VALUEID_COLOR_NIGHT */
+    G4ISP_G4_COLOR_RED_LEAVES = 0x0bu, /* VALUEID_COLOR_RED_LEAVES */
+    G4ISP_G4_COLOR_REAL       = 0x0cu, /* VALUEID_COLOR_REAL */
+    G4ISP_G4_COLOR_SEPIA      = 0x0du, /* VALUEID_COLOR_SEPIA */
+    G4ISP_G4_COLOR_MONOTONE   = 0x0eu  /* VALUEID_COLOR_MONOTONE */
 };
 
 /* -------------------------------------------------------------------------
  * 数据结构体定义
  * ------------------------------------------------------------------------- */
-
-/* 五代创意外观入参结构体 (cmd=0x129) */
-typedef struct {
-    uint32_t look_id;       /* 0 ~ 9 */
-    int8_t   contrast;      /* 对比度: -9 ~ +9 */
-    int8_t   highlights;    /* 高光:   -9 ~ +9 (四代硬件不支持，安全丢弃) */
-    int8_t   shadows;       /* 阴影:   -9 ~ +9 (四代硬件不支持，安全丢弃) */
-    int8_t   fade;          /* 淡化:    0 ~  9 (四代硬件不支持，安全丢弃) */
-    int8_t   saturation;    /* 饱和度: -9 ~ +9 */
-    int8_t   sharpness;     /* 锐度:    0 ~  9 */
-    int8_t   sharp_range;   /* 锐度范围: 1 ~  5 (四代硬件不支持，安全丢弃) */
-    int8_t   clarity;       /* 清晰度: -9 ~ +9 (四代硬件不支持，安全丢弃) */
-    uint8_t  reserved[3];
-} __attribute__((packed)) g4isp_g5_creative_look_t;
-
-/* 四代创意风格参数结构体 (MSGID_SET_COLOR_MODE_CMD) */
-typedef struct {
-    uint32_t color_mode;    /* VALUEID_COLOR_* (1 ~ 13) */
-    int32_t  contrast;      /* -3 ~ +3 */
-    int32_t  saturation;    /* -3 ~ +3 */
-    int32_t  sharpness;     /* -3 ~ +3 */
-} g4isp_g4_color_mode_param_t;
 
 /* 四代白平衡参数结构体 (MSGID_SET_WB_MODE_CMD 映射) */
 typedef struct {
@@ -124,21 +117,27 @@ typedef struct {
     uint32_t custom_ch;        /* 0x9543: PARAMID_CUSTOM_WB_SAVE_CH */
 } g4isp_g4_wb_mode_param_t;
 
-/* 五代 3D LUT 加载入参结构体 (mpr::SetLutData) */
+/* VDF 命令连续超时状态项 */
 typedef struct {
-    uint8_t  slot_id;           /* LUT 存储槽位 (1 ~ 16) */
-    uint8_t  enable;            /* 是否启用 (0/1) */
-    uint8_t  reserved[3];
-    char     lut_name[26];      /* LUT 标识名称 (ASCII) */
-    char     cube_filepath[64]; /* .cube 文件绝对路径 (ASCII) */
-    uint32_t lut_type;          /* 0=17x17x17, 1=33x33x33 */
-} __attribute__((packed)) g4isp_g5_lut_param_t;
+    uint16_t cmd;
+    uint8_t  timeout_streak;
+    uint8_t  blacklisted;
+} g4isp_vdf_cmd_state_t;
 
 /* ISP 桥接状态上下文 */
 typedef struct {
     uintptr_t app_base;
     uintptr_t libobj_base;
     uint32_t  vdf_ack_count;
+    uint32_t  vdf_pass_count;
+    uint32_t  vdf_timeout_count;
+    uint32_t  vdf_hist_count;
+    uint32_t  adf_stub_count;
+    uint32_t  still_ex_stub_count;
+    uint32_t  still_aux_tmo_count;
+    volatile int vdf_bl_lock;
+    uint32_t              vdf_state_count;
+    g4isp_vdf_cmd_state_t vdf_states[G4ISP_VDF_BL_MAX];
     uint32_t  look_trans_count;
     uint32_t  wb_trans_count;
     uint32_t  lut_stub_count;
@@ -160,61 +159,160 @@ static g4isp_context_t g_g4isp_ctx;
  * 内部辅助函数
  * ------------------------------------------------------------------------- */
 
-static inline int32_t g4isp_clamp_i32(int32_t val, int32_t min_v, int32_t max_v) {
-    if (val < min_v) return min_v;
-    if (val > max_v) return max_v;
-    return val;
+static inline uint64_t g4isp_msec_now(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
 }
 
-/* 创意外观 (Creative Look) 映射至四代创意风格 (Creative Style) */
-static inline uint32_t g4isp_map_look_to_style(uint32_t look_id) {
-    /*
-     * 映射关系：
-     *   ST (Standard)     -> VALUEID_COLOR_STD (1)
-     *   PT (Portrait)     -> VALUEID_COLOR_PORTRAIT (7)
-     *   NT (Neutral)      -> VALUEID_COLOR_NEUTRAL (3)
-     *   VV (Vivid)        -> VALUEID_COLOR_VIVID (2)
-     *   VV2 (Vivid 2)     -> VALUEID_COLOR_VIVID (2)
-     *   FL (Film)         -> VALUEID_COLOR_DEEP (5)
-     *   IN (Instant)      -> VALUEID_COLOR_LIGHT (6)
-     *   SH (Soft Highkey) -> VALUEID_COLOR_CLEAR (4)
-     *   BW (B&W)          -> VALUEID_COLOR_BW (12)
-     *   SE (Sepia)        -> VALUEID_COLOR_SEPIA (13)
-     */
-    static const uint32_t s_map[10] = {
-        G4ISP_G4_COLOR_STD,       /* 0: ST */
-        G4ISP_G4_COLOR_PORTRAIT,  /* 1: PT */
-        G4ISP_G4_COLOR_NEUTRAL,   /* 2: NT */
-        G4ISP_G4_COLOR_VIVID,     /* 3: VV */
-        G4ISP_G4_COLOR_VIVID,     /* 4: VV2 */
-        G4ISP_G4_COLOR_DEEP,      /* 5: FL */
-        G4ISP_G4_COLOR_LIGHT,     /* 6: IN */
-        G4ISP_G4_COLOR_CLEAR,     /* 7: SH */
-        G4ISP_G4_COLOR_BW,        /* 8: BW */
-        G4ISP_G4_COLOR_SEPIA      /* 9: SE */
-    };
-    if (look_id < 10u) {
-        return s_map[look_id];
+static inline void g4isp_fill_vdf_fake_ack(void *resp, uint32_t resp_len) {
+    if (resp != NULL && resp_len >= 8u) {
+        uint32_t clear_len = (resp_len <= 4096u) ? resp_len : 16u;
+        memset(resp, 0, clear_len);
     }
-    return G4ISP_G4_COLOR_STD;
 }
 
-/* 将五代微调参数 (-9~+9) 线性缩放至四代标准 (-3~+3) */
-static inline void g4isp_translate_look(const g4isp_g5_creative_look_t *in,
-                                        g4isp_g4_color_mode_param_t *out) {
-    out->color_mode = g4isp_map_look_to_style(in->look_id);
-    
-    /* 对比度: [-9, +9] -> [-3, +3] */
-    int32_t c = (int32_t)roundf(in->contrast * (3.0f / 9.0f));
-    out->contrast = g4isp_clamp_i32(c, -3, 3);
-    
-    /* 饱和度: [-9, +9] -> [-3, +3] */
-    int32_t s = (int32_t)roundf(in->saturation * (3.0f / 9.0f));
-    out->saturation = g4isp_clamp_i32(s, -3, 3);
-    
-    /* 锐度: [0, 9] (中间值为 4.5) -> [-3, +3] */
-    int32_t k = (int32_t)roundf((in->sharpness - 4.5f) * (3.0f / 4.5f));
-    out->sharpness = g4isp_clamp_i32(k, -3, 3);
+static inline uint8_t g4isp_vdf_bl_threshold(uint16_t cmd) {
+    return (cmd == G4ISP_CMD_VDF_SET_HISTOGRAM)
+        ? (uint8_t)G4ISP_VDF_BL_PROTECTED_THRESHOLD
+        : (uint8_t)G4ISP_VDF_BL_THRESHOLD;
+}
+
+static inline int g4isp_vdf_bl_contains(uint16_t cmd) {
+    int found = 0;
+    while (__sync_lock_test_and_set(&g_g4isp_ctx.vdf_bl_lock, 1)) {}
+    uint32_t n = g_g4isp_ctx.vdf_state_count;
+    if (n > G4ISP_VDF_BL_MAX) n = G4ISP_VDF_BL_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        const g4isp_vdf_cmd_state_t *s = &g_g4isp_ctx.vdf_states[i];
+        if (s->cmd == cmd && s->blacklisted != 0u) {
+            found = 1;
+            break;
+        }
+    }
+    __sync_lock_release(&g_g4isp_ctx.vdf_bl_lock);
+    return found;
+}
+
+static inline int g4isp_vdf_bl_add(uint16_t cmd) {
+    int added = 0;
+    while (__sync_lock_test_and_set(&g_g4isp_ctx.vdf_bl_lock, 1)) {}
+    uint32_t n = g_g4isp_ctx.vdf_state_count;
+    if (n > G4ISP_VDF_BL_MAX) n = G4ISP_VDF_BL_MAX;
+    g4isp_vdf_cmd_state_t *slot = NULL;
+    g4isp_vdf_cmd_state_t *reclaim = NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        g4isp_vdf_cmd_state_t *s = &g_g4isp_ctx.vdf_states[i];
+        if (s->cmd == cmd) {
+            slot = s;
+            break;
+        }
+        if (reclaim == NULL && s->blacklisted == 0u && s->timeout_streak == 0u) {
+            reclaim = s;
+        }
+    }
+    if (slot == NULL) {
+        if (n < G4ISP_VDF_BL_MAX) {
+            slot = &g_g4isp_ctx.vdf_states[n];
+            g_g4isp_ctx.vdf_state_count = n + 1u;
+        } else if (reclaim != NULL) {
+            slot = reclaim;
+        }
+    }
+    if (slot != NULL) {
+        if (slot->cmd != cmd || slot->blacklisted == 0u) {
+            added = 1;
+        }
+        slot->cmd = cmd;
+        slot->blacklisted = 1u;
+        slot->timeout_streak = g4isp_vdf_bl_threshold(cmd);
+    }
+    __sync_lock_release(&g_g4isp_ctx.vdf_bl_lock);
+    return added;
+}
+
+static inline int g4isp_vdf_record_timeout(uint16_t cmd, uint8_t *out_streak, uint8_t *out_threshold) {
+    uint8_t th = g4isp_vdf_bl_threshold(cmd);
+    uint8_t streak = 1u;
+    int now_bl = 0;
+    while (__sync_lock_test_and_set(&g_g4isp_ctx.vdf_bl_lock, 1)) {}
+    uint32_t n = g_g4isp_ctx.vdf_state_count;
+    if (n > G4ISP_VDF_BL_MAX) n = G4ISP_VDF_BL_MAX;
+    g4isp_vdf_cmd_state_t *slot = NULL;
+    g4isp_vdf_cmd_state_t *reclaim = NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        g4isp_vdf_cmd_state_t *s = &g_g4isp_ctx.vdf_states[i];
+        if (s->cmd == cmd) {
+            slot = s;
+            break;
+        }
+        if (reclaim == NULL && s->blacklisted == 0u && s->timeout_streak == 0u) {
+            reclaim = s;
+        }
+    }
+    if (slot == NULL) {
+        if (n < G4ISP_VDF_BL_MAX) {
+            slot = &g_g4isp_ctx.vdf_states[n];
+            memset(slot, 0, sizeof(*slot));
+            slot->cmd = cmd;
+            g_g4isp_ctx.vdf_state_count = n + 1u;
+        } else if (reclaim != NULL) {
+            slot = reclaim;
+            memset(slot, 0, sizeof(*slot));
+            slot->cmd = cmd;
+        }
+    }
+    if (slot != NULL) {
+        if (slot->timeout_streak < 255u) {
+            slot->timeout_streak++;
+        }
+        if (slot->timeout_streak >= th) {
+            slot->blacklisted = 1u;
+        }
+        streak = slot->timeout_streak;
+        now_bl = (slot->blacklisted != 0u) ? 1 : 0;
+    }
+    __sync_lock_release(&g_g4isp_ctx.vdf_bl_lock);
+    if (out_streak != NULL) *out_streak = streak;
+    if (out_threshold != NULL) *out_threshold = th;
+    return now_bl;
+}
+
+static inline void g4isp_vdf_reset_streak(uint16_t cmd) {
+    while (__sync_lock_test_and_set(&g_g4isp_ctx.vdf_bl_lock, 1)) {}
+    uint32_t n = g_g4isp_ctx.vdf_state_count;
+    if (n > G4ISP_VDF_BL_MAX) n = G4ISP_VDF_BL_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        g4isp_vdf_cmd_state_t *s = &g_g4isp_ctx.vdf_states[i];
+        if (s->cmd == cmd && s->blacklisted == 0u) {
+            s->timeout_streak = 0u;
+            break;
+        }
+    }
+    __sync_lock_release(&g_g4isp_ctx.vdf_bl_lock);
+}
+
+/* 将五代独有 PID_SET_COLOR_MODE(0x4039) 线码重映射为四代兼容的 VALUEID_COLOR_* (0x00..0x0e)
+ * 共享线码 (0x00 STD / 0x01 VIVID / 0x02 NEUTRAL / 0x03 PORTRAIT / 0x05 BW / 0x0d SEPIA / 0xff OFF) 原样透传 */
+static inline int g4isp_normalize_color_mode_wire(uint8_t *code) {
+    if (code == NULL) return 0;
+    uint8_t raw = *code;
+    uint8_t mapped = raw;
+    switch (raw) {
+        case G4ISP_G5_WIRE_FL:  mapped = G4ISP_G4_COLOR_DEEP;  break; /* G5 FL  (0x0f) -> G4 DEEP  (0x07) */
+        case G4ISP_G5_WIRE_VV2: mapped = G4ISP_G4_COLOR_VIVID; break; /* G5 VV2 (0x10) -> G4 VIVID (0x01) */
+        case G4ISP_G5_WIRE_IN:  mapped = G4ISP_G4_COLOR_LIGHT; break; /* G5 IN  (0x11) -> G4 LIGHT (0x08) */
+        case G4ISP_G5_WIRE_SH:  mapped = G4ISP_G4_COLOR_CLEAR; break; /* G5 SH  (0x12) -> G4 CLEAR (0x06) */
+        default: return 0;
+    }
+    *code = mapped;
+    g_g4isp_ctx.cur_look_id = (uint32_t)mapped;
+    uint32_t tc = __sync_add_and_fetch(&g_g4isp_ctx.look_trans_count, 1u);
+    if (tc <= 30u || (tc % 50u) == 0u) {
+        logf_("G4ISP: [COLOR_MODE_FIX #%u] PID_SET_COLOR_MODE(0x4039) G5=0x%02x -> G4=0x%02x",
+              tc, (unsigned)raw, (unsigned)mapped);
+    }
+    return 1;
 }
 
 /* -------------------------------------------------------------------------
@@ -228,41 +326,175 @@ static g4isp_send_cmp_fn_t g_orig_g4isp_send_and_wait_cmp = NULL;
 
 /*
  * 挂钩 send_and_wait_cmp_i (appFw.so @ 0x02b239cc)
- * 作用：拦截向四代已停靠队列 0x0059000e 下发的同步 RPC，就地写入成功 ACK，
- *       彻底消解 0x60e420 处 COND_WAIT_SLOW 阻塞！
+ * 作用：选择性透传 0x0059000e 原生命令，仅拦截已知五代独有命令或连续超时达到阈值(普通 2 次，0x0204 保护 4 次)
+ *       自动入黑名单的命令，避免全量伪造 ACK 阻断直方图 (0x0204) 及面板/YUV/OSD 配置，同时防住偶发抖动误拉黑。
  */
 static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint32_t req_len,
                                         void *resp, uint32_t resp_len) {
     if (queue_id == G4ISP_QUEUE_VDF_DN) {
-        g_g4isp_ctx.vdf_ack_count++;
-        
-        /* 提取请求中的子系统与命令字 */
+        /* 提取请求中的子系统、命令字与首参数 */
         uint16_t subsys = 0;
         uint16_t cmd = 0;
         uint32_t param_id = 0;
-        if (req != NULL && req_len >= 8) {
+        if (req != NULL && req_len >= 8u) {
             const uint16_t *hdr = (const uint16_t *)req;
             subsys = hdr[0];
             cmd = hdr[1];
-            if (req_len >= 12) {
+            if (req_len >= 12u) {
                 param_id = *(const uint32_t *)((const uint8_t *)req + 8);
             }
         }
-        
-        /* 立即填充成功响应包 (CMP)，防止异常 resp_len 导致越界 memset */
-        if (resp != NULL && resp_len >= 8u) {
-            uint32_t clear_len = (resp_len <= 4096u) ? resp_len : 16u;
-            memset(resp, 0, clear_len);
-            uint32_t *r32 = (uint32_t *)resp;
-            r32[0] = 0; /* STATUS_SUCCESS */
-            r32[1] = 0; /* ERR_NONE */
+
+        if (subsys == G4ISP_SUBSYS_VDF && g4isp_vdf_bl_contains(cmd)) {
+            uint32_t sc = __sync_add_and_fetch(&g_g4isp_ctx.vdf_ack_count, 1u);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (sc <= 20u || (sc % 50u) == 0u) {
+                logf_("G4ISP: [VDF_STUB_BL #%u] 拦截黑名单命令 0x0059000e (subsys=0x%04x, cmd=0x%04x, param_id=0x%x) -> 伪造成功回执放行",
+                      sc, subsys, cmd, param_id);
+            }
+            return 0;
         }
-        
-        if (g_g4isp_ctx.vdf_ack_count <= 20 || (g_g4isp_ctx.vdf_ack_count % 50) == 0) {
-            logf_("G4ISP: [VDF_ACK_STUB #%u] 拦截队列 0x0059000e (subsys=0x%04x, cmd=0x%04x, param_id=0x%x) -> 伪造成功回执放行",
-                  g_g4isp_ctx.vdf_ack_count, subsys, cmd, param_id);
+
+        if (g_orig_g4isp_send_and_wait_cmp == NULL) {
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            return 0;
         }
-        return 0; /* 立即返回成功，解除线程等待 */
+
+        uint64_t t0 = g4isp_msec_now();
+        int orig_rc = g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
+        uint64_t t1 = g4isp_msec_now();
+        uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+
+        uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        if (resp != NULL) {
+            const uint32_t *r32 = (const uint32_t *)resp;
+            if (resp_len >= 4u)  r0 = r32[0];
+            if (resp_len >= 8u)  r1 = r32[1];
+            if (resp_len >= 12u) r2 = r32[2];
+            if (resp_len >= 16u) r3 = r32[3];
+        }
+
+        /* send_and_wait_cmp_i 在 3000ms 超时时会向 resp+8 (r2) 写入 -31 (0xffffffe1) */
+        int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);
+        if (timed_out && subsys == G4ISP_SUBSYS_VDF) {
+            uint32_t tc = __sync_add_and_fetch(&g_g4isp_ctx.vdf_timeout_count, 1u);
+            uint8_t streak = 0u, th = 0u;
+            int now_bl = g4isp_vdf_record_timeout(cmd, &streak, &th);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (now_bl != 0) {
+                logf_("G4ISP: [VDF_AUTO_BL #%u] 0x0059000e cmd=0x%04x (subsys=0x%04x, param_id=0x%x) 连续透传超时 (dt=%llu ms, r2=0x%08x, streak=%u/%u) -> 加入动态黑名单并伪造成功回执",
+                      tc, cmd, subsys, param_id, (unsigned long long)dt, r2, (unsigned)streak, (unsigned)th);
+            } else {
+                logf_("G4ISP: [VDF_TMO_WARN #%u] 0x0059000e cmd=0x%04x (subsys=0x%04x, param_id=0x%x) 偶发透传超时 (dt=%llu ms, r2=0x%08x, streak=%u/%u) -> 暂不拉黑，本次伪造成功回执",
+                      tc, cmd, subsys, param_id, (unsigned long long)dt, r2, (unsigned)streak, (unsigned)th);
+            }
+            return 0;
+        }
+
+        if (subsys == G4ISP_SUBSYS_VDF) {
+            g4isp_vdf_reset_streak(cmd);
+        }
+
+        uint32_t pc = __sync_add_and_fetch(&g_g4isp_ctx.vdf_pass_count, 1u);
+        uint32_t hc = (cmd == G4ISP_CMD_VDF_SET_HISTOGRAM) ? __sync_add_and_fetch(&g_g4isp_ctx.vdf_hist_count, 1u) : 0u;
+        if (pc <= 40u ||
+            (cmd == G4ISP_CMD_VDF_SET_HISTOGRAM && (hc <= 30u || (hc % 50u) == 0u)) ||
+            (cmd != G4ISP_CMD_VDF_SET && pc <= 120u) ||
+            (pc % 200u) == 0u) {
+            logf_("G4ISP: [VDF_PASS #%u] 0x0059000e (subsys=0x%04x, cmd=0x%04x, req=%u, resp=%u, param=0x%x) -> dt=%llu ms r0..3=[0x%08x 0x%08x 0x%08x 0x%08x]",
+                  pc, subsys, cmd, req_len, resp_len, param_id, (unsigned long long)dt, r0, r1, r2, r3);
+        }
+        return orig_rc;
+    }
+
+    if (queue_id == G4ISP_QUEUE_ADF_DN) {
+        uint16_t subsys = 0;
+        uint16_t cmd = 0;
+        if (req != NULL && req_len >= 4u) {
+            const uint16_t *hdr = (const uint16_t *)req;
+            subsys = hdr[0];
+            cmd = hdr[1];
+        }
+        if (subsys == G4ISP_SUBSYS_ADF && cmd == G4ISP_CMD_ADF_SET_MIC_DIR) {
+            uint32_t ac = __sync_add_and_fetch(&g_g4isp_ctx.adf_stub_count, 1u);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (ac <= 20u || (ac % 50u) == 0u) {
+                logf_("G4ISP: [ADF_STUB #%u] 拦截五代独有 0x0058003f (subsys=0x%04x, cmd=0x%04x) -> 立即伪造成功回执",
+                      ac, subsys, cmd);
+            }
+            return 0;
+        }
+        if (g_orig_g4isp_send_and_wait_cmp == NULL) {
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            return 0;
+        }
+        uint64_t t0 = g4isp_msec_now();
+        int orig_rc = g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
+        uint64_t t1 = g4isp_msec_now();
+        uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        uint32_t r2 = (resp != NULL && resp_len >= 12u) ? ((const uint32_t *)resp)[2] : 0u;
+        int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);
+        if (timed_out || (cmd == G4ISP_CMD_ADF_0122 && resp != NULL && resp_len >= 12u && r2 != 0u)) {
+            uint32_t ac = __sync_add_and_fetch(&g_g4isp_ctx.adf_stub_count, 1u);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (ac <= 20u || (ac % 50u) == 0u) {
+                logf_("G4ISP: [ADF_GUARD #%u] 0x0058003f cmd=0x%04x (subsys=0x%04x, dt=%llu ms, r2=0x%08x, rc=%d) -> 伪造成功回执放行",
+                      ac, cmd, subsys, (unsigned long long)dt, r2, orig_rc);
+            }
+            return 0;
+        }
+        return orig_rc;
+    }
+
+    if (queue_id == G4ISP_QUEUE_STILL_EX_DN) {
+        uint16_t subsys = 0;
+        uint16_t cmd = 0;
+        if (req != NULL && req_len >= 4u) {
+            const uint16_t *hdr = (const uint16_t *)req;
+            subsys = hdr[0];
+            cmd = hdr[1];
+        }
+        if ((subsys == G4ISP_SUBSYS_STILL_EX && cmd == G4ISP_CMD_STILL_EX_0102) ||
+            g_orig_g4isp_send_and_wait_cmp == NULL) {
+            uint32_t sc = __sync_add_and_fetch(&g_g4isp_ctx.still_ex_stub_count, 1u);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (sc <= 20u || (sc % 50u) == 0u) {
+                logf_("G4ISP: [STILL_EX_STUB #%u] 拦截 0x009a015a (subsys=0x%04x cmd=0x%04x) 防止 timeout=-1 永久挂起",
+                      sc, subsys, cmd);
+            }
+            return 0;
+        }
+        return g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
+    }
+
+    if (queue_id == G4ISP_QUEUE_STILL_AUX_DN) {
+        uint16_t subsys = 0;
+        uint16_t cmd = 0;
+        if (req != NULL && req_len >= 4u) {
+            const uint16_t *hdr = (const uint16_t *)req;
+            subsys = hdr[0];
+            cmd = hdr[1];
+        }
+        if (g_orig_g4isp_send_and_wait_cmp == NULL) {
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            return 0;
+        }
+        uint64_t t0 = g4isp_msec_now();
+        int orig_rc = g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
+        uint64_t t1 = g4isp_msec_now();
+        uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        uint32_t r2 = (resp != NULL && resp_len >= 12u) ? ((const uint32_t *)resp)[2] : 0u;
+        int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);
+        if (timed_out) {
+            uint32_t tc = __sync_add_and_fetch(&g_g4isp_ctx.still_aux_tmo_count, 1u);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (tc <= 20u || (tc % 50u) == 0u) {
+                logf_("G4ISP: [STILL_AUX_TMO #%u] 0x005a0048 cmd=0x%04x (subsys=0x%04x, dt=%llu ms, r2=0x%08x, rc=%d) -> 伪造成功回执放行",
+                      tc, cmd, subsys, (unsigned long long)dt, r2, orig_rc);
+            }
+            return 0;
+        }
+        return orig_rc;
     }
 
     /* 其余正常消息队列透传给原始实现 */
@@ -272,21 +504,6 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
     return 0;
 }
 
-/*
- * 挂钩 3D LUT 加载执行函数
- * 作用：拦截五代针对四代硬件不存在的 3D LUT 加载请求，防止 MPR 报异常阻断录制
- */
-static inline int g4isp_hook_set_lut_data(const g4isp_g5_lut_param_t *param) {
-    g_g4isp_ctx.lut_stub_count++;
-    if (param) {
-        if (g_g4isp_ctx.lut_stub_count <= 20) {
-            logf_("G4ISP: [3D_LUT_STUB #%u] 拦截 LUT 槽位 %u: 名称 '%s' 路径 '%s' -> 硬件降级放行(0)",
-                  g_g4isp_ctx.lut_stub_count, param->slot_id, param->lut_name, param->cube_filepath);
-        }
-    }
-    return 0; /* 返回 0 (SUCCESS) */
-}
-
 /* -------------------------------------------------------------------------
  * 对外接口：ISP 桥接层初始化入口
  * ------------------------------------------------------------------------- */
@@ -294,11 +511,12 @@ static inline void init_bridge_isp(uintptr_t app_base, uintptr_t libobj_base) {
     memset(&g_g4isp_ctx, 0, sizeof(g_g4isp_ctx));
     g_g4isp_ctx.app_base = app_base;
     g_g4isp_ctx.libobj_base = libobj_base;
+    (void)g4isp_vdf_bl_add(G4ISP_CMD_VDF_GET_DEVICE_INFO); /* 预置五代独有命令 0x0121 */
 
     logf_("G4ISP: 开始初始化 ISP 色彩与白平衡管线跨代桥接层 (app_base=0x%lx, libobj_base=0x%lx)...",
           (unsigned long)app_base, (unsigned long)libobj_base);
 
-    /* 1. 挂钩 send_and_wait_cmp_i (appFw.so + 0x02b239cc) 解决 0x60e420 卡死 */
+    /* 1. 挂钩 send_and_wait_cmp_i (appFw.so + 0x02b239cc) 选择性透传 0x0059000e */
     if (app_base != 0) {
         uintptr_t target_va = app_base + 0x02b239ccu;
         static const unsigned char exp_send_cmp[8] = {
@@ -309,8 +527,8 @@ static inline void init_bridge_isp(uintptr_t app_base, uintptr_t libobj_base) {
             g_orig_g4isp_send_and_wait_cmp = (g4isp_send_cmp_fn_t)make_thumb_trampoline_8(
                 target_va, (void *)g4isp_hook_send_and_wait_cmp, "appFw:send_and_wait_cmp_i");
             if (g_orig_g4isp_send_and_wait_cmp != NULL) {
-                logf_("G4ISP: 成功挂钩 send_and_wait_cmp_i (0x%lx) -> 0x0059000e 队列 ACK 桩已就绪",
-                      (unsigned long)target_va);
+                logf_("G4ISP: 成功挂钩 send_and_wait_cmp_i (0x%lx) -> 0x0059000e 选择性透传+连续超时动态黑名单就绪 (预置: 0x0121; 阈值: 普通%u次 / 0x0204保护%u次)",
+                      (unsigned long)target_va, (unsigned)G4ISP_VDF_BL_THRESHOLD, (unsigned)G4ISP_VDF_BL_PROTECTED_THRESHOLD);
             }
         } else {
             logf_("G4ISP: send_and_wait_cmp_i 指令前言不匹配，尝试安装直接绝对跳转...");

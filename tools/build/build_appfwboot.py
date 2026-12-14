@@ -73,16 +73,28 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", choices=["qemu", "real", "sandbox", "all"], default="qemu")
     ap.add_argument("--stack-mb", type=int, default=16)
+    ap.add_argument(
+        "--no-ipc-probe",
+        action="store_true",
+        help="Disable verbose OSAL IPC / INFRA_WRAPPER diagnostic probe logs (-DASTRA_ENABLE_IPC_PROBE=0)",
+    )
     a = ap.parse_args()
     OUT.mkdir(exist_ok=True)
+    probe_defs = ["-DASTRA_ENABLE_IPC_PROBE=0"] if a.no_ipc_probe else []
 
     outputs: list[Path] = []
     if a.target in ("qemu", "all"):
-        outputs.append(compile_and_verify("appFwBoot.so", a.stack_mb, []))
+        outputs.append(compile_and_verify("appFwBoot.so", a.stack_mb, [*probe_defs]))
     if a.target in ("real", "all"):
-        outputs.append(compile_and_verify("appFwBoot_real.so", a.stack_mb, ["-DZVE10_REAL_DEVICE"]))
+        outputs.append(compile_and_verify("appFwBoot_real.so", a.stack_mb, ["-DZVE10_REAL_DEVICE", *probe_defs]))
     if a.target in ("sandbox", "all"):
-        outputs.append(compile_and_verify("appFwBoot_sandbox.so", a.stack_mb, ["-DZVE10_REAL_DEVICE", "-DZVE10_USB_SANDBOX"]))
+        outputs.append(
+            compile_and_verify(
+                "appFwBoot_sandbox.so",
+                a.stack_mb,
+                ["-DZVE10_REAL_DEVICE", "-DZVE10_USB_SANDBOX", *probe_defs],
+            )
+        )
 
     # 将五代引导器中的冲突符号等长同hash改名后输出为 libappFwBoot_g5.so
     if not G5_BOOT.is_file():
