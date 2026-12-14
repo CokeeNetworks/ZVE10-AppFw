@@ -9,9 +9,10 @@
  *   1. 根治调色 Worker（TID 490）在 0x60e420 处因等待 0x0059000e 队列 ACK 陷入
  *      COND_WAIT_SLOW 导致的参数挂起与超时死等问题；
  *   2. 实现五代「创意外观 (Creative Look)」至四代「创意风格 (Creative Style / COLOR_MODE)」
- *      的降级转译器（线性缩放微调参数并透传）；
- *   3. 实现五代白平衡（色温 K 值、AB 轴调谐、GM 轴调谐）至四代 MSGID_SET_WB_MODE_CMD 的穿透分发；
- *   4. 3D LUT 加载桩：安全放行五代 LUT 加载调用，防止 MPR 报异常导致录制中断。
+ *      的协议线码转译器（PID_SET_COLOR_MODE 0x4039，对齐四代 0 起始 VALUEID_COLOR_* 枚举）；
+ *   3. 白平衡（色温 K 值、AB 轴调谐、GM 轴调谐）经由 CamUserIf 0x00030001 透传。
+ *   注：经逆向验证，ZV-1M2 (Gen 5) appFw.so .rel.plt 未导入 mpr::SetLutData（rodata 中的
+ *       "mpr_setLutData" 仅为调试枚举名 0x56），故无需安装失效的 3D LUT 桩。
  * ========================================================================= */
 
 #define _GNU_SOURCE
@@ -19,7 +20,6 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
-#include <math.h>
 #include <sys/time.h>
 
 #ifdef __cplusplus
@@ -49,7 +49,8 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4ISP_PARAM_SPOT_BOOST          0x02d1u      /* BKID_APP_MR_setting_custom_spot_boost_set (721) */
 #define G4ISP_VDF_BL_MAX                32u          /* 动态超时的五代独有 VDF 命令黑名单容量 */
 
-/* 四代 DefObjCamera 消息 ID */
+/* 四代 DefObjCamera 消息 ID 与 CamUserIf COLOR_MODE PID */
+#define G4ISP_PID_SET_COLOR_MODE        0x4039u      /* CamUserIf PID_SET_COLOR_MODE */
 #define G4ISP_MSGID_SET_WB_MODE_CMD     95u          /* 0x5f: 设置白平衡模式 */
 #define G4ISP_MSGID_SET_WB_MODE_CMP     96u          /* 0x60: 设置白平衡完成 */
 #define G4ISP_MSGID_SET_WB_SHIFT_CMD    97u          /* 0x61: 设置白平衡偏移 */
@@ -57,63 +58,36 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4ISP_MSGID_SET_COLOR_MODE_CMD  135u         /* 0x87: 设置创意风格 (COLOR_MODE) */
 #define G4ISP_MSGID_SET_COLOR_MODE_CMP  136u         /* 0x88: 设置创意风格完成 */
 
-/* 五代创意外观 (Creative Look) 枚举 */
-enum G4IspG5LookId {
-    G4ISP_G5_LOOK_ST  = 0,  /* Standard */
-    G4ISP_G5_LOOK_PT  = 1,  /* Portrait */
-    G4ISP_G5_LOOK_NT  = 2,  /* Neutral */
-    G4ISP_G5_LOOK_VV  = 3,  /* Vivid */
-    G4ISP_G5_LOOK_VV2 = 4,  /* Vivid 2 */
-    G4ISP_G5_LOOK_FL  = 5,  /* Film (胶片) */
-    G4ISP_G5_LOOK_IN  = 6,  /* Instant (拍立得) */
-    G4ISP_G5_LOOK_SH  = 7,  /* Soft Highkey (柔和高调) */
-    G4ISP_G5_LOOK_BW  = 8,  /* Black & White (黑白) */
-    G4ISP_G5_LOOK_SE  = 9,  /* Sepia (怀旧复古) */
-    G4ISP_G5_LOOK_MAX = 10
+/* 五代独有创意外观 (Creative Look) PID_SET_COLOR_MODE(0x4039) 线码 (appFw.so + 0x02b464da TBB) */
+enum G4IspG5LookWireId {
+    G4ISP_G5_WIRE_FL  = 0x0fu, /* Film (胶片) */
+    G4ISP_G5_WIRE_VV2 = 0x10u, /* Vivid 2 */
+    G4ISP_G5_WIRE_IN  = 0x11u, /* Instant (拍立得) */
+    G4ISP_G5_WIRE_SH  = 0x12u  /* Soft Highkey (柔和高调) */
 };
 
-/* 四代创意风格 (Creative Style / COLOR_MODE) 枚举 (VALUEID_COLOR_*) */
+/* 四代创意风格 (Creative Style / COLOR_MODE) 0 起始线码 (libObj.so VALUEID_COLOR_*) */
 enum G4IspG4ColorModeId {
-    G4ISP_G4_COLOR_STD         = 1,   /* VALUEID_COLOR_STD */
-    G4ISP_G4_COLOR_VIVID       = 2,   /* VALUEID_COLOR_VIVID */
-    G4ISP_G4_COLOR_NEUTRAL     = 3,   /* VALUEID_COLOR_NEUTRAL */
-    G4ISP_G4_COLOR_CLEAR       = 4,   /* VALUEID_COLOR_CLEAR */
-    G4ISP_G4_COLOR_DEEP        = 5,   /* VALUEID_COLOR_DEEP */
-    G4ISP_G4_COLOR_LIGHT       = 6,   /* VALUEID_COLOR_LIGHT */
-    G4ISP_G4_COLOR_PORTRAIT    = 7,   /* VALUEID_COLOR_PORTRAIT */
-    G4ISP_G4_COLOR_LANDSCAPE   = 8,   /* VALUEID_COLOR_LANDSCAPE */
-    G4ISP_G4_COLOR_SUNSET      = 9,   /* VALUEID_COLOR_SUNSET */
-    G4ISP_G4_COLOR_NIGHT       = 10,  /* VALUEID_COLOR_NIGHT */
-    G4ISP_G4_COLOR_RED_LEAVES  = 11,  /* VALUEID_COLOR_RED_LEAVES */
-    G4ISP_G4_COLOR_BW          = 12,  /* VALUEID_COLOR_BW */
-    G4ISP_G4_COLOR_SEPIA       = 13   /* VALUEID_COLOR_SEPIA */
+    G4ISP_G4_COLOR_STD        = 0x00u, /* VALUEID_COLOR_STD */
+    G4ISP_G4_COLOR_VIVID      = 0x01u, /* VALUEID_COLOR_VIVID */
+    G4ISP_G4_COLOR_NEUTRAL    = 0x02u, /* VALUEID_COLOR_NEUTRAL */
+    G4ISP_G4_COLOR_PORTRAIT   = 0x03u, /* VALUEID_COLOR_PORTRAIT */
+    G4ISP_G4_COLOR_LANDSCAPE  = 0x04u, /* VALUEID_COLOR_LANDSCAPE */
+    G4ISP_G4_COLOR_BW         = 0x05u, /* VALUEID_COLOR_BW */
+    G4ISP_G4_COLOR_CLEAR      = 0x06u, /* VALUEID_COLOR_CLEAR */
+    G4ISP_G4_COLOR_DEEP       = 0x07u, /* VALUEID_COLOR_DEEP */
+    G4ISP_G4_COLOR_LIGHT      = 0x08u, /* VALUEID_COLOR_LIGHT */
+    G4ISP_G4_COLOR_SUNSET     = 0x09u, /* VALUEID_COLOR_SUNSET */
+    G4ISP_G4_COLOR_NIGHT      = 0x0au, /* VALUEID_COLOR_NIGHT */
+    G4ISP_G4_COLOR_RED_LEAVES = 0x0bu, /* VALUEID_COLOR_RED_LEAVES */
+    G4ISP_G4_COLOR_REAL       = 0x0cu, /* VALUEID_COLOR_REAL */
+    G4ISP_G4_COLOR_SEPIA      = 0x0du, /* VALUEID_COLOR_SEPIA */
+    G4ISP_G4_COLOR_MONOTONE   = 0x0eu  /* VALUEID_COLOR_MONOTONE */
 };
 
 /* -------------------------------------------------------------------------
  * 数据结构体定义
  * ------------------------------------------------------------------------- */
-
-/* 五代创意外观入参结构体 (cmd=0x129) */
-typedef struct {
-    uint32_t look_id;       /* 0 ~ 9 */
-    int8_t   contrast;      /* 对比度: -9 ~ +9 */
-    int8_t   highlights;    /* 高光:   -9 ~ +9 (四代硬件不支持，安全丢弃) */
-    int8_t   shadows;       /* 阴影:   -9 ~ +9 (四代硬件不支持，安全丢弃) */
-    int8_t   fade;          /* 淡化:    0 ~  9 (四代硬件不支持，安全丢弃) */
-    int8_t   saturation;    /* 饱和度: -9 ~ +9 */
-    int8_t   sharpness;     /* 锐度:    0 ~  9 */
-    int8_t   sharp_range;   /* 锐度范围: 1 ~  5 (四代硬件不支持，安全丢弃) */
-    int8_t   clarity;       /* 清晰度: -9 ~ +9 (四代硬件不支持，安全丢弃) */
-    uint8_t  reserved[3];
-} __attribute__((packed)) g4isp_g5_creative_look_t;
-
-/* 四代创意风格参数结构体 (MSGID_SET_COLOR_MODE_CMD) */
-typedef struct {
-    uint32_t color_mode;    /* VALUEID_COLOR_* (1 ~ 13) */
-    int32_t  contrast;      /* -3 ~ +3 */
-    int32_t  saturation;    /* -3 ~ +3 */
-    int32_t  sharpness;     /* -3 ~ +3 */
-} g4isp_g4_color_mode_param_t;
 
 /* 四代白平衡参数结构体 (MSGID_SET_WB_MODE_CMD 映射) */
 typedef struct {
@@ -127,16 +101,6 @@ typedef struct {
     uint32_t auto_priority;    /* 0x9542: PARAMID_WB_AUTO_COLOR_PRIORITY_SET */
     uint32_t custom_ch;        /* 0x9543: PARAMID_CUSTOM_WB_SAVE_CH */
 } g4isp_g4_wb_mode_param_t;
-
-/* 五代 3D LUT 加载入参结构体 (mpr::SetLutData) */
-typedef struct {
-    uint8_t  slot_id;           /* LUT 存储槽位 (1 ~ 16) */
-    uint8_t  enable;            /* 是否启用 (0/1) */
-    uint8_t  reserved[3];
-    char     lut_name[26];      /* LUT 标识名称 (ASCII) */
-    char     cube_filepath[64]; /* .cube 文件绝对路径 (ASCII) */
-    uint32_t lut_type;          /* 0=17x17x17, 1=33x33x33 */
-} __attribute__((packed)) g4isp_g5_lut_param_t;
 
 /* ISP 桥接状态上下文 */
 typedef struct {
@@ -169,12 +133,6 @@ static g4isp_context_t g_g4isp_ctx;
 /* -------------------------------------------------------------------------
  * 内部辅助函数
  * ------------------------------------------------------------------------- */
-
-static inline int32_t g4isp_clamp_i32(int32_t val, int32_t min_v, int32_t max_v) {
-    if (val < min_v) return min_v;
-    if (val > max_v) return max_v;
-    return val;
-}
 
 static inline uint64_t g4isp_msec_now(void) {
     struct timeval tv;
@@ -225,55 +183,27 @@ static inline int g4isp_vdf_bl_add(uint16_t cmd) {
     return added;
 }
 
-/* 创意外观 (Creative Look) 映射至四代创意风格 (Creative Style) */
-static inline uint32_t g4isp_map_look_to_style(uint32_t look_id) {
-    /*
-     * 映射关系：
-     *   ST (Standard)     -> VALUEID_COLOR_STD (1)
-     *   PT (Portrait)     -> VALUEID_COLOR_PORTRAIT (7)
-     *   NT (Neutral)      -> VALUEID_COLOR_NEUTRAL (3)
-     *   VV (Vivid)        -> VALUEID_COLOR_VIVID (2)
-     *   VV2 (Vivid 2)     -> VALUEID_COLOR_VIVID (2)
-     *   FL (Film)         -> VALUEID_COLOR_DEEP (5)
-     *   IN (Instant)      -> VALUEID_COLOR_LIGHT (6)
-     *   SH (Soft Highkey) -> VALUEID_COLOR_CLEAR (4)
-     *   BW (B&W)          -> VALUEID_COLOR_BW (12)
-     *   SE (Sepia)        -> VALUEID_COLOR_SEPIA (13)
-     */
-    static const uint32_t s_map[10] = {
-        G4ISP_G4_COLOR_STD,       /* 0: ST */
-        G4ISP_G4_COLOR_PORTRAIT,  /* 1: PT */
-        G4ISP_G4_COLOR_NEUTRAL,   /* 2: NT */
-        G4ISP_G4_COLOR_VIVID,     /* 3: VV */
-        G4ISP_G4_COLOR_VIVID,     /* 4: VV2 */
-        G4ISP_G4_COLOR_DEEP,      /* 5: FL */
-        G4ISP_G4_COLOR_LIGHT,     /* 6: IN */
-        G4ISP_G4_COLOR_CLEAR,     /* 7: SH */
-        G4ISP_G4_COLOR_BW,        /* 8: BW */
-        G4ISP_G4_COLOR_SEPIA      /* 9: SE */
-    };
-    if (look_id < 10u) {
-        return s_map[look_id];
+/* 将五代独有 PID_SET_COLOR_MODE(0x4039) 线码重映射为四代兼容的 VALUEID_COLOR_* (0x00..0x0e)
+ * 共享线码 (0x00 STD / 0x01 VIVID / 0x02 NEUTRAL / 0x03 PORTRAIT / 0x05 BW / 0x0d SEPIA / 0xff OFF) 原样透传 */
+static inline int g4isp_normalize_color_mode_wire(uint8_t *code) {
+    if (code == NULL) return 0;
+    uint8_t raw = *code;
+    uint8_t mapped = raw;
+    switch (raw) {
+        case G4ISP_G5_WIRE_FL:  mapped = G4ISP_G4_COLOR_DEEP;  break; /* G5 FL  (0x0f) -> G4 DEEP  (0x07) */
+        case G4ISP_G5_WIRE_VV2: mapped = G4ISP_G4_COLOR_VIVID; break; /* G5 VV2 (0x10) -> G4 VIVID (0x01) */
+        case G4ISP_G5_WIRE_IN:  mapped = G4ISP_G4_COLOR_LIGHT; break; /* G5 IN  (0x11) -> G4 LIGHT (0x08) */
+        case G4ISP_G5_WIRE_SH:  mapped = G4ISP_G4_COLOR_CLEAR; break; /* G5 SH  (0x12) -> G4 CLEAR (0x06) */
+        default: return 0;
     }
-    return G4ISP_G4_COLOR_STD;
-}
-
-/* 将五代微调参数 (-9~+9) 线性缩放至四代标准 (-3~+3) */
-static inline void g4isp_translate_look(const g4isp_g5_creative_look_t *in,
-                                        g4isp_g4_color_mode_param_t *out) {
-    out->color_mode = g4isp_map_look_to_style(in->look_id);
-    
-    /* 对比度: [-9, +9] -> [-3, +3] */
-    int32_t c = (int32_t)roundf(in->contrast * (3.0f / 9.0f));
-    out->contrast = g4isp_clamp_i32(c, -3, 3);
-    
-    /* 饱和度: [-9, +9] -> [-3, +3] */
-    int32_t s = (int32_t)roundf(in->saturation * (3.0f / 9.0f));
-    out->saturation = g4isp_clamp_i32(s, -3, 3);
-    
-    /* 锐度: [0, 9] (中间值为 4.5) -> [-3, +3] */
-    int32_t k = (int32_t)roundf((in->sharpness - 4.5f) * (3.0f / 4.5f));
-    out->sharpness = g4isp_clamp_i32(k, -3, 3);
+    *code = mapped;
+    g_g4isp_ctx.cur_look_id = (uint32_t)mapped;
+    uint32_t tc = __sync_add_and_fetch(&g_g4isp_ctx.look_trans_count, 1u);
+    if (tc <= 30u || (tc % 50u) == 0u) {
+        logf_("G4ISP: [COLOR_MODE_FIX #%u] PID_SET_COLOR_MODE(0x4039) G5=0x%02x -> G4=0x%02x",
+              tc, (unsigned)raw, (unsigned)mapped);
+    }
+    return 1;
 }
 
 /* -------------------------------------------------------------------------
@@ -362,21 +292,6 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
         return g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
     }
     return 0;
-}
-
-/*
- * 挂钩 3D LUT 加载执行函数
- * 作用：拦截五代针对四代硬件不存在的 3D LUT 加载请求，防止 MPR 报异常阻断录制
- */
-static inline int g4isp_hook_set_lut_data(const g4isp_g5_lut_param_t *param) {
-    g_g4isp_ctx.lut_stub_count++;
-    if (param) {
-        if (g_g4isp_ctx.lut_stub_count <= 20) {
-            logf_("G4ISP: [3D_LUT_STUB #%u] 拦截 LUT 槽位 %u: 名称 '%s' 路径 '%s' -> 硬件降级放行(0)",
-                  g_g4isp_ctx.lut_stub_count, param->slot_id, param->lut_name, param->cube_filepath);
-        }
-    }
-    return 0; /* 返回 0 (SUCCESS) */
 }
 
 /* -------------------------------------------------------------------------
