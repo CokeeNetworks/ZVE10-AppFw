@@ -3237,6 +3237,7 @@ static volatile uint32_t g_probe_g5_gain_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_4074_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_204e_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_rxpad_fix_cnt = 0;
+static volatile uint32_t g_probe_g5_1006_fix_cnt  = 0;
 
 #if ASTRA_ENABLE_IPC_PROBE
 static volatile uint32_t g_probe_g5_cam_tx_all = 0;
@@ -3262,44 +3263,67 @@ static inline int g5_probe_is_key_exposure_nid(uint16_t nid)
     return (nid == 0x2014u || nid == 0x2023u || nid == 0x2040u ||
             nid == 0x2053u || nid == 0x2064u || nid == 0x207cu);
 }
+#endif /* ASTRA_ENABLE_IPC_PROBE */
 
 static inline uint32_t g5_probe_u32le(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
-#endif /* ASTRA_ENABLE_IPC_PROBE */
 
 static inline uint16_t g5_probe_u16le(const uint8_t *p)
 {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
-/* PID 0x4074 跨代包改写: 1796 B (0x704) -> 1695 B (0x69f)
- * 剔除 in[0x63c] (0x412e 五代第 2 字节) 与 in[0x6a0..0x703] (8 条五代独有尾部子 PID 0x4171..0x417a)，保持 0x40b8(+0x3f1)=0 */
-static inline int g5_rewrite_pid_4074_g5_to_g4(const uint8_t *in, uint32_t in_sz, uint8_t *out, uint32_t *out_sz)
+/* PID 0x4074 跨代包原地改写 (兼容 osal_msg_size 池桶尺寸 sz >= 0x704):
+ *   1) 补齐四代 0x4085 (SET_NO_LENS_RELEASE_MODE)=1 @+0x304，解锁手动镜头快门 (保持 0x40b8 @+0x3f1 为 0);
+ *   2) 剔除 buf[0x63c] (0x412e 五代第 2 字节)，左移 0x4131..0x416f (0x63 B) 到 +0x63c..+0x69e;
+ *   3) 清零尾部 0x69f..0x703 (0x65 B，清除残余及 8 条五代独有字段 0x4171..0x417a)。
+ */
+static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz, int *nolens_filled)
 {
-    if (in == NULL || out == NULL || in_sz != 0x704u) {
+    if (nolens_filled != NULL) {
+        *nolens_filled = 0;
+    }
+    if (buf == NULL || sz < 0x704u) {
         return 0;
     }
-    if (in[0] != 5u || g5_probe_u16le(&in[2]) != 0x4074u) {
+    if (buf[0] != 5u || g5_probe_u16le(&buf[2]) != 0x4074u) {
         return 0;
     }
-    memcpy(out, in, 0x63cu);
-    memcpy(out + 0x63cu, in + 0x63du, 0x63u);
-    if (out_sz != NULL) {
-        *out_sz = 0x69fu;
+    /* 幂等保护：若 +0x63c 处已是 0x4131 说明已完成左移 */
+    if (g5_probe_u16le(&buf[0x63cu + 2u]) == 0x4131u) {
+        return 0;
     }
+    if (buf[0x304u] == 0u && buf[0x306u] == 0u && buf[0x307u] == 0u) {
+        buf[0x304u] = 5u;
+        buf[0x305u] = 0u;
+        buf[0x306u] = 0x85u;
+        buf[0x307u] = 0x40u;
+        memcpy(&buf[0x308u], &buf[4], 4u);
+        buf[0x30cu] = 1u;
+        if (nolens_filled != NULL) {
+            *nolens_filled = 1;
+        }
+    }
+    memmove(buf + 0x63cu, buf + 0x63du, 0x63u);
+    memset(buf + 0x69fu, 0, 0x704u - 0x69fu);
     return 1;
 }
 
-/* NID 0x204e 跨代包原地重排: 1465 B (0x5b9) -> 1465 B (0x5b9)
- * 补齐 0x2037 缺失第 6 字节 (buf[0x20a] 补 0)，顺移 0x2038..0x20b3 并用 0x20b5 空项替换五代移除的 0x20b4 */
+/* NID 0x204e 跨代包原地重排 (兼容池桶尺寸 sz >= 0x5b9):
+ * 补齐 0x2037 缺失第 6 字节 (buf[0x20a] 补 0)，顺移 0x2038..0x20b3 并用 0x20b5 空项替换五代移除的 0x20b4
+ */
 static inline int g5_rewrite_nid_204e_g4_to_g5_inplace(uint8_t *buf, uint32_t sz)
 {
-    if (buf == NULL || sz != 0x5b9u) {
+    if (buf == NULL || sz < 0x5b9u) {
         return 0;
     }
     if (buf[0] != 6u || g5_probe_u16le(&buf[2]) != 0x204eu) {
+        return 0;
+    }
+    /* 幂等保护：若 +0x5b0 处已是 0x20b5 说明已完成重排 */
+    if (g5_probe_u16le(&buf[0x5b0u + 2u]) == 0x20b5u) {
         return 0;
     }
     static const uint8_t k_nid_20b5[9] = { 0x06u, 0x00u, 0xb5u, 0x20u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
@@ -3312,12 +3336,35 @@ static inline int g5_rewrite_nid_204e_g4_to_g5_inplace(uint8_t *buf, uint32_t sz
     return 1;
 }
 
+/* NID 0x1006 (NID_STILL_INFO_NOTIFY) 四代->五代结构对齐:
+ * 四代 raw_info (+0x164) 长 0x120 B，总长 0x2ac (684 B)，format_selector 在 +0x288；
+ * 五代 raw_info (+0x164) 长 0x140 B (+0x20 B)，总长 0x2cc (716 B)，format_selector 在 +0x2a8。
+ * 若不后移 0x20 B，五代把 +0x2a8 当作 format_selector 并落入 NONE(3)，导致 mpr_RecordStill(J0=0,R0=0) -> err 0x3。
+ */
+static inline int g5_rewrite_nid_1006_g4_to_g5(const uint8_t *in, uint32_t in_sz, uint8_t *out, uint32_t *out_sz)
+{
+    if (in == NULL || out == NULL || in_sz < 0x2acu) {
+        return 0;
+    }
+    if (in[0] != 4u || g5_probe_u16le(&in[2]) != 0x1006u) {
+        return 0;
+    }
+    uint32_t g4_fmt = g5_probe_u32le(&in[0x288u]);
+    if (g4_fmt > 2u) {
+        return 0;
+    }
+    memcpy(out, in, 0x284u);
+    memset(out + 0x284u, 0, 0x20u);
+    memcpy(out + 0x2a4u, in + 0x284u, 0x28u);
+    if (out_sz != NULL) {
+        *out_sz = 0x2ccu;
+    }
+    return 1;
+}
+
 static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
 {
     uint32_t msz = 0u;
-    void *orig_msg = msg;
-    void *msg_to_send = msg;
-    void *rewritten_msg = NULL;
 
     if (msg != NULL && qid == 0x00030001u) {
         msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
@@ -3325,23 +3372,13 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
         uint16_t pid = g5_probe_u16le(&msg_rw[2]);
         if (msg_rw[0] == 5u && pid == G4ISP_PID_SET_COLOR_MODE && (msz == 0u || msz >= 9u)) {
             (void)g4isp_normalize_color_mode_wire(&msg_rw[8]);
-        } else if (msg_rw[0] == 5u && pid == 0x4074u && msz == 0x704u) {
-            if (g_probe_osal_valloc_msg_wait && g_probe_osal_free_msg) {
-                void *new_msg = NULL;
-                int alloc_rc = g_probe_osal_valloc_msg_wait(qid, &new_msg, 0x69fu, 1u);
-                if (alloc_rc == 0 && new_msg != NULL) {
-                    *(uint32_t *)((uintptr_t)new_msg - 4u) = *(const uint32_t *)((uintptr_t)msg - 4u);
-                    uint32_t new_sz = 0u;
-                    if (g5_rewrite_pid_4074_g5_to_g4(msg_rw, msz, (uint8_t *)new_msg, &new_sz)) {
-                        msg_to_send = new_msg;
-                        rewritten_msg = new_msg;
-                        msz = new_sz;
-                    } else {
-                        (void)g_probe_osal_free_msg(qid, new_msg);
-                    }
-                } else {
-                    logf_("G5_CAM_TX_FIX_4074 WARN: osal_valloc_msg_wait(0x69f) 失败 alloc_rc=%d ptr=%p",
-                          alloc_rc, new_msg);
+        } else if (msg_rw[0] == 5u && pid == 0x4074u && msz >= 0x704u) {
+            int nolens = 0;
+            if (g5_rewrite_pid_4074_g5_to_g4_inplace(msg_rw, msz, &nolens)) {
+                uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
+                if (fc <= 20u || (fc % 50u) == 0u) {
+                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d)",
+                          fc, msz, nolens);
                 }
             }
         }
@@ -3354,32 +3391,20 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
 
     /* 先于投递读取消息头，防止接收方立即消费释放造成悬空访问 */
     int watch = (qid == 0x00030001u || qid == 0x0059000eu || qid == 0x0061003cu);
-    if (watch && msg_to_send != NULL) {
-        reply_qid = *(const uint32_t *)((uintptr_t)msg_to_send - 4u);
+    if (watch && msg != NULL) {
+        reply_qid = *(const uint32_t *)((uintptr_t)msg - 4u);
         if (msz == 0u) {
-            msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg_to_send) : 0u;
+            msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
         }
         uint32_t copy_n = (msz > 0u && msz < 16u) ? msz : ((msz >= 16u) ? 16u : 8u);
-        memcpy(hdr, msg_to_send, copy_n);
+        memcpy(hdr, msg, copy_n);
     }
 #endif
 
-    int rc = g_probe_osal_snd_msg ? g_probe_osal_snd_msg(qid, msg_to_send) : -1;
-
-    if (rewritten_msg != NULL) {
-        if (rc == 0) {
-            (void)g_probe_osal_free_msg(qid, orig_msg);
-        } else {
-            (void)g_probe_osal_free_msg(qid, rewritten_msg);
-        }
-        uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
-        if (fc <= 20u || (fc % 50u) == 0u) {
-            logf_("G5_CAM_TX_FIX_4074 #%u: 1796B -> 1695B (rc=%d)", fc, rc);
-        }
-    }
+    int rc = g_probe_osal_snd_msg ? g_probe_osal_snd_msg(qid, msg) : -1;
 
 #if ASTRA_ENABLE_IPC_PROBE
-    if (!watch || msg_to_send == NULL) {
+    if (!watch || msg == NULL) {
         return rc;
     }
 
@@ -3501,17 +3526,25 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
                           fc, raw_idx, raw_flag, norm_idx);
                 }
             }
-        } else if (mtype == 6u && mid == 0x204eu && msz == 0x5b9u) {
+        } else if (mtype == 6u && mid == 0x204eu && msz >= 0x5b9u) {
             if (g5_rewrite_nid_204e_g4_to_g5_inplace(msg_rw, msz)) {
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_204e_fix_cnt, 1u);
                 if (fc <= 20u || (fc % 50u) == 0u) {
-                    logf_("G5_CAM_RX_FIX_204E #%u: aligned 1465B (0x2037 +1B, 0x20b4->0x20b5)", fc);
+                    logf_("G5_CAM_RX_FIX_204E #%u: aligned (sz=%u, 0x2037 +1B, 0x20b4->0x20b5)", fc, msz);
                 }
             }
-        } else if (mtype == 6u && ((mid == 0x2014u && msz == 35u) || (mid == 0x2037u && msz == 13u))) {
-            if (g_probe_osal_valloc_msg_wait && g_probe_osal_free_msg) {
+        } else if (mtype == 6u && (mid == 0x2014u || mid == 0x2037u)) {
+            uint32_t pad_off = (mid == 0x2014u) ? 35u : 13u;
+            if (msz > pad_off) {
+                msg_rw[pad_off] = 0u;
+                uint32_t fc = __sync_add_and_fetch(&g_probe_g5_rxpad_fix_cnt, 1u);
+                if (fc <= 30u || (fc % 100u) == 0u) {
+                    logf_("G5_CAM_RX_FIX_PAD #%u: mid=0x%04x inplace sz=%u zero[%u]",
+                          fc, (unsigned)mid, msz, pad_off);
+                }
+            } else if (msz == pad_off && g_probe_osal_valloc_msg_wait && g_probe_osal_free_msg) {
                 void *new_msg = NULL;
-                uint32_t new_sz = msz + 1u;
+                uint32_t new_sz = pad_off + 1u;
                 if (g_probe_osal_valloc_msg_wait(qid, &new_msg, new_sz, 1u) == 0 && new_msg != NULL) {
                     *(uint32_t *)((uintptr_t)new_msg - 4u) = *(const uint32_t *)((uintptr_t)msg_rw - 4u);
                     memcpy(new_msg, msg_rw, msz);
@@ -3524,6 +3557,46 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
                               fc, (unsigned)mid, msz, new_sz);
                     }
                 }
+            }
+        } else if (mtype == 4u && mid == 0x1006u) {
+            uint32_t cap_id  = (msz >= 0x10u)  ? g5_probe_u32le(&msg_rw[0x0cu])  : 0u;
+            uint32_t jpg_h0  = (msz >= 0xb8u)  ? g5_probe_u32le(&msg_rw[0xb4u])  : 0u;
+            uint32_t jpg_h1  = (msz >= 0x138u) ? g5_probe_u32le(&msg_rw[0x134u]) : 0u;
+            uint32_t raw_h0  = (msz >= 0x168u) ? g5_probe_u32le(&msg_rw[0x164u]) : 0u;
+            uint32_t g4_fmt  = (msz >= 0x28cu) ? g5_probe_u32le(&msg_rw[0x288u]) : 0xffffffffu;
+            uint32_t raw_2a8 = (msz >= 0x2acu) ? g5_probe_u32le(&msg_rw[0x2a8u]) : 0xffffffffu;
+            if (msz >= 0x2acu) {
+                uint8_t tmp1006[0x2ccu];
+                uint32_t out_sz = 0u;
+                if (g5_rewrite_nid_1006_g4_to_g5(msg_rw, msz, tmp1006, &out_sz)) {
+                    if (msz >= 0x2ccu) {
+                        memcpy(msg_rw, tmp1006, 0x2ccu);
+                        uint32_t fc = __sync_add_and_fetch(&g_probe_g5_1006_fix_cnt, 1u);
+                        logf_("G5_CAM_RX_FIX_1006 #%u: inplace sz=%u cap=0x%x fmt=%u (was_2a8=0x%x) jpg=[0x%x,0x%x] raw=0x%x",
+                              fc, msz, cap_id, g4_fmt, raw_2a8, jpg_h0, jpg_h1, raw_h0);
+                    } else if (g_probe_osal_valloc_msg_wait && g_probe_osal_free_msg) {
+                        void *new_msg = NULL;
+                        int alloc_rc = g_probe_osal_valloc_msg_wait(qid, &new_msg, 0x2ccu, 1u);
+                        if (alloc_rc == 0 && new_msg != NULL) {
+                            *(uint32_t *)((uintptr_t)new_msg - 4u) = *(const uint32_t *)((uintptr_t)msg_rw - 4u);
+                            memcpy(new_msg, tmp1006, 0x2ccu);
+                            (void)g_probe_osal_free_msg(qid, msg_rw);
+                            *out_msg = new_msg;
+                            uint32_t fc = __sync_add_and_fetch(&g_probe_g5_1006_fix_cnt, 1u);
+                            logf_("G5_CAM_RX_FIX_1006 #%u: realloc %u->716 cap=0x%x fmt=%u (was_2a8=0x%x) jpg=[0x%x,0x%x] raw=0x%x",
+                                  fc, msz, cap_id, g4_fmt, raw_2a8, jpg_h0, jpg_h1, raw_h0);
+                        } else {
+                            logf_("G5_CAM_RX_FIX_1006 WARN: valloc(716) failed rc=%d sz=%u", alloc_rc, msz);
+                        }
+                    } else {
+                        logf_("G5_CAM_RX_FIX_1006 WARN: valloc/free unavailable sz=%u", msz);
+                    }
+                } else {
+                    logf_("G5_CAM_RX_FIX_1006 SKIP: sz=%u cap=0x%x g4_fmt=0x%x raw_2a8=0x%x jpg=[0x%x,0x%x] raw=0x%x",
+                          msz, cap_id, g4_fmt, raw_2a8, jpg_h0, jpg_h1, raw_h0);
+                }
+            } else {
+                logf_("G5_CAM_RX_FIX_1006 SHORT: sz=%u", msz);
             }
         }
     }
