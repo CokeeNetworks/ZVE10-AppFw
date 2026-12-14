@@ -2948,19 +2948,16 @@ static void patch_get_model_name(uintptr_t app_base) {
     }
 }
 
-/* 开机强制落入拍照模式 STILL_P (0 -> system_mode=2)，仅修改内存返回不回写四代 NVRAM */
+/* 开机强制落入拍照模式 STILL_P (0 -> system_mode=2)，优先读取五代 KV Overlay（已保存有效 STILL 档位时保留），不回写四代 NVRAM */
+static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size);
+
 static void g5_hook_read_bkid_02cf1111(uint32_t *out) {
     if (!out) return;
-    typedef int (*bk_nread_fn_t)(uint32_t id, void *buf, uint32_t len);
-    static bk_nread_fn_t s_bk_nread = NULL;
-    if (!s_bk_nread) {
-        s_bk_nread = (bk_nread_fn_t)dlsym(RTLD_DEFAULT, "Backup_nread");
-    }
     uint8_t raw = 0u;
-    int rc = s_bk_nread ? s_bk_nread(0x02cf1111u, &raw, 1u) : -1;
+    int rc = g4backup_hook_nread(0x02cf1111u, &raw, 1u);
     uint32_t val = (uint32_t)raw;
     int clamped = 0;
-    if (rc != 0 || val >= 12u) {
+    if (rc < 0 || val >= 12u) {
         val = 0u; /* EXPOSURE_MODE_STILL_P -> system_mode = 2 (STILL); never write Gen4 NVRAM */
         clamped = 1;
     }
@@ -2982,12 +2979,31 @@ static void patch_boot_still_exposure_mode(uintptr_t app_base) {
     if (memcmp((const void *)target, exp_pro, sizeof(exp_pro)) != 0) {
         logf_("PATCH: read_bkid_02cf1111 (0x%lx) 前言签名不匹配，跳过 boot_still patch",
               (unsigned long)target);
-        return;
+    } else {
+        /* 严禁使用 make_thumb_trampoline_8 (+6 处为 4B add.w 指令)；本函数仅调 Backup_nread 并写 *out，直接绝对跳转替换 */
+        patch_thumb_jump((void *)(target + 1u), (void *)g5_hook_read_bkid_02cf1111, "appFw:read_bkid_02cf1111");
+        logf_("PATCH: 成功 Hook read_bkid_02cf1111 (0x%lx) -> 开机内存钳位 STILL_P(0)，不回写 NVRAM",
+              (unsigned long)target);
     }
-    /* 严禁使用 make_thumb_trampoline_8 (+6 处为 4B add.w 指令)；本函数仅调 Backup_nread 并写 *out，直接绝对跳转替换 */
-    patch_thumb_jump((void *)(target + 1u), (void *)g5_hook_read_bkid_02cf1111, "appFw:read_bkid_02cf1111");
-    logf_("PATCH: 成功 Hook read_bkid_02cf1111 (0x%lx) -> 开机内存钳位 STILL_P(0)，不回写 NVRAM",
-          (unsigned long)target);
+
+    /* 强制开机拍照模式直通补丁：将 0x01d6eb5a 的 bl #0x1d6d8b4 (录像) 改为 bl #0x1d6e87e (拍照) */
+    uintptr_t bl_site = app_base + 0x01d6eb5au;
+    static const uint8_t exp_bl[4] = { 0xfeu, 0xf7u, 0xabu, 0xfeu };
+    static const uint8_t new_bl[4] = { 0xffu, 0xf7u, 0x90u, 0xfeu };
+    if (memcmp((const void *)bl_site, exp_bl, sizeof(exp_bl)) == 0) {
+        uintptr_t page = bl_site & ~(uintptr_t)4095u;
+        if (mprotect((void *)page, 4096u * 2u, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+            memcpy((void *)bl_site, new_bl, sizeof(new_bl));
+            __builtin___clear_cache((char *)bl_site, (char *)bl_site + 8);
+            logf_("PATCH: 强制拍照模式 0x01d6eb5a (bl 0x1d6d8b4 -> 0x1d6e87e) 成功");
+        } else {
+            logf_("PATCH: 强制拍照模式 0x01d6eb5a mprotect 失败 errno=%d", errno);
+        }
+    } else {
+        const uint8_t *b = (const uint8_t *)bl_site;
+        logf_("PATCH: 0x01d6eb5a 字节签名不匹配 (%02x %02x %02x %02x)，跳过强制拍照补丁",
+              b[0], b[1], b[2], b[3]);
+    }
 }
 
 /* 彻底清除 UI 字体乱码：恢复显存行宽 Stride 与字库原生栅格化
@@ -3069,6 +3085,7 @@ static uintptr_t get_module_base_maps(const char *name)
 #include "g4host_bridge_usb.h"
 #include "g4host_bridge_isp.h"
 #include "g4host_bridge_input.h"
+#include "g4host_bridge_backup.h"
 
 static int stub_mpr_log_queue_read(void)
 {
@@ -3238,6 +3255,7 @@ static volatile uint32_t g_probe_g5_4074_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_204e_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_rxpad_fix_cnt = 0;
 static volatile uint32_t g_probe_g5_1006_fix_cnt  = 0;
+static volatile uint32_t g_probe_g5_dmm_remap_cnt = 0;
 
 #if ASTRA_ENABLE_IPC_PROBE
 static volatile uint32_t g_probe_g5_cam_tx_all = 0;
@@ -3245,6 +3263,7 @@ static volatile uint32_t g_probe_g5_cam_tx_exp = 0;
 static volatile uint32_t g_probe_g5_vdf_tx_all = 0;
 static volatile uint32_t g_probe_g5_vdf_tx_hist = 0;
 static volatile uint32_t g_probe_g5_dmm_tx = 0;
+static volatile uint32_t g_probe_g5_sdf_tx = 0;
 static volatile uint32_t g_probe_g5_cam_rx_all = 0;
 static volatile uint32_t g_probe_g5_cam_rx_exp = 0;
 static volatile uint32_t g_probe_g5_cam_rx_err = 0;
@@ -3382,21 +3401,40 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                 }
             }
         }
+    } else if (msg != NULL && qid == 0x0061003cu) {
+        msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
+        if (msz == 0u || msz >= 8u) {
+            uint8_t *msg_rw = (uint8_t *)msg;
+            uint16_t dmm_cmd = g5_probe_u16le(&msg_rw[0]);
+            uint32_t utype = g5_probe_u32le(&msg_rw[4]);
+            uint32_t mapped = g4media_remap_appfw_dmm_unit_type(utype);
+            if (dmm_cmd == 1u && mapped != utype) {
+                msg_rw[4] = (uint8_t)(mapped & 0xffu);
+                msg_rw[5] = (uint8_t)((mapped >> 8) & 0xffu);
+                msg_rw[6] = (uint8_t)((mapped >> 16) & 0xffu);
+                msg_rw[7] = (uint8_t)((mapped >> 24) & 0xffu);
+                uint32_t rc_cnt = __sync_add_and_fetch(&g_probe_g5_dmm_remap_cnt, 1u);
+                if (rc_cnt <= 32u) {
+                    logf_("G5_DMM_REMAP #%u: unit_type 0x%08x -> 0x%08x (cmd=1, sz=%u)",
+                          rc_cnt, utype, mapped, msz);
+                }
+            }
+        }
     }
 
 #if ASTRA_ENABLE_IPC_PROBE
     uint32_t reply_qid = 0u;
-    uint8_t hdr[16];
+    uint8_t hdr[24];
     memset(hdr, 0, sizeof(hdr));
 
     /* 先于投递读取消息头，防止接收方立即消费释放造成悬空访问 */
-    int watch = (qid == 0x00030001u || qid == 0x0059000eu || qid == 0x0061003cu);
+    int watch = (qid == 0x00030001u || qid == 0x0059000eu || qid == 0x0061003cu || qid == 0x0056000fu);
     if (watch && msg != NULL) {
         reply_qid = *(const uint32_t *)((uintptr_t)msg - 4u);
         if (msz == 0u) {
             msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
         }
-        uint32_t copy_n = (msz > 0u && msz < 16u) ? msz : ((msz >= 16u) ? 16u : 8u);
+        uint32_t copy_n = (msz > 0u && msz < 24u) ? msz : ((msz >= 24u) ? 24u : 8u);
         memcpy(hdr, msg, copy_n);
     }
 #endif
@@ -3445,6 +3483,21 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             uint32_t w1 = g5_probe_u32le(&hdr[4]);
             logf_("G5_DMM_TX #%u: reply=0x%08x sz=%u w0=0x%08x w1=0x%08x rc=%d",
                   cd, reply_qid, msz, w0, w1, rc);
+        }
+    } else if (qid == 0x0056000fu) {
+        uint32_t cs = __sync_add_and_fetch(&g_probe_g5_sdf_tx, 1u);
+        if (cs <= 24u || rc != 0) {
+            uint16_t subsys = g5_probe_u16le(&hdr[0]);
+            uint16_t scmd   = g5_probe_u16le(&hdr[2]);
+            uint16_t slen   = g5_probe_u16le(&hdr[4]);
+            uint16_t op     = g5_probe_u16le(&hdr[8]);
+            uint16_t h0     = g5_probe_u16le(&hdr[10]);
+            uint16_t h1     = g5_probe_u16le(&hdr[12]);
+            uint16_t h2     = g5_probe_u16le(&hdr[14]);
+            uint16_t h3     = g5_probe_u16le(&hdr[16]);
+            uint16_t h4     = g5_probe_u16le(&hdr[18]);
+            logf_("G5_SDF_TX #%u: subsys=0x%04x cmd=0x%04x len=0x%04x op=0x%04x h=[0x%x 0x%x 0x%x 0x%x 0x%x] rc=%d",
+                  cs, subsys, scmd, slen, op, h0, h1, h2, h3, h4, rc);
         }
     }
 #endif /* ASTRA_ENABLE_IPC_PROBE */
@@ -5260,9 +5313,10 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
         g5_inject_raw_infra_event(ev->event_code, ev->status, ev->prev_status);
     }
 
-    /* ZV-E10 二段电源拨片 OFF (0x01d2): 注入五代原始 KEY_TACT_POWER (0x0002) st=1->0 触发正常关机 */
+    /* ZV-E10 二段电源拨片 OFF (0x01d2): 先刷盘五代 KV 设置，再注入五代原始 KEY_TACT_POWER (0x0002) st=1->0 触发正常关机 */
     if (ev->event_code == 0x01d2u && ev->status == 1 && ev->prev_status != 1u &&
         g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
+        (void)g4backup_flush_if_dirty();
         logf_("G5_IN_POWER_OFF_BRIDGE: 检测到电源拨片拨至 OFF (0x01d2 st=1 prev=%u)，注入五代 KEY_TACT_POWER (0x0002)!",
               ev->prev_status);
         if (g5_inject_raw_infra_event(0x0002u, 1, 0u) == 0) {
@@ -5674,6 +5728,7 @@ static void *astra_thread(void *unused)
         uintptr_t v30_mp5_base = get_module_base_maps("libmp5.so");
         uintptr_t v30_ob5_base = get_module_base_maps("libOb5.so");
         g4media_install_c_fsys_got_hooks(app_base, v30_mp5_base, v30_ob5_base);
+        g4backup_install_hooks(app_base, v30_mp5_base);
 
         /* DAG 3: 光学拓扑与镜头控制层 (消除 mwf_err[0x9004]，广播镜头 ROM，解除 F--) */
         uintptr_t mwf_base = get_module_base_maps("libMWF.so");
