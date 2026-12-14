@@ -2826,12 +2826,17 @@ static int stub_adf_ext_type(const void *in, void *out) {
     return 0;
 }
 
-/* 消除 [REMOTE][DISP_MODE_OPTION] ERROR(00000267/00000268) 日志告警 */
+/* 消除 [REMOTE][DISP_MODE_OPTION] ERROR(00000267/00000268) 日志告警（仅旁路错误打印分支，保留有效 option 掩码置位） */
 static void patch_disp_mode_option_log(uintptr_t app_base) {
-    uintptr_t target = app_base + 0x011f541eu;
+    uintptr_t target = app_base + 0x011f5434u;
+    static const uint8_t exp_err_blk[2] = { 0x13u, 0x48u }; /* ldr r0, [pc, #0x4c] */
+    if (memcmp((const void *)target, exp_err_blk, sizeof(exp_err_blk)) != 0) {
+        logf_("PATCH: DISP_MODE_OPTION 错误分支签名不匹配 (0x%lx)，跳过 patch", (unsigned long)target);
+        return;
+    }
     uintptr_t page = target & ~0xfffu;
     if (mprotect((void *)page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-        static const uint8_t jmp_code[2] = { 0x19, 0xe0 }; /* b.n 0x11f5454 */
+        static const uint8_t jmp_code[2] = { 0x0eu, 0xe0u }; /* b.n 0x11f5454 */
         memcpy((void *)target, jmp_code, sizeof(jmp_code));
         __builtin___clear_cache((char *)target, (char *)target + 2);
         logf_("PATCH: 成功 Inline Patch DISP_MODE_OPTION log bypass (0x%lx)", (unsigned long)target);
@@ -3102,6 +3107,7 @@ static volatile uint32_t g_probe_g5_dmm_tx = 0;
 static volatile uint32_t g_probe_g5_cam_rx_all = 0;
 static volatile uint32_t g_probe_g5_cam_rx_exp = 0;
 static volatile uint32_t g_probe_g5_cam_rx_err = 0;
+static volatile uint32_t g_probe_g5_gain_fix_cnt = 0;
 static volatile uint32_t g_probe_g4_steal_rx = 0;
 static volatile uint32_t g_probe_g4_cam_tx = 0;
 
@@ -3244,6 +3250,22 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
                 logf_("G5_CAM_RX #%u: tid=%ld src=0x%08x sz=%u type=%u id=0x%04x pay=[%02x %02x %02x %02x %02x %02x %02x %02x]",
                       ca, (long)syscall(SYS_gettid), src_qid, msz, (unsigned)mtype, mid,
                       b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+            }
+        }
+
+        if (mtype == 6u && mid == 0x2040u && (msz == 0u || msz >= 10u)) {
+            uint8_t *msg_rw = (uint8_t *)(*out_msg);
+            uint8_t raw_idx = msg_rw[8];
+            uint8_t raw_flag = msg_rw[9];
+            if (raw_idx < 0x07u || raw_idx > 0x2fu || raw_flag != 0u) {
+                uint8_t norm_idx = (raw_idx < 0x07u) ? 0x07u : ((raw_idx > 0x2fu) ? 0x2fu : raw_idx);
+                msg_rw[8] = norm_idx;
+                msg_rw[9] = 0u;
+                uint32_t fc = __sync_add_and_fetch(&g_probe_g5_gain_fix_cnt, 1u);
+                if (fc <= 60u || (fc % 50u) == 0u) {
+                    logf_("G5_CAM_RX_FIX_GAIN #%u: raw=(idx=0x%02x,flag=0x%02x) -> norm=(idx=0x%02x,flag=0x00)",
+                          fc, raw_idx, raw_flag, norm_idx);
+                }
             }
         }
     }
@@ -5402,6 +5424,7 @@ static const g4_to_g5_key_map_t g_key_bridge_map[] = {
     { "C3",          0x70ecu, 0x02150006u, 0x02150007u },
     { "REC",         0x01f0u, 0x020f000du, 0x020f000eu }, /* 录制按键 */
     { "SHUTTER_S1",  0x01f4u, 0x020e000eu, 0x020e000fu }, /* 半按对焦 */
+    { "SHUTTER_S1_ZVE10", 0x01f1u, 0x020e000eu, 0x020e000fu }, /* 真机 ZV-E10 半按对焦 */
     { "SHUTTER_S2",  0x00a7u, 0x020e0000u, 0x020e0001u }, /* 全按拍照 */
     { "KURU_LEFT",   0x10000000u, 0x02050001u, 0u },        /* 四代 KURU 逆时针 -> 五代左 */
     { "KURU_RIGHT",  0x10000001u, 0x02050000u, 0u },        /* 四代 KURU 顺时针 -> 五代右 */
@@ -5436,7 +5459,7 @@ static int g5_do_inject_g4_key_raw(uint32_t g4_code, int is_press)
             /* 针对 C1、REC、半按对焦与全按快门，双发辅助事件提升五代相机状态机响应 */
             if (g4_code == 0x0066u || g4_code == 0x1fu) {
                 g5_send_internal_event(is_press ? 0x02150000u : 0x02150001u);
-            } else if (g4_code == 0x01f4u || g4_code == 0x01u) {
+            } else if (g4_code == 0x01f1u || g4_code == 0x01f4u || g4_code == 0x01u) {
                 g5_send_internal_event(is_press ? 0x02150017u : 0x02150018u); /* AF-ON */
             } else if (g4_code == 0x00a7u || g4_code == 0x02u) {
                 g5_send_internal_event(is_press ? 0x02070000u : 0x020f0007u); /* TACT_CAP */
