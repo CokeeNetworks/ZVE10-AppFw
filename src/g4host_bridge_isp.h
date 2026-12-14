@@ -20,6 +20,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <math.h>
+#include <sys/time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,10 +41,13 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
  * ------------------------------------------------------------------------- */
 
 /* VDF 视觉处理子系统与停靠下行队列 */
-#define G4ISP_QUEUE_VDF_DN              0x0059000eu  /* 四代 grm_dn_vdf_if 停靠队列 */
+#define G4ISP_QUEUE_VDF_DN              0x0059000eu  /* 四代 grm_dn_vdf_if 队列 */
 #define G4ISP_SUBSYS_VDF                0x2001u      /* VDF 子系统标识 */
+#define G4ISP_CMD_VDF_GET_DEVICE_INFO   0x0121u      /* 五代独有命令 (四代 midConvTableToVdf 不存在) */
+#define G4ISP_CMD_VDF_SET_HISTOGRAM     0x0204u      /* VDF_SRVC_SET_HISTOGRAM (直方图控制) */
 #define G4ISP_CMD_VDF_SET               0x0211u      /* VDF 画质/矩阵设置命令 */
 #define G4ISP_PARAM_SPOT_BOOST          0x02d1u      /* BKID_APP_MR_setting_custom_spot_boost_set (721) */
+#define G4ISP_VDF_BL_MAX                32u          /* 动态超时的五代独有 VDF 命令黑名单容量 */
 
 /* 四代 DefObjCamera 消息 ID */
 #define G4ISP_MSGID_SET_WB_MODE_CMD     95u          /* 0x5f: 设置白平衡模式 */
@@ -139,6 +143,12 @@ typedef struct {
     uintptr_t app_base;
     uintptr_t libobj_base;
     uint32_t  vdf_ack_count;
+    uint32_t  vdf_pass_count;
+    uint32_t  vdf_timeout_count;
+    uint32_t  vdf_hist_count;
+    volatile int vdf_bl_lock;
+    uint32_t  vdf_bl_count;
+    uint16_t  vdf_bl_cmds[G4ISP_VDF_BL_MAX];
     uint32_t  look_trans_count;
     uint32_t  wb_trans_count;
     uint32_t  lut_stub_count;
@@ -164,6 +174,55 @@ static inline int32_t g4isp_clamp_i32(int32_t val, int32_t min_v, int32_t max_v)
     if (val < min_v) return min_v;
     if (val > max_v) return max_v;
     return val;
+}
+
+static inline uint64_t g4isp_msec_now(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
+}
+
+static inline void g4isp_fill_vdf_fake_ack(void *resp, uint32_t resp_len) {
+    if (resp != NULL && resp_len >= 8u) {
+        uint32_t clear_len = (resp_len <= 4096u) ? resp_len : 16u;
+        memset(resp, 0, clear_len);
+    }
+}
+
+static inline int g4isp_vdf_bl_contains(uint16_t cmd) {
+    int found = 0;
+    while (__sync_lock_test_and_set(&g_g4isp_ctx.vdf_bl_lock, 1)) {}
+    uint32_t n = g_g4isp_ctx.vdf_bl_count;
+    if (n > G4ISP_VDF_BL_MAX) n = G4ISP_VDF_BL_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        if (g_g4isp_ctx.vdf_bl_cmds[i] == cmd) {
+            found = 1;
+            break;
+        }
+    }
+    __sync_lock_release(&g_g4isp_ctx.vdf_bl_lock);
+    return found;
+}
+
+static inline int g4isp_vdf_bl_add(uint16_t cmd) {
+    int added = 0;
+    while (__sync_lock_test_and_set(&g_g4isp_ctx.vdf_bl_lock, 1)) {}
+    uint32_t n = g_g4isp_ctx.vdf_bl_count;
+    if (n > G4ISP_VDF_BL_MAX) n = G4ISP_VDF_BL_MAX;
+    int dup = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (g_g4isp_ctx.vdf_bl_cmds[i] == cmd) {
+            dup = 1;
+            break;
+        }
+    }
+    if (!dup && n < G4ISP_VDF_BL_MAX) {
+        g_g4isp_ctx.vdf_bl_cmds[n] = cmd;
+        g_g4isp_ctx.vdf_bl_count = n + 1u;
+        added = 1;
+    }
+    __sync_lock_release(&g_g4isp_ctx.vdf_bl_lock);
+    return added;
 }
 
 /* 创意外观 (Creative Look) 映射至四代创意风格 (Creative Style) */
@@ -228,41 +287,74 @@ static g4isp_send_cmp_fn_t g_orig_g4isp_send_and_wait_cmp = NULL;
 
 /*
  * 挂钩 send_and_wait_cmp_i (appFw.so @ 0x02b239cc)
- * 作用：拦截向四代已停靠队列 0x0059000e 下发的同步 RPC，就地写入成功 ACK，
- *       彻底消解 0x60e420 处 COND_WAIT_SLOW 阻塞！
+ * 作用：选择性透传 0x0059000e 原生命令，仅拦截已知五代独有命令或首次超时自动入黑名单的命令，
+ *       避免全量伪造 ACK 阻断直方图 (0x0204) 及面板/YUV/OSD 配置，同时防住 Worker 线程卡死。
  */
 static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint32_t req_len,
                                         void *resp, uint32_t resp_len) {
     if (queue_id == G4ISP_QUEUE_VDF_DN) {
-        g_g4isp_ctx.vdf_ack_count++;
-        
-        /* 提取请求中的子系统与命令字 */
+        /* 提取请求中的子系统、命令字与首参数 */
         uint16_t subsys = 0;
         uint16_t cmd = 0;
         uint32_t param_id = 0;
-        if (req != NULL && req_len >= 8) {
+        if (req != NULL && req_len >= 8u) {
             const uint16_t *hdr = (const uint16_t *)req;
             subsys = hdr[0];
             cmd = hdr[1];
-            if (req_len >= 12) {
+            if (req_len >= 12u) {
                 param_id = *(const uint32_t *)((const uint8_t *)req + 8);
             }
         }
-        
-        /* 立即填充成功响应包 (CMP)，防止异常 resp_len 导致越界 memset */
-        if (resp != NULL && resp_len >= 8u) {
-            uint32_t clear_len = (resp_len <= 4096u) ? resp_len : 16u;
-            memset(resp, 0, clear_len);
-            uint32_t *r32 = (uint32_t *)resp;
-            r32[0] = 0; /* STATUS_SUCCESS */
-            r32[1] = 0; /* ERR_NONE */
+
+        if (subsys == G4ISP_SUBSYS_VDF && g4isp_vdf_bl_contains(cmd)) {
+            uint32_t sc = __sync_add_and_fetch(&g_g4isp_ctx.vdf_ack_count, 1u);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (sc <= 20u || (sc % 50u) == 0u) {
+                logf_("G4ISP: [VDF_STUB_BL #%u] 拦截黑名单命令 0x0059000e (subsys=0x%04x, cmd=0x%04x, param_id=0x%x) -> 伪造成功回执放行",
+                      sc, subsys, cmd, param_id);
+            }
+            return 0;
         }
-        
-        if (g_g4isp_ctx.vdf_ack_count <= 20 || (g_g4isp_ctx.vdf_ack_count % 50) == 0) {
-            logf_("G4ISP: [VDF_ACK_STUB #%u] 拦截队列 0x0059000e (subsys=0x%04x, cmd=0x%04x, param_id=0x%x) -> 伪造成功回执放行",
-                  g_g4isp_ctx.vdf_ack_count, subsys, cmd, param_id);
+
+        if (g_orig_g4isp_send_and_wait_cmp == NULL) {
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            return 0;
         }
-        return 0; /* 立即返回成功，解除线程等待 */
+
+        uint64_t t0 = g4isp_msec_now();
+        int orig_rc = g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
+        uint64_t dt = g4isp_msec_now() - t0;
+
+        uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        if (resp != NULL) {
+            const uint32_t *r32 = (const uint32_t *)resp;
+            if (resp_len >= 4u)  r0 = r32[0];
+            if (resp_len >= 8u)  r1 = r32[1];
+            if (resp_len >= 12u) r2 = r32[2];
+            if (resp_len >= 16u) r3 = r32[3];
+        }
+
+        /* send_and_wait_cmp_i 在 3000ms 超时时会向 resp+8 (r2) 写入 -31 (0xffffffe1) */
+        int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);
+        if (timed_out && subsys == G4ISP_SUBSYS_VDF) {
+            uint32_t tc = __sync_add_and_fetch(&g_g4isp_ctx.vdf_timeout_count, 1u);
+            (void)g4isp_vdf_bl_add(cmd);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            logf_("G4ISP: [VDF_AUTO_BL #%u] 0x0059000e cmd=0x%04x (subsys=0x%04x, param_id=0x%x) 透传超时 (dt=%llu ms, r2=0x%08x) -> 加入动态黑名单并伪造成功回执",
+                  tc, cmd, subsys, param_id, (unsigned long long)dt, r2);
+            return 0;
+        }
+
+        uint32_t pc = __sync_add_and_fetch(&g_g4isp_ctx.vdf_pass_count, 1u);
+        uint32_t hc = (cmd == G4ISP_CMD_VDF_SET_HISTOGRAM) ? __sync_add_and_fetch(&g_g4isp_ctx.vdf_hist_count, 1u) : 0u;
+        if (pc <= 40u ||
+            (cmd == G4ISP_CMD_VDF_SET_HISTOGRAM && (hc <= 30u || (hc % 50u) == 0u)) ||
+            (cmd != G4ISP_CMD_VDF_SET && pc <= 120u) ||
+            (pc % 200u) == 0u) {
+            logf_("G4ISP: [VDF_PASS #%u] 0x0059000e (subsys=0x%04x, cmd=0x%04x, req=%u, resp=%u, param=0x%x) -> dt=%llu ms r0..3=[0x%08x 0x%08x 0x%08x 0x%08x]",
+                  pc, subsys, cmd, req_len, resp_len, param_id, (unsigned long long)dt, r0, r1, r2, r3);
+        }
+        return orig_rc;
     }
 
     /* 其余正常消息队列透传给原始实现 */
@@ -294,11 +386,12 @@ static inline void init_bridge_isp(uintptr_t app_base, uintptr_t libobj_base) {
     memset(&g_g4isp_ctx, 0, sizeof(g_g4isp_ctx));
     g_g4isp_ctx.app_base = app_base;
     g_g4isp_ctx.libobj_base = libobj_base;
+    (void)g4isp_vdf_bl_add(G4ISP_CMD_VDF_GET_DEVICE_INFO); /* 预置五代独有命令 0x0121 */
 
     logf_("G4ISP: 开始初始化 ISP 色彩与白平衡管线跨代桥接层 (app_base=0x%lx, libobj_base=0x%lx)...",
           (unsigned long)app_base, (unsigned long)libobj_base);
 
-    /* 1. 挂钩 send_and_wait_cmp_i (appFw.so + 0x02b239cc) 解决 0x60e420 卡死 */
+    /* 1. 挂钩 send_and_wait_cmp_i (appFw.so + 0x02b239cc) 选择性透传 0x0059000e */
     if (app_base != 0) {
         uintptr_t target_va = app_base + 0x02b239ccu;
         static const unsigned char exp_send_cmp[8] = {
@@ -309,7 +402,7 @@ static inline void init_bridge_isp(uintptr_t app_base, uintptr_t libobj_base) {
             g_orig_g4isp_send_and_wait_cmp = (g4isp_send_cmp_fn_t)make_thumb_trampoline_8(
                 target_va, (void *)g4isp_hook_send_and_wait_cmp, "appFw:send_and_wait_cmp_i");
             if (g_orig_g4isp_send_and_wait_cmp != NULL) {
-                logf_("G4ISP: 成功挂钩 send_and_wait_cmp_i (0x%lx) -> 0x0059000e 队列 ACK 桩已就绪",
+                logf_("G4ISP: 成功挂钩 send_and_wait_cmp_i (0x%lx) -> 0x0059000e 选择性透传+动态黑名单就绪 (预置黑名单: 0x0121)",
                       (unsigned long)target_va);
             }
         } else {

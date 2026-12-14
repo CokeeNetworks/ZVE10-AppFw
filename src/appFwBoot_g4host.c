@@ -2243,10 +2243,28 @@ static void g5_sanitize_log_text(char *dst, size_t cap, const char *src, size_t 
     dst[i] = '\0';
 }
 
+static volatile uint32_t g_infra_wrapper_diag_cnt = 0;
+
 static int g5_is_noisy_seqlog(const char *s)
 {
+    if (strstr(s, "[INFRA_WRAPPER]") != NULL) {
+        if (strstr(s, "ERR") != NULL || strstr(s, "err") != NULL ||
+            strstr(s, "FAIL") != NULL || strstr(s, "fail") != NULL ||
+            strstr(s, "NG") != NULL || strstr(s, "TIMEOUT") != NULL ||
+            strstr(s, "timeout") != NULL || strstr(s, "HIST") != NULL ||
+            strstr(s, "hist") != NULL || strstr(s, "VDF") != NULL ||
+            strstr(s, "vdf") != NULL || strstr(s, "GAIN") != NULL ||
+            strstr(s, "FNO") != NULL || strstr(s, "SHUT") != NULL ||
+            strstr(s, "ISO") != NULL || strstr(s, "LENS") != NULL ||
+            strstr(s, "0x2014") != NULL || strstr(s, "0x2023") != NULL ||
+            strstr(s, "0x2040") != NULL || strstr(s, "0x0204") != NULL) {
+            if (__sync_add_and_fetch(&g_infra_wrapper_diag_cnt, 1u) <= 120u) {
+                return 0; /* 放行高价值诊断日志至 APPFW_SEQ */
+            }
+        }
+        return 1;
+    }
     return (strncmp(s, "fps=", 4) == 0 ||
-            strstr(s, "[INFRA_WRAPPER]") != NULL ||
             strstr(s, "dfs_factor") != NULL ||
             strstr(s, "power_save") != NULL ||
             strstr(s, "SEQUENCE FATAL ERROR") != NULL ||
@@ -3060,6 +3078,266 @@ static int g5_hook_osal_snd_sync_direct(uint32_t qid, void *msg) {
         logf_("G5_SYNC_RPC #%u: qid=0x%08x sz=%u rc=%d (off=0x%lx)", c, qid, msz, rc, (unsigned long)off);
     }
     return rc;
+}
+
+/* =========================================================================
+ * OSAL IPC 只读诊断探针 (0x00030001 / 0x00020002 / 0x0059000e / 0x0061003c)
+ * 作用：
+ *   1. 观测 appFw.so 与 libObj.so 对 CamUserIf 上下行队列的收发，实证是否存在抢包及 PID/NID 载荷差异；
+ *   2. 捕捉异步路径发往 0x0059000e (如 vdf_set_histogram repeat=1) 与 0x0061003c (DMM HIST_BUF) 的真实报文。
+ * ========================================================================= */
+typedef int (*g5_osal_snd_msg_fn_t)(uint32_t qid, void *msg);
+typedef int (*g5_osal_rcv_msg_tmo_fn_t)(uint32_t qid, void **out_msg, int32_t tmo);
+typedef uint32_t (*g5_osal_msg_size_fn_t)(const void *msg);
+
+static g5_osal_snd_msg_fn_t     g_probe_osal_snd_msg = NULL;
+static g5_osal_rcv_msg_tmo_fn_t g_probe_osal_rcv_msg_tmo = NULL;
+static g5_osal_msg_size_fn_t    g_probe_osal_msg_size = NULL;
+
+static volatile uint32_t g_probe_g5_cam_tx_all = 0;
+static volatile uint32_t g_probe_g5_cam_tx_exp = 0;
+static volatile uint32_t g_probe_g5_vdf_tx_all = 0;
+static volatile uint32_t g_probe_g5_vdf_tx_hist = 0;
+static volatile uint32_t g_probe_g5_dmm_tx = 0;
+static volatile uint32_t g_probe_g5_cam_rx_all = 0;
+static volatile uint32_t g_probe_g5_cam_rx_exp = 0;
+static volatile uint32_t g_probe_g5_cam_rx_err = 0;
+static volatile uint32_t g_probe_g4_steal_rx = 0;
+static volatile uint32_t g_probe_g4_cam_tx = 0;
+
+static inline int g5_probe_is_key_exposure_pid(uint16_t pid)
+{
+    return (pid == 0x4023u || pid == 0x4031u || pid == 0x4032u || pid == 0x4038u ||
+            pid == 0x4055u || pid == 0x406bu || pid == 0x406cu || pid == 0x4090u);
+}
+
+static inline int g5_probe_is_key_exposure_nid(uint16_t nid)
+{
+    return (nid == 0x2014u || nid == 0x2023u || nid == 0x2040u ||
+            nid == 0x2053u || nid == 0x2064u || nid == 0x207cu);
+}
+
+static inline uint16_t g5_probe_u16le(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t g5_probe_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
+{
+    uint32_t reply_qid = 0;
+    uint32_t msz = 0;
+    uint8_t hdr[16];
+    memset(hdr, 0, sizeof(hdr));
+
+    /* 先于投递读取消息头，防止接收方立即消费释放造成悬空访问 */
+    int watch = (qid == 0x00030001u || qid == 0x0059000eu || qid == 0x0061003cu);
+    if (watch && msg != NULL) {
+        reply_qid = *(const uint32_t *)((uintptr_t)msg - 4u);
+        msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
+        uint32_t copy_n = (msz > 0u && msz < 16u) ? msz : ((msz >= 16u) ? 16u : 8u);
+        memcpy(hdr, msg, copy_n);
+    }
+
+    int rc = g_probe_osal_snd_msg ? g_probe_osal_snd_msg(qid, msg) : -1;
+    if (!watch || msg == NULL) {
+        return rc;
+    }
+
+    if (qid == 0x00030001u) {
+        uint8_t mtype = hdr[0];
+        uint16_t pid = g5_probe_u16le(&hdr[2]);
+        uint32_t seq = g5_probe_u32le(&hdr[4]);
+        int is_exp = g5_probe_is_key_exposure_pid(pid);
+        uint32_t c_all = __sync_add_and_fetch(&g_probe_g5_cam_tx_all, 1u);
+        uint32_t c_exp = is_exp ? __sync_add_and_fetch(&g_probe_g5_cam_tx_exp, 1u) : 0u;
+        if (c_all <= 80u || (is_exp && c_exp <= 200u) || rc != 0) {
+            logf_("G5_CAM_TX #%u: reply=0x%08x sz=%u type=%u pid=0x%04x seq=0x%08x pay=[%02x %02x %02x %02x %02x %02x] rc=%d",
+                  c_all, reply_qid, msz, (unsigned)mtype, pid, seq,
+                  hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], rc);
+        }
+    } else if (qid == 0x0059000eu) {
+        uint16_t cate = g5_probe_u16le(&hdr[0]);
+        uint16_t mid = g5_probe_u16le(&hdr[2]);
+        if (mid == 0x0204u) {
+            uint32_t ch = __sync_add_and_fetch(&g_probe_g5_vdf_tx_hist, 1u);
+            if (ch <= 60u || rc != 0) {
+                logf_("G5_VDF_TX_HIST #%u: reply=0x%08x sz=%u cate=0x%04x mid=0x%04x pay=[%02x %02x %02x %02x %02x %02x %02x %02x] rc=%d",
+                      ch, reply_qid, msz, cate, mid,
+                      hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15], rc);
+            }
+        } else if (mid != 0x0211u) {
+            uint32_t ca = __sync_add_and_fetch(&g_probe_g5_vdf_tx_all, 1u);
+            if (ca <= 30u || rc != 0) {
+                logf_("G5_VDF_TX #%u: reply=0x%08x sz=%u cate=0x%04x mid=0x%04x pay=[%02x %02x %02x %02x %02x %02x %02x %02x] rc=%d",
+                      ca, reply_qid, msz, cate, mid,
+                      hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15], rc);
+            }
+        }
+    } else if (qid == 0x0061003cu) {
+        uint32_t cd = __sync_add_and_fetch(&g_probe_g5_dmm_tx, 1u);
+        if (cd <= 30u || rc != 0) {
+            uint32_t w0 = g5_probe_u32le(&hdr[0]);
+            uint32_t w1 = g5_probe_u32le(&hdr[4]);
+            logf_("G5_DMM_TX #%u: reply=0x%08x sz=%u w0=0x%08x w1=0x%08x rc=%d",
+                  cd, reply_qid, msz, w0, w1, rc);
+        }
+    }
+    return rc;
+}
+
+static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t tmo)
+{
+    int rc = g_probe_osal_rcv_msg_tmo ? g_probe_osal_rcv_msg_tmo(qid, out_msg, tmo) : -1;
+    if (qid != 0x00020002u) {
+        return rc;
+    }
+
+    if (rc != 0) {
+        uint32_t ce = __sync_add_and_fetch(&g_probe_g5_cam_rx_err, 1u);
+        if (ce <= 20u) {
+            logf_("G5_CAM_RX_ERR #%u: tid=%ld tmo=%d rc=%d",
+                  ce, (long)syscall(SYS_gettid), tmo, rc);
+        }
+        return rc;
+    }
+
+    if (out_msg != NULL && *out_msg != NULL) {
+        const uint8_t *msg = (const uint8_t *)(*out_msg);
+        uint32_t src_qid = *(const uint32_t *)((uintptr_t)msg - 4u);
+        uint32_t msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
+        uint8_t b[36];
+        memset(b, 0, sizeof(b));
+        uint32_t copy_n = (msz > 0u && msz < 36u) ? msz : ((msz >= 36u) ? 36u : 12u);
+        memcpy(b, msg, copy_n);
+
+        uint8_t mtype = b[0];
+        uint16_t mid = (mtype == 0x11u) ? g5_probe_u16le(&b[4]) : g5_probe_u16le(&b[2]);
+        int is_exp = (mtype == 5u) || g5_probe_is_key_exposure_nid(mid);
+        uint32_t ca = __sync_add_and_fetch(&g_probe_g5_cam_rx_all, 1u);
+        uint32_t ce = is_exp ? __sync_add_and_fetch(&g_probe_g5_cam_rx_exp, 1u) : 0u;
+
+        if (ca <= 60u || (is_exp && ce <= 200u)) {
+            if (mid == 0x2040u) {
+                logf_("G5_CAM_RX #%u: tid=%ld src=0x%08x sz=%u type=%u nid=0x%04x (NID_GAIN) gain_idx=0x%02x mode_flag=0x%02x b10..11=[%02x %02x]",
+                      ca, (long)syscall(SYS_gettid), src_qid, msz, (unsigned)mtype, mid,
+                      b[8], b[9], b[10], b[11]);
+            } else if (mid == 0x2014u) {
+                uint16_t num = g5_probe_u16le(&b[8]);
+                uint32_t den = g5_probe_u32le(&b[12]);
+                uint8_t flag23 = (copy_n >= 36u) ? b[35] : 0xffu;
+                logf_("G5_CAM_RX #%u: tid=%ld src=0x%08x sz=%u type=%u nid=0x%04x (NID_SHUT_SPEED) num=%u den=%u flag23=%u",
+                      ca, (long)syscall(SYS_gettid), src_qid, msz, (unsigned)mtype, mid,
+                      num, den, (unsigned)flag23);
+            } else if (mid == 0x2023u) {
+                uint16_t fno = g5_probe_u16le(&b[8]);
+                uint16_t fno_min = g5_probe_u16le(&b[14]);
+                uint16_t fno_max = g5_probe_u16le(&b[16]);
+                logf_("G5_CAM_RX #%u: tid=%ld src=0x%08x sz=%u type=%u nid=0x%04x (NID_FNO) fno=%u fno_min=%u fno_max=%u",
+                      ca, (long)syscall(SYS_gettid), src_qid, msz, (unsigned)mtype, mid,
+                      fno, fno_min, fno_max);
+            } else {
+                logf_("G5_CAM_RX #%u: tid=%ld src=0x%08x sz=%u type=%u id=0x%04x pay=[%02x %02x %02x %02x %02x %02x %02x %02x]",
+                      ca, (long)syscall(SYS_gettid), src_qid, msz, (unsigned)mtype, mid,
+                      b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+            }
+        }
+    }
+    return rc;
+}
+
+static int g4_probe_libobj_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t tmo)
+{
+    int rc = g_probe_osal_rcv_msg_tmo ? g_probe_osal_rcv_msg_tmo(qid, out_msg, tmo) : -1;
+    if (qid == 0x00020002u) {
+        uint32_t c = __sync_add_and_fetch(&g_probe_g4_steal_rx, 1u);
+        if (c <= 40u || (c % 100u) == 0u) {
+            uint32_t src_qid = 0, msz = 0;
+            uint8_t mtype = 0;
+            uint16_t mid = 0;
+            if (rc == 0 && out_msg != NULL && *out_msg != NULL) {
+                const uint8_t *msg = (const uint8_t *)(*out_msg);
+                src_qid = *(const uint32_t *)((uintptr_t)msg - 4u);
+                msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
+                mtype = msg[0];
+                mid = (mtype == 0x11u) ? g5_probe_u16le(&msg[4]) : g5_probe_u16le(&msg[2]);
+            }
+            logf_("G4_CAM_STEAL_RX #%u: tid=%ld src=0x%08x sz=%u type=%u id=0x%04x tmo=%d rc=%d",
+                  c, (long)syscall(SYS_gettid), src_qid, msz, (unsigned)mtype, mid, tmo, rc);
+        }
+    }
+    return rc;
+}
+
+static int g4_probe_libobj_osal_snd_msg(uint32_t qid, void *msg)
+{
+    uint32_t reply_qid = 0, msz = 0;
+    uint8_t hdr[8];
+    memset(hdr, 0, sizeof(hdr));
+    if (qid == 0x00030001u && msg != NULL) {
+        reply_qid = *(const uint32_t *)((uintptr_t)msg - 4u);
+        msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
+        uint32_t copy_n = (msz > 0u && msz < 8u) ? msz : 8u;
+        memcpy(hdr, msg, copy_n);
+    }
+
+    int rc = g_probe_osal_snd_msg ? g_probe_osal_snd_msg(qid, msg) : -1;
+    if (qid == 0x00030001u && msg != NULL) {
+        uint32_t c = __sync_add_and_fetch(&g_probe_g4_cam_tx, 1u);
+        if (c <= 40u) {
+            uint8_t mtype = hdr[0];
+            uint16_t pid = g5_probe_u16le(&hdr[2]);
+            logf_("G4_CAM_TX #%u: tid=%ld reply=0x%08x sz=%u type=%u pid=0x%04x rc=%d",
+                  c, (long)syscall(SYS_gettid), reply_qid, msz, (unsigned)mtype, pid, rc);
+        }
+    }
+    return rc;
+}
+
+static void g5_install_osal_ipc_probe(uintptr_t app_base, uintptr_t libobj_base)
+{
+    void *h_uipc = dlopen("libosal_uipc.so", RTLD_NOLOAD | RTLD_LAZY);
+    if (!g_probe_osal_snd_msg) {
+        g_probe_osal_snd_msg = (g5_osal_snd_msg_fn_t)dlsym(RTLD_DEFAULT, "osal_snd_msg");
+        if (!g_probe_osal_snd_msg && h_uipc) {
+            g_probe_osal_snd_msg = (g5_osal_snd_msg_fn_t)dlsym(h_uipc, "osal_snd_msg");
+        }
+    }
+    if (!g_probe_osal_rcv_msg_tmo) {
+        g_probe_osal_rcv_msg_tmo = (g5_osal_rcv_msg_tmo_fn_t)dlsym(RTLD_DEFAULT, "osal_rcv_msg_tmo");
+        if (!g_probe_osal_rcv_msg_tmo && h_uipc) {
+            g_probe_osal_rcv_msg_tmo = (g5_osal_rcv_msg_tmo_fn_t)dlsym(h_uipc, "osal_rcv_msg_tmo");
+        }
+    }
+    if (!g_probe_osal_msg_size) {
+        g_probe_osal_msg_size = (g5_osal_msg_size_fn_t)dlsym(RTLD_DEFAULT, "osal_msg_size");
+        if (!g_probe_osal_msg_size && h_uipc) {
+            g_probe_osal_msg_size = (g5_osal_msg_size_fn_t)dlsym(h_uipc, "osal_msg_size");
+        }
+    }
+
+    if (app_base != 0) {
+        if (g_probe_osal_snd_msg) {
+            hook_got_slot(app_base, 0x0377b3b0u, (void *)g5_probe_appfw_osal_snd_msg, "appFw.so GOT[osal_snd_msg]");
+        }
+        if (g_probe_osal_rcv_msg_tmo) {
+            hook_got_slot(app_base, 0x0377ae68u, (void *)g5_probe_appfw_osal_rcv_msg_tmo, "appFw.so GOT[osal_rcv_msg_tmo]");
+        }
+    }
+    if (libobj_base != 0) {
+        if (g_probe_osal_snd_msg) {
+            hook_got_slot(libobj_base, 0x013da3f4u, (void *)g4_probe_libobj_osal_snd_msg, "libObj.so GOT[osal_snd_msg]");
+        }
+        if (g_probe_osal_rcv_msg_tmo) {
+            hook_got_slot(libobj_base, 0x013da21cu, (void *)g4_probe_libobj_osal_rcv_msg_tmo, "libObj.so GOT[osal_rcv_msg_tmo]");
+        }
+    }
+    logf_("OSAL_PROBE: CamUserIf/VDF/DMM 跨代队列诊断探针就绪 (snd=%p rcv=%p sz=%p)",
+          (void *)g_probe_osal_snd_msg, (void *)g_probe_osal_rcv_msg_tmo, (void *)g_probe_osal_msg_size);
 }
 
 /* 拦截 appFw.so GOT[GRM_fbrmCheckUpdateFinished]：观测硬件刷新完成门控，QEMU 下若被硬件缺口卡住则放行，真机下透传真实状态 */
@@ -5033,6 +5311,9 @@ static void *astra_thread(void *unused)
         /* DAG 5: USB 模式与供电状态桥接层 (放行 Jack 插入/拔出，对齐 Gadget 掩码，消除 line 190 断言) */
         uintptr_t usb_base = get_module_base_maps("libUsbControl.so");
         init_bridge_usb(app_base, usb_base);
+
+        /* OSAL IPC 跨代收发只读诊断探针 (观测 0x00030001 / 0x00020002 / 0x0059000e / 0x0061003c) */
+        g5_install_osal_ipc_probe(app_base, libobj_base);
     }
 
     /* Hook libOb5.so GOT[mmap] (偏移 0x003553f4)，兼容 flags=0x18002 并拦截 MAP_FAILED(-1) */

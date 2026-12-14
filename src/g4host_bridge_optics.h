@@ -292,8 +292,9 @@ static inline void g4optics_broadcast_lens_information(uintptr_t app_base)
  *
  * 核心逻辑：
  * 1. 检查 this_ptr + 4 处的 acsr_id。
- * 2. 若 acsr_id 为 48（镜头/热靴）或 400（遥控板），直接返回 0 (MWF_SUCCESS)，彻底阻断相机切入 USB/回放模式时的 0x9004 报错。
- * 3. 其他资源 ID 穿透调用原版 Release 函数。
+ * 2. 对于 acsr_id 为 48（镜头/热靴）或 400（遥控板），优先透传给四代真实 libMWF::RsrcAcsr::Release；
+ *    仅当真实调用返回 0x9004 (未就绪/未注册) 时兜底返回 0 (MWF_SUCCESS)。
+ * 3. 其他资源 ID 直接穿透调用原版 Release 函数。
  */
 static int g4optics_hook_release(void *this_ptr)
 {
@@ -301,22 +302,26 @@ static int g4optics_hook_release(void *this_ptr)
         /* 读取 MWF::RsrcAcsr 对象偏移 +0x04 处的 acsr_id */
         uint32_t acsr_id = *(uint32_t *)((uintptr_t)this_ptr + 4);
 
-        if (acsr_id == G4OPTICS_ACSR_ID_LENS) {
-            g4optics_intercept_release_count_lens++;
-            if (g4optics_intercept_release_count_lens <= 5 || (g4optics_intercept_release_count_lens % 100 == 0)) {
-                g4optics_log("[G4OPTICS] 拦截 acsr_id[48] (Lens/Hotshoe) Release() -> 伪造返回 0 (MWF_SUCCESS) [count=%d]",
-                             g4optics_intercept_release_count_lens);
-            }
-            return G4OPTICS_MWF_SUCCESS;
-        }
+        if (acsr_id == G4OPTICS_ACSR_ID_LENS || acsr_id == G4OPTICS_ACSR_ID_REMOTE_BOARD) {
+            int cnt = (acsr_id == G4OPTICS_ACSR_ID_LENS)
+                ? __sync_add_and_fetch(&g4optics_intercept_release_count_lens, 1)
+                : __sync_add_and_fetch(&g4optics_intercept_release_count_remote, 1);
+            int real_rc = g4optics_real_mwf_release
+                ? g4optics_real_mwf_release(this_ptr)
+                : G4OPTICS_MWF_SUCCESS;
 
-        if (acsr_id == G4OPTICS_ACSR_ID_REMOTE_BOARD) {
-            g4optics_intercept_release_count_remote++;
-            if (g4optics_intercept_release_count_remote <= 5 || (g4optics_intercept_release_count_remote % 100 == 0)) {
-                g4optics_log("[G4OPTICS] 拦截 acsr_id[400] (RemoteBoard) Release() -> 伪造返回 0 (MWF_SUCCESS) [count=%d]",
-                             g4optics_intercept_release_count_remote);
+            if (real_rc == G4OPTICS_MWF_ERR_NOT_READY) {
+                if (cnt <= 20 || (cnt % 100) == 0) {
+                    g4optics_log("[G4OPTICS] 透传 acsr_id[%u] Release() 返回 0x9004 (未就绪) -> 兜底返回 0 [count=%d]",
+                                 acsr_id, cnt);
+                }
+                return G4OPTICS_MWF_SUCCESS;
             }
-            return G4OPTICS_MWF_SUCCESS;
+            if (cnt <= 20 || (cnt % 100) == 0 || real_rc != 0) {
+                g4optics_log("[G4OPTICS] 透传 acsr_id[%u] Release() -> real_rc=0x%x [count=%d]",
+                             acsr_id, (unsigned)real_rc, cnt);
+            }
+            return real_rc;
         }
     }
 
@@ -333,9 +338,9 @@ static int g4optics_hook_release(void *this_ptr)
  *
  * 核心逻辑：
  * 1. 检查 this_ptr + 4 处的 acsr_id。
- * 2. 若 acsr_id 为 48（镜头/热靴）或 400（遥控板），直接返回 0 (MWF_SUCCESS)，彻底阻断 0x9004 报错。
- * 3. 伴随广播 NID_LENS_INFORMATION，驱动硬件拓扑使能 AFADO0+ 引脚，恢复光圈数值渲染。
- * 4. 其他资源 ID 穿透调用原版 Acquire 函数。
+ * 2. 对于 acsr_id 为 48（镜头/热靴）或 400（遥控板），优先透传给四代真实 libMWF::RsrcAcsr::Acquire；
+ *    不再阻塞触发 SEL1650 伪造广播或吞掉异步资源回调；仅当返回 0x9004 时兜底返回 0。
+ * 3. 其他资源 ID 直接穿透调用原版 Acquire 函数。
  */
 static int g4optics_hook_acquire(void *this_ptr, void *p_msg, int act, bool wait)
 {
@@ -343,24 +348,26 @@ static int g4optics_hook_acquire(void *this_ptr, void *p_msg, int act, bool wait
         /* 读取 MWF::RsrcAcsr 对象偏移 +0x04 处的 acsr_id */
         uint32_t acsr_id = *(uint32_t *)((uintptr_t)this_ptr + 4);
 
-        if (acsr_id == G4OPTICS_ACSR_ID_LENS) {
-            g4optics_intercept_count_lens++;
-            if (g4optics_intercept_count_lens <= 5 || (g4optics_intercept_count_lens % 100 == 0)) {
-                g4optics_log("[G4OPTICS] 拦截 acsr_id[48] (Lens/Hotshoe) Acquire(act=%d) -> 伪造返回 0 (MWF_SUCCESS) [count=%d]",
-                             act, g4optics_intercept_count_lens);
-            }
-            /* 伴随触发镜头信息广播与 AFADO0 硬件拓扑引脚使能 */
-            g4optics_broadcast_lens_information(g4optics_saved_app_base);
-            return G4OPTICS_MWF_SUCCESS;
-        }
+        if (acsr_id == G4OPTICS_ACSR_ID_LENS || acsr_id == G4OPTICS_ACSR_ID_REMOTE_BOARD) {
+            int cnt = (acsr_id == G4OPTICS_ACSR_ID_LENS)
+                ? __sync_add_and_fetch(&g4optics_intercept_count_lens, 1)
+                : __sync_add_and_fetch(&g4optics_intercept_count_remote, 1);
+            int real_rc = g4optics_real_mwf_acquire
+                ? g4optics_real_mwf_acquire(this_ptr, p_msg, act, wait)
+                : G4OPTICS_MWF_SUCCESS;
 
-        if (acsr_id == G4OPTICS_ACSR_ID_REMOTE_BOARD) {
-            g4optics_intercept_count_remote++;
-            if (g4optics_intercept_count_remote <= 5 || (g4optics_intercept_count_remote % 100 == 0)) {
-                g4optics_log("[G4OPTICS] 拦截 acsr_id[400] (RemoteBoard) Acquire(act=%d) -> 伪造返回 0 (MWF_SUCCESS) [count=%d]",
-                             act, g4optics_intercept_count_remote);
+            if (real_rc == G4OPTICS_MWF_ERR_NOT_READY) {
+                if (cnt <= 20 || (cnt % 100) == 0) {
+                    g4optics_log("[G4OPTICS] 透传 acsr_id[%u] Acquire(act=%d, wait=%d) 返回 0x9004 (未就绪) -> 兜底返回 0 [count=%d]",
+                                 acsr_id, act, wait ? 1 : 0, cnt);
+                }
+                return G4OPTICS_MWF_SUCCESS;
             }
-            return G4OPTICS_MWF_SUCCESS;
+            if (cnt <= 20 || (cnt % 100) == 0 || real_rc != 0) {
+                g4optics_log("[G4OPTICS] 透传 acsr_id[%u] Acquire(act=%d, wait=%d) -> real_rc=0x%x [count=%d]",
+                             acsr_id, act, wait ? 1 : 0, (unsigned)real_rc, cnt);
+            }
+            return real_rc;
         }
     }
 
@@ -461,10 +468,7 @@ static inline void init_bridge_optics(uintptr_t app_base, uintptr_t mwf_base)
                      (void *)g4optics_real_mwf_release, (unsigned long)app_base);
     }
 
-    /* 5. 预先初始化镜头信息与标定参数 */
-    g4optics_query_g4_lens_communicator();
-
-    g4optics_log("[G4OPTICS] 光学拓扑与镜头控制桥接层初始化完成: acsr_id[48/400] Acquire/Release 拦截已双向激活");
+    g4optics_log("[G4OPTICS] 光学拓扑与镜头控制桥接层初始化完成: acsr_id[48/400] Acquire/Release 已切换为透传原生 libMWF + 0x9004 兜底");
     g4optics_log("===============================================================");
 }
 
