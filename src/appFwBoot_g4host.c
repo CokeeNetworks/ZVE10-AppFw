@@ -2337,8 +2337,35 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     uintptr_t off = (g_appfw_base != 0 && lr >= g_appfw_base) ? (lr - g_appfw_base) : 0;
     if (g_appfw_base != 0 && cv != NULL && lk != NULL) {
-        int is_future_wait = (off >= 0x25c9590u && off <= 0x25c97a0u);
+        int is_future_wait = (off >= 0x25c9590u && off <= 0x25c97a0u) ||
+                             (off >= 0x25c934cu && off <= 0x25c9358u);
         int is_commit_wait = (off >= 0x277b808u && off <= 0x277b8e0u);
+        int is_model_lock_wait = (off >= 0x25c98e0u && off <= 0x25c9910u) ||
+                                 (off >= 0x25c9490u && off <= 0x25c94a4u);
+        if (is_model_lock_wait) {
+            pthread_cond_t *cond = (pthread_cond_t *)cv;
+            pthread_mutex_t *mtx = *(pthread_mutex_t **)lk;
+            if (mtx != NULL) {
+                uint32_t waited = 0u;
+                uint32_t slice = 0u;
+                for (;;) {
+                    struct timespec ts;
+                    ts.tv_sec = time(NULL) + 3;
+                    ts.tv_nsec = 0;
+                    int rc = pthread_cond_timedwait(cond, mtx, &ts);
+                    if (rc == ETIMEDOUT) {
+                        waited += 3u;
+                        slice++;
+                        if (slice <= 5u || (slice % 5u) == 0u) {
+                            logf_("PATCH: MODEL_LOCK_WAIT_SLOW tid=%ld off=0x%lx waited=%us cv=%p mtx=%p",
+                                  (long)syscall(SYS_gettid), (unsigned long)off, waited, cv, (void *)mtx);
+                        }
+                        continue;
+                    }
+                    return;
+                }
+            }
+        }
         if (is_future_wait || is_commit_wait) {
             pthread_cond_t *cond = (pthread_cond_t *)cv;
             pthread_mutex_t *mtx = *(pthread_mutex_t **)lk;
@@ -2921,6 +2948,48 @@ static void patch_get_model_name(uintptr_t app_base) {
     }
 }
 
+/* 开机强制落入拍照模式 STILL_P (0 -> system_mode=2)，仅修改内存返回不回写四代 NVRAM */
+static void g5_hook_read_bkid_02cf1111(uint32_t *out) {
+    if (!out) return;
+    typedef int (*bk_nread_fn_t)(uint32_t id, void *buf, uint32_t len);
+    static bk_nread_fn_t s_bk_nread = NULL;
+    if (!s_bk_nread) {
+        s_bk_nread = (bk_nread_fn_t)dlsym(RTLD_DEFAULT, "Backup_nread");
+    }
+    uint8_t raw = 0u;
+    int rc = s_bk_nread ? s_bk_nread(0x02cf1111u, &raw, 1u) : -1;
+    uint32_t val = (uint32_t)raw;
+    int clamped = 0;
+    if (rc != 0 || val >= 12u) {
+        val = 0u; /* EXPOSURE_MODE_STILL_P -> system_mode = 2 (STILL); never write Gen4 NVRAM */
+        clamped = 1;
+    }
+    *out = val;
+
+    static volatile uint32_t s_cnt = 0;
+    uint32_t c = __sync_add_and_fetch(&s_cnt, 1u);
+    if (c <= 8u) {
+        logf_("PATCH: boot_still BKID 0x02cf1111 #%u: rc=%d raw=%u -> out=%u (clamped=%d, no NVRAM write)",
+              c, rc, (unsigned)raw, val, clamped);
+    }
+}
+
+static void patch_boot_still_exposure_mode(uintptr_t app_base) {
+    uintptr_t target = app_base + 0x02bc4fc4u;
+    static const uint8_t exp_pro[8] = {
+        0x90u, 0xb5u, 0x83u, 0xb0u, 0x00u, 0xafu, 0x07u, 0xf1u
+    };
+    if (memcmp((const void *)target, exp_pro, sizeof(exp_pro)) != 0) {
+        logf_("PATCH: read_bkid_02cf1111 (0x%lx) 前言签名不匹配，跳过 boot_still patch",
+              (unsigned long)target);
+        return;
+    }
+    /* 严禁使用 make_thumb_trampoline_8 (+6 处为 4B add.w 指令)；本函数仅调 Backup_nread 并写 *out，直接绝对跳转替换 */
+    patch_thumb_jump((void *)(target + 1u), (void *)g5_hook_read_bkid_02cf1111, "appFw:read_bkid_02cf1111");
+    logf_("PATCH: 成功 Hook read_bkid_02cf1111 (0x%lx) -> 开机内存钳位 STILL_P(0)，不回写 NVRAM",
+          (unsigned long)target);
+}
+
 /* 彻底清除 UI 字体乱码：恢复显存行宽 Stride 与字库原生栅格化
  * 严禁调用 set_w(640)/set_h(480)，严禁 Hook 0x02b2757c 与 0x02b274f4 */
 static void patch_panel_device_info(uintptr_t app_base)
@@ -3155,12 +3224,19 @@ static int g5_hook_osal_snd_sync_direct(uint32_t qid, void *msg) {
 typedef int (*g5_osal_snd_msg_fn_t)(uint32_t qid, void *msg);
 typedef int (*g5_osal_rcv_msg_tmo_fn_t)(uint32_t qid, void **out_msg, int32_t tmo);
 typedef uint32_t (*g5_osal_msg_size_fn_t)(const void *msg);
+typedef int (*g5_osal_valloc_msg_wait_fn_t)(uint32_t qid, void **out_msg, uint32_t size, uint32_t flag);
+typedef int (*g5_osal_free_msg_fn_t)(uint32_t qid, void *msg);
 
-static g5_osal_snd_msg_fn_t     g_probe_osal_snd_msg = NULL;
-static g5_osal_rcv_msg_tmo_fn_t g_probe_osal_rcv_msg_tmo = NULL;
-static g5_osal_msg_size_fn_t    g_probe_osal_msg_size = NULL;
+static g5_osal_snd_msg_fn_t         g_probe_osal_snd_msg         = NULL;
+static g5_osal_rcv_msg_tmo_fn_t     g_probe_osal_rcv_msg_tmo     = NULL;
+static g5_osal_msg_size_fn_t        g_probe_osal_msg_size        = NULL;
+static g5_osal_valloc_msg_wait_fn_t g_probe_osal_valloc_msg_wait = NULL;
+static g5_osal_free_msg_fn_t        g_probe_osal_free_msg        = NULL;
 
-static volatile uint32_t g_probe_g5_gain_fix_cnt = 0;
+static volatile uint32_t g_probe_g5_gain_fix_cnt  = 0;
+static volatile uint32_t g_probe_g5_4074_fix_cnt  = 0;
+static volatile uint32_t g_probe_g5_204e_fix_cnt  = 0;
+static volatile uint32_t g_probe_g5_rxpad_fix_cnt = 0;
 
 #if ASTRA_ENABLE_IPC_PROBE
 static volatile uint32_t g_probe_g5_cam_tx_all = 0;
@@ -3198,36 +3274,112 @@ static inline uint16_t g5_probe_u16le(const uint8_t *p)
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
+/* PID 0x4074 跨代包改写: 1796 B (0x704) -> 1695 B (0x69f)
+ * 剔除 in[0x63c] (0x412e 五代第 2 字节) 与 in[0x6a0..0x703] (8 条五代独有尾部子 PID 0x4171..0x417a)，保持 0x40b8(+0x3f1)=0 */
+static inline int g5_rewrite_pid_4074_g5_to_g4(const uint8_t *in, uint32_t in_sz, uint8_t *out, uint32_t *out_sz)
+{
+    if (in == NULL || out == NULL || in_sz != 0x704u) {
+        return 0;
+    }
+    if (in[0] != 5u || g5_probe_u16le(&in[2]) != 0x4074u) {
+        return 0;
+    }
+    memcpy(out, in, 0x63cu);
+    memcpy(out + 0x63cu, in + 0x63du, 0x63u);
+    if (out_sz != NULL) {
+        *out_sz = 0x69fu;
+    }
+    return 1;
+}
+
+/* NID 0x204e 跨代包原地重排: 1465 B (0x5b9) -> 1465 B (0x5b9)
+ * 补齐 0x2037 缺失第 6 字节 (buf[0x20a] 补 0)，顺移 0x2038..0x20b3 并用 0x20b5 空项替换五代移除的 0x20b4 */
+static inline int g5_rewrite_nid_204e_g4_to_g5_inplace(uint8_t *buf, uint32_t sz)
+{
+    if (buf == NULL || sz != 0x5b9u) {
+        return 0;
+    }
+    if (buf[0] != 6u || g5_probe_u16le(&buf[2]) != 0x204eu) {
+        return 0;
+    }
+    static const uint8_t k_nid_20b5[9] = { 0x06u, 0x00u, 0xb5u, 0x20u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+    uint8_t tmp[0x5b9u];
+    memcpy(tmp, buf, 0x20au);
+    tmp[0x20au] = 0u;
+    memcpy(tmp + 0x20bu, buf + 0x20au, 0x3a5u);
+    memcpy(tmp + 0x5b0u, k_nid_20b5, 9u);
+    memcpy(buf, tmp, 0x5b9u);
+    return 1;
+}
+
 static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
 {
-    uint32_t msz = 0;
+    uint32_t msz = 0u;
+    void *orig_msg = msg;
+    void *msg_to_send = msg;
+    void *rewritten_msg = NULL;
+
     if (msg != NULL && qid == 0x00030001u) {
         msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
         uint8_t *msg_rw = (uint8_t *)msg;
-        if (msg_rw[0] == 5u && g5_probe_u16le(&msg_rw[2]) == G4ISP_PID_SET_COLOR_MODE &&
-            (msz == 0u || msz >= 9u)) {
+        uint16_t pid = g5_probe_u16le(&msg_rw[2]);
+        if (msg_rw[0] == 5u && pid == G4ISP_PID_SET_COLOR_MODE && (msz == 0u || msz >= 9u)) {
             (void)g4isp_normalize_color_mode_wire(&msg_rw[8]);
+        } else if (msg_rw[0] == 5u && pid == 0x4074u && msz == 0x704u) {
+            if (g_probe_osal_valloc_msg_wait && g_probe_osal_free_msg) {
+                void *new_msg = NULL;
+                int alloc_rc = g_probe_osal_valloc_msg_wait(qid, &new_msg, 0x69fu, 1u);
+                if (alloc_rc == 0 && new_msg != NULL) {
+                    *(uint32_t *)((uintptr_t)new_msg - 4u) = *(const uint32_t *)((uintptr_t)msg - 4u);
+                    uint32_t new_sz = 0u;
+                    if (g5_rewrite_pid_4074_g5_to_g4(msg_rw, msz, (uint8_t *)new_msg, &new_sz)) {
+                        msg_to_send = new_msg;
+                        rewritten_msg = new_msg;
+                        msz = new_sz;
+                    } else {
+                        (void)g_probe_osal_free_msg(qid, new_msg);
+                    }
+                } else {
+                    logf_("G5_CAM_TX_FIX_4074 WARN: osal_valloc_msg_wait(0x69f) 失败 alloc_rc=%d ptr=%p",
+                          alloc_rc, new_msg);
+                }
+            }
         }
     }
 
 #if ASTRA_ENABLE_IPC_PROBE
-    uint32_t reply_qid = 0;
+    uint32_t reply_qid = 0u;
     uint8_t hdr[16];
     memset(hdr, 0, sizeof(hdr));
 
     /* 先于投递读取消息头，防止接收方立即消费释放造成悬空访问 */
     int watch = (qid == 0x00030001u || qid == 0x0059000eu || qid == 0x0061003cu);
-    if (watch && msg != NULL) {
-        reply_qid = *(const uint32_t *)((uintptr_t)msg - 4u);
+    if (watch && msg_to_send != NULL) {
+        reply_qid = *(const uint32_t *)((uintptr_t)msg_to_send - 4u);
         if (msz == 0u) {
-            msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
+            msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg_to_send) : 0u;
         }
         uint32_t copy_n = (msz > 0u && msz < 16u) ? msz : ((msz >= 16u) ? 16u : 8u);
-        memcpy(hdr, msg, copy_n);
+        memcpy(hdr, msg_to_send, copy_n);
+    }
+#endif
+
+    int rc = g_probe_osal_snd_msg ? g_probe_osal_snd_msg(qid, msg_to_send) : -1;
+
+    if (rewritten_msg != NULL) {
+        if (rc == 0) {
+            (void)g_probe_osal_free_msg(qid, orig_msg);
+        } else {
+            (void)g_probe_osal_free_msg(qid, rewritten_msg);
+        }
+        uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
+        if (fc <= 20u || (fc % 50u) == 0u) {
+            logf_("G5_CAM_TX_FIX_4074 #%u: 1796B -> 1695B (rc=%d)", fc, rc);
+        }
     }
 
-    int rc = g_probe_osal_snd_msg ? g_probe_osal_snd_msg(qid, msg) : -1;
-    if (!watch || msg == NULL) {
+#if ASTRA_ENABLE_IPC_PROBE
+    if (!watch || msg_to_send == NULL) {
         return rc;
     }
 
@@ -3270,10 +3422,8 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                   cd, reply_qid, msz, w0, w1, rc);
         }
     }
-    return rc;
-#else
-    return g_probe_osal_snd_msg ? g_probe_osal_snd_msg(qid, msg) : -1;
 #endif /* ASTRA_ENABLE_IPC_PROBE */
+    return rc;
 }
 
 static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t tmo)
@@ -3349,6 +3499,30 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
                 if (fc <= 60u || (fc % 50u) == 0u) {
                     logf_("G5_CAM_RX_FIX_GAIN #%u: raw=(idx=0x%02x,flag=0x%02x) -> norm=(idx=0x%02x,flag=0x00)",
                           fc, raw_idx, raw_flag, norm_idx);
+                }
+            }
+        } else if (mtype == 6u && mid == 0x204eu && msz == 0x5b9u) {
+            if (g5_rewrite_nid_204e_g4_to_g5_inplace(msg_rw, msz)) {
+                uint32_t fc = __sync_add_and_fetch(&g_probe_g5_204e_fix_cnt, 1u);
+                if (fc <= 20u || (fc % 50u) == 0u) {
+                    logf_("G5_CAM_RX_FIX_204E #%u: aligned 1465B (0x2037 +1B, 0x20b4->0x20b5)", fc);
+                }
+            }
+        } else if (mtype == 6u && ((mid == 0x2014u && msz == 35u) || (mid == 0x2037u && msz == 13u))) {
+            if (g_probe_osal_valloc_msg_wait && g_probe_osal_free_msg) {
+                void *new_msg = NULL;
+                uint32_t new_sz = msz + 1u;
+                if (g_probe_osal_valloc_msg_wait(qid, &new_msg, new_sz, 1u) == 0 && new_msg != NULL) {
+                    *(uint32_t *)((uintptr_t)new_msg - 4u) = *(const uint32_t *)((uintptr_t)msg_rw - 4u);
+                    memcpy(new_msg, msg_rw, msz);
+                    ((uint8_t *)new_msg)[msz] = 0u;
+                    (void)g_probe_osal_free_msg(qid, msg_rw);
+                    *out_msg = new_msg;
+                    uint32_t fc = __sync_add_and_fetch(&g_probe_g5_rxpad_fix_cnt, 1u);
+                    if (fc <= 30u || (fc % 100u) == 0u) {
+                        logf_("G5_CAM_RX_FIX_PAD #%u: mid=0x%04x %uB -> %uB (tail=0)",
+                              fc, (unsigned)mid, msz, new_sz);
+                    }
                 }
             }
         }
@@ -3427,6 +3601,18 @@ static void g5_install_osal_ipc_probe(uintptr_t app_base, uintptr_t libobj_base)
             g_probe_osal_msg_size = (g5_osal_msg_size_fn_t)dlsym(h_uipc, "osal_msg_size");
         }
     }
+    if (!g_probe_osal_valloc_msg_wait) {
+        g_probe_osal_valloc_msg_wait = (g5_osal_valloc_msg_wait_fn_t)dlsym(RTLD_DEFAULT, "osal_valloc_msg_wait");
+        if (!g_probe_osal_valloc_msg_wait && h_uipc) {
+            g_probe_osal_valloc_msg_wait = (g5_osal_valloc_msg_wait_fn_t)dlsym(h_uipc, "osal_valloc_msg_wait");
+        }
+    }
+    if (!g_probe_osal_free_msg) {
+        g_probe_osal_free_msg = (g5_osal_free_msg_fn_t)dlsym(RTLD_DEFAULT, "osal_free_msg");
+        if (!g_probe_osal_free_msg && h_uipc) {
+            g_probe_osal_free_msg = (g5_osal_free_msg_fn_t)dlsym(h_uipc, "osal_free_msg");
+        }
+    }
 
     if (app_base != 0) {
         if (g_probe_osal_snd_msg) {
@@ -3448,9 +3634,10 @@ static void g5_install_osal_ipc_probe(uintptr_t app_base, uintptr_t libobj_base)
 #else
     (void)libobj_base;
 #endif
-    logf_("OSAL_PROBE: CamUserIf 协议桥接与探针就绪 (probe=%d snd=%p rcv=%p sz=%p)",
+    logf_("OSAL_PROBE: CamUserIf 协议桥接与探针就绪 (probe=%d snd=%p rcv=%p sz=%p valloc=%p free=%p)",
           (int)ASTRA_ENABLE_IPC_PROBE,
-          (void *)g_probe_osal_snd_msg, (void *)g_probe_osal_rcv_msg_tmo, (void *)g_probe_osal_msg_size);
+          (void *)g_probe_osal_snd_msg, (void *)g_probe_osal_rcv_msg_tmo,
+          (void *)g_probe_osal_msg_size, (void *)g_probe_osal_valloc_msg_wait, (void *)g_probe_osal_free_msg);
 }
 
 /* 拦截 appFw.so GOT[GRM_fbrmCheckUpdateFinished]：观测硬件刷新完成门控，QEMU 下若被硬件缺口卡住则放行，真机下透传真实状态 */
@@ -5394,9 +5581,10 @@ static void *astra_thread(void *unused)
         patch_sequence_boot_adf_query(app_base);
         hook_got_slot(app_base, 0x0377b5d8u, (void *)stub_adf_ext_type, "appFw.so GOT[adf_ext_type]");
 
-        /* DISP_MODE_OPTION 错误打印旁路与 model::get_model_name 修复 */
+        /* DISP_MODE_OPTION 错误打印旁路与 model::get_model_name / 开机拍照模式钳位修复 */
         patch_disp_mode_option_log(app_base);
         patch_get_model_name(app_base);
+        patch_boot_still_exposure_mode(app_base);
 
         /* 统一安装五代菜单与屏幕生命周期钩子（QEMU 与真机全生效，挂载 HUD 与焦点控件） */
         g5_install_menu_boot_hooks(app_base);

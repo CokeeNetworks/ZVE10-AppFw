@@ -1960,6 +1960,9 @@ typedef int      (*g4media_mpr_get_movie_remain_fn_t)(const void *in_param, void
 typedef int      (*g4media_mpr_set_movie_rec_param_fn_t)(const void *param);
 typedef int      (*g4media_mpr_get_movie_rec_param_fn_t)(void *out_param);
 typedef int      (*g4media_mpr_set_playback_param_fn_t)(const void *param);
+typedef int      (*g4media_mpr_enter_rec_fn_t)(const void *in_param);
+typedef int      (*g4media_mpr_exit_rec_fn_t)(const void *in_param);
+typedef int      (*g4media_mpr_record_still_fn_t)(const void *in_param, void *out_param);
 typedef int      (*g4media_mpr_get_movie_rec_status_internal_fn_t)(void *out_param);
 typedef int      (*g4media_calc_movie_remain_fn_t)(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);
 typedef int      (*g4media_sidb_get_remain_fn_t)(uint32_t slot_id, uint32_t content_type, uint32_t *out_remain);
@@ -1988,6 +1991,9 @@ static g4media_mpr_get_movie_remain_fn_t             g4media_orig_mpr_get_movie_
 static g4media_mpr_set_movie_rec_param_fn_t          g4media_orig_mpr_set_movie_rec_param         = NULL;
 static g4media_mpr_get_movie_rec_param_fn_t          g4media_orig_mpr_get_movie_rec_param         = NULL;
 static g4media_mpr_set_playback_param_fn_t           g4media_orig_mpr_set_playback_param          = NULL;
+static g4media_mpr_enter_rec_fn_t                    g4media_orig_mpr_enter_rec                   = NULL;
+static g4media_mpr_exit_rec_fn_t                     g4media_orig_mpr_exit_rec                    = NULL;
+static g4media_mpr_record_still_fn_t                 g4media_orig_mpr_record_still                = NULL;
 static g4media_mpr_get_movie_rec_status_internal_fn_t g4media_orig_mpr_get_movie_rec_status_internal = NULL;
 static g4media_calc_movie_remain_fn_t                g4media_orig_calc_movie_remain               = NULL;
 static g4media_sidb_get_remain_fn_t                  g4media_orig_sidb_get_remain                 = NULL;
@@ -2721,11 +2727,53 @@ static int g4media_wrap_mpr_get_movie_rec_param(void *out_param)
 
 static int g4media_wrap_mpr_set_playback_param(const void *param)
 {
-    int rc = g4media_orig_mpr_set_playback_param ? g4media_orig_mpr_set_playback_param(param) : -1;
     const uint8_t *p = (const uint8_t *)param;
+    logf_("G4_MEDIA_PB: SetPlaybackParam ENTER(p0..3=[0x%x 0x%x 0x%x 0x%x])",
+          p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
+          p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u);
+    int rc = g4media_orig_mpr_set_playback_param ? g4media_orig_mpr_set_playback_param(param) : -1;
     logf_("G4_MEDIA_PB: SetPlaybackParam(p0..3=[0x%x 0x%x 0x%x 0x%x]) -> rc=%d",
           p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
           p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u, rc);
+    return rc;
+}
+
+static int g4media_wrap_mpr_enter_rec(const void *in_param)
+{
+    const uint8_t *p = (const uint8_t *)in_param;
+    logf_("G4_MEDIA_MPR: EnterRec intercepted (p0=0x%x p4=0x%x) -> synth EVTID 0x1030",
+          p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u);
+    if (g4media_orig_mpr_set_issue_event) {
+        uint32_t ev[4] = { 0x1030u, 0u, 0u, 0u };
+        int ev_rc = g4media_orig_mpr_set_issue_event(0x1030u, ev, 0x0cu);
+        logf_("G4_MEDIA_MPR: EnterRec synth SetIssueEvent(0x1030) -> rc=%d", ev_rc);
+    }
+    return 0;
+}
+
+static int g4media_wrap_mpr_exit_rec(const void *in_param)
+{
+    const uint8_t *p = (const uint8_t *)in_param;
+    logf_("G4_MEDIA_MPR: ExitRec intercepted (p0=0x%x) -> synth EVTID 0x1031",
+          p ? g4media_rd32(p + 0x00u) : 0u);
+    if (g4media_orig_mpr_set_issue_event) {
+        uint32_t ev[4] = { 0x1031u, 0u, 0u, 0u };
+        int ev_rc = g4media_orig_mpr_set_issue_event(0x1031u, ev, 0x0cu);
+        logf_("G4_MEDIA_MPR: ExitRec synth SetIssueEvent(0x1031) -> rc=%d", ev_rc);
+    }
+    return 0;
+}
+
+static int g4media_wrap_mpr_record_still(const void *in_param, void *out_param)
+{
+    const uint8_t *p = (const uint8_t *)in_param;
+    logf_("G4_MEDIA_STILL: RecordStill ENTER(p0..3=[0x%x 0x%x 0x%x 0x%x])",
+          p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
+          p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u);
+    int rc = g4media_orig_mpr_record_still ? g4media_orig_mpr_record_still(in_param, out_param) : -1;
+    const uint8_t *op = (const uint8_t *)out_param;
+    logf_("G4_MEDIA_STILL: RecordStill EXIT -> rc=%d out0=0x%x",
+          rc, op ? g4media_rd32(op + 0x00u) : 0u);
     return rc;
 }
 
@@ -3021,7 +3069,21 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
                                   sizeof(app_fsys_tbl) / sizeof(app_fsys_tbl[0]));
     }
 
-    /* 安装 mpr::Init / mpr::Load 诊断包装，确认 appFw -> libmp5 调用与返回路径 */
+    /* 安装 libmp5.so SetIssueEvent/GetMovieRecParam 与 appFw -> libmp5 mpr::* 包装，先解析 SetIssueEvent 再挂钩 EnterRec/ExitRec */
+    if (mp5_base) {
+        if (!g4media_orig_mpr_set_issue_event) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr13SetIssueEventENS_5EVTIDEPvj");
+            g4media_orig_mpr_set_issue_event = sym ? (g4media_mpr_set_issue_event_fn_t)sym
+                                                   : (g4media_mpr_set_issue_event_fn_t)(mp5_base + 0x000c05e1u);
+        }
+        if (!g4media_orig_mpr_get_movie_rec_param) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr16GetMovieRecParamEPNS_13movieRecParamE");
+            g4media_orig_mpr_get_movie_rec_param = sym ? (g4media_mpr_get_movie_rec_param_fn_t)sym
+                                                       : (g4media_mpr_get_movie_rec_param_fn_t)(mp5_base + 0x000ea501u);
+        }
+        g4media_apply_got_slot(mp5_base, 0x002845dcu, (void *)g4media_wrap_mpr_set_issue_event, "libmp5.so GOT[mpr::SetIssueEvent]");
+        g4media_apply_got_slot(mp5_base, 0x00286128u, (void *)g4media_wrap_mpr_get_movie_rec_param, "libmp5.so GOT[mpr::GetMovieRecParam]");
+    }
     if (app_base && mp5_base) {
         if (!g4media_orig_mpr_init) {
             void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr4InitERKNS_11initInParamE");
@@ -3048,6 +3110,27 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
             g4media_orig_mpr_set_playback_param = sym ? (g4media_mpr_set_playback_param_fn_t)sym
                                                       : (g4media_mpr_set_playback_param_fn_t)(mp5_base + 0x000eb0a9u);
         }
+        if (!g4media_orig_mpr_enter_rec) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr8EnterRecERKNS_15enterRecInParamE");
+            if (!sym && g4media_custom_got_hook_cb == NULL) {
+                sym = *(void **)(app_base + 0x0377b34cu);
+            }
+            g4media_orig_mpr_enter_rec = (g4media_mpr_enter_rec_fn_t)sym;
+        }
+        if (!g4media_orig_mpr_exit_rec) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr7ExitRecERKNS_14exitRecInParamE");
+            if (!sym && g4media_custom_got_hook_cb == NULL) {
+                sym = *(void **)(app_base + 0x0377b394u);
+            }
+            g4media_orig_mpr_exit_rec = (g4media_mpr_exit_rec_fn_t)sym;
+        }
+        if (!g4media_orig_mpr_record_still) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr11RecordStillERKNS_18recordStillInParamEPNS_19recordStillOutParamE");
+            if (!sym && g4media_custom_got_hook_cb == NULL) {
+                sym = *(void **)(app_base + 0x0377b2ecu);
+            }
+            g4media_orig_mpr_record_still = (g4media_mpr_record_still_fn_t)sym;
+        }
         if (!g4media_orig_mpr_get_movie_rec_status_internal) {
             void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr25GetMovieRecStatusInternalEPNS_25getMovieRecStatusOutParamE");
             g4media_orig_mpr_get_movie_rec_status_internal = sym ? (g4media_mpr_get_movie_rec_status_internal_fn_t)sym
@@ -3058,20 +3141,9 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
         g4media_apply_got_slot(app_base, 0x0377b63cu, (void *)g4media_wrap_mpr_get_movie_remain, "appFw.so GOT[mpr::GetMovieRemain]");
         g4media_apply_got_slot(app_base, 0x0377b654u, (void *)g4media_wrap_mpr_set_movie_rec_param, "appFw.so GOT[mpr::SetMovieRecParam]");
         g4media_apply_got_slot(app_base, 0x0377b0ccu, (void *)g4media_wrap_mpr_set_playback_param, "appFw.so GOT[mpr::SetPlaybackParam]");
-    }
-    if (mp5_base) {
-        if (!g4media_orig_mpr_set_issue_event) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr13SetIssueEventENS_5EVTIDEPvj");
-            g4media_orig_mpr_set_issue_event = sym ? (g4media_mpr_set_issue_event_fn_t)sym
-                                                   : (g4media_mpr_set_issue_event_fn_t)(mp5_base + 0x000c05e1u);
-        }
-        if (!g4media_orig_mpr_get_movie_rec_param) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr16GetMovieRecParamEPNS_13movieRecParamE");
-            g4media_orig_mpr_get_movie_rec_param = sym ? (g4media_mpr_get_movie_rec_param_fn_t)sym
-                                                       : (g4media_mpr_get_movie_rec_param_fn_t)(mp5_base + 0x000ea501u);
-        }
-        g4media_apply_got_slot(mp5_base, 0x002845dcu, (void *)g4media_wrap_mpr_set_issue_event, "libmp5.so GOT[mpr::SetIssueEvent]");
-        g4media_apply_got_slot(mp5_base, 0x00286128u, (void *)g4media_wrap_mpr_get_movie_rec_param, "libmp5.so GOT[mpr::GetMovieRecParam]");
+        g4media_apply_got_slot(app_base, 0x0377b34cu, (void *)g4media_wrap_mpr_enter_rec, "appFw.so GOT[mpr::EnterRec]");
+        g4media_apply_got_slot(app_base, 0x0377b394u, (void *)g4media_wrap_mpr_exit_rec, "appFw.so GOT[mpr::ExitRec]");
+        g4media_apply_got_slot(app_base, 0x0377b2ecu, (void *)g4media_wrap_mpr_record_still, "appFw.so GOT[mpr::RecordStill]");
     }
 
     if (mp5_base && g4media_custom_got_hook_cb == NULL) {

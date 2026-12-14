@@ -51,6 +51,19 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4ISP_VDF_BL_THRESHOLD            2u         /* 普通命令连续超时阈值，防止偶发抖动误拉黑 */
 #define G4ISP_VDF_BL_PROTECTED_THRESHOLD  4u         /* 已知四代原生命令(如 0x0204 直方图)保护阈值 */
 
+/* P0 次级下行阻塞队列 (enter_rec_movie_mode_proc / enter_rec_still_mode_proc) */
+#define G4ISP_QUEUE_ADF_DN              0x0058003fu  /* ADF (subsys=0x2004) 下行队列 */
+#define G4ISP_SUBSYS_ADF                0x2004u
+#define G4ISP_CMD_ADF_SET_MIC_DIR       0x0455u      /* 五代独有麦克风指向性设置 (四代 0 命中，超时 3000ms) */
+#define G4ISP_CMD_ADF_0122              0x0122u      /* 0x2b27aa8 内联检查 resp[8]，绕过 0x2b22290 */
+
+#define G4ISP_QUEUE_STILL_EX_DN         0x009a015au  /* enter_rec_still_mode_proc 0x2b2db60 (timeout=-1 无限等待!) */
+#define G4ISP_SUBSYS_STILL_EX           0x2500u
+#define G4ISP_CMD_STILL_EX_0102         0x0102u
+
+#define G4ISP_QUEUE_STILL_AUX_DN        0x005a0048u  /* enter_rec_still_mode_proc 0x2b2513c (subsys=0x2002) */
+#define G4ISP_SUBSYS_STILL_AUX          0x2002u
+
 /* 四代 DefObjCamera 消息 ID 与 CamUserIf COLOR_MODE PID */
 #define G4ISP_PID_SET_COLOR_MODE        0x4039u      /* CamUserIf PID_SET_COLOR_MODE */
 #define G4ISP_MSGID_SET_WB_MODE_CMD     95u          /* 0x5f: 设置白平衡模式 */
@@ -119,6 +132,9 @@ typedef struct {
     uint32_t  vdf_pass_count;
     uint32_t  vdf_timeout_count;
     uint32_t  vdf_hist_count;
+    uint32_t  adf_stub_count;
+    uint32_t  still_ex_stub_count;
+    uint32_t  still_aux_tmo_count;
     volatile int vdf_bl_lock;
     uint32_t              vdf_state_count;
     g4isp_vdf_cmd_state_t vdf_states[G4ISP_VDF_BL_MAX];
@@ -387,6 +403,96 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
             (pc % 200u) == 0u) {
             logf_("G4ISP: [VDF_PASS #%u] 0x0059000e (subsys=0x%04x, cmd=0x%04x, req=%u, resp=%u, param=0x%x) -> dt=%llu ms r0..3=[0x%08x 0x%08x 0x%08x 0x%08x]",
                   pc, subsys, cmd, req_len, resp_len, param_id, (unsigned long long)dt, r0, r1, r2, r3);
+        }
+        return orig_rc;
+    }
+
+    if (queue_id == G4ISP_QUEUE_ADF_DN) {
+        uint16_t subsys = 0;
+        uint16_t cmd = 0;
+        if (req != NULL && req_len >= 4u) {
+            const uint16_t *hdr = (const uint16_t *)req;
+            subsys = hdr[0];
+            cmd = hdr[1];
+        }
+        if (subsys == G4ISP_SUBSYS_ADF && cmd == G4ISP_CMD_ADF_SET_MIC_DIR) {
+            uint32_t ac = __sync_add_and_fetch(&g_g4isp_ctx.adf_stub_count, 1u);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (ac <= 20u || (ac % 50u) == 0u) {
+                logf_("G4ISP: [ADF_STUB #%u] 拦截五代独有 0x0058003f (subsys=0x%04x, cmd=0x%04x) -> 立即伪造成功回执",
+                      ac, subsys, cmd);
+            }
+            return 0;
+        }
+        if (g_orig_g4isp_send_and_wait_cmp == NULL) {
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            return 0;
+        }
+        uint64_t t0 = g4isp_msec_now();
+        int orig_rc = g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
+        uint64_t t1 = g4isp_msec_now();
+        uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        uint32_t r2 = (resp != NULL && resp_len >= 12u) ? ((const uint32_t *)resp)[2] : 0u;
+        int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);
+        if (timed_out || (cmd == G4ISP_CMD_ADF_0122 && resp != NULL && resp_len >= 12u && r2 != 0u)) {
+            uint32_t ac = __sync_add_and_fetch(&g_g4isp_ctx.adf_stub_count, 1u);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (ac <= 20u || (ac % 50u) == 0u) {
+                logf_("G4ISP: [ADF_GUARD #%u] 0x0058003f cmd=0x%04x (subsys=0x%04x, dt=%llu ms, r2=0x%08x, rc=%d) -> 伪造成功回执放行",
+                      ac, cmd, subsys, (unsigned long long)dt, r2, orig_rc);
+            }
+            return 0;
+        }
+        return orig_rc;
+    }
+
+    if (queue_id == G4ISP_QUEUE_STILL_EX_DN) {
+        uint16_t subsys = 0;
+        uint16_t cmd = 0;
+        if (req != NULL && req_len >= 4u) {
+            const uint16_t *hdr = (const uint16_t *)req;
+            subsys = hdr[0];
+            cmd = hdr[1];
+        }
+        if ((subsys == G4ISP_SUBSYS_STILL_EX && cmd == G4ISP_CMD_STILL_EX_0102) ||
+            g_orig_g4isp_send_and_wait_cmp == NULL) {
+            uint32_t sc = __sync_add_and_fetch(&g_g4isp_ctx.still_ex_stub_count, 1u);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (sc <= 20u || (sc % 50u) == 0u) {
+                logf_("G4ISP: [STILL_EX_STUB #%u] 拦截 0x009a015a (subsys=0x%04x cmd=0x%04x) 防止 timeout=-1 永久挂起",
+                      sc, subsys, cmd);
+            }
+            return 0;
+        }
+        return g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
+    }
+
+    if (queue_id == G4ISP_QUEUE_STILL_AUX_DN) {
+        uint16_t subsys = 0;
+        uint16_t cmd = 0;
+        if (req != NULL && req_len >= 4u) {
+            const uint16_t *hdr = (const uint16_t *)req;
+            subsys = hdr[0];
+            cmd = hdr[1];
+        }
+        if (g_orig_g4isp_send_and_wait_cmp == NULL) {
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            return 0;
+        }
+        uint64_t t0 = g4isp_msec_now();
+        int orig_rc = g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
+        uint64_t t1 = g4isp_msec_now();
+        uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        uint32_t r2 = (resp != NULL && resp_len >= 12u) ? ((const uint32_t *)resp)[2] : 0u;
+        int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);
+        if (timed_out) {
+            uint32_t tc = __sync_add_and_fetch(&g_g4isp_ctx.still_aux_tmo_count, 1u);
+            g4isp_fill_vdf_fake_ack(resp, resp_len);
+            if (tc <= 20u || (tc % 50u) == 0u) {
+                logf_("G4ISP: [STILL_AUX_TMO #%u] 0x005a0048 cmd=0x%04x (subsys=0x%04x, dt=%llu ms, r2=0x%08x, rc=%d) -> 伪造成功回执放行",
+                      tc, cmd, subsys, (unsigned long long)dt, r2, orig_rc);
+            }
+            return 0;
         }
         return orig_rc;
     }

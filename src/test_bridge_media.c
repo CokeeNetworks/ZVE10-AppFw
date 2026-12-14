@@ -278,7 +278,12 @@ static void mock_record_got_hook(uintptr_t mod_base, uintptr_t got_off, void *ne
 static int g_mock_mpr_init_calls = 0;
 static int g_mock_mpr_load_calls = 0;
 static int g_mock_mpr_evt_calls  = 0;
+static int g_mock_mpr_enter_rec_calls = 0;
+static int g_mock_mpr_exit_rec_calls = 0;
+static int g_mock_mpr_record_still_calls = 0;
 static uint32_t g_mock_mpr_last_evt = 0u;
+static uint32_t g_mock_mpr_last_evt_size = 0u;
+static uint32_t g_mock_mpr_last_evt_words[4] = {0};
 
 static int mock_real_mpr_init(const void *p)
 {
@@ -296,10 +301,39 @@ static int mock_real_mpr_load(const void *p)
 
 static int mock_real_mpr_set_issue_event(uint32_t evt_id, const void *param, uint32_t size)
 {
-    (void)param; (void)size;
     g_mock_mpr_evt_calls++;
     g_mock_mpr_last_evt = evt_id;
+    g_mock_mpr_last_evt_size = size;
+    memset(g_mock_mpr_last_evt_words, 0, sizeof(g_mock_mpr_last_evt_words));
+    if (param && size > 0u) {
+        size_t copy_n = size <= sizeof(g_mock_mpr_last_evt_words) ? size : sizeof(g_mock_mpr_last_evt_words);
+        memcpy(g_mock_mpr_last_evt_words, param, copy_n);
+    }
     return 0;
+}
+
+static int mock_real_mpr_enter_rec(const void *p)
+{
+    (void)p;
+    g_mock_mpr_enter_rec_calls++;
+    return -1;
+}
+
+static int mock_real_mpr_exit_rec(const void *p)
+{
+    (void)p;
+    g_mock_mpr_exit_rec_calls++;
+    return -1;
+}
+
+static int mock_real_mpr_record_still(const void *in_param, void *out_param)
+{
+    (void)in_param;
+    g_mock_mpr_record_still_calls++;
+    if (out_param) {
+        g4media_wr32((uint8_t *)out_param, 0x12345678u);
+    }
+    return 7;
 }
 
 /* 模拟五代 InitMedia (受 G4MEDIA_OFF_INIT_FLAG_SLOT1_INSN 补丁控制！) */
@@ -563,6 +597,9 @@ static void reset_bridge_state(void)
     g4media_orig_mpr_set_movie_rec_param = NULL;
     g4media_orig_mpr_get_movie_rec_param = NULL;
     g4media_orig_mpr_set_playback_param = NULL;
+    g4media_orig_mpr_enter_rec = NULL;
+    g4media_orig_mpr_exit_rec = NULL;
+    g4media_orig_mpr_record_still = NULL;
     g4media_orig_mpr_get_movie_rec_status_internal = NULL;
     g4media_orig_calc_movie_remain = NULL;
     g4media_orig_sidb_get_remain = NULL;
@@ -579,7 +616,12 @@ static void reset_bridge_state(void)
     g_mock_mpr_init_calls = 0;
     g_mock_mpr_load_calls = 0;
     g_mock_mpr_evt_calls = 0;
+    g_mock_mpr_enter_rec_calls = 0;
+    g_mock_mpr_exit_rec_calls = 0;
+    g_mock_mpr_record_still_calls = 0;
     g_mock_mpr_last_evt = 0u;
+    g_mock_mpr_last_evt_size = 0u;
+    memset(g_mock_mpr_last_evt_words, 0, sizeof(g_mock_mpr_last_evt_words));
     g_mock_dmm_alloc_calls = 0;
     g_mock_dmm_close_calls = 0;
     g_mock_dmm_last_close_handle = 0u;
@@ -1190,8 +1232,8 @@ int main(void)
     g4media_orig_mpr_set_issue_event = mock_real_mpr_set_issue_event;
     g4media_install_c_fsys_got_hooks(0x10000000u, 0x20000000u, 0x30000000u);
     g4media_custom_got_hook_cb = NULL;
-    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam) + libOb5 (11) + appFw (11 + 5 mpr) = 50 GOT slots */
-    TEST_ASSERT(g_mock_got_rec_cnt == 50u);
+    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam) + libOb5 (11) + appFw (11 + 8 mpr) = 53 GOT slots */
+    TEST_ASSERT(g_mock_got_rec_cnt == 53u);
 
     uint8_t fake_load_param[0x30];
     memset(fake_load_param, 0, sizeof(fake_load_param));
@@ -1449,7 +1491,34 @@ int main(void)
     TEST_ASSERT(g_mock_last_movie_remain_in[0x20u] == 0u);
     printf("[PASS 18] v36 单卡 MovieRecParam 位宽保护与 AAPCS 结构体布局校验通过\n");
 
+    /* 19. P0+P2+P1 mpr::EnterRec/ExitRec 同步死锁绕过与 mpr::RecordStill 透传诊断校验 */
+    reset_bridge_state();
+    g4media_orig_mpr_set_issue_event = mock_real_mpr_set_issue_event;
+    g4media_orig_mpr_enter_rec = mock_real_mpr_enter_rec;
+    g4media_orig_mpr_exit_rec = mock_real_mpr_exit_rec;
+    g4media_orig_mpr_record_still = mock_real_mpr_record_still;
+
+    uint32_t enter_in[2] = { 0x1000u, 1u };
+    TEST_ASSERT(g4media_wrap_mpr_enter_rec(enter_in) == 0);
+    TEST_ASSERT(g_mock_mpr_enter_rec_calls == 0); /* 严禁进入 libmp5::EnterRec 死锁与泄露 g_integApiMutex */
+    TEST_ASSERT(g_mock_mpr_evt_calls == 1 && g_mock_mpr_last_evt == 0x1030u);
+    TEST_ASSERT(g_mock_mpr_last_evt_size == 0x0cu);
+    TEST_ASSERT(g_mock_mpr_last_evt_words[0] == 0x1030u && g_mock_mpr_last_evt_words[1] == 0u);
+
+    uint32_t exit_in[1] = { 0x1000u };
+    TEST_ASSERT(g4media_wrap_mpr_exit_rec(exit_in) == 0);
+    TEST_ASSERT(g_mock_mpr_exit_rec_calls == 0);
+    TEST_ASSERT(g_mock_mpr_evt_calls == 2 && g_mock_mpr_last_evt == 0x1031u);
+    TEST_ASSERT(g_mock_mpr_last_evt_size == 0x0cu);
+    TEST_ASSERT(g_mock_mpr_last_evt_words[0] == 0x1031u && g_mock_mpr_last_evt_words[1] == 0u);
+
+    uint32_t still_in[4] = { 1u, 2u, 3u, 4u };
+    uint32_t still_out[2] = { 0u, 0u };
+    TEST_ASSERT(g4media_wrap_mpr_record_still(still_in, still_out) == 7);
+    TEST_ASSERT(g_mock_mpr_record_still_calls == 1 && still_out[0] == 0x12345678u);
+    printf("[PASS 19] P0+P2 mpr::EnterRec/ExitRec 合成完成事件与 RecordStill 透传包装校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 18 项单元测试全部通过！===\n");
+    printf("=== 全部 19 项单元测试全部通过！===\n");
     return 0;
 }
