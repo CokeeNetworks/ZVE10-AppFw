@@ -48,6 +48,8 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4ISP_CMD_VDF_SET               0x0211u      /* VDF 画质/矩阵设置命令 */
 #define G4ISP_PARAM_SPOT_BOOST          0x02d1u      /* BKID_APP_MR_setting_custom_spot_boost_set (721) */
 #define G4ISP_VDF_BL_MAX                32u          /* 动态超时的五代独有 VDF 命令黑名单容量 */
+#define G4ISP_VDF_BL_THRESHOLD            2u         /* 普通命令连续超时阈值，防止偶发抖动误拉黑 */
+#define G4ISP_VDF_BL_PROTECTED_THRESHOLD  4u         /* 已知四代原生命令(如 0x0204 直方图)保护阈值 */
 
 /* 四代 DefObjCamera 消息 ID 与 CamUserIf COLOR_MODE PID */
 #define G4ISP_PID_SET_COLOR_MODE        0x4039u      /* CamUserIf PID_SET_COLOR_MODE */
@@ -102,6 +104,13 @@ typedef struct {
     uint32_t custom_ch;        /* 0x9543: PARAMID_CUSTOM_WB_SAVE_CH */
 } g4isp_g4_wb_mode_param_t;
 
+/* VDF 命令连续超时状态项 */
+typedef struct {
+    uint16_t cmd;
+    uint8_t  timeout_streak;
+    uint8_t  blacklisted;
+} g4isp_vdf_cmd_state_t;
+
 /* ISP 桥接状态上下文 */
 typedef struct {
     uintptr_t app_base;
@@ -111,8 +120,8 @@ typedef struct {
     uint32_t  vdf_timeout_count;
     uint32_t  vdf_hist_count;
     volatile int vdf_bl_lock;
-    uint32_t  vdf_bl_count;
-    uint16_t  vdf_bl_cmds[G4ISP_VDF_BL_MAX];
+    uint32_t              vdf_state_count;
+    g4isp_vdf_cmd_state_t vdf_states[G4ISP_VDF_BL_MAX];
     uint32_t  look_trans_count;
     uint32_t  wb_trans_count;
     uint32_t  lut_stub_count;
@@ -147,13 +156,20 @@ static inline void g4isp_fill_vdf_fake_ack(void *resp, uint32_t resp_len) {
     }
 }
 
+static inline uint8_t g4isp_vdf_bl_threshold(uint16_t cmd) {
+    return (cmd == G4ISP_CMD_VDF_SET_HISTOGRAM)
+        ? (uint8_t)G4ISP_VDF_BL_PROTECTED_THRESHOLD
+        : (uint8_t)G4ISP_VDF_BL_THRESHOLD;
+}
+
 static inline int g4isp_vdf_bl_contains(uint16_t cmd) {
     int found = 0;
     while (__sync_lock_test_and_set(&g_g4isp_ctx.vdf_bl_lock, 1)) {}
-    uint32_t n = g_g4isp_ctx.vdf_bl_count;
+    uint32_t n = g_g4isp_ctx.vdf_state_count;
     if (n > G4ISP_VDF_BL_MAX) n = G4ISP_VDF_BL_MAX;
     for (uint32_t i = 0; i < n; i++) {
-        if (g_g4isp_ctx.vdf_bl_cmds[i] == cmd) {
+        const g4isp_vdf_cmd_state_t *s = &g_g4isp_ctx.vdf_states[i];
+        if (s->cmd == cmd && s->blacklisted != 0u) {
             found = 1;
             break;
         }
@@ -165,22 +181,99 @@ static inline int g4isp_vdf_bl_contains(uint16_t cmd) {
 static inline int g4isp_vdf_bl_add(uint16_t cmd) {
     int added = 0;
     while (__sync_lock_test_and_set(&g_g4isp_ctx.vdf_bl_lock, 1)) {}
-    uint32_t n = g_g4isp_ctx.vdf_bl_count;
+    uint32_t n = g_g4isp_ctx.vdf_state_count;
     if (n > G4ISP_VDF_BL_MAX) n = G4ISP_VDF_BL_MAX;
-    int dup = 0;
+    g4isp_vdf_cmd_state_t *slot = NULL;
+    g4isp_vdf_cmd_state_t *reclaim = NULL;
     for (uint32_t i = 0; i < n; i++) {
-        if (g_g4isp_ctx.vdf_bl_cmds[i] == cmd) {
-            dup = 1;
+        g4isp_vdf_cmd_state_t *s = &g_g4isp_ctx.vdf_states[i];
+        if (s->cmd == cmd) {
+            slot = s;
             break;
         }
+        if (reclaim == NULL && s->blacklisted == 0u && s->timeout_streak == 0u) {
+            reclaim = s;
+        }
     }
-    if (!dup && n < G4ISP_VDF_BL_MAX) {
-        g_g4isp_ctx.vdf_bl_cmds[n] = cmd;
-        g_g4isp_ctx.vdf_bl_count = n + 1u;
-        added = 1;
+    if (slot == NULL) {
+        if (n < G4ISP_VDF_BL_MAX) {
+            slot = &g_g4isp_ctx.vdf_states[n];
+            g_g4isp_ctx.vdf_state_count = n + 1u;
+        } else if (reclaim != NULL) {
+            slot = reclaim;
+        }
+    }
+    if (slot != NULL) {
+        if (slot->cmd != cmd || slot->blacklisted == 0u) {
+            added = 1;
+        }
+        slot->cmd = cmd;
+        slot->blacklisted = 1u;
+        slot->timeout_streak = g4isp_vdf_bl_threshold(cmd);
     }
     __sync_lock_release(&g_g4isp_ctx.vdf_bl_lock);
     return added;
+}
+
+static inline int g4isp_vdf_record_timeout(uint16_t cmd, uint8_t *out_streak, uint8_t *out_threshold) {
+    uint8_t th = g4isp_vdf_bl_threshold(cmd);
+    uint8_t streak = 1u;
+    int now_bl = 0;
+    while (__sync_lock_test_and_set(&g_g4isp_ctx.vdf_bl_lock, 1)) {}
+    uint32_t n = g_g4isp_ctx.vdf_state_count;
+    if (n > G4ISP_VDF_BL_MAX) n = G4ISP_VDF_BL_MAX;
+    g4isp_vdf_cmd_state_t *slot = NULL;
+    g4isp_vdf_cmd_state_t *reclaim = NULL;
+    for (uint32_t i = 0; i < n; i++) {
+        g4isp_vdf_cmd_state_t *s = &g_g4isp_ctx.vdf_states[i];
+        if (s->cmd == cmd) {
+            slot = s;
+            break;
+        }
+        if (reclaim == NULL && s->blacklisted == 0u && s->timeout_streak == 0u) {
+            reclaim = s;
+        }
+    }
+    if (slot == NULL) {
+        if (n < G4ISP_VDF_BL_MAX) {
+            slot = &g_g4isp_ctx.vdf_states[n];
+            memset(slot, 0, sizeof(*slot));
+            slot->cmd = cmd;
+            g_g4isp_ctx.vdf_state_count = n + 1u;
+        } else if (reclaim != NULL) {
+            slot = reclaim;
+            memset(slot, 0, sizeof(*slot));
+            slot->cmd = cmd;
+        }
+    }
+    if (slot != NULL) {
+        if (slot->timeout_streak < 255u) {
+            slot->timeout_streak++;
+        }
+        if (slot->timeout_streak >= th) {
+            slot->blacklisted = 1u;
+        }
+        streak = slot->timeout_streak;
+        now_bl = (slot->blacklisted != 0u) ? 1 : 0;
+    }
+    __sync_lock_release(&g_g4isp_ctx.vdf_bl_lock);
+    if (out_streak != NULL) *out_streak = streak;
+    if (out_threshold != NULL) *out_threshold = th;
+    return now_bl;
+}
+
+static inline void g4isp_vdf_reset_streak(uint16_t cmd) {
+    while (__sync_lock_test_and_set(&g_g4isp_ctx.vdf_bl_lock, 1)) {}
+    uint32_t n = g_g4isp_ctx.vdf_state_count;
+    if (n > G4ISP_VDF_BL_MAX) n = G4ISP_VDF_BL_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        g4isp_vdf_cmd_state_t *s = &g_g4isp_ctx.vdf_states[i];
+        if (s->cmd == cmd && s->blacklisted == 0u) {
+            s->timeout_streak = 0u;
+            break;
+        }
+    }
+    __sync_lock_release(&g_g4isp_ctx.vdf_bl_lock);
 }
 
 /* 将五代独有 PID_SET_COLOR_MODE(0x4039) 线码重映射为四代兼容的 VALUEID_COLOR_* (0x00..0x0e)
@@ -217,8 +310,8 @@ static g4isp_send_cmp_fn_t g_orig_g4isp_send_and_wait_cmp = NULL;
 
 /*
  * 挂钩 send_and_wait_cmp_i (appFw.so @ 0x02b239cc)
- * 作用：选择性透传 0x0059000e 原生命令，仅拦截已知五代独有命令或首次超时自动入黑名单的命令，
- *       避免全量伪造 ACK 阻断直方图 (0x0204) 及面板/YUV/OSD 配置，同时防住 Worker 线程卡死。
+ * 作用：选择性透传 0x0059000e 原生命令，仅拦截已知五代独有命令或连续超时达到阈值(普通 2 次，0x0204 保护 4 次)
+ *       自动入黑名单的命令，避免全量伪造 ACK 阻断直方图 (0x0204) 及面板/YUV/OSD 配置，同时防住偶发抖动误拉黑。
  */
 static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint32_t req_len,
                                         void *resp, uint32_t resp_len) {
@@ -253,7 +346,8 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
 
         uint64_t t0 = g4isp_msec_now();
         int orig_rc = g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
-        uint64_t dt = g4isp_msec_now() - t0;
+        uint64_t t1 = g4isp_msec_now();
+        uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
 
         uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
         if (resp != NULL) {
@@ -268,11 +362,21 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
         int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);
         if (timed_out && subsys == G4ISP_SUBSYS_VDF) {
             uint32_t tc = __sync_add_and_fetch(&g_g4isp_ctx.vdf_timeout_count, 1u);
-            (void)g4isp_vdf_bl_add(cmd);
+            uint8_t streak = 0u, th = 0u;
+            int now_bl = g4isp_vdf_record_timeout(cmd, &streak, &th);
             g4isp_fill_vdf_fake_ack(resp, resp_len);
-            logf_("G4ISP: [VDF_AUTO_BL #%u] 0x0059000e cmd=0x%04x (subsys=0x%04x, param_id=0x%x) 透传超时 (dt=%llu ms, r2=0x%08x) -> 加入动态黑名单并伪造成功回执",
-                  tc, cmd, subsys, param_id, (unsigned long long)dt, r2);
+            if (now_bl != 0) {
+                logf_("G4ISP: [VDF_AUTO_BL #%u] 0x0059000e cmd=0x%04x (subsys=0x%04x, param_id=0x%x) 连续透传超时 (dt=%llu ms, r2=0x%08x, streak=%u/%u) -> 加入动态黑名单并伪造成功回执",
+                      tc, cmd, subsys, param_id, (unsigned long long)dt, r2, (unsigned)streak, (unsigned)th);
+            } else {
+                logf_("G4ISP: [VDF_TMO_WARN #%u] 0x0059000e cmd=0x%04x (subsys=0x%04x, param_id=0x%x) 偶发透传超时 (dt=%llu ms, r2=0x%08x, streak=%u/%u) -> 暂不拉黑，本次伪造成功回执",
+                      tc, cmd, subsys, param_id, (unsigned long long)dt, r2, (unsigned)streak, (unsigned)th);
+            }
             return 0;
+        }
+
+        if (subsys == G4ISP_SUBSYS_VDF) {
+            g4isp_vdf_reset_streak(cmd);
         }
 
         uint32_t pc = __sync_add_and_fetch(&g_g4isp_ctx.vdf_pass_count, 1u);
@@ -317,8 +421,8 @@ static inline void init_bridge_isp(uintptr_t app_base, uintptr_t libobj_base) {
             g_orig_g4isp_send_and_wait_cmp = (g4isp_send_cmp_fn_t)make_thumb_trampoline_8(
                 target_va, (void *)g4isp_hook_send_and_wait_cmp, "appFw:send_and_wait_cmp_i");
             if (g_orig_g4isp_send_and_wait_cmp != NULL) {
-                logf_("G4ISP: 成功挂钩 send_and_wait_cmp_i (0x%lx) -> 0x0059000e 选择性透传+动态黑名单就绪 (预置黑名单: 0x0121)",
-                      (unsigned long)target_va);
+                logf_("G4ISP: 成功挂钩 send_and_wait_cmp_i (0x%lx) -> 0x0059000e 选择性透传+连续超时动态黑名单就绪 (预置: 0x0121; 阈值: 普通%u次 / 0x0204保护%u次)",
+                      (unsigned long)target_va, (unsigned)G4ISP_VDF_BL_THRESHOLD, (unsigned)G4ISP_VDF_BL_PROTECTED_THRESHOLD);
             }
         } else {
             logf_("G4ISP: send_and_wait_cmp_i 指令前言不匹配，尝试安装直接绝对跳转...");

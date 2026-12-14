@@ -2258,7 +2258,9 @@ static int g5_is_noisy_seqlog(const char *s)
 #if ASTRA_ENABLE_IPC_PROBE
         if (strstr(s, "ERR") != NULL || strstr(s, "err") != NULL ||
             strstr(s, "FAIL") != NULL || strstr(s, "fail") != NULL ||
-            strstr(s, "NG") != NULL || strstr(s, "TIMEOUT") != NULL ||
+            strstr(s, " NG") != NULL || strstr(s, "[NG]") != NULL ||
+            strstr(s, ":NG") != NULL || strstr(s, "=NG") != NULL ||
+            strstr(s, "(NG)") != NULL || strstr(s, "TIMEOUT") != NULL ||
             strstr(s, "timeout") != NULL || strstr(s, "HIST") != NULL ||
             strstr(s, "hist") != NULL || strstr(s, "VDF") != NULL ||
             strstr(s, "vdf") != NULL || strstr(s, "GAIN") != NULL ||
