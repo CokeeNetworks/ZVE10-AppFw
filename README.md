@@ -30,20 +30,18 @@
 
 ---
 
-## 成果展示（真机实拍 & QEMU 仿真）
+## 真机实拍展示（拍照 / 录像 UI & 触控交互演示）
 
-| 真机拍摄主界面（Gen 5 触控 OSD） | 真机新版竖向分组菜单 | 真机创意外观 `FL` 菜单（仅 UI） |
+| 真机静态拍照触控主界面 | 真机录像 / CineVlog 触控界面 | 真机相册回放与触控缩放 (`Zoom I/O`) |
 | :---: | :---: | :---: |
-| ![真机拍摄主界面](docs/assets/demo-shooting-ui.jpg) | ![真机新版竖向菜单](docs/assets/demo-new-menu.jpg) | ![真机创意外观 FL 菜单](docs/assets/demo-creative-look-fl.jpg) |
+| ![真机静态拍照触控主界面](docs/assets/demo-shooting-still.jpg) | ![真机录像与 CineVlog 触控界面](docs/assets/demo-shooting-movie.jpg) | ![真机相册回放与触控缩放](docs/assets/demo-playback-touch.jpg) |
 
-<details>
-<summary><b>点击展开：QEMU (<code>-M zve10</code>) Web UI 软光栅仿真与触控交互录屏</b></summary>
+**真机触控交互实录（9 宫格相册点选 → 双击/手势缩放平移 → 拍照主界面 → 滑动切图）：**
 
 <p align="center">
-  <img src="docs/assets/demo-qemu-screencast.gif" alt="QEMU Web UI 仿真录屏">
+  <img src="docs/assets/demo-real-touch.gif" width="480" alt="ZV-E10 真机触控交互演示动图"><br>
+  <sub>完整原画带音频演示视频：<a href="docs/assets/demo-real-touch.mp4"><code>docs/assets/demo-real-touch.mp4</code></a></sub>
 </p>
-
-</details>
 
 ---
 
