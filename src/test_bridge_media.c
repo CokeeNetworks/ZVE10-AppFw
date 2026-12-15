@@ -1270,14 +1270,18 @@ static void test_avbbc_210_dump_and_adf_peak_tbl(void)
     g4media_wr32(pm + 0x20u, (uint32_t)(uintptr_t)buf1);
     TEST_ASSERT(g4media_wrap_codec_send_msg_to_avbbc(pm, rep) == 1);
 
-    /* 2. 验证峰值阈值表检查：跨区写入已禁用（app_base+0x082b421e 越界会踩黑屏），
-     *    只保留只读探测，任何情况下都返回 0 且不改写表内容 */
+    /* 2. 验证峰值阈值表检查：真机实测前 15 档为 0 且第 16 档为 0xFFFF (未初始化哨兵)，
+     *    此状态下应补全 16 档默认对数阈值；已有有效表时保持原样 */
     TEST_ASSERT(g4isp_check_and_seed_peak_thresh_tbl(NULL) == 0);
     uint16_t tbl[G4ISP_PEAK_THRESH_COUNT];
     memset(tbl, 0, sizeof(tbl));
-    TEST_ASSERT(g4isp_check_and_seed_peak_thresh_tbl(tbl) == 0);
-    TEST_ASSERT(tbl[0] == 0u);
-    /* 已非全0时同样保持原样 */
+    tbl[G4ISP_PEAK_THRESH_COUNT - 1u] = 0xFFFFu;
+    TEST_ASSERT(g4isp_check_and_seed_peak_thresh_tbl(tbl) == 1);
+    TEST_ASSERT(tbl[0] == 130u && tbl[G4ISP_PEAK_THRESH_COUNT - 1u] == 23197u);
+    for (uint32_t i = 0u; i + 1u < G4ISP_PEAK_THRESH_COUNT; i++) {
+        TEST_ASSERT(tbl[i] < tbl[i + 1u]);
+    }
+    /* 已非全0时保持原样 */
     tbl[0] = 42u;
     TEST_ASSERT(g4isp_check_and_seed_peak_thresh_tbl(tbl) == 0);
     TEST_ASSERT(tbl[0] == 42u);

@@ -188,8 +188,11 @@ static inline int g4isp_check_and_seed_peak_thresh_tbl(uint16_t *tbl) {
     if (tbl == NULL) {
         return 0;
     }
+    /* 实测固件把前 15 档留在 0、仅第 16 档是 0xFFFF (=未初始化哨兵)，
+     * 旧判定要求 16 项全 0 永远不成立，所以查表恒落到第 16 档 = 电平条恒满。
+     * 改为前 15 档全 0 就补全默认阈值。 */
     int all_zero = 1;
-    for (uint32_t i = 0u; i < G4ISP_PEAK_THRESH_COUNT; i++) {
+    for (uint32_t i = 0u; i + 1u < G4ISP_PEAK_THRESH_COUNT; i++) {
         if (tbl[i] != 0u) {
             all_zero = 0;
             break;
@@ -203,10 +206,11 @@ static inline int g4isp_check_and_seed_peak_thresh_tbl(uint16_t *tbl) {
         130u, 184u, 260u, 368u, 519u, 734u, 1036u, 1464u,
         2068u, 2920u, 4125u, 5827u, 8231u, 11626u, 16423u, 23197u
     };
-    /* 禁用：app_base + 0x082b421e 超出 appFw 映射范围，memcpy 会踩到其它映射
-     * 导致屏幕黑屏/取景被覆盖。仅保留上面的只读探测，不写内存。 */
-    (void)k_default_peak_tbl;
-    return 0;
+    /* 表在 appFw RW LOAD 的 BSS 段内 (vaddr 0x082b421e)，查表函数 0x02b23478 读它。
+     * 写入 16 阶对数阈值，修复电平条恒满。 */
+    memcpy(tbl, k_default_peak_tbl, sizeof(k_default_peak_tbl));
+    __sync_synchronize();
+    return 1;
 }
 
 static inline void g4isp_diag_peak_detect_shm(uint32_t phys_addr) {
@@ -540,6 +544,11 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
                               (unsigned)b0, (unsigned)b1, (unsigned)b14, (unsigned)b15,
                               seeded,
                               (unsigned)tbl[0], (unsigned)tbl[1], (unsigned)tbl[14], (unsigned)tbl[15]);
+                        logf_("G4ISP: [ADF_PEAK_TBL_FULL] [%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u]",
+                              (unsigned)tbl[0], (unsigned)tbl[1], (unsigned)tbl[2], (unsigned)tbl[3],
+                              (unsigned)tbl[4], (unsigned)tbl[5], (unsigned)tbl[6], (unsigned)tbl[7],
+                              (unsigned)tbl[8], (unsigned)tbl[9], (unsigned)tbl[10], (unsigned)tbl[11],
+                              (unsigned)tbl[12], (unsigned)tbl[13], (unsigned)tbl[14], (unsigned)tbl[15]);
                     }
                     if (phys != 0u) {
                         g4isp_diag_peak_detect_shm(phys);
@@ -616,6 +625,11 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
                               (unsigned)b0, (unsigned)b1, (unsigned)b14, (unsigned)b15,
                               seeded,
                               (unsigned)tbl[0], (unsigned)tbl[1], (unsigned)tbl[14], (unsigned)tbl[15]);
+                        logf_("G4ISP: [ADF_PEAK_TBL_FULL] [%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u]",
+                              (unsigned)tbl[0], (unsigned)tbl[1], (unsigned)tbl[2], (unsigned)tbl[3],
+                              (unsigned)tbl[4], (unsigned)tbl[5], (unsigned)tbl[6], (unsigned)tbl[7],
+                              (unsigned)tbl[8], (unsigned)tbl[9], (unsigned)tbl[10], (unsigned)tbl[11],
+                              (unsigned)tbl[12], (unsigned)tbl[13], (unsigned)tbl[14], (unsigned)tbl[15]);
                     }
                     if (phys != 0u) {
                         g4isp_diag_peak_detect_shm(phys);
