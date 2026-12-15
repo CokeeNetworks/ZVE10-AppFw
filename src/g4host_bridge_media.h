@@ -2150,6 +2150,62 @@ static inline int g4media_translate_avbbc_send(uint8_t *payload_mpr, uint8_t *vi
     return 0;
 }
 
+/**
+ * @brief 将五代 appFw.so 请求的 /usr/share/avsystemsound/<name>.bin 映射为四代 Dslr_Emnt_<name>.bin 候选路径
+ *
+ * 根因：appFw.so regist_beep_signals 打开 Shutter_Ka.bin / FocusLock.bin 等 12 个无前缀路径，
+ * 四代 rootfs 除 20fps_KaSha.bin 外均为 Dslr_Emnt_<name>.bin 前缀，fopen 失败返回 errno=2 导致
+ * sequence_boot.cpp:2564 (0xa04) 断言退出、全系统无声。
+ *
+ * 返回 1 表示已生成至少 1 条候选路径，0 表示非目标前缀或已含 Dslr_Emnt_ 前缀。
+ */
+static inline int g4media_resolve_beep_sound_path(const char *orig_path,
+                                                  char *cand1, size_t cand1_cap,
+                                                  char *cand2, size_t cand2_cap)
+{
+    static const char prefix[] = "/usr/share/avsystemsound/";
+    static const size_t prefix_len = sizeof(prefix) - 1u;
+
+    if (cand1 != NULL && cand1_cap > 0u) cand1[0] = '\0';
+    if (cand2 != NULL && cand2_cap > 0u) cand2[0] = '\0';
+    if (orig_path == NULL || cand1 == NULL || cand1_cap == 0u) {
+        return 0;
+    }
+    if (strncmp(orig_path, prefix, prefix_len) != 0) {
+        return 0;
+    }
+    const char *base = orig_path + prefix_len;
+    if (base[0] == '\0' || strchr(base, '/') != NULL || strncmp(base, "Dslr_Emnt_", 10u) == 0) {
+        return 0;
+    }
+
+    int n1 = snprintf(cand1, cand1_cap, "%sDslr_Emnt_%s", prefix, base);
+    if (n1 < 0 || (size_t)n1 >= cand1_cap) {
+        cand1[0] = '\0';
+        return 0;
+    }
+
+    if (cand2 != NULL && cand2_cap > 0u) {
+        const char *fb_name = NULL;
+        if (strcmp(base, "Shutter_BOF_KaSha.bin") == 0) {
+            fb_name = "Dslr_Emnt_Shutter_Ka.bin";
+        } else if (strcmp(base, "SelfTimer.bin") == 0) {
+            fb_name = "Dslr_Emnt_SelfTimer_RemoteRelease.bin";
+        } else if (strcmp(base, "Dsc_Startup.bin") == 0) {
+            fb_name = "Dslr_Emnt_T_On.bin";
+        } else if (strcmp(base, "Dsc_Shutdown.bin") == 0) {
+            fb_name = "Dslr_Emnt_T_Off.bin";
+        }
+        if (fb_name != NULL) {
+            int n2 = snprintf(cand2, cand2_cap, "%s%s", prefix, fb_name);
+            if (n2 < 0 || (size_t)n2 >= cand2_cap) {
+                cand2[0] = '\0';
+            }
+        }
+    }
+    return 1;
+}
+
 static inline uint8_t g4media_upper_drv(uint8_t drv)
 {
     if (drv >= 'a' && drv <= 'z') {
@@ -2989,28 +3045,7 @@ static inline uint8_t *g4media_get_dcf_slots_base(void)
 static void *g4media_hook_dmm_alloc_core(uint32_t unit_type, uint32_t a1, uint32_t cmd, uint32_t a3,
                                          void *out_unit, uint32_t flag, void *p_munmap)
 {
-    uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
-    if (cmd == 1u && g4media_remap_mp5_dmm_unit_type(unit_type, &p0, &p1, &p2)) {
-        const uint32_t cands[3] = { p0, p1, p2 };
-        for (size_t i = 0u; i < 3u; i++) {
-            if (cands[i] == 0u) {
-                continue;
-            }
-            void *rc = g4media_orig_dmm_alloc_core
-                ? g4media_orig_dmm_alloc_core(cands[i], a1, cmd, a3, out_unit, flag, p_munmap)
-                : NULL;
-            if (rc != NULL) {
-                uint16_t h = out_unit ? g4media_rd16((const uint8_t *)out_unit + 0x04u) : 0u;
-                logf_("G4_MEDIA_DMM: codec remap unit_type=0x%x -> 0x%x (rc=%p handle=0x%04x)",
-                      unit_type, cands[i], rc, (unsigned)h);
-                return rc;
-            }
-        }
-        logf_("G4_MEDIA_DMM_WARN: codec remap unit_type=0x%x -> [0x%x/0x%x/0x%x] 全部失败",
-              unit_type, p0, p1, p2);
-        return NULL;
-    }
-
+    /* 保持原样透传四代 DMM，不再抢先重映射 codec unit_type（避免回归导致相册回放 munmap EINVAL） */
     void *orig_rc = g4media_orig_dmm_alloc_core
         ? g4media_orig_dmm_alloc_core(unit_type, a1, cmd, a3, out_unit, flag, p_munmap)
         : NULL;

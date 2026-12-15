@@ -146,6 +146,9 @@ static size_t                   g4backup_pending_save_count = 0u;
 static int                      g4backup_pending_save_active = 0;
 
 static g4backup_got_hook_cb_t   g4backup_custom_got_hook_cb = NULL;
+static uint32_t                 g4backup_nread_multi_calls = 0u;
+static uint32_t                 g4backup_read_log_calls    = 0u;
+static uint32_t                 g4backup_write_log_calls   = 0u;
 
 static g4backup_nread_multi_fn_t  g4backup_orig_nread_multi  = NULL;
 static g4backup_nread_fn_t        g4backup_orig_nread        = NULL;
@@ -433,6 +436,9 @@ static inline void g4backup_reset_all_state_for_test(void)
     g4backup_schema_count = 0u;
     g4backup_loaded = 0;
     g4backup_dirty = 0;
+    g4backup_nread_multi_calls = 0u;
+    g4backup_read_log_calls = 0u;
+    g4backup_write_log_calls = 0u;
     pthread_mutex_unlock(&g4backup_lock);
 }
 
@@ -597,6 +603,10 @@ static inline int g4backup_flush_if_dirty(void)
 #endif
     close(fd);
 
+#ifdef _WIN32
+    /* Windows MSVCRT rename() 不允许覆盖已存在目标，测试环境先移除旧文件；Linux/ARM 严格保持 POSIX 原子 rename() */
+    (void)unlink(g4backup_store_path);
+#endif
     if (rename(tmp_path, g4backup_store_path) != 0) {
         logf_("G4_BACKUP_WARN: rename('%s' -> '%s') 失败 errno=%d", tmp_path, g4backup_store_path, errno);
         (void)unlink(tmp_path);
@@ -686,8 +696,11 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                 memcpy(bufs[i], g4backup_entry_data_const(e), cpy);
             }
         }
+        uint32_t call_id = ++g4backup_nread_multi_calls;
+        size_t sc_cnt = g4backup_schema_count;
         pthread_mutex_unlock(&g4backup_lock);
-        logf_("G4_BACKUP: Backup_nread_multi full snapshot hit (%u/%u)", (unsigned)hits, (unsigned)n);
+        logf_("G4_BACKUP: nread_multi #%u n=%u hits=%u schema=%u -> rc=%d (full snapshot)",
+              call_id, (unsigned)n, (unsigned)hits, (unsigned)sc_cnt, (int)n);
         return (int)n;
     }
 
@@ -707,8 +720,20 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
         }
     }
 
+    uint32_t call_id = ++g4backup_nread_multi_calls;
+    size_t sc_cnt = g4backup_schema_count;
     pthread_mutex_unlock(&g4backup_lock);
+    logf_("G4_BACKUP: nread_multi #%u n=%u hits=%u schema=%u -> rc=-1",
+          call_id, (unsigned)n, (unsigned)hits, (unsigned)sc_cnt);
     return -1;
+}
+
+static inline void g4backup_log_read_locked(const char *fn, uint32_t id, uint32_t sz, int hit)
+{
+    uint32_t c = ++g4backup_read_log_calls;
+    if (c <= 20u) {
+        logf_("G4_BACKUP: %s #%u id=0x%08x sz=%u hit=%d", fn, c, id, sz, hit);
+    }
 }
 
 static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size)
@@ -732,9 +757,11 @@ static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size)
             memset(buf, 0, size);
         }
         memcpy(buf, g4backup_entry_data_const(e), cpy);
+        g4backup_log_read_locked("nread", id, size, 1);
         pthread_mutex_unlock(&g4backup_lock);
         return (int)size;
     }
+    g4backup_log_read_locked("nread", id, size, 0);
     pthread_mutex_unlock(&g4backup_lock);
     return -1;
 }
@@ -756,9 +783,11 @@ static int g4backup_hook_read(uint32_t id, void *buf)
     if (e != NULL && e->size > 0u) {
         memcpy(buf, g4backup_entry_data_const(e), e->size);
         int sz = (int)e->size;
+        g4backup_log_read_locked("read", id, (uint32_t)sz, 1);
         pthread_mutex_unlock(&g4backup_lock);
         return sz;
     }
+    g4backup_log_read_locked("read", id, 0u, 0);
     pthread_mutex_unlock(&g4backup_lock);
     return -1;
 }
@@ -782,9 +811,11 @@ static int g4backup_hook_read_4byte(uint32_t id, void *buf)
         uint32_t cpy = (e->size < 4u) ? (uint32_t)e->size : 4u;
         memcpy(tmp, g4backup_entry_data_const(e), cpy);
         memcpy(buf, tmp, 4u);
+        g4backup_log_read_locked("read_4Byte", id, 4u, 1);
         pthread_mutex_unlock(&g4backup_lock);
         return 4;
     }
+    g4backup_log_read_locked("read_4Byte", id, 4u, 0);
     pthread_mutex_unlock(&g4backup_lock);
     return -1;
 }
@@ -837,9 +868,11 @@ static int g4backup_hook_nread_setting_attr(uint32_t attr, uint32_t id, void *bu
             memset(buf, 0, size);
         }
         memcpy(buf, g4backup_entry_data_const(e), cpy);
+        g4backup_log_read_locked("nread_setting_attr", id, size, 1);
         pthread_mutex_unlock(&g4backup_lock);
         return (int)size;
     }
+    g4backup_log_read_locked("nread_setting_attr", id, size, 0);
     pthread_mutex_unlock(&g4backup_lock);
     return -1;
 }
@@ -868,6 +901,15 @@ static int g4backup_hook_read_rst_attr(uint32_t id, void *buf)
     return -1;
 }
 
+static inline void g4backup_snapshot4(const void *data, uint16_t sz, uint8_t snap[4])
+{
+    memset(snap, 0, 4u);
+    if (data != NULL && sz > 0u) {
+        uint16_t cpy = (sz < 4u) ? sz : 4u;
+        memcpy(snap, data, cpy);
+    }
+}
+
 static int g4backup_hook_write(uint32_t subsys, uint32_t id, const void *data)
 {
     if (!g4backup_is_g5_subsys(subsys) && !g4backup_is_g5_id(id)) {
@@ -883,7 +925,19 @@ static int g4backup_hook_write(uint32_t subsys, uint32_t id, const void *data)
     }
     uint16_t sz = g4backup_schema_lookup_locked(id);
     int rc = g4backup_kv_upsert_locked(0u, id, sz, data);
+    int need_flush = (rc == 0 && g4backup_dirty != 0);
+    uint32_t wc = ++g4backup_write_log_calls;
     pthread_mutex_unlock(&g4backup_lock);
+
+    if (need_flush) {
+        (void)g4backup_flush_if_dirty();
+    }
+    if (wc <= 40u || need_flush || rc != 0) {
+        uint8_t snap[4];
+        g4backup_snapshot4(data, sz, snap);
+        logf_("G4_BACKUP: write #%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d flush=%d",
+              wc, subsys, id, (unsigned)sz, data, snap[0], snap[1], snap[2], snap[3], rc, need_flush);
+    }
     return rc;
 }
 
@@ -902,7 +956,19 @@ static int g4backup_hook_write_vsize(uint32_t subsys, uint32_t id, const void *d
     }
     g4backup_schema_record_locked(id, size);
     int rc = g4backup_kv_upsert_locked(0u, id, (uint16_t)size, data);
+    int need_flush = (rc == 0 && g4backup_dirty != 0);
+    uint32_t wc = ++g4backup_write_log_calls;
     pthread_mutex_unlock(&g4backup_lock);
+
+    if (need_flush) {
+        (void)g4backup_flush_if_dirty();
+    }
+    if (wc <= 40u || need_flush || rc != 0) {
+        uint8_t snap[4];
+        g4backup_snapshot4(data, (uint16_t)size, snap);
+        logf_("G4_BACKUP: write_vsize #%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d flush=%d",
+              wc, subsys, id, size, data, snap[0], snap[1], snap[2], snap[3], rc, need_flush);
+    }
     return rc;
 }
 
@@ -921,14 +987,28 @@ static int g4backup_hook_write_setting_attr(uint32_t attr, uint32_t subsys, uint
     }
     uint16_t sz = g4backup_schema_lookup_locked(id);
     int rc = g4backup_kv_upsert_locked(attr, id, sz, data);
+    int need_flush = (rc == 0 && g4backup_dirty != 0);
+    uint32_t wc = ++g4backup_write_log_calls;
     pthread_mutex_unlock(&g4backup_lock);
+
+    if (need_flush) {
+        (void)g4backup_flush_if_dirty();
+    }
+    if (wc <= 40u || need_flush || rc != 0) {
+        uint8_t snap[4];
+        g4backup_snapshot4(data, sz, snap);
+        logf_("G4_BACKUP: write_setting_attr #%u attr=%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d flush=%d",
+              wc, attr, subsys, id, (unsigned)sz, data, snap[0], snap[1], snap[2], snap[3], rc, need_flush);
+    }
     return rc;
 }
 
 static int g4backup_hook_sync_subsystem(uint32_t subsys)
 {
     if (g4backup_is_g5_subsys(subsys)) {
-        return g4backup_flush_if_dirty();
+        int rc = g4backup_flush_if_dirty();
+        logf_("G4_BACKUP: sync_subsystem(0x%04x) -> rc=%d", subsys, rc);
+        return rc;
     }
     return g4backup_orig_sync_subsys ? g4backup_orig_sync_subsys(subsys) : 0;
 }
@@ -937,7 +1017,9 @@ static int g4backup_hook_sync_all(void)
 {
     int rc_g5 = g4backup_flush_if_dirty();
     int rc_g4 = g4backup_orig_sync_all ? g4backup_orig_sync_all() : 0;
-    return (rc_g5 != 0) ? rc_g5 : rc_g4;
+    int rc = (rc_g5 != 0) ? rc_g5 : rc_g4;
+    logf_("G4_BACKUP: sync_all() -> rc_g5=%d rc_g4=%d", rc_g5, rc_g4);
+    return rc;
 }
 
 static int g4backup_hook_reset_subsystem(uint32_t subsys, uint32_t arg1)

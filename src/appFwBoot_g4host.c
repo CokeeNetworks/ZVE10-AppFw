@@ -3255,7 +3255,42 @@ static volatile uint32_t g_probe_g5_4074_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_204e_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_rxpad_fix_cnt = 0;
 static volatile uint32_t g_probe_g5_1006_fix_cnt  = 0;
-static volatile uint32_t g_probe_g5_dmm_remap_cnt = 0;
+static volatile uint32_t g_g5_beep_fopen_hit_cnt  = 0;
+static volatile uint32_t g_g5_beep_fopen_miss_cnt = 0;
+
+static FILE *g5_hook_appfw_fopen(const char *path, const char *mode)
+{
+    FILE *fp = fopen(path, mode);
+    if (fp != NULL) {
+        return fp;
+    }
+    char c1[160], c2[160];
+    if (g4media_resolve_beep_sound_path(path, c1, sizeof(c1), c2, sizeof(c2))) {
+        fp = fopen(c1, mode);
+        if (fp != NULL) {
+            uint32_t hc = __sync_add_and_fetch(&g_g5_beep_fopen_hit_cnt, 1u);
+            if (hc <= 32u) {
+                logf_("G5_BEEP_FOPEN #%u: '%s' -> '%s' (fp=%p)", hc, path, c1, (void *)fp);
+            }
+            return fp;
+        }
+        if (c2[0] != '\0') {
+            fp = fopen(c2, mode);
+            if (fp != NULL) {
+                uint32_t hc = __sync_add_and_fetch(&g_g5_beep_fopen_hit_cnt, 1u);
+                if (hc <= 32u) {
+                    logf_("G5_BEEP_FOPEN #%u: '%s' -> '%s' (fp=%p)", hc, path, c2, (void *)fp);
+                }
+                return fp;
+            }
+        }
+        uint32_t mc = __sync_add_and_fetch(&g_g5_beep_fopen_miss_cnt, 1u);
+        if (mc <= 32u) {
+            logf_("G5_BEEP_FOPEN_MISS #%u: '%s' (c1='%s' c2='%s')", mc, path, c1, c2);
+        }
+    }
+    return NULL;
+}
 
 #if ASTRA_ENABLE_IPC_PROBE
 static volatile uint32_t g_probe_g5_cam_tx_all = 0;
@@ -3398,25 +3433,6 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                 if (fc <= 20u || (fc % 50u) == 0u) {
                     logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d)",
                           fc, msz, nolens);
-                }
-            }
-        }
-    } else if (msg != NULL && qid == 0x0061003cu) {
-        msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
-        if (msz == 0u || msz >= 8u) {
-            uint8_t *msg_rw = (uint8_t *)msg;
-            uint16_t dmm_cmd = g5_probe_u16le(&msg_rw[0]);
-            uint32_t utype = g5_probe_u32le(&msg_rw[4]);
-            uint32_t mapped = g4media_remap_appfw_dmm_unit_type(utype);
-            if (dmm_cmd == 1u && mapped != utype) {
-                msg_rw[4] = (uint8_t)(mapped & 0xffu);
-                msg_rw[5] = (uint8_t)((mapped >> 8) & 0xffu);
-                msg_rw[6] = (uint8_t)((mapped >> 16) & 0xffu);
-                msg_rw[7] = (uint8_t)((mapped >> 24) & 0xffu);
-                uint32_t rc_cnt = __sync_add_and_fetch(&g_probe_g5_dmm_remap_cnt, 1u);
-                if (rc_cnt <= 32u) {
-                    logf_("G5_DMM_REMAP #%u: unit_type 0x%08x -> 0x%08x (cmd=1, sz=%u)",
-                          rc_cnt, utype, mapped, msz);
                 }
             }
         }
@@ -5729,6 +5745,7 @@ static void *astra_thread(void *unused)
         uintptr_t v30_ob5_base = get_module_base_maps("libOb5.so");
         g4media_install_c_fsys_got_hooks(app_base, v30_mp5_base, v30_ob5_base);
         g4backup_install_hooks(app_base, v30_mp5_base);
+        hook_got_slot(app_base, 0x0377ad38u, (void *)g5_hook_appfw_fopen, "appFw.so GOT[fopen]");
 
         /* DAG 3: 光学拓扑与镜头控制层 (消除 mwf_err[0x9004]，广播镜头 ROM，解除 F--) */
         uintptr_t mwf_base = get_module_base_maps("libMWF.so");

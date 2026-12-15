@@ -1638,20 +1638,24 @@ int main(void)
         save_ids[N_SAVE] = 0u;
         TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
 
-        /* 写入不同宽度设置与 setting_attr 并原子落盘 */
+        /* 写入不同宽度设置与 setting_attr 并验证写透立即原子落盘 (无需等待 Backup_sync_subsystem) */
         uint8_t  v_b1 = 0x5au;
         uint16_t v_h2 = 0x1234u;
         uint32_t v_w4 = 0xdeadbeefu;
         uint32_t v_mr = 0x00000007u;
         TEST_ASSERT(g4backup_hook_write(0x02cfu, save_ids[0], &v_b1) == 0);
+        {
+            /* 未调 sync_subsystem 前磁盘文件就应已存在且可读 */
+            struct stat st_kv;
+            TEST_ASSERT(stat(kv_path, &st_kv) == 0 && st_kv.st_size > 16);
+        }
         TEST_ASSERT(g4backup_hook_write(0x02cfu, save_ids[1], &v_h2) == 0);
         TEST_ASSERT(g4backup_hook_write(0x02cfu, save_ids[10], &v_w4) == 0);
         TEST_ASSERT(g4backup_hook_write_setting_attr(2u, 0x02cfu, save_ids[10], &v_mr) == 0);
-        TEST_ASSERT(g4backup_hook_sync_subsystem(0x02cfu) == 0);
         TEST_ASSERT(g_mock_g4_bk_write_calls == 0);
         TEST_ASSERT(g_mock_g4_bk_sync_sub_calls == 0);
 
-        /* 20c. 模拟重启：清空内存重新加载 */
+        /* 不调 Backup_sync_subsystem 直接模拟重启：验证写透落盘生效 */
         g4backup_reset_all_state_for_test();
         g4backup_set_store_path(kv_path);
 
@@ -1723,7 +1727,7 @@ int main(void)
     TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x00000243u) == 0x00000243u);
     printf("[PASS 21] Track 2 appFw DMM 0x64d -> 0x00050b3f 重映射校验通过\n");
 
-    /* 22. Track 3: libmp5 Codec DMM 18 个五代专属 unit_type 重映射 + AvbbcApi BgmOpen/BgmStart 跨代翻译 */
+    /* 22. DMM 透传验证（不再抢先重映射 codec unit_type，避免回放 munmap EINVAL）+ 纯映射表 & AvbbcApi BgmOpen/BgmStart 翻译 */
     {
         static const uint32_t g5_codec_units[18] = {
             0x0008122bu, 0x00081227u, 0x0008120cu, 0x00080f1au, 0x00080f1bu, 0x00080f1cu,
@@ -1735,16 +1739,17 @@ int main(void)
             TEST_ASSERT(g4media_remap_mp5_dmm_unit_type(g5_codec_units[i], &p0, &p1, &p2) == 1 && p0 != 0u);
         }
 
-        /* 备选链回退测试：0x00080f1a -> primary 0x2bc 失败 -> fallback1 0x321 成功 */
+        /* dmm_alloc_core 应直接透传原始 unit_type，不抢先改写；失败时返回 NULL（仅 0x660 走 mmap 兜底） */
         reset_bridge_state();
-        g4media_orig_dmm_alloc_core = mock_codec_dmm_alloc;
-        g_mock_dmm_fail_unit = 0x000002bcu;
+        g4media_orig_dmm_alloc_core = mock_orig_dmm_alloc_null;
         uint8_t codec_unit_out[0x60];
         memset(codec_unit_out, 0, sizeof(codec_unit_out));
         void *crec = g4media_hook_dmm_alloc_core(0x00080f1au, 0u, 1u, 0u, codec_unit_out, 0u, NULL);
-        TEST_ASSERT(crec == g_mock_dmm_phys_buf);
-        TEST_ASSERT(g4media_rd32(codec_unit_out + 0x0cu) == 0x00000321u);
+        TEST_ASSERT(crec == NULL && g_mock_dmm_alloc_calls == 1);
+        g4media_orig_dmm_alloc_core = mock_codec_dmm_alloc;
         g_mock_dmm_fail_unit = 0u;
+        crec = g4media_hook_dmm_alloc_core(0x000002bcu, 0u, 1u, 0u, codec_unit_out, 0u, NULL);
+        TEST_ASSERT(crec == g_mock_dmm_phys_buf && g4media_rd32(codec_unit_out + 0x0cu) == 0x000002bcu);
 
         /* AvbbcApi BgmOpen (0x230, cmd=0, sz=0x40 -> 0x34, +0x28/+0x2c -> +0x2c/+0x30) */
         uint8_t pm[0x24], vbuf[0x40];
@@ -1781,9 +1786,44 @@ int main(void)
         g4media_wr32(pm + 0x08u, 0x40u);
         TEST_ASSERT(g4media_translate_avbbc_send(pm, vbuf) == 0 && g4media_rd32(pm + 0x08u) == 0x40u);
     }
-    printf("[PASS 22] Track 3 Codec DMM 备选映射与 AvbbcApi BgmOpen/BgmStart 翻译校验通过\n");
+    printf("[PASS 22] DMM 透传保护、Codec 纯映射表与 AvbbcApi BgmOpen/BgmStart 翻译校验通过\n");
+
+    /* 23. Priority #1: avsystemsound 五代无前缀音效路径 -> 四代 Dslr_Emnt_*.bin 映射与兜底测试 */
+    {
+        static const struct {
+            const char *in_path;
+            int         expect_rc;
+            const char *expect_c1;
+            const char *expect_c2;
+        } beep_cases[] = {
+            { "/usr/share/avsystemsound/Shutter_Ka.bin",        1, "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Ka.bin",        "" },
+            { "/usr/share/avsystemsound/Shutter_Sha.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Sha.bin",       "" },
+            { "/usr/share/avsystemsound/10FPS_Kasha.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_10FPS_Kasha.bin",       "" },
+            { "/usr/share/avsystemsound/20fps_KaSha.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_20fps_KaSha.bin",       "" },
+            { "/usr/share/avsystemsound/Shutter_BOF_KaSha.bin", 1, "/usr/share/avsystemsound/Dslr_Emnt_Shutter_BOF_KaSha.bin", "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Ka.bin" },
+            { "/usr/share/avsystemsound/FocusLock.bin",         1, "/usr/share/avsystemsound/Dslr_Emnt_FocusLock.bin",         "" },
+            { "/usr/share/avsystemsound/Rec_Start.bin",         1, "/usr/share/avsystemsound/Dslr_Emnt_Rec_Start.bin",         "" },
+            { "/usr/share/avsystemsound/Rec_Stop.bin",          1, "/usr/share/avsystemsound/Dslr_Emnt_Rec_Stop.bin",          "" },
+            { "/usr/share/avsystemsound/SelfTimer.bin",         1, "/usr/share/avsystemsound/Dslr_Emnt_SelfTimer.bin",         "/usr/share/avsystemsound/Dslr_Emnt_SelfTimer_RemoteRelease.bin" },
+            { "/usr/share/avsystemsound/SelfTimer_2sec.bin",    1, "/usr/share/avsystemsound/Dslr_Emnt_SelfTimer_2sec.bin",    "" },
+            { "/usr/share/avsystemsound/Dsc_Startup.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_Dsc_Startup.bin",       "/usr/share/avsystemsound/Dslr_Emnt_T_On.bin" },
+            { "/usr/share/avsystemsound/Dsc_Shutdown.bin",      1, "/usr/share/avsystemsound/Dslr_Emnt_Dsc_Shutdown.bin",      "/usr/share/avsystemsound/Dslr_Emnt_T_Off.bin" },
+            { "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Ka.bin", 0, "", "" },
+            { "/usr/share/avsystemsound/",                      0, "", "" },
+            { "/etc/passwd",                                    0, "", "" },
+            { NULL,                                             0, "", "" },
+        };
+        for (size_t i = 0; i < sizeof(beep_cases) / sizeof(beep_cases[0]); i++) {
+            char c1[160], c2[160];
+            int rc = g4media_resolve_beep_sound_path(beep_cases[i].in_path, c1, sizeof(c1), c2, sizeof(c2));
+            TEST_ASSERT(rc == beep_cases[i].expect_rc);
+            TEST_ASSERT(strcmp(c1, beep_cases[i].expect_c1) == 0);
+            TEST_ASSERT(strcmp(c2, beep_cases[i].expect_c2) == 0);
+        }
+    }
+    printf("[PASS 23] Priority #1 avsystemsound 12 条五代音效路径映射与兜底校验通过\n");
 
     munmap(fake_app, map_sz);
-    printf("=== 全部 22 项单元测试全部通过！===\n");
+    printf("=== 全部 23 项单元测试全部通过！===\n");
     return 0;
 }
