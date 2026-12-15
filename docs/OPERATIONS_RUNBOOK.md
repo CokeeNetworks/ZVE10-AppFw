@@ -1,13 +1,13 @@
-# Sony ZV-E10 原生运行五代 ASTRA (`appFw.so`)：运行手册 (`ZVE10-ASTRA-Port`)
+# Sony ZV-E10 原生运行五代 ASTRA (`appFw.so`)：运行手册 (`ZVE10-AppFw` / 原 `ZVE10-ASTRA-Port`)
 *(Sony ZV-E10 Gen 5 ASTRA Porting: Operations Runbook)*
 
 ---
 
 ## 1. 核心命令速查表 (Quick Reference)
 
-所有 Python 操作均统一通过 `uv` 工具链执行。在终端进入新项目根目录 `ZVE10-ASTRA-Port` 后执行：
+所有 Python 操作均统一通过 `uv` 工具链执行。在终端进入项目根目录 `ZVE10-AppFw`（或原 `ZVE10-ASTRA-Port`）后执行：
 
-| 操作目标 | 终端执行命令 (`ZVE10-ASTRA-Port`) | 说明 |
+| 操作目标 | 终端执行命令 (`ZVE10-AppFw`) | 说明 |
 | :--- | :--- | :--- |
 | **触发 Pico 串口注入 Fastboot** | `uv run --with pyserial python tools/flash/hardware\inject_payload.py --port COM7 --file tools/flash/hardware\stage1.bin --duration 15 --record-gap 0.002` | 通过 Pico 串口向 BootROM 注入配套 `stage1.bin` (`18D1:4EE0`, 15秒窗口，30秒内连接相机 USB 到电脑) |
 | **设备超级块与 WBI1 状态探针** | `uv run --with pyusb --with libusb-package python tools/flash/probe_state.py` | 自动加载 `stage2-flash.bin` 并读取 `nflasha15` (0x16C000) 超级块与 `nflasha5` (0x2C000) `WBI1` 引导头 |
@@ -47,7 +47,7 @@ uv run --with pyusb --with libusb-package python -c "import usb.core, libusb_pac
 1. **接线准备**：Pico 注入器 USB 插入电脑（确认串口号如 `COM12`），相机 Type-C 连接注入器转接板与电脑 USB；
 2. **启动串口注入监听（15 秒窗口，注入配套 `stage1.bin`）**：
    ```powershell
-   cd ZVE10-ASTRA-Port
+   cd ZVE10-AppFw
    uv run --with pyserial python tools/flash/hardware\inject_payload.py --port COM7 --file tools/flash/hardware\stage1.bin --duration 15 --record-gap 0.002
    ```
 3. **通电握手**：在 15 秒窗口内，相机装入电池并将开关拨至 **ON**，30 秒内将相机 USB-C 改接电脑，确认枚举出 `18D1:4EE0`；
@@ -55,10 +55,10 @@ uv run --with pyusb --with libusb-package python -c "import usb.core, libusb_pac
 
 ---
 
-## 4. `ZVE10-ASTRA-Port` 工作空间目录结构
+## 4. `ZVE10-AppFw` 工作空间目录结构
 
 ```text
-ZVE10-ASTRA-Port\
+ZVE10-AppFw\ (原 ZVE10-ASTRA-Port\)
 ├── PLAN.md                           # 新工作空间完整架构公理、偏移表与四阶段实施计划
 ├── OPERATIONS_RUNBOOK.md             # 本运行手册与操作规程
 ├── firmware/backup/                # 【救砖圣杯】ZV-E10 官方出厂原始分区备份 (只读基线)

@@ -52,6 +52,7 @@ static void patch_thumb_jump(void *target, void *replacement, const char *name)
 
 #include "g4host_bridge_media.h"
 #include "g4host_bridge_usb.h"
+#include "g4host_bridge_backup.h"
 
 /* 测试可控硬件状态 */
 static int         g_mock_sd_inserted   = 0;
@@ -261,18 +262,98 @@ typedef struct {
     const char *label;
 } mock_got_rec_t;
 
-static mock_got_rec_t g_mock_got_recs[64];
+static mock_got_rec_t g_mock_got_recs[128];
 static size_t         g_mock_got_rec_cnt = 0u;
 
 static void mock_record_got_hook(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label)
 {
-    if (g_mock_got_rec_cnt < 64u) {
+    if (g_mock_got_rec_cnt < 128u) {
         g_mock_got_recs[g_mock_got_rec_cnt].mod_base = mod_base;
         g_mock_got_recs[g_mock_got_rec_cnt].got_off  = got_off;
         g_mock_got_recs[g_mock_got_rec_cnt].hook_fn  = new_fn;
         g_mock_got_recs[g_mock_got_rec_cnt].label    = label;
     }
     g_mock_got_rec_cnt++;
+}
+
+/* Mock 原厂 Gen4 libbackup.so 桩函数与 Codec DMM 分配桩 */
+static int      g_mock_g4_bk_read_calls       = 0;
+static int      g_mock_g4_bk_write_calls      = 0;
+static int      g_mock_g4_bk_sync_all_calls   = 0;
+static int      g_mock_g4_bk_sync_sub_calls   = 0;
+static int      g_mock_g4_bk_reset_sub_calls  = 0;
+static int      g_mock_g4_bk_reset_all_calls  = 0;
+static uint32_t g_mock_g4_bk_last_id          = 0u;
+static uint32_t g_mock_g4_bk_last_subsys      = 0u;
+
+static int mock_g4_bk_read(uint32_t id, void *buf)
+{
+    g_mock_g4_bk_read_calls++;
+    g_mock_g4_bk_last_id = id;
+    if (id == 0x003e0005u && buf != NULL) {
+        memcpy(buf, "ZV-E10\0\0\0\0\0\0\0\0\0\0", 16u);
+        return 16;
+    }
+    return -1;
+}
+
+static int mock_g4_bk_write(uint32_t subsys, uint32_t id, const void *data)
+{
+    (void)data;
+    g_mock_g4_bk_write_calls++;
+    g_mock_g4_bk_last_subsys = subsys;
+    g_mock_g4_bk_last_id = id;
+    return g4backup_is_g5_subsys(subsys) ? -1 : 0;
+}
+
+static int mock_g4_bk_sync_subsys(uint32_t subsys)
+{
+    g_mock_g4_bk_sync_sub_calls++;
+    g_mock_g4_bk_last_subsys = subsys;
+    return 0;
+}
+
+static int mock_g4_bk_sync_all(void)
+{
+    g_mock_g4_bk_sync_all_calls++;
+    return 0;
+}
+
+static int mock_g4_bk_reset_subsys(uint32_t subsys, uint32_t arg1)
+{
+    (void)arg1;
+    g_mock_g4_bk_reset_sub_calls++;
+    g_mock_g4_bk_last_subsys = subsys;
+    return 0;
+}
+
+static int mock_g4_bk_reset_all(uint32_t arg0)
+{
+    (void)arg0;
+    g_mock_g4_bk_reset_all_calls++;
+    return 0;
+}
+
+static uint32_t g_mock_dmm_fail_unit = 0u;
+static uint8_t  g_mock_dmm_phys_buf[256];
+
+static void *mock_codec_dmm_alloc(uint32_t unit_type, uint32_t a1, uint32_t cmd, uint32_t a3,
+                                  void *out_unit, uint32_t flag, void *p_munmap)
+{
+    (void)a1; (void)a3; (void)flag; (void)p_munmap;
+    if (cmd == 1u && (unit_type == 0x00000321u || unit_type == 0x000003ceu ||
+                      unit_type == 0x000002beu || unit_type == 0x000002bcu ||
+                      unit_type == 0x00000311u || unit_type == 0x00050b3fu) &&
+        unit_type != g_mock_dmm_fail_unit) {
+        if (out_unit) {
+            uint8_t *uo = (uint8_t *)out_unit;
+            memset(uo, 0, 0x60u);
+            g4media_wr16(uo + 0x04u, (uint16_t)(unit_type & 0xfffu));
+            g4media_wr32(uo + 0x0cu, unit_type);
+        }
+        return g_mock_dmm_phys_buf;
+    }
+    return NULL;
 }
 
 static int g_mock_mpr_init_calls = 0;
@@ -696,6 +777,83 @@ static int mock_g4usb_msc_configure(void *a0, void *out)
         *(uint32_t *)out = g_mock_msc_out_err;
     }
     return g_mock_msc_rc;
+}
+
+static void test_backup_release_wo_lens_default_and_user_override(void)
+{
+    const char *kv_path = "g5_backup_nolens_test.kv";
+    (void)unlink(kv_path);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    /* Case 1: 首次开机无 KV 记录 -> 虚拟默认 0 (ENABLE)，不污染 KV 且仍触发 save overlay */
+    uint8_t val = 0xffu;
+    int from_kv = -1;
+    TEST_ASSERT(g4backup_read_effective_release_wo_lens(&val, &from_kv) == 0);
+    TEST_ASSERT(val == 0u && from_kv == 0);
+    TEST_ASSERT(g4backup_dirty == 0 && g4backup_kv_count == 0u);
+
+    enum { N_SAVE = 2050 };
+    uint32_t *save_ids = (uint32_t *)calloc(N_SAVE + 1u, sizeof(uint32_t));
+    uint8_t  *save_vals = (uint8_t *)calloc(N_SAVE, sizeof(uint8_t));
+    void    **save_bufs = (void **)calloc(N_SAVE, sizeof(void *));
+    uint32_t *save_sizes = (uint32_t *)calloc(N_SAVE, sizeof(uint32_t));
+    TEST_ASSERT(save_ids && save_vals && save_bufs && save_sizes);
+
+    save_ids[0] = G4BACKUP_BKID_RELEASE_WO_LENS;
+    save_bufs[0] = &save_vals[0];
+    save_sizes[0] = 1u;
+    for (size_t i = 1u; i < N_SAVE; i++) {
+        save_ids[i] = 0x02cf1000u + (uint32_t)i;
+        save_bufs[i] = &save_vals[i];
+        save_sizes[i] = 1u;
+    }
+    save_ids[N_SAVE] = 0u;
+
+    TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
+    /* 模拟 appFw 填充出厂默认 DISABLE(1) */
+    save_vals[0] = 1u;
+    uint32_t mr_ids[2] = { 0x02cf2000u, 0u };
+    uint8_t mr_v = 0u;
+    void *mr_bufs[1] = { &mr_v };
+    uint32_t mr_sz[1] = { 1u };
+    (void)g4backup_hook_nread_multi(mr_ids, mr_bufs, mr_sz);
+    TEST_ASSERT(save_vals[0] == 0u);
+
+    uint8_t b = 0xffu;
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_RELEASE_WO_LENS, &b, 1u) == 1 && b == 0u);
+    TEST_ASSERT(g4backup_dirty == 0 && g4backup_kv_count == 0u);
+
+    /* Case 2: 用户经菜单改为 DISABLE(1) -> 重启后 KV 胜出 */
+    uint8_t one = 1u;
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_RELEASE_WO_LENS, &one) == 0);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    TEST_ASSERT(g4backup_read_effective_release_wo_lens(&val, &from_kv) == 0);
+    TEST_ASSERT(val == 1u && from_kv == 1);
+    save_vals[0] = 0u;
+    TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
+    save_vals[0] = 0u; /* 故意置 0 验证 KV=1 叠写生效 */
+    (void)g4backup_hook_nread_multi(mr_ids, mr_bufs, mr_sz);
+    TEST_ASSERT(save_vals[0] == 1u);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_RELEASE_WO_LENS, &b, 1u) == 1 && b == 1u);
+
+    /* Case 3: 用户改回 ENABLE(0) -> 重启后持久化保留为 0 且 from_kv == 1 */
+    uint8_t zero = 0u;
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_RELEASE_WO_LENS, &zero) == 0);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    TEST_ASSERT(g4backup_read_effective_release_wo_lens(&val, &from_kv) == 0);
+    TEST_ASSERT(val == 0u && from_kv == 1);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_RELEASE_WO_LENS, &b, 1u) == 1 && b == 0u);
+
+    free(save_ids);
+    free(save_vals);
+    free(save_bufs);
+    free(save_sizes);
+    (void)unlink(kv_path);
 }
 
 int main(void)
@@ -1232,8 +1390,8 @@ int main(void)
     g4media_orig_mpr_set_issue_event = mock_real_mpr_set_issue_event;
     g4media_install_c_fsys_got_hooks(0x10000000u, 0x20000000u, 0x30000000u);
     g4media_custom_got_hook_cb = NULL;
-    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam) + libOb5 (11) + appFw (11 + 8 mpr) = 53 GOT slots */
-    TEST_ASSERT(g_mock_got_rec_cnt == 53u);
+    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam + 1 SendMsgToAvbbc) + libOb5 (11) + appFw (11 + 12 mpr) = 58 GOT slots */
+    TEST_ASSERT(g_mock_got_rec_cnt == 58u);
 
     uint8_t fake_load_param[0x30];
     memset(fake_load_param, 0, sizeof(fake_load_param));
@@ -1518,7 +1676,235 @@ int main(void)
     TEST_ASSERT(g_mock_mpr_record_still_calls == 1 && still_out[0] == 0x12345678u);
     printf("[PASS 19] P0+P2 mpr::EnterRec/ExitRec 合成完成事件与 RecordStill 透传包装校验通过\n");
 
+    /* 20. Track 1: Gen5 Backup KV Overlay 持久化、尺寸捕获、部分叠写与 Gen4 NVRAM 隔离校验 */
+    {
+        const char *kv_path = "g5_backup_test.kv";
+        (void)unlink(kv_path);
+        g4backup_reset_all_state_for_test();
+        g4backup_set_store_path(kv_path);
+        g4backup_orig_read         = mock_g4_bk_read;
+        g4backup_orig_write        = mock_g4_bk_write;
+        g4backup_orig_sync_subsys  = mock_g4_bk_sync_subsys;
+        g4backup_orig_sync_all     = mock_g4_bk_sync_all;
+        g4backup_orig_reset_subsys = mock_g4_bk_reset_subsys;
+        g4backup_orig_reset_all    = mock_g4_bk_reset_all;
+
+        g_mock_g4_bk_read_calls = g_mock_g4_bk_write_calls = 0;
+        g_mock_g4_bk_sync_sub_calls = g_mock_g4_bk_sync_all_calls = 0;
+        g_mock_g4_bk_reset_sub_calls = g_mock_g4_bk_reset_all_calls = 0;
+
+        /* 20a. GOT hook 清单校验 (12 appFw + 5 libmp5 = 17) */
+        g_mock_got_rec_cnt = 0u;
+        g4backup_custom_got_hook_cb = mock_record_got_hook;
+        g4backup_install_hooks(0x10000000u, 0x20000000u);
+        g4backup_custom_got_hook_cb = NULL;
+        TEST_ASSERT(g_mock_got_rec_cnt == 17u);
+
+        /* 20b. 首次开机 2886 项 save + 1804 项 mr 全表尺寸捕获，无持久化数据时安全返回 -1 */
+        enum { N_SAVE = 2100 };
+        uint32_t save_ids[N_SAVE + 1];
+        void    *save_bufs[N_SAVE];
+        uint32_t save_sizes[N_SAVE];
+        uint32_t save_vals[N_SAVE];
+        for (size_t i = 0; i < N_SAVE; i++) {
+            save_ids[i]   = 0x02cf0000u + (uint32_t)i;
+            save_vals[i]  = 0u;
+            save_bufs[i]  = &save_vals[i];
+            save_sizes[i] = (i == 0u) ? 1u : ((i == 1u) ? 2u : 4u);
+        }
+        save_ids[N_SAVE] = 0u;
+        TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
+
+        /* 写入不同宽度设置与 setting_attr 并验证写透立即原子落盘 (无需等待 Backup_sync_subsystem) */
+        uint8_t  v_b1 = 0x5au;
+        uint16_t v_h2 = 0x1234u;
+        uint32_t v_w4 = 0xdeadbeefu;
+        uint32_t v_mr = 0x00000007u;
+        TEST_ASSERT(g4backup_hook_write(0x02cfu, save_ids[0], &v_b1) == 0);
+        {
+            /* 未调 sync_subsystem 前磁盘文件就应已存在且可读 */
+            struct stat st_kv;
+            TEST_ASSERT(stat(kv_path, &st_kv) == 0 && st_kv.st_size > 16);
+        }
+        TEST_ASSERT(g4backup_hook_write(0x02cfu, save_ids[1], &v_h2) == 0);
+        TEST_ASSERT(g4backup_hook_write(0x02cfu, save_ids[10], &v_w4) == 0);
+        TEST_ASSERT(g4backup_hook_write_setting_attr(2u, 0x02cfu, save_ids[10], &v_mr) == 0);
+        TEST_ASSERT(g_mock_g4_bk_write_calls == 0);
+        TEST_ASSERT(g_mock_g4_bk_sync_sub_calls == 0);
+
+        /* 不调 Backup_sync_subsystem 直接模拟重启：验证写透落盘生效 */
+        g4backup_reset_all_state_for_test();
+        g4backup_set_store_path(kv_path);
+
+        uint8_t  r_b1 = 0u;
+        uint16_t r_h2 = 0u;
+        uint32_t r_w4 = 0u, r_mr = 0u;
+        TEST_ASSERT(g4backup_hook_get_datasize(save_ids[0]) == 1);
+        TEST_ASSERT(g4backup_hook_get_datasize(save_ids[1]) == 2);
+        TEST_ASSERT(g4backup_hook_nread(save_ids[0], &r_b1, 1u) == 1 && r_b1 == 0x5au);
+        TEST_ASSERT(g4backup_hook_read(save_ids[1], &r_h2) == 2 && r_h2 == 0x1234u);
+        TEST_ASSERT(g4backup_hook_read_4byte(save_ids[10], &r_w4) == 4 && r_w4 == 0xdeadbeefu);
+        TEST_ASSERT(g4backup_hook_nread_setting_attr(2u, save_ids[10], &r_mr, 4u) == 4 && r_mr == 7u);
+        TEST_ASSERT(g4backup_hook_nread_setting_attr(1u, save_ids[10], &r_mr, 4u) == -1);
+
+        /* 20d. 部分持久化叠写校验：save 返回 -1，appFw 填充出厂默认值，随即 mr 调用触发精准叠写 */
+        memset(save_vals, 0, sizeof(save_vals));
+        TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
+        for (size_t i = 0; i < N_SAVE; i++) {
+            save_vals[i] = 0xA0000000u + (uint32_t)i; /* 模拟 appFw 出厂默认填充 */
+        }
+        uint32_t mr_ids[3] = { 0x02cf2000u, 0x02cf2001u, 0u };
+        uint32_t mr_v[2] = { 0u, 0u };
+        void    *mr_bufs[2] = { &mr_v[0], &mr_v[1] };
+        uint32_t mr_sizes[2] = { 4u, 4u };
+        (void)g4backup_hook_nread_multi(mr_ids, mr_bufs, mr_sizes);
+        TEST_ASSERT((save_vals[0] & 0xffu) == 0x5au);
+        TEST_ASSERT((save_vals[1] & 0xffffu) == 0x1234u);
+        TEST_ASSERT(save_vals[10] == 0xdeadbeefu);
+        TEST_ASSERT(save_vals[5] == 0xA0000005u); /* 未修改键完整保留出厂默认 */
+
+        /* 20e. 全量快照命中路径 */
+        uint32_t full_ids[3] = { save_ids[0], save_ids[1], 0u };
+        uint32_t fv0 = 0u, fv1 = 0u;
+        void    *fbufs[2] = { &fv0, &fv1 };
+        uint32_t fsizes[2] = { 1u, 2u };
+        TEST_ASSERT(g4backup_hook_nread_multi(full_ids, fbufs, fsizes) == 2);
+        TEST_ASSERT(fv0 == 0x5au && fv1 == 0x1234u);
+
+        /* 20f. 原生 Gen4 BKID 透传与 reset_all 严防抹除四代 NVRAM */
+        char g4_model[32] = {0};
+        TEST_ASSERT(g4backup_hook_read(0x003e0005u, g4_model) == 16 && strcmp(g4_model, "ZV-E10") == 0);
+        uint32_t g4_val = 42u;
+        TEST_ASSERT(g4backup_hook_write(0x003eu, 0x003e0001u, &g4_val) == 0 && g_mock_g4_bk_write_calls == 1);
+        TEST_ASSERT(g4backup_hook_reset_subsystem(0x02cfu, 0u) == 0 && g_mock_g4_bk_reset_sub_calls == 0);
+        TEST_ASSERT(g4backup_hook_reset_all(0u) == 0 && g_mock_g4_bk_reset_all_calls == 0);
+
+        /* 20g. 损坏文件抗崩溃校验 */
+        FILE *cfp = fopen(kv_path, "wb");
+        TEST_ASSERT(cfp != NULL);
+        fwrite("CORRUPT_HEADER", 1u, 14u, cfp);
+        fclose(cfp);
+        g4backup_reset_all_state_for_test();
+        g4backup_set_store_path(kv_path);
+        TEST_ASSERT(g4backup_hook_nread(save_ids[0], &r_b1, 1u) == -1);
+
+        (void)unlink(kv_path);
+        g4backup_orig_read = NULL;
+        g4backup_orig_write = NULL;
+        g4backup_orig_sync_subsys = NULL;
+        g4backup_orig_sync_all = NULL;
+        g4backup_orig_reset_subsys = NULL;
+        g4backup_orig_reset_all = NULL;
+    }
+    printf("[PASS 20] Track 1 五代 Backup KV Overlay 持久化、部分叠写与 NVRAM 隔离通过\n");
+
+    /* 21. Track 2: appFw 回放滑屏 VGA 缓存 DMM unit_type=0x64d -> 0x00050b3f 映射校验 */
+    TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x0000064du) == 0x00050b3fu);
+    TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x000e0b00u) == 0x000e0b00u);
+    TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x00000243u) == 0x00000243u);
+    printf("[PASS 21] Track 2 appFw DMM 0x64d -> 0x00050b3f 重映射校验通过\n");
+
+    /* 22. DMM 透传验证（不再抢先重映射 codec unit_type，避免回放 munmap EINVAL）+ 纯映射表 & AvbbcApi BgmOpen/BgmStart 翻译 */
+    {
+        static const uint32_t g5_codec_units[18] = {
+            0x0008122bu, 0x00081227u, 0x0008120cu, 0x00080f1au, 0x00080f1bu, 0x00080f1cu,
+            0x0008101au, 0x0008101cu, 0x0008111eu, 0x00081120u, 0x00081123u, 0x00081159u,
+            0x000002c1u, 0x00080f1du, 0x0008105cu, 0x000003c3u, 0x0008101du, 0x0000039bu
+        };
+        for (size_t i = 0; i < 18u; i++) {
+            uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
+            TEST_ASSERT(g4media_remap_mp5_dmm_unit_type(g5_codec_units[i], &p0, &p1, &p2) == 1 && p0 != 0u);
+        }
+
+        /* dmm_alloc_core 应直接透传原始 unit_type，不抢先改写；失败时返回 NULL（仅 0x660 走 mmap 兜底） */
+        reset_bridge_state();
+        g4media_orig_dmm_alloc_core = mock_orig_dmm_alloc_null;
+        uint8_t codec_unit_out[0x60];
+        memset(codec_unit_out, 0, sizeof(codec_unit_out));
+        void *crec = g4media_hook_dmm_alloc_core(0x00080f1au, 0u, 1u, 0u, codec_unit_out, 0u, NULL);
+        TEST_ASSERT(crec == NULL && g_mock_dmm_alloc_calls == 1);
+        g4media_orig_dmm_alloc_core = mock_codec_dmm_alloc;
+        g_mock_dmm_fail_unit = 0u;
+        crec = g4media_hook_dmm_alloc_core(0x000002bcu, 0u, 1u, 0u, codec_unit_out, 0u, NULL);
+        TEST_ASSERT(crec == g_mock_dmm_phys_buf && g4media_rd32(codec_unit_out + 0x0cu) == 0x000002bcu);
+
+        /* AvbbcApi BgmOpen (0x230, cmd=0, sz=0x40 -> 0x34, +0x28/+0x2c -> +0x2c/+0x30) */
+        uint8_t pm[0x24], vbuf[0x40];
+        memset(pm, 0, sizeof(pm));
+        memset(vbuf, 0, sizeof(vbuf));
+        g4media_wr16(pm + 0x02u, 0u);
+        g4media_wr32(pm + 0x08u, 0x40u);
+        g4media_wr32(pm + 0x1cu, 0x230u);
+        g4media_wr32(vbuf + 0x00u, 0x11111111u);
+        g4media_wr32(vbuf + 0x28u, 0x22223333u);
+        g4media_wr32(vbuf + 0x2cu, 0x44445555u);
+        TEST_ASSERT(g4media_translate_avbbc_send(pm, vbuf) == 1);
+        TEST_ASSERT(g4media_rd32(pm + 0x08u) == 0x34u);
+        TEST_ASSERT(g4media_rd32(vbuf + 0x00u) == 0x11111111u);
+        TEST_ASSERT(g4media_rd32(vbuf + 0x28u) == 0u);
+        TEST_ASSERT(g4media_rd32(vbuf + 0x2cu) == 0x22223333u);
+        TEST_ASSERT(g4media_rd32(vbuf + 0x30u) == 0x44445555u);
+
+        /* AvbbcApi BgmStart (0x230, cmd=1, sz=0x1c -> 0x18) */
+        memset(pm, 0, sizeof(pm));
+        g4media_wr16(pm + 0x02u, 1u);
+        g4media_wr32(pm + 0x08u, 0x1cu);
+        g4media_wr32(pm + 0x1cu, 0x230u);
+        TEST_ASSERT(g4media_translate_avbbc_send(pm, vbuf) == 2);
+        TEST_ASSERT(g4media_rd32(pm + 0x08u) == 0x18u);
+
+        /* 视频 DecOpen (0x220, cmd=0, sz=0x60) & DecStart (0x220, cmd=1, sz=0x40) 保持原样 */
+        g4media_wr16(pm + 0x02u, 0u);
+        g4media_wr32(pm + 0x08u, 0x60u);
+        g4media_wr32(pm + 0x1cu, 0x220u);
+        TEST_ASSERT(g4media_translate_avbbc_send(pm, vbuf) == 0 && g4media_rd32(pm + 0x08u) == 0x60u);
+
+        g4media_wr16(pm + 0x02u, 1u);
+        g4media_wr32(pm + 0x08u, 0x40u);
+        TEST_ASSERT(g4media_translate_avbbc_send(pm, vbuf) == 0 && g4media_rd32(pm + 0x08u) == 0x40u);
+    }
+    printf("[PASS 22] DMM 透传保护、Codec 纯映射表与 AvbbcApi BgmOpen/BgmStart 翻译校验通过\n");
+
+    /* 23. Priority #1: avsystemsound 五代无前缀音效路径 -> 四代 Dslr_Emnt_*.bin 映射与兜底测试 */
+    {
+        static const struct {
+            const char *in_path;
+            int         expect_rc;
+            const char *expect_c1;
+            const char *expect_c2;
+        } beep_cases[] = {
+            { "/usr/share/avsystemsound/Shutter_Ka.bin",        1, "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Ka.bin",        "" },
+            { "/usr/share/avsystemsound/Shutter_Sha.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Sha.bin",       "" },
+            { "/usr/share/avsystemsound/10FPS_Kasha.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_10FPS_Kasha.bin",       "" },
+            { "/usr/share/avsystemsound/20fps_KaSha.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_20fps_KaSha.bin",       "" },
+            { "/usr/share/avsystemsound/Shutter_BOF_KaSha.bin", 1, "/usr/share/avsystemsound/Dslr_Emnt_Shutter_BOF_KaSha.bin", "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Ka.bin" },
+            { "/usr/share/avsystemsound/FocusLock.bin",         1, "/usr/share/avsystemsound/Dslr_Emnt_FocusLock.bin",         "" },
+            { "/usr/share/avsystemsound/Rec_Start.bin",         1, "/usr/share/avsystemsound/Dslr_Emnt_Rec_Start.bin",         "" },
+            { "/usr/share/avsystemsound/Rec_Stop.bin",          1, "/usr/share/avsystemsound/Dslr_Emnt_Rec_Stop.bin",          "" },
+            { "/usr/share/avsystemsound/SelfTimer.bin",         1, "/usr/share/avsystemsound/Dslr_Emnt_SelfTimer.bin",         "/usr/share/avsystemsound/Dslr_Emnt_SelfTimer_RemoteRelease.bin" },
+            { "/usr/share/avsystemsound/SelfTimer_2sec.bin",    1, "/usr/share/avsystemsound/Dslr_Emnt_SelfTimer_2sec.bin",    "" },
+            { "/usr/share/avsystemsound/Dsc_Startup.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_Dsc_Startup.bin",       "/usr/share/avsystemsound/Dslr_Emnt_T_On.bin" },
+            { "/usr/share/avsystemsound/Dsc_Shutdown.bin",      1, "/usr/share/avsystemsound/Dslr_Emnt_Dsc_Shutdown.bin",      "/usr/share/avsystemsound/Dslr_Emnt_T_Off.bin" },
+            { "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Ka.bin", 0, "", "" },
+            { "/usr/share/avsystemsound/",                      0, "", "" },
+            { "/etc/passwd",                                    0, "", "" },
+            { NULL,                                             0, "", "" },
+        };
+        for (size_t i = 0; i < sizeof(beep_cases) / sizeof(beep_cases[0]); i++) {
+            char c1[160], c2[160];
+            int rc = g4media_resolve_beep_sound_path(beep_cases[i].in_path, c1, sizeof(c1), c2, sizeof(c2));
+            TEST_ASSERT(rc == beep_cases[i].expect_rc);
+            TEST_ASSERT(strcmp(c1, beep_cases[i].expect_c1) == 0);
+            TEST_ASSERT(strcmp(c2, beep_cases[i].expect_c2) == 0);
+        }
+    }
+    printf("[PASS 23] Priority #1 avsystemsound 12 条五代音效路径映射与兜底校验通过\n");
+
+    /* 24. 无镜头释放快门 BKID 0x02cf02df 虚拟默认 ENABLE(0) 与用户 KV 持久化覆写校验 */
+    test_backup_release_wo_lens_default_and_user_override();
+    printf("[PASS 24] BKID 0x02cf02df 虚拟默认 ENABLE(0) 与用户 KV 覆盖校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 19 项单元测试全部通过！===\n");
+    printf("=== 全部 24 项单元测试全部通过！===\n");
     return 0;
 }
