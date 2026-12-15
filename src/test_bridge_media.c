@@ -1130,6 +1130,110 @@ static int mock_appfw_dmm_size(uint32_t unit_type, uint32_t *out_size)
     return -3;
 }
 
+static int s_mock_reg_cb_ret = 0;
+static int s_mock_reg_cb_calls = 0;
+static uint32_t s_mock_reg_last_qid = 0u;
+static int s_mock_g4_avbbc_cb_calls = 0;
+static void *s_mock_g4_avbbc_last_msg = NULL;
+static void *s_mock_g4_avbbc_last_arg = NULL;
+static int s_mock_mp5_avbbc_cb_calls = 0;
+static void *s_mock_mp5_avbbc_last_msg = NULL;
+static void *s_mock_mp5_avbbc_last_arg = NULL;
+
+static int mock_orig_osal_reg_cb(uint32_t qid, void *a1, void *cb_fn, void *user_arg)
+{
+    (void)a1;
+    (void)cb_fn;
+    (void)user_arg;
+    s_mock_reg_cb_calls++;
+    s_mock_reg_last_qid = qid;
+    return s_mock_reg_cb_ret;
+}
+
+static void mock_orig_g4_avbbc_cb(void *msg, void *user_arg)
+{
+    s_mock_g4_avbbc_cb_calls++;
+    s_mock_g4_avbbc_last_msg = msg;
+    s_mock_g4_avbbc_last_arg = user_arg;
+}
+
+static void mock_mp5_avbbc_cb(void *msg, void *user_arg)
+{
+    s_mock_mp5_avbbc_cb_calls++;
+    s_mock_mp5_avbbc_last_msg = msg;
+    s_mock_mp5_avbbc_last_arg = user_arg;
+}
+
+static void test_avbbc_reply_cb_bridge(void)
+{
+    g4media_osal_reg_msg_queue_cb_fn_t saved_orig_reg = g4media_orig_osal_reg_msg_queue_cb;
+    g4media_avbbc_cb_fn_t saved_orig_g4cb = g4media_orig_g4mpr_avbbc_cb;
+    void *saved_mp5_cb = g4media_mp5_avbbc_cb;
+    void *saved_mp5_arg = g4media_mp5_avbbc_cb_arg;
+    int saved_reg_rc = g4media_mp5_avbbc_reg_rc;
+    uintptr_t saved_mpr_base = g4media_mpr_base;
+
+    g4media_orig_osal_reg_msg_queue_cb = mock_orig_osal_reg_cb;
+    g4media_orig_g4mpr_avbbc_cb = mock_orig_g4_avbbc_cb;
+    g4media_mp5_avbbc_cb = NULL;
+    g4media_mp5_avbbc_cb_arg = NULL;
+    g4media_mp5_avbbc_reg_rc = -1;
+    g4media_mpr_base = 0x10000000u;
+
+    s_mock_reg_cb_calls = 0;
+    s_mock_g4_avbbc_cb_calls = 0;
+    s_mock_mp5_avbbc_cb_calls = 0;
+
+    uint8_t msg[0x24];
+    memset(msg, 0, sizeof(msg));
+    g4media_wr16(msg + 0x02u, 0x42u);
+    g4media_wr32(msg + 0x1cu, 0x4e0u);
+    int dummy_g4_arg = 1;
+    int dummy_mp5_arg = 2;
+    int dummy_out = 0;
+
+    /* 1. 未捕获五代回调前，透传四代 libmpr 回调 */
+    g4media_hook_g4mpr_avbbc_cb(msg, &dummy_g4_arg);
+    TEST_ASSERT(s_mock_g4_avbbc_cb_calls == 1 && s_mock_g4_avbbc_last_msg == msg &&
+                s_mock_g4_avbbc_last_arg == &dummy_g4_arg);
+    TEST_ASSERT(s_mock_mp5_avbbc_cb_calls == 0);
+
+    /* 2. 非 0x00c70047 队列原样透传，不捕获 mp5_cb */
+    s_mock_reg_cb_ret = -5;
+    TEST_ASSERT(g4media_hook_osal_reg_msg_queue_cb(0x0055001fu, &dummy_out, (void *)mock_mp5_avbbc_cb, &dummy_mp5_arg) == -5);
+    TEST_ASSERT(s_mock_reg_cb_calls == 1 && s_mock_reg_last_qid == 0x0055001fu);
+    TEST_ASSERT(g4media_mp5_avbbc_cb == NULL);
+
+    /* 3. qid == 0x00c70047 且四代占位失败 (orig_rc == -1)：捕获五代回调、伪装返回 0、转发回执给五代 */
+    s_mock_reg_cb_ret = -1;
+    TEST_ASSERT(g4media_hook_osal_reg_msg_queue_cb(G4MEDIA_AVBBC_REPLY_QID, &dummy_out,
+                                                   (void *)mock_mp5_avbbc_cb, &dummy_mp5_arg) == 0);
+    TEST_ASSERT(g4media_mp5_avbbc_cb == (void *)mock_mp5_avbbc_cb);
+    TEST_ASSERT(g4media_mp5_avbbc_cb_arg == &dummy_mp5_arg);
+    TEST_ASSERT(g4media_mp5_avbbc_reg_rc == -1);
+
+    g4media_hook_g4mpr_avbbc_cb(msg, &dummy_g4_arg);
+    TEST_ASSERT(s_mock_mp5_avbbc_cb_calls == 1 && s_mock_mp5_avbbc_last_msg == msg &&
+                s_mock_mp5_avbbc_last_arg == &dummy_mp5_arg);
+    TEST_ASSERT(s_mock_g4_avbbc_cb_calls == 1); /* 未再调用四代吞包回调 */
+
+    /* 4. qid == 0x00c70047 且原生注册成功 (orig_rc == 0)：禁止四代重复转发或吞包 */
+    s_mock_reg_cb_ret = 0;
+    TEST_ASSERT(g4media_hook_osal_reg_msg_queue_cb(G4MEDIA_AVBBC_REPLY_QID, &dummy_out,
+                                                   (void *)mock_mp5_avbbc_cb, &dummy_mp5_arg) == 0);
+    TEST_ASSERT(g4media_mp5_avbbc_reg_rc == 0);
+    g4media_hook_g4mpr_avbbc_cb(msg, &dummy_g4_arg);
+    TEST_ASSERT(s_mock_mp5_avbbc_cb_calls == 1);
+    TEST_ASSERT(s_mock_g4_avbbc_cb_calls == 1);
+
+    g4media_orig_osal_reg_msg_queue_cb = saved_orig_reg;
+    g4media_orig_g4mpr_avbbc_cb = saved_orig_g4cb;
+    g4media_mp5_avbbc_cb = saved_mp5_cb;
+    g4media_mp5_avbbc_cb_arg = saved_mp5_arg;
+    g4media_mp5_avbbc_reg_rc = saved_reg_rc;
+    g4media_mpr_base = saved_mpr_base;
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -2229,7 +2333,11 @@ int main(void)
     test_wbi_power_sym_and_poweroff_fsm();
     printf("[PASS 27] WBI g5_map_ob5_power_sym 映射与关机状态机逻辑通过\n");
 
+    /* 28. AVBBC 0x00c70047 回执回调接管与四代->五代转发校验 */
+    test_avbbc_reply_cb_bridge();
+    printf("[PASS 28] AVBBC 0x00c70047 回调劫持屏蔽与五代转发逻辑通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 27 项单元测试全部通过！===\n");
+    printf("=== 全部 28 项单元测试全部通过！===\n");
     return 0;
 }

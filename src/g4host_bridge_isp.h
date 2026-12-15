@@ -55,6 +55,7 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4ISP_QUEUE_ADF_DN              0x0058003fu  /* ADF (subsys=0x2004) 下行队列 */
 #define G4ISP_SUBSYS_ADF                0x2004u
 #define G4ISP_CMD_ADF_SET_MIC_DIR       0x0455u      /* 五代独有麦克风指向性设置 (四代 0 命中，超时 3000ms) */
+#define G4ISP_CMD_ADF_0456              0x0456u      /* 五代独有 ADF 轮询/响度命令 (四代超时 3000ms, r2=0xffffffe1) */
 #define G4ISP_CMD_ADF_0122              0x0122u      /* 0x2b27aa8 内联检查 resp[8]，绕过 0x2b22290 */
 
 #define G4ISP_QUEUE_STILL_EX_DN         0x009a015au  /* enter_rec_still_mode_proc 0x2b2db60 (timeout=-1 无限等待!) */
@@ -415,7 +416,8 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
             subsys = hdr[0];
             cmd = hdr[1];
         }
-        if (subsys == G4ISP_SUBSYS_ADF && cmd == G4ISP_CMD_ADF_SET_MIC_DIR) {
+        if (subsys == G4ISP_SUBSYS_ADF &&
+            (cmd == G4ISP_CMD_ADF_SET_MIC_DIR || cmd == G4ISP_CMD_ADF_0456)) {
             uint32_t ac = __sync_add_and_fetch(&g_g4isp_ctx.adf_stub_count, 1u);
             g4isp_fill_vdf_fake_ack(resp, resp_len);
             if (ac <= 20u || (ac % 50u) == 0u) {
