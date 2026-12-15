@@ -7002,6 +7002,8 @@ static volatile uint32_t g_g5_inhibit_bypass_cnt = 0;
 static volatile uint32_t g_caution_nolens_hook_cnt = 0u;
 static volatile uint32_t g_poweroff_i_inv_cnt = 0u;
 static volatile uint32_t g_remote_regist_guard_cnt = 0u;
+static pthread_mutex_t g_remote_regist_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint32_t g_remote_regist_hooked_cnt = 0u;
 static volatile uint32_t g_gps_guard_cnt = 0u;
 static volatile uint32_t g_sdf_last_reply_qid = 0u;
 static volatile uint32_t g_sdf_ipc_tx_cnt = 0u;
@@ -7474,8 +7476,13 @@ static void *g5_get_wbi_ob5_dl_handle(void)
     return h;
 }
 
+static int g5_try_hook_remote_regist_board_info(void *dl_handle, const char *stage);
+
 static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg_flag)
 {
+    if (sym_name != NULL && strncmp(sym_name, "InfraRemote_", 12) == 0) {
+        (void)g5_try_hook_remote_regist_board_info(dl_handle, sym_name);
+    }
     const char *ob5_sym = g5_map_ob5_power_sym(sym_name);
     if (ob5_sym != NULL) {
         const char *tag = (strstr(sym_name, "_res") != NULL) ? "POWEROFF_IM_RES" : "POWEROFF_IM_SUS";
@@ -7698,6 +7705,76 @@ static void g5_hook_remote_regist_board_info(void *obj_msg)
         logf_("REMOTE_GUARD: 拦截不兼容跨代调用 MrpwAppBoardManager::RegistBoardInfo(msg=%p) 防 350MB memcpy 崩溃 (#%u)",
               obj_msg, c);
     }
+}
+
+/* 幂等安装四代 libInfraRemote:MrpwAppBoardManager::RegistBoardInfo 跳转防护（支持冷启动/RTLD_LOCAL/懒加载） */
+static int g5_try_hook_remote_regist_board_info(void *dl_handle, const char *stage)
+{
+    static const char kSym[] = "_ZN19MrpwAppBoardManager15RegistBoardInfoEPN3MWF6ObjMsgE";
+    static const uint8_t sig_regist_board[12] = {
+        0x45u, 0x49u, 0x46u, 0x4au, 0x2du, 0xe9u, 0xf0u, 0x43u, 0x83u, 0xb0u, 0x06u, 0x46u
+    };
+    static const char *const kPaths[] = {
+        "/usr/lib/libInfraRemote.so",
+        "//usr/lib/libInfraRemote.so",
+        "libInfraRemote.so"
+    };
+
+    uint8_t want_patch[8] = { 0xdfu, 0xf8u, 0x00u, 0xf0u, 0u, 0u, 0u, 0u };
+    uint32_t to = (uint32_t)(uintptr_t)g5_hook_remote_regist_board_info;
+    memcpy(want_patch + 4u, &to, sizeof(to));
+
+    pthread_mutex_lock(&g_remote_regist_mu);
+
+    int rc = 0;
+    void *p_reg = NULL;
+    void *owned_h = NULL;
+
+    if (dl_handle != NULL) {
+        (void)dlerror();
+        p_reg = dlsym(dl_handle, kSym);
+    } else {
+        (void)dlerror();
+        p_reg = dlsym(RTLD_DEFAULT, kSym);
+        if (p_reg == NULL) {
+            for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); i++) {
+                void *h = dlopen(kPaths[i], RTLD_NOLOAD | RTLD_LAZY);
+                if (h == NULL) continue;
+                (void)dlerror();
+                p_reg = dlsym(h, kSym);
+                if (p_reg != NULL) {
+                    owned_h = h;
+                    break;
+                }
+                dlclose(h);
+            }
+        }
+    }
+
+    if (p_reg != NULL) {
+        uintptr_t reg_addr = ((uintptr_t)p_reg) & ~(uintptr_t)1u;
+        if (memcmp((const void *)reg_addr, want_patch, sizeof(want_patch)) == 0) {
+            rc = 1;
+        } else if (memcmp((const void *)reg_addr, sig_regist_board, sizeof(sig_regist_board)) == 0) {
+            patch_thumb_jump((void *)reg_addr, (void *)g5_hook_remote_regist_board_info,
+                             "REMOTE:MrpwAppBoardManager::RegistBoardInfo");
+            if (memcmp((const void *)reg_addr, want_patch, sizeof(want_patch)) == 0) {
+                uint32_t cnt = __atomic_add_fetch(&g_remote_regist_hooked_cnt, 1u, __ATOMIC_RELAXED);
+                logf_("REMOTE_GUARD: [%s] RegistBoardInfo (%p) 防护就位 (#%u)",
+                      stage ? stage : "?", (void *)reg_addr, cnt);
+                rc = 1;
+            }
+        } else {
+            logf_("HOOK_WARN: [%s] RegistBoardInfo (%p) 签名不匹配，跳过防护",
+                  stage ? stage : "?", (void *)reg_addr);
+        }
+    }
+
+    if (owned_h != NULL) {
+        dlclose(owned_h);
+    }
+    pthread_mutex_unlock(&g_remote_regist_mu);
+    return rc;
 }
 
 static int g5_is_wizard_screen(uint32_t scr_id)
@@ -8284,20 +8361,8 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
               (unsigned long)im_base);
     }
 
-    /* 全周期防护四代 libInfraRemote:MrpwAppBoardManager::RegistBoardInfo (前 4B 含 PC 相对 ldr，严禁用 trampoline_8) */
-    void *p_reg = dlsym(RTLD_DEFAULT, "_ZN19MrpwAppBoardManager15RegistBoardInfoEPN3MWF6ObjMsgE");
-    if (p_reg != NULL) {
-        uintptr_t reg_addr = ((uintptr_t)p_reg) & ~(uintptr_t)1u;
-        static const uint8_t sig_regist_board[12] = {
-            0x45u, 0x49u, 0x46u, 0x4au, 0x2du, 0xe9u, 0xf0u, 0x43u, 0x83u, 0xb0u, 0x06u, 0x46u
-        };
-        if (memcmp((const void *)reg_addr, sig_regist_board, sizeof(sig_regist_board)) == 0) {
-            patch_thumb_jump((void *)reg_addr, (void *)g5_hook_remote_regist_board_info,
-                             "REMOTE:MrpwAppBoardManager::RegistBoardInfo");
-        } else {
-            logf_("HOOK_WARN: RegistBoardInfo (%p) 签名不匹配，跳过防护", (void *)reg_addr);
-        }
-    }
+    /* 全周期防护四代 libInfraRemote:MrpwAppBoardManager::RegistBoardInfo（支持已预载、RTLD_LOCAL 与后续 InfraRemote_Init 懒加载补挂） */
+    (void)g5_try_hook_remote_regist_board_info(NULL, "BOOT");
 }
 
 #ifndef ZVE10_REAL_DEVICE
@@ -8722,6 +8787,9 @@ static void *real_heartbeat_thread(void *unused)
     for (unsigned i = 0; i < 3; i++) {
         sleep(points[i].wait_s);
         if (!g_astra_running) break;
+        if (__atomic_load_n(&g_remote_regist_hooked_cnt, __ATOMIC_ACQUIRE) == 0u) {
+            (void)g5_try_hook_remote_regist_board_info(NULL, "REAL_HB");
+        }
         void *ws = (g_ws_syms_ready && g_pGetWS) ? g_pGetWS() : NULL;
         logf_("REAL_HB [+%us]: stage=%s running=%d ws=%p in_ok=%d drawfb=%u/%u grm_chk=%u pres=%u rpc=%u fast_t=%u wait=%u/%u mmap_err=%u",
               points[i].elapsed_s, g_real_handoff_stage, g_astra_running, ws, g_real_in_init_done,
