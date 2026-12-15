@@ -2999,6 +2999,7 @@ static void patch_boot_still_exposure_mode(uintptr_t app_base) {
     }
 
     /* 强制开机拍照模式直通补丁：将 0x01d6eb5a 的 bl #0x1d6d8b4 (录像) 改为 bl #0x1d6e87e (拍照) */
+    if (access("/log/astra/force_photo", F_OK) != 0) { logf_("PATCH: 未启用 force_photo，跳过强制拍照"); return; }
     uintptr_t bl_site = app_base + 0x01d6eb5au;
     static const uint8_t exp_bl[4] = { 0xfeu, 0xf7u, 0xabu, 0xfeu };
     static const uint8_t new_bl[4] = { 0xffu, 0xf7u, 0x90u, 0xfeu };
@@ -8995,10 +8996,9 @@ int Application_System_Init(void *arg)
     (void)mkdir("/media", 0777);
     (void)mkdir("/media/sdcard", 0777);
     (void)symlink("/mnt/sd", "/media/sdcard");
-    struct stat log_st;
-    if (stat(LOG_PATH, &log_st) == 0 && log_st.st_size > 512 * 1024) {
-        (void)rename(LOG_PATH, LOG_DIR "/boot.prev.log");
-    }
+    (void)rename(LOG_DIR "/boot.prev2.log", LOG_DIR "/boot.prev3.log");
+    (void)rename(LOG_DIR "/boot.prev.log",  LOG_DIR "/boot.prev2.log");
+    (void)rename(LOG_PATH,                 LOG_DIR "/boot.prev.log");
     __atomic_store_n(&g_logfd, open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644), __ATOMIC_RELEASE);
     snprintf(g_runid, sizeof g_runid, "R%08lx-%d", (unsigned long)time(NULL), (int)getpid());
 #ifdef ZVE10_REAL_DEVICE
@@ -9041,3 +9041,9 @@ int Application_System_Init(void *arg)
 #endif
     return 0;
 }
+
+
+__attribute__((visibility("default")))
+int testcmd_scn_init(void *arg) { return Application_System_Init(arg); }
+__attribute__((visibility("default")))
+int testcmd_scn_exit(void *arg) { (void)arg; return 0; }

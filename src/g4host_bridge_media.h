@@ -1983,8 +1983,6 @@ typedef int      (*g4media_calc_recordable_time_fn_t)(g4media_mov_remain_in_val_
 typedef int      (*g4media_rate_check_fn_t)(uint32_t drv_char, g4media_movie_rec_val_t rec_val, uint8_t *out_flag, uint32_t *out_inh);
 typedef void *   (*g4media_dmm_alloc_core_fn_t)(uint32_t unit_type, uint32_t a1, uint32_t cmd, uint32_t a3, void *out_unit, uint32_t flag, void *p_munmap);
 typedef int      (*g4media_dmm_close_and_free_fn_t)(uint32_t unit_handle);
-typedef int      (*g4media_appfw_dmm_alloc_core_fn_t)(uint32_t unit_type, uint32_t flag, void *out_unit);
-typedef int      (*g4media_appfw_dmm_get_unit_size_fn_t)(uint32_t unit_type, uint32_t *out_size);
 typedef int      (*g4media_dcf_load_fn_t)(uint32_t slot_idx, uint32_t enable, const void *dir_str, uint32_t r3, uint32_t sp0);
 typedef uint32_t (*g4media_dcf_remain_folders_fn_t)(const void *slot_mask_arr, uint32_t mode, void *out_arr);
 #define G4MEDIA_AVBBC_REPLY_QID 0x00c70047u
@@ -2020,8 +2018,6 @@ static g4media_calc_recordable_time_fn_t             g4media_orig_calc_recordabl
 static g4media_rate_check_fn_t                       g4media_orig_rate_check                      = NULL;
 static g4media_dmm_alloc_core_fn_t                   g4media_orig_dmm_alloc_core                  = NULL;
 static g4media_dmm_close_and_free_fn_t               g4media_orig_dmm_close_and_free              = NULL;
-static g4media_appfw_dmm_alloc_core_fn_t             g4media_orig_appfw_dmm_alloc_core            = NULL;
-static g4media_appfw_dmm_get_unit_size_fn_t          g4media_orig_appfw_dmm_get_unit_size         = NULL;
 static g4media_dcf_load_fn_t                         g4media_orig_dcf_load                        = NULL;
 static g4media_dcf_remain_folders_fn_t               g4media_orig_dcf_remain_folders              = NULL;
 static g4media_send_msg_to_avbbc_fn_t                g4media_orig_send_msg_to_avbbc               = NULL;
@@ -2075,25 +2071,20 @@ static inline void g4media_wr32(uint8_t *p, uint32_t v)
 }
 
 /**
- * @brief 将 appFw.so 五代回放滑屏缓存 DMM unit_type=0x64d 优先映射为四代 4 槽物理池 0x00000389 (1920x1088x2 = 0x3fc000)
+ * @brief 将 appFw.so 五代回放滑屏缓存 DMM unit_type=0x64d 映射为四代物理槽位 0x00050b3f
+ *
+ * 注意：f8f48b2 曾把 appFw:dmm_alloc_core / dmm_get_unit_size 挂钩并改写成 4 槽池
+ * 0x00000389 + 单槽兜底 0x00050b3f；挂钩本身会把 appFw 回放路径的 0x64d 替换成四代
+ * 物理槽位再交给 appFw 自己的分配器，导致进入回放 create_yc_single_playback 后分配 5 次
+ * 0x64d→0x50b3f 即卡死重启（回放黑屏）。挂钩已整个拆除，保持 0557fa1 的透传行为；
+ * 本函数仅保留作映射表校验，不再被运行时调用。
  */
 static inline uint32_t g4media_remap_appfw_dmm_unit_type(uint32_t unit_type)
 {
     if (unit_type == 0x0000064du) {
-        return 0x00000389u;
-    }
-    return unit_type;
-}
-
-/**
- * @brief 当主池 0x00000389 (4 槽) 满时，将 0x64d 兜底回退至同 Bank 0x13 的单槽池 0x00050b3f (凑齐 5 槽)
- */
-static inline uint32_t g4media_remap_appfw_dmm_fallback_unit_type(uint32_t unit_type)
-{
-    if (unit_type == 0x0000064du) {
         return 0x00050b3fu;
     }
-    return 0u;
+    return unit_type;
 }
 
 /**
@@ -2146,8 +2137,7 @@ static inline int g4media_remap_mp5_dmm_unit_type(uint32_t unit_type,
         p1 = 0x000002c6u;
         break;
     case 0x0000064du:
-        p0 = 0x00000389u;
-        p1 = 0x00050b3fu;
+        p0 = 0x00050b3fu;
         break;
     default:
         return 0;
@@ -3224,40 +3214,6 @@ static int g4media_hook_dmm_close_and_free(uint32_t unit_handle)
     return g4media_orig_dmm_close_and_free ? g4media_orig_dmm_close_and_free(unit_handle) : 0;
 }
 
-static int g4media_hook_appfw_dmm_alloc_core(uint32_t unit_type, uint32_t flag, void *out_unit)
-{
-    if (!g4media_orig_appfw_dmm_alloc_core) {
-        return -1;
-    }
-    uint32_t primary  = g4media_remap_appfw_dmm_unit_type(unit_type);
-    uint32_t fallback = g4media_remap_appfw_dmm_fallback_unit_type(unit_type);
-    if (primary != unit_type) {
-        uint32_t used = primary;
-        int rc = g4media_orig_appfw_dmm_alloc_core(primary, flag, out_unit);
-        if (rc != 0 && fallback != 0u) {
-            rc = g4media_orig_appfw_dmm_alloc_core(fallback, flag, out_unit);
-            used = fallback;
-        }
-        static volatile uint32_t s_appfw_dmm_log = 0u;
-        uint32_t seq = __sync_add_and_fetch(&s_appfw_dmm_log, 1u);
-        if (seq <= 24u) {
-            uint32_t hdl = out_unit ? g4media_rd32((const uint8_t *)out_unit + 4u) : 0u;
-            logf_("G4_MEDIA_DMM: appFw alloc_core(0x%08x -> 0x%08x, flag=0x%x) -> rc=%d handle=0x%x",
-                  unit_type, used, flag, rc, hdl);
-        }
-        return rc;
-    }
-    return g4media_orig_appfw_dmm_alloc_core(unit_type, flag, out_unit);
-}
-
-static int g4media_hook_appfw_dmm_get_unit_size(uint32_t unit_type, uint32_t *out_size)
-{
-    if (!g4media_orig_appfw_dmm_get_unit_size) {
-        return -1;
-    }
-    return g4media_orig_appfw_dmm_get_unit_size(g4media_remap_appfw_dmm_unit_type(unit_type), out_size);
-}
-
 static int g4media_hook_dcf_load(uint32_t slot_idx, uint32_t enable, const void *dir_str, uint32_t r3, uint32_t sp0)
 {
     int rc = g4media_orig_dcf_load ? g4media_orig_dcf_load(slot_idx, enable, dir_str, r3, sp0) : -1;
@@ -3739,17 +3695,6 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
         g4media_apply_got_slot(app_base, 0x0377b0a0u, (void *)g4media_wrap_mpr_rec_stop, "appFw.so GOT[mpr::RecStop]");
         g4media_apply_got_slot(app_base, 0x0377b3ccu, (void *)g4media_wrap_mpr_pb_pause, "appFw.so GOT[mpr::PbPause]");
         g4media_apply_got_slot(app_base, 0x0377b1e8u, (void *)g4media_wrap_mpr_pb_pause_release, "appFw.so GOT[mpr::PbPauseRelease]");
-
-        if (g4media_custom_got_hook_cb == NULL) {
-            static const uint8_t sig_appfw_dmm_alloc_core[8]    = {0x2du, 0xe9u, 0xf0u, 0x4fu, 0x87u, 0xb0u, 0x02u, 0xafu};
-            static const uint8_t sig_appfw_dmm_get_unit_size[8] = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x86u, 0xb0u, 0x02u, 0xafu};
-            g4media_orig_appfw_dmm_alloc_core = (g4media_appfw_dmm_alloc_core_fn_t)g4media_install_tramp8(
-                app_base + 0x02b74098u, sig_appfw_dmm_alloc_core,
-                (void *)g4media_hook_appfw_dmm_alloc_core, "appFw:dmm_alloc_core");
-            g4media_orig_appfw_dmm_get_unit_size = (g4media_appfw_dmm_get_unit_size_fn_t)g4media_install_tramp8(
-                app_base + 0x02b747b0u, sig_appfw_dmm_get_unit_size,
-                (void *)g4media_hook_appfw_dmm_get_unit_size, "appFw:dmm_get_unit_size");
-        }
     }
 
     if (mp5_base && g4media_custom_got_hook_cb == NULL) {

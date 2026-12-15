@@ -203,9 +203,10 @@ static inline int g4isp_check_and_seed_peak_thresh_tbl(uint16_t *tbl) {
         130u, 184u, 260u, 368u, 519u, 734u, 1036u, 1464u,
         2068u, 2920u, 4125u, 5827u, 8231u, 11626u, 16423u, 23197u
     };
-    memcpy(tbl, k_default_peak_tbl, sizeof(k_default_peak_tbl));
-    __sync_synchronize();
-    return 1;
+    /* 禁用：app_base + 0x082b421e 超出 appFw 映射范围，memcpy 会踩到其它映射
+     * 导致屏幕黑屏/取景被覆盖。仅保留上面的只读探测，不写内存。 */
+    (void)k_default_peak_tbl;
+    return 0;
 }
 
 static inline void g4isp_diag_peak_detect_shm(uint32_t phys_addr) {
