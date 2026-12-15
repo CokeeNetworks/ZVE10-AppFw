@@ -6711,6 +6711,11 @@ static void g5_dump_threads_wchan(int sample_app_stacks)
 #define IM_ELF_BASE_ADDR                   0x00008000u /* 真机宿主 /usr/bin/im.elf 加载基址 */
 #define IM_ELF_ADDR_CALL_SYM               0x0000ae1cu /* im.elf 模块 inact/sus 分发器: int(void *dl_h, const char *sym, int no_arg) */
 #define IM_ELF_ADDR_WRITE_POWER_STATE      0x00009548u /* im.elf /sys/power/state 写入器: int(int is_warm) */
+#define APPFW_OFF_GPS_LAT_FMT              0x01be0968u /* GPS 纬度 EXIF 格式化 (prolog 12B, 含 0x5e/0x62/0x66 除法) */
+#define APPFW_OFF_GPS_DIR_FMT              0x01be0a30u /* GPS 方向/海拔 EXIF 格式化 (prolog 8B, 含 0xd2 除法) */
+#define APPFW_OFF_GPS_LON_FMT              0x01be0a80u /* GPS 经度 EXIF 格式化 (prolog 12B, 含 0x72/0x76/0x7a 除法) */
+#define APPFW_OFF_SDF_IPC_TX               0x02b3a0acu /* appFw -> SDF QID 0x0056000f 发送封装 (prolog 8B) */
+#define APPFW_OFF_SDF_IPC_RX               0x02b3a24cu /* appFw <- SDF reply_qid 接收封装 (prolog 8B) */
 #define ASTRA_WAKE_EVT_ID                  0x5a564551u
 
 typedef int  (*pcm_open_screen_fn_t)(void *pcm_obj, const uint32_t *cur_scr, const uint32_t *next_scr,
@@ -6732,6 +6737,9 @@ typedef uint32_t (*g5_caution_nolens_check_fn_t)(void);
 typedef void (*g5_infra_io_fn_t)(const void *in, uint32_t *out_err);
 typedef int  (*im_call_sym_fn_t)(void *dl_handle, const char *sym_name, int no_arg_flag);
 typedef int  (*im_write_power_state_fn_t)(int is_warm);
+typedef void (*g5_gps_exif_fmt_fn_t)(void *a0, void *out_w, void *a2, const void *info);
+typedef int  (*g5_sdf_ipc_tx_fn_t)(const void *payload, uint32_t size, uint32_t reply_qid, uint32_t dst_qid, uint32_t flag);
+typedef int  (*g5_sdf_ipc_rx_fn_t)(void *out_buf, uint32_t size, uint32_t reply_qid);
 
 static void *volatile g_pcm_obj = NULL;
 static volatile uint32_t g_last_cur_scr = ASTRA_SCR_INVALID;
@@ -6760,6 +6768,11 @@ static g5_infra_io_fn_t             g_orig_upm_cmp_i_inv = NULL;
 static g5_infra_io_fn_t             g_orig_upm_cmp_off_ok = NULL;
 static im_call_sym_fn_t             g_orig_im_call_sym = NULL;
 static im_write_power_state_fn_t    g_orig_im_write_power_state = NULL;
+static g5_gps_exif_fmt_fn_t         g_orig_gps_lat_fmt = NULL;
+static g5_gps_exif_fmt_fn_t         g_orig_gps_dir_fmt = NULL;
+static g5_gps_exif_fmt_fn_t         g_orig_gps_lon_fmt = NULL;
+static g5_sdf_ipc_tx_fn_t           g_orig_sdf_ipc_tx = NULL;
+static g5_sdf_ipc_rx_fn_t           g_orig_sdf_ipc_rx = NULL;
 
 static volatile uint32_t g_g5_tr3_dial_log_cnt = 0;
 static volatile uint32_t g_g5_remap_log_cnt = 0;
@@ -6768,6 +6781,10 @@ static volatile uint32_t g_g5_inhibit_bypass_cnt = 0;
 static volatile uint32_t g_caution_nolens_hook_cnt = 0u;
 static volatile uint32_t g_poweroff_i_inv_cnt = 0u;
 static volatile uint32_t g_remote_regist_guard_cnt = 0u;
+static volatile uint32_t g_gps_guard_cnt = 0u;
+static volatile uint32_t g_sdf_last_reply_qid = 0u;
+static volatile uint32_t g_sdf_ipc_tx_cnt = 0u;
+static volatile uint32_t g_sdf_ipc_rx_cnt = 0u;
 
 /* 安全替换 16 字节 ARM PLT/long-branch veneer（前 8B 为 ldr pc, [pc, #-4] + 目标地址），直接返回原 Thumb 目标 (+1) */
 static void *patch_arm_veneer_jump(uintptr_t veneer_va, const uint8_t exp_veneer16[16],
@@ -7103,9 +7120,13 @@ static int g5_should_skip_im_sus_sym(const char *sym_name)
 {
     if (!sym_name) return 0;
     return (strcmp(sym_name, "uxengine_sus") == 0 ||
+            strcmp(sym_name, "uxengine_res") == 0 ||
             strcmp(sym_name, "grm_sus") == 0 ||
+            strcmp(sym_name, "grm_res") == 0 ||
             strcmp(sym_name, "infra_tp_sus") == 0 ||
-            strcmp(sym_name, "infra_input_sus") == 0) ? 1 : 0;
+            strcmp(sym_name, "infra_tp_res") == 0 ||
+            strcmp(sym_name, "infra_input_sus") == 0 ||
+            strcmp(sym_name, "infra_input_res") == 0) ? 1 : 0;
 }
 
 static int g5_is_im_power_sym(const char *sym_name)
@@ -7114,24 +7135,166 @@ static int g5_is_im_power_sym(const char *sym_name)
     return (strstr(sym_name, "sus") != NULL ||
             strstr(sym_name, "Sus") != NULL ||
             strstr(sym_name, "inact") != NULL ||
-            strstr(sym_name, "Inact") != NULL) ? 1 : 0;
+            strstr(sym_name, "Inact") != NULL ||
+            strstr(sym_name, "_res") != NULL ||
+            strstr(sym_name, "_Res") != NULL ||
+            strstr(sym_name, "Resume") != NULL ||
+            strstr(sym_name, "_act") != NULL ||
+            strstr(sym_name, "_Act") != NULL) ? 1 : 0;
 }
 
 static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg_flag)
 {
     if (sym_name && g5_should_skip_im_sus_sym(sym_name)) {
-        logf_("POWEROFF_IM_SUS: SKIP 已退役四代符号 '%s' -> 0", sym_name);
+        const char *tag = (strstr(sym_name, "_res") != NULL) ? "POWEROFF_IM_RES" : "POWEROFF_IM_SUS";
+        logf_("%s: SKIP 已退役四代符号 '%s' -> 0", tag, sym_name);
         return 0;
     }
     if (sym_name && g5_is_im_power_sym(sym_name)) {
+        const char *tag = (strstr(sym_name, "_res") != NULL || strstr(sym_name, "_Res") != NULL ||
+                           strstr(sym_name, "Resume") != NULL || strstr(sym_name, "_act") != NULL ||
+                           strstr(sym_name, "_Act") != NULL) ? "POWEROFF_IM_RES" : "POWEROFF_IM_SUS";
         uint64_t t0 = g5_msec_now();
-        logf_("POWEROFF_IM_SUS: ENTER '%s' (flag=%d)", sym_name, no_arg_flag);
+        logf_("%s: ENTER '%s' (flag=%d)", tag, sym_name, no_arg_flag);
         int rc = g_orig_im_call_sym ? g_orig_im_call_sym(dl_handle, sym_name, no_arg_flag) : 0;
-        logf_("POWEROFF_IM_SUS: EXIT '%s' -> rc=%d (%llu ms)",
-              sym_name, rc, (unsigned long long)(g5_msec_now() - t0));
+        logf_("%s: EXIT '%s' -> rc=%d (%llu ms)",
+              tag, sym_name, rc, (unsigned long long)(g5_msec_now() - t0));
         return rc;
     }
     return g_orig_im_call_sym ? g_orig_im_call_sym(dl_handle, sym_name, no_arg_flag) : 0;
+}
+
+static inline uint16_t g5_rd16le(const void *p)
+{
+    uint16_t v = 0u;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static void g5_hook_gps_lat_fmt(void *a0, void *out_w, void *a2, const void *info)
+{
+    if (info != NULL) {
+        uint8_t valid = *((const uint8_t *)info + 0x55u);
+        if (valid != 0u) {
+            uint16_t d0 = g5_rd16le((const uint8_t *)info + 0x5eu);
+            uint16_t d1 = g5_rd16le((const uint8_t *)info + 0x62u);
+            uint16_t d2 = g5_rd16le((const uint8_t *)info + 0x66u);
+            if (d0 == 0u || d1 == 0u || d2 == 0u) {
+                if (out_w != NULL) {
+                    int32_t neg1 = -1;
+                    memcpy((uint8_t *)out_w + 0x24u, &neg1, sizeof(neg1));
+                }
+                uint32_t c = __sync_add_and_fetch(&g_gps_guard_cnt, 1u);
+                if (c <= 16u || (c % 50u) == 0u) {
+                    logf_("GPS_EXIF_GUARD: 拦截 GPS_LAT (0x01be0968) 分母为 0 (valid=0x%02x den=[%u,%u,%u]) -> 置 -1",
+                          (unsigned)valid, (unsigned)d0, (unsigned)d1, (unsigned)d2);
+                }
+                return;
+            }
+        }
+    }
+    if (g_orig_gps_lat_fmt) {
+        g_orig_gps_lat_fmt(a0, out_w, a2, info);
+    }
+}
+
+static void g5_hook_gps_dir_fmt(void *a0, void *out_w, void *a2, const void *info)
+{
+    if (info != NULL) {
+        uint8_t v68 = *((const uint8_t *)info + 0x68u);
+        uint8_t vc8 = *((const uint8_t *)info + 0xc8u);
+        if (v68 != 0u && vc8 != 0u) {
+            uint16_t d0 = g5_rd16le((const uint8_t *)info + 0xd2u);
+            if (d0 == 0u) {
+                if (out_w != NULL) {
+                    int32_t neg1 = -1;
+                    memcpy((uint8_t *)out_w + 0x30u, &neg1, sizeof(neg1));
+                }
+                uint32_t c = __sync_add_and_fetch(&g_gps_guard_cnt, 1u);
+                if (c <= 16u || (c % 50u) == 0u) {
+                    logf_("GPS_EXIF_GUARD: 拦截 GPS_DIR (0x01be0a30) 分母为 0 (v68=0x%02x vc8=0x%02x den=%u) -> 置 -1",
+                          (unsigned)v68, (unsigned)vc8, (unsigned)d0);
+                }
+                return;
+            }
+        }
+    }
+    if (g_orig_gps_dir_fmt) {
+        g_orig_gps_dir_fmt(a0, out_w, a2, info);
+    }
+}
+
+static void g5_hook_gps_lon_fmt(void *a0, void *out_w, void *a2, const void *info)
+{
+    if (info != NULL) {
+        uint8_t valid = *((const uint8_t *)info + 0x68u);
+        if (valid != 0u) {
+            uint16_t d0 = g5_rd16le((const uint8_t *)info + 0x72u);
+            uint16_t d1 = g5_rd16le((const uint8_t *)info + 0x76u);
+            uint16_t d2 = g5_rd16le((const uint8_t *)info + 0x7au);
+            if (d0 == 0u || d1 == 0u || d2 == 0u) {
+                if (out_w != NULL) {
+                    int32_t neg1 = -1;
+                    memcpy((uint8_t *)out_w + 0x24u, &neg1, sizeof(neg1));
+                }
+                uint32_t c = __sync_add_and_fetch(&g_gps_guard_cnt, 1u);
+                if (c <= 16u || (c % 50u) == 0u) {
+                    logf_("GPS_EXIF_GUARD: 拦截 GPS_LON (0x01be0a80) 分母为 0 (valid=0x%02x den=[%u,%u,%u]) -> 置 -1",
+                          (unsigned)valid, (unsigned)d0, (unsigned)d1, (unsigned)d2);
+                }
+                return;
+            }
+        }
+    }
+    if (g_orig_gps_lon_fmt) {
+        g_orig_gps_lon_fmt(a0, out_w, a2, info);
+    }
+}
+
+static int g5_hook_sdf_ipc_tx(const void *payload, uint32_t size, uint32_t reply_qid, uint32_t dst_qid, uint32_t flag)
+{
+    if (dst_qid == 0x0056000fu) {
+        __atomic_store_n(&g_sdf_last_reply_qid, reply_qid, __ATOMIC_RELEASE);
+        uint32_t c = __sync_add_and_fetch(&g_sdf_ipc_tx_cnt, 1u);
+        uint32_t w[17];
+        memset(w, 0, sizeof(w));
+        uint32_t copy_n = size & 0xffffu;
+        if (copy_n > (uint32_t)sizeof(w)) copy_n = (uint32_t)sizeof(w);
+        if (c <= 8u && payload != NULL && copy_n > 0u) {
+            memcpy(w, payload, copy_n);
+        }
+        int rc = g_orig_sdf_ipc_tx ? g_orig_sdf_ipc_tx(payload, size, reply_qid, dst_qid, flag) : -1;
+        if (c <= 8u) {
+            logf_("G5_SDF_IPC_TX #%u: dst=0x%08x reply=0x%08x sz=0x%x flag=%u rc=%d "
+                  "w0..7=[%08x %08x %08x %08x %08x %08x %08x %08x] "
+                  "w8..16=[%08x %08x %08x %08x %08x %08x %08x %08x %08x]",
+                  c, dst_qid, reply_qid, size, flag, rc,
+                  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
+                  w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16]);
+        }
+        return rc;
+    }
+    return g_orig_sdf_ipc_tx ? g_orig_sdf_ipc_tx(payload, size, reply_qid, dst_qid, flag) : -1;
+}
+
+static int g5_hook_sdf_ipc_rx(void *out_buf, uint32_t size, uint32_t reply_qid)
+{
+    int rc = g_orig_sdf_ipc_rx ? g_orig_sdf_ipc_rx(out_buf, size, reply_qid) : -1;
+    if (reply_qid != 0u && reply_qid == __atomic_load_n(&g_sdf_last_reply_qid, __ATOMIC_ACQUIRE)) {
+        uint32_t c = __sync_add_and_fetch(&g_sdf_ipc_rx_cnt, 1u);
+        if (c <= 16u) {
+            uint32_t w[6];
+            memset(w, 0, sizeof(w));
+            uint32_t copy_n = size & 0xffffu;
+            if (copy_n > (uint32_t)sizeof(w)) copy_n = (uint32_t)sizeof(w);
+            if (out_buf != NULL && copy_n > 0u) {
+                memcpy(w, out_buf, copy_n);
+            }
+            logf_("G5_SDF_IPC_RX #%u: reply=0x%08x sz=0x%x rc=%d w0..5=[0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x]",
+                  c, reply_qid, size, rc, w[0], w[1], w[2], w[3], w[4], w[5]);
+        }
+    }
+    return rc;
 }
 
 static int g5_hook_im_write_power_state(int is_warm)
@@ -7590,6 +7753,70 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     } else {
         logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 upm_cmp_off_ok hook",
               (unsigned)APPFW_OFF_UPM_CMP_OFF_OK_WRAP);
+    }
+
+    /* GPS EXIF 除零崩溃防线 (0x01be0968 / 0x01be0a30 / 0x01be0a80)：防止 0x100f 跨代布局差异触发 SIGFPE */
+    static const uint8_t sig_gps_lat[16] = {
+        0x2du, 0xe9u, 0xf0u, 0x47u, 0x1du, 0x46u, 0x93u, 0xf8u,
+        0x55u, 0x30u, 0x00u, 0xafu, 0x0cu, 0x46u, 0x00u, 0x2bu
+    };
+    static const uint8_t sig_gps_dir[16] = {
+        0x93u, 0xf8u, 0x68u, 0x20u, 0x98u, 0xb5u, 0x0cu, 0x46u,
+        0x00u, 0xafu, 0xd2u, 0xb1u, 0x93u, 0xf8u, 0xc8u, 0x20u
+    };
+    static const uint8_t sig_gps_lon[16] = {
+        0x2du, 0xe9u, 0xf0u, 0x47u, 0x1du, 0x46u, 0x93u, 0xf8u,
+        0x68u, 0x30u, 0x00u, 0xafu, 0x0cu, 0x46u, 0x00u, 0x2bu
+    };
+
+    uintptr_t p_gps_lat = app_base + APPFW_OFF_GPS_LAT_FMT;
+    if (memcmp((const void *)p_gps_lat, sig_gps_lat, sizeof(sig_gps_lat)) == 0) {
+        g_orig_gps_lat_fmt = (g5_gps_exif_fmt_fn_t)make_thumb_trampoline_12(
+            p_gps_lat, (void *)g5_hook_gps_lat_fmt, "appFw.so gps_lat_fmt");
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 gps_lat_fmt hook", (unsigned)APPFW_OFF_GPS_LAT_FMT);
+    }
+
+    uintptr_t p_gps_dir = app_base + APPFW_OFF_GPS_DIR_FMT;
+    if (memcmp((const void *)p_gps_dir, sig_gps_dir, sizeof(sig_gps_dir)) == 0) {
+        g_orig_gps_dir_fmt = (g5_gps_exif_fmt_fn_t)make_thumb_trampoline_8(
+            p_gps_dir, (void *)g5_hook_gps_dir_fmt, "appFw.so gps_dir_fmt");
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 gps_dir_fmt hook", (unsigned)APPFW_OFF_GPS_DIR_FMT);
+    }
+
+    uintptr_t p_gps_lon = app_base + APPFW_OFF_GPS_LON_FMT;
+    if (memcmp((const void *)p_gps_lon, sig_gps_lon, sizeof(sig_gps_lon)) == 0) {
+        g_orig_gps_lon_fmt = (g5_gps_exif_fmt_fn_t)make_thumb_trampoline_12(
+            p_gps_lon, (void *)g5_hook_gps_lon_fmt, "appFw.so gps_lon_fmt");
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 gps_lon_fmt hook", (unsigned)APPFW_OFF_GPS_LON_FMT);
+    }
+
+    /* 常驻限频抓包：appFw -> QID 0x0056000f SDF 请求 68B 与回执 24B */
+    static const uint8_t sig_sdf_tx[16] = {
+        0x2du, 0xe9u, 0xf0u, 0x43u, 0xc9u, 0xb0u, 0x02u, 0xafu,
+        0x88u, 0x46u, 0x05u, 0x46u, 0x97u, 0xf8u, 0x38u, 0x91u
+    };
+    static const uint8_t sig_sdf_rx[16] = {
+        0xf0u, 0xb5u, 0xc9u, 0xb0u, 0x02u, 0xafu, 0x05u, 0x46u,
+        0x38u, 0x46u, 0x16u, 0x46u, 0x0cu, 0x46u, 0x66u, 0xf0u
+    };
+
+    uintptr_t p_sdf_tx = app_base + APPFW_OFF_SDF_IPC_TX;
+    if (memcmp((const void *)p_sdf_tx, sig_sdf_tx, sizeof(sig_sdf_tx)) == 0) {
+        g_orig_sdf_ipc_tx = (g5_sdf_ipc_tx_fn_t)make_thumb_trampoline_8(
+            p_sdf_tx, (void *)g5_hook_sdf_ipc_tx, "appFw.so sdf_ipc_tx");
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 sdf_ipc_tx hook", (unsigned)APPFW_OFF_SDF_IPC_TX);
+    }
+
+    uintptr_t p_sdf_rx = app_base + APPFW_OFF_SDF_IPC_RX;
+    if (memcmp((const void *)p_sdf_rx, sig_sdf_rx, sizeof(sig_sdf_rx)) == 0) {
+        g_orig_sdf_ipc_rx = (g5_sdf_ipc_rx_fn_t)make_thumb_trampoline_8(
+            p_sdf_rx, (void *)g5_hook_sdf_ipc_rx, "appFw.so sdf_ipc_rx");
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 sdf_ipc_rx hook", (unsigned)APPFW_OFF_SDF_IPC_RX);
     }
 
     /* 拦截 im.elf 关机挂起分发器 (0xae1c) 与 /sys/power/state 写入器 (0x9548) */

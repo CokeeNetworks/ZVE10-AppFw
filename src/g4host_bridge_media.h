@@ -2685,6 +2685,32 @@ static int g4media_wrap_mpr_set_issue_event(uint32_t evt_id, const void *param, 
                   g4media_rd32(ep + 0x08u), g4media_rd32(ep + 0x0cu));
         }
         g4media_log_movie_rec_status("evt1004", 0);
+    } else if (evt_id == 0x100fu) {
+        static uint32_t g4media_evt100f_log_cnt = 0u;
+        uint32_t c100f = __sync_add_and_fetch(&g4media_evt100f_log_cnt, 1u);
+        if (c100f <= 6u) {
+            const uint8_t *ep = (const uint8_t *)param;
+            if (ep != NULL && size >= 0x480u) {
+                const uint8_t *a0 = ep + 0xa0u;
+                const uint8_t *e3e8 = ep + 0x3e8u;
+                uint16_t lon_d0 = (uint16_t)e3e8[0x72u] | ((uint16_t)e3e8[0x73u] << 8);
+                uint16_t lon_d1 = (uint16_t)e3e8[0x76u] | ((uint16_t)e3e8[0x77u] << 8);
+                uint16_t lon_d2 = (uint16_t)e3e8[0x7au] | ((uint16_t)e3e8[0x7bu] << 8);
+                logf_("G4_MEDIA_MPR: SetIssueEvent(0x100f #%u): sz=0x%x hdr=[%08x %08x %08x %08x] a0=[%08x %08x %08x %08x] e3e8=[%08x %08x %08x %08x] gps_3e8(lat_v=%u lon_v=%u lon_d=[%u %u %u])",
+                      c100f, size,
+                      g4media_rd32(ep + 0x00u), g4media_rd32(ep + 0x04u),
+                      g4media_rd32(ep + 0x08u), g4media_rd32(ep + 0x0cu),
+                      g4media_rd32(a0 + 0x00u), g4media_rd32(a0 + 0x04u),
+                      g4media_rd32(a0 + 0x08u), g4media_rd32(a0 + 0x0cu),
+                      g4media_rd32(e3e8 + 0x00u), g4media_rd32(e3e8 + 0x04u),
+                      g4media_rd32(e3e8 + 0x08u), g4media_rd32(e3e8 + 0x0cu),
+                      (unsigned)e3e8[0x55u], (unsigned)e3e8[0x68u],
+                      (unsigned)lon_d0, (unsigned)lon_d1, (unsigned)lon_d2);
+            } else {
+                logf_("G4_MEDIA_MPR: SetIssueEvent(0x100f #%u): param=%p size=0x%x",
+                      c100f, param, size);
+            }
+        }
     } else if (g4media_cfys_take_log_slot(0)) {
         logf_("G4_MEDIA_MPR: SetIssueEvent(evt=0x%x, param=%p, size=0x%x)", evt_id, param, size);
     }
