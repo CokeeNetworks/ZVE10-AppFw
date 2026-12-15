@@ -130,9 +130,11 @@ typedef struct {
 typedef void (*g4backup_got_hook_cb_t)(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label);
 
 static pthread_mutex_t          g4backup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t          g4backup_io_lock = PTHREAD_MUTEX_INITIALIZER;
 static char                     g4backup_store_path[256] = G4BACKUP_DEFAULT_STORE_PATH;
 static int                      g4backup_loaded = 0;
 static int                      g4backup_dirty = 0;
+static uint64_t                 g4backup_dirty_gen = 0u;
 
 static g4backup_kv_entry_t     *g4backup_kv = NULL;
 static size_t                   g4backup_kv_count = 0u;
@@ -293,6 +295,7 @@ static inline int g4backup_kv_upsert_locked(uint32_t attr, uint32_t id, uint16_t
         }
         e->size = size;
         g4backup_dirty = 1;
+        g4backup_dirty_gen++;
         return 0;
     }
 
@@ -325,6 +328,7 @@ static inline int g4backup_kv_upsert_locked(uint32_t attr, uint32_t id, uint16_t
     }
     g4backup_kv_count++;
     g4backup_dirty = 1;
+    g4backup_dirty_gen++;
     return 0;
 }
 
@@ -526,9 +530,21 @@ static inline int g4backup_load_locked(void)
             free(body);
             return -1;
         }
-        (void)g4backup_kv_upsert_locked(rec.attr, rec.id, rec.size, body + off);
+        if (g4backup_kv_upsert_locked(rec.attr, rec.id, rec.size, body + off) != 0) {
+            logf_("G4_BACKUP_WARN: 存储文件记录写入 KV 失败 (id=0x%08x sz=%u)，中止解析", rec.id, (unsigned)rec.size);
+            g4backup_kv_clear_locked();
+            free(body);
+            return -1;
+        }
         g4backup_schema_record_locked(rec.id, rec.size);
         off += rec.size;
+    }
+    if (off != body_sz) {
+        logf_("G4_BACKUP_WARN: 存储文件尾部存在未解析字节 (off=%u != body_sz=%u)，安全丢弃",
+              (unsigned)off, (unsigned)body_sz);
+        g4backup_kv_clear_locked();
+        free(body);
+        return -1;
     }
     free(body);
     g4backup_dirty = 0; /* 刚从磁盘加载的条目不标记为脏 */
@@ -564,12 +580,14 @@ static inline int g4backup_read_effective_release_wo_lens(uint8_t *out_val, int 
 
 static inline int g4backup_flush_if_dirty(void)
 {
+    pthread_mutex_lock(&g4backup_io_lock);
     pthread_mutex_lock(&g4backup_lock);
     if (!g4backup_loaded) {
         (void)g4backup_load_locked();
     }
     if (!g4backup_dirty) {
         pthread_mutex_unlock(&g4backup_lock);
+        pthread_mutex_unlock(&g4backup_io_lock);
         return 0;
     }
 
@@ -581,6 +599,7 @@ static inline int g4backup_flush_if_dirty(void)
     uint8_t *buf = (uint8_t *)malloc(sizeof(g4backup_file_hdr_t) + body_sz);
     if (!buf) {
         pthread_mutex_unlock(&g4backup_lock);
+        pthread_mutex_unlock(&g4backup_io_lock);
         return -1;
     }
 
@@ -604,10 +623,17 @@ static inline int g4backup_flush_if_dirty(void)
     hdr.crc32   = g4backup_crc32_update(0u, buf + sizeof(hdr), body_sz);
     memcpy(buf, &hdr, sizeof(hdr));
 
-    g4backup_ensure_parent_dir(g4backup_store_path);
+    char store_path_copy[256];
+    snprintf(store_path_copy, sizeof(store_path_copy), "%s", g4backup_store_path);
+    uint64_t snap_gen = g4backup_dirty_gen;
+    uint32_t saved_cnt = hdr.count;
+    /* 锁内完成快照序列化后立即释放 g4backup_lock，避免 Flash 写盘/fsync 阻塞 KV 读写线程 */
+    pthread_mutex_unlock(&g4backup_lock);
+
+    g4backup_ensure_parent_dir(store_path_copy);
 
     char tmp_path[272];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g4backup_store_path);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", store_path_copy);
 
     int wflags = O_WRONLY | O_CREAT | O_TRUNC;
 #ifdef O_BINARY
@@ -617,7 +643,7 @@ static inline int g4backup_flush_if_dirty(void)
     if (fd < 0) {
         logf_("G4_BACKUP_WARN: 打开临时文件 '%s' 失败 errno=%d", tmp_path, errno);
         free(buf);
-        pthread_mutex_unlock(&g4backup_lock);
+        pthread_mutex_unlock(&g4backup_io_lock);
         return -1;
     }
     int wrc = g4backup_write_all_fd(fd, buf, sizeof(hdr) + body_sz);
@@ -626,7 +652,7 @@ static inline int g4backup_flush_if_dirty(void)
         logf_("G4_BACKUP_WARN: 写入临时文件 '%s' 失败 errno=%d", tmp_path, errno);
         close(fd);
         (void)unlink(tmp_path);
-        pthread_mutex_unlock(&g4backup_lock);
+        pthread_mutex_unlock(&g4backup_io_lock);
         return -1;
     }
 #ifndef _WIN32
@@ -638,20 +664,23 @@ static inline int g4backup_flush_if_dirty(void)
 
 #ifdef _WIN32
     /* Windows MSVCRT rename() 不允许覆盖已存在目标，测试环境先移除旧文件；Linux/ARM 严格保持 POSIX 原子 rename() */
-    (void)unlink(g4backup_store_path);
+    (void)unlink(store_path_copy);
 #endif
-    if (rename(tmp_path, g4backup_store_path) != 0) {
-        logf_("G4_BACKUP_WARN: rename('%s' -> '%s') 失败 errno=%d", tmp_path, g4backup_store_path, errno);
+    if (rename(tmp_path, store_path_copy) != 0) {
+        logf_("G4_BACKUP_WARN: rename('%s' -> '%s') 失败 errno=%d", tmp_path, store_path_copy, errno);
         (void)unlink(tmp_path);
-        pthread_mutex_unlock(&g4backup_lock);
+        pthread_mutex_unlock(&g4backup_io_lock);
         return -1;
     }
 
-    g4backup_dirty = 0;
-    uint32_t saved_cnt = hdr.count;
+    pthread_mutex_lock(&g4backup_lock);
+    if (g4backup_dirty_gen == snap_gen) {
+        g4backup_dirty = 0;
+    }
     pthread_mutex_unlock(&g4backup_lock);
+    pthread_mutex_unlock(&g4backup_io_lock);
     logf_("G4_BACKUP: 已原子落盘 %u 条设置 -> '%s' (%u B)",
-          saved_cnt, g4backup_store_path, (unsigned)(sizeof(hdr) + body_sz));
+          saved_cnt, store_path_copy, (unsigned)(sizeof(hdr) + body_sz));
     return 0;
 }
 

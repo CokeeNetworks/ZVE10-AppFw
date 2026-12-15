@@ -137,7 +137,7 @@ def main() -> int:
     if not (a.dry_run or a.flash):
         ap.error("需 --dry-run 或 --flash")
 
-    expected_start_lba = int(a.start_lba, 16)
+    expected_start_lba = int(a.start_lba, 0)
     if (a.partition == "nflasha5" or expected_start_lba == FORBIDDEN_SECTOR) and not a.allow_wbi:
         print(
             "[FATAL] 拒绝写入受保护分区 nflasha5 / 扇区 0x2C000（WBI1 头部）。"
@@ -173,7 +173,8 @@ def main() -> int:
         PROGRESS_FILE.unlink()
         print("  [*] 已清除历史进度")
 
-    pkey = f"toolkit:{a.partition}:{img.name}@{a.chunk_kb}k"
+    img_sha = sha256_file(img)
+    pkey = f"toolkit:{a.partition}:{img.name}:{img_sha[:16]}@{a.chunk_kb}k"
     done = load_progress(pkey)
     lo, hi = 0, total
     if a.range:
@@ -283,12 +284,18 @@ def main() -> int:
                 if a.diff_from or a.range:
                     print(f"[*] 正在执行 write-verify 回读比对 ({len(all_target_slices)} 段)...", flush=True)
                     t_v0 = time.monotonic()
-                    for off, expected_data, _ in all_target_slices:
+                    failed_chunks: set[int] = set()
+                    for off, expected_data, covered_chunks in all_target_slices:
                         actual = client.fetch_range(a.partition, off, len(expected_data))
                         if actual != expected_data:
-                            raise RuntimeError(
-                                f"回读校验失败: offset=0x{off:08x} len={len(expected_data)}"
-                            )
+                            failed_chunks.update(covered_chunks)
+                    if failed_chunks:
+                        done.difference_update(failed_chunks)
+                        save_progress(pkey, done)
+                        remaining_chunks = sorted(failed_chunks)
+                        raise RuntimeError(
+                            f"回读校验失败: {len(failed_chunks)} 个块不一致（已从进度中撤销待重刷）"
+                        )
                     print(
                         f"[+] 回读逐字节校验 100% 一致！({len(all_target_slices)} 段, "
                         f"用时 {time.monotonic() - t_v0:.2f}s)",
@@ -297,7 +304,7 @@ def main() -> int:
                 else:
                     print("[*] 正在执行整分区 fetch SHA-256 回读核验...", flush=True)
                     t_v0 = time.monotonic()
-                    expect_sha = sha256_file(img)
+                    expect_sha = img_sha
                     actual_sha = client.fetch_sha256(
                         a.partition,
                         part_size,
@@ -308,7 +315,13 @@ def main() -> int:
                         ),
                     )
                     if actual_sha != expect_sha:
-                        raise RuntimeError(f"全盘 SHA-256 不一致: 设备 {actual_sha} != 镜像 {expect_sha}")
+                        all_chunks = {c for _, _, cc in all_target_slices for c in cc}
+                        done.difference_update(all_chunks)
+                        save_progress(pkey, done)
+                        remaining_chunks = sorted(all_chunks)
+                        raise RuntimeError(
+                            f"全盘 SHA-256 不一致: 设备 {actual_sha} != 镜像 {expect_sha}（已撤销进度）"
+                        )
                     print(
                         f"[+] 全盘回读 SHA-256 校验 100% 一致: {actual_sha} ({time.monotonic() - t_v0:.1f}s)",
                         flush=True,

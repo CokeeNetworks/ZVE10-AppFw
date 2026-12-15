@@ -41,6 +41,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/mman.h>
@@ -1005,7 +1006,17 @@ static void g4media_inject_media_in_if_ready(uint32_t media_id)
 static void g4media_hook_init_media(void)
 {
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int is_g4_host = (api->available != 0) || (dlopen("libObj.so", RTLD_NOLOAD | RTLD_LAZY) != NULL);
+    static int g4media_libobj_present = -1;
+    if (api->available == 0 && g4media_libobj_present < 0) {
+        void *h_obj = dlopen("libObj.so", RTLD_NOLOAD | RTLD_LAZY);
+        if (h_obj != NULL) {
+            dlclose(h_obj);
+            g4media_libobj_present = 1;
+        } else {
+            g4media_libobj_present = 0;
+        }
+    }
+    int is_g4_host = (api->available != 0) || (g4media_libobj_present == 1);
 
     if (g4media_app_base && is_g4_host) {
         uintptr_t insn1 = g4media_app_base + G4MEDIA_OFF_INIT_FLAG_SLOT1_INSN;
@@ -2022,7 +2033,7 @@ static volatile uint32_t                             g4media_cfys_log_budget    
 static volatile uint32_t                             g4media_movie_diag_budget                    = 96u;
 static volatile uint32_t                             g4media_drive_raw_logged                   = 0u;
 static g4media_dmm_slot_t                            g4media_dmm_slots[G4MEDIA_DMM_MAX_SLOTS];
-static volatile uint32_t                             g4media_dmm_lock                             = 0u;
+static pthread_mutex_t                               g4media_dmm_lock                             = PTHREAD_MUTEX_INITIALIZER;
 
 static inline uint16_t g4media_rd16(const uint8_t *p)
 {
@@ -3094,7 +3105,7 @@ static void *g4media_hook_dmm_alloc_core(uint32_t unit_type, uint32_t a1, uint32
         }
 
         uint16_t handle = 0u;
-        while (__sync_lock_test_and_set(&g4media_dmm_lock, 1u)) {}
+        pthread_mutex_lock(&g4media_dmm_lock);
         for (size_t i = 0u; i < G4MEDIA_DMM_MAX_SLOTS; i++) {
             if (!g4media_dmm_slots[i].in_use) {
                 handle = (uint16_t)(G4MEDIA_DMM_HANDLE_BASE + i);
@@ -3106,7 +3117,7 @@ static void *g4media_hook_dmm_alloc_core(uint32_t unit_type, uint32_t a1, uint32
                 break;
             }
         }
-        __sync_lock_release(&g4media_dmm_lock);
+        pthread_mutex_unlock(&g4media_dmm_lock);
 
         if (handle == 0u) {
             munmap(buf, G4MEDIA_DMM_DCF_MMAP_SIZE);
@@ -3142,7 +3153,7 @@ static int g4media_hook_dmm_close_and_free(uint32_t unit_handle)
         void *addr = NULL;
         size_t sz  = 0u;
         uint32_t utype = 0u;
-        while (__sync_lock_test_and_set(&g4media_dmm_lock, 1u)) {}
+        pthread_mutex_lock(&g4media_dmm_lock);
         if (g4media_dmm_slots[idx].in_use && g4media_dmm_slots[idx].handle == h) {
             addr  = g4media_dmm_slots[idx].addr;
             sz    = g4media_dmm_slots[idx].size;
@@ -3153,7 +3164,7 @@ static int g4media_hook_dmm_close_and_free(uint32_t unit_handle)
             g4media_dmm_slots[idx].handle    = 0u;
             g4media_dmm_slots[idx].unit_type = 0u;
         }
-        __sync_lock_release(&g4media_dmm_lock);
+        pthread_mutex_unlock(&g4media_dmm_lock);
 
         if (addr != NULL && sz > 0u) {
             munmap(addr, sz);
@@ -3190,7 +3201,9 @@ static int g4media_wrap_codec_send_msg_to_avbbc(void *payload_mpr, void *payload
     uint8_t  file_fmt = pm ? pm[0x14u] : 0u;
     uint32_t msg_id   = pm ? g4media_rd32(pm + 0x1cu) : 0u;
     uint32_t virt_u32 = pm ? g4media_rd32(pm + 0x20u) : 0u;
-    uint8_t *virt_buf = ((uintptr_t)virt_u32 >= 0x10000u) ? (uint8_t *)(uintptr_t)virt_u32 : NULL;
+    /* 安全地址范围与对齐检查（不限制 msg_id，保持全量 AVBBC 录播消息可观测） */
+    int virt_safe = (virt_u32 >= 0x10000u && virt_u32 < 0xf0000000u && (virt_u32 & 3u) == 0u);
+    uint8_t *virt_buf = virt_safe ? (uint8_t *)(uintptr_t)virt_u32 : NULL;
 
     int tr = g4media_translate_avbbc_send(pm, virt_buf);
     uint32_t new_sz = pm ? g4media_rd32(pm + 0x08u) : 0u;
@@ -3206,7 +3219,7 @@ static int g4media_wrap_codec_send_msg_to_avbbc(void *payload_mpr, void *payload
     }
 
     if (do_log) {
-        if (virt_buf != NULL && new_sz >= 4u) {
+        if (virt_buf != NULL && new_sz >= 4u && new_sz <= 0x100000u) {
             uint32_t dump_sz = (new_sz < 32u) ? new_sz : 32u;
             uint32_t v[8] = { 0u };
             uint32_t n_dw = dump_sz / 4u;
@@ -3236,13 +3249,13 @@ static int g4media_wrap_codec_send_msg_to_avbbc(void *payload_mpr, void *payload
     return rc;
 }
 
+/* 仅安全读取首个 4 字节字段，避免短参数结构体（如 4B 句柄/标志位）日志越界读取 */
 static inline void g4media_log_in_param_4(const char *tag, const char *fn_name, const void *in_param)
 {
     const uint8_t *p = (const uint8_t *)in_param;
-    logf_("%s %s ENTER(param=%p p0..3=[0x%x 0x%x 0x%x 0x%x])",
+    logf_("%s %s ENTER(param=%p p0=0x%x)",
           tag, fn_name, in_param,
-          p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
-          p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u);
+          p ? g4media_rd32(p + 0x00u) : 0u);
 }
 
 static int g4media_wrap_mpr_prepare_rec_start(const void *in_param, void *out_param)

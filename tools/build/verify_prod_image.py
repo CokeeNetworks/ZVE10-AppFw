@@ -20,6 +20,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -47,6 +48,17 @@ def win_to_wsl(p: Path) -> str:
     if len(s) >= 2 and s[1] == ":":
         return f"/mnt/{s[0].lower()}{s[2:]}"
     return s
+
+
+def sha256_file(path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            buf = fp.read(chunk_size)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
 
 
 def read_full_inode(reader: Ext2Reader, ino: int) -> dict:
@@ -248,7 +260,7 @@ def verify_factory_checksums() -> None:
         p = FACTORY_DIR / fname
         if not p.is_file():
             continue
-        actual_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+        actual_sha = sha256_file(p)
         assert actual_sha == expected_sha, f"只读备份 {fname} SHA256 被篡改: {actual_sha} != {expected_sha}"
         if len(parts) >= 3:
             expected_sz = int(parts[2])
@@ -259,15 +271,18 @@ def verify_factory_checksums() -> None:
 
 
 def run_wsl_e2fsck(img: Path) -> None:
-    img_wsl = win_to_wsl(img)
-    res = subprocess.run(
-        ["wsl", "-u", "root", "-e", "/sbin/e2fsck", "-fn", img_wsl],
-        capture_output=True,
-    )
+    if sys.platform == "win32":
+        cmd = ["wsl", "-u", "root", "-e", "/sbin/e2fsck", "-fn", win_to_wsl(img)]
+        tag = "WSL"
+    else:
+        e2fsck_bin = shutil.which("e2fsck") or "/sbin/e2fsck"
+        cmd = [e2fsck_bin, "-fn", str(img)]
+        tag = "Linux"
+    res = subprocess.run(cmd, capture_output=True)
     out = res.stdout.decode("utf-8", errors="replace") + res.stderr.decode("utf-8", errors="replace")
-    assert res.returncode == 0, f"WSL e2fsck -fn 失败 (rc={res.returncode}):\n{out}"
+    assert res.returncode == 0, f"{tag} e2fsck -fn 失败 (rc={res.returncode}):\n{out}"
     summary_line = [ln for ln in out.splitlines() if "files" in ln and "blocks" in ln]
-    print(f"[PASS] WSL e2fsck -fn 只读检查通过: {summary_line[-1] if summary_line else out.strip()}")
+    print(f"[PASS] {tag} e2fsck -fn 只读检查通过: {summary_line[-1] if summary_line else out.strip()}")
 
 
 def main() -> int:
@@ -304,7 +319,7 @@ def main() -> int:
     assert magic == 0xEF53, f"ext2 superblock 魔数错误: 0x{magic:04x}"
     assert blocks_cnt == EXPECTED_BLOCKS, f"ext2 块数错误: {blocks_cnt} != {EXPECTED_BLOCKS}"
     assert (1024 << log_bs) == 1024, f"ext2 块大小错误: {1024 << log_bs}"
-    img_sha = hashlib.sha256(img.read_bytes()).hexdigest()
+    img_sha = sha256_file(img)
     print(f"[PASS] 镜像基础格式检查: {img.name} ({size:,} B, blocks={blocks_cnt}, sha256={img_sha})")
 
     run_wsl_e2fsck(img)

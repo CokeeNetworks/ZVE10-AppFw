@@ -80,6 +80,7 @@ def main() -> int:
     parser.add_argument("--skip-wbi", action="store_true", default=True, help="跳过 0x2C000 WBI1 写入（默认跳过）")
     parser.add_argument("--write-wbi", action="store_true", help="强制写回 nflasha5 (0x2C000) WBI1 引导头")
     parser.add_argument("--no-verify", action="store_true", help="跳过刷写后全盘 SHA-256 回读校验")
+    parser.add_argument("--max-rounds", type=int, default=10, help="最大掉线重连轮次，默认 10")
     parser.add_argument("--ping", type=float, default=0.0, help="兼容保留参数（stage2-flash 已内置 Darwin 0x16 保活）")
     args = parser.parse_args()
 
@@ -88,6 +89,9 @@ def main() -> int:
     print("==================================================================")
 
     assert FACTORY_IMAGE.exists(), f"原厂镜像不存在: {FACTORY_IMAGE}"
+    if args.write_wbi and not FACTORY_A5.exists():
+        print(f"[FATAL] 已指定 --write-wbi 但缺少原厂 nflasha5.bin: {FACTORY_A5}", flush=True)
+        return 1
     img_size = FACTORY_IMAGE.stat().st_size
     assert img_size == IMAGE_SIZE, f"镜像尺寸异常: {img_size} != {IMAGE_SIZE}"
 
@@ -112,7 +116,10 @@ def main() -> int:
     print(f"[*] 剩余待写入片: {len(remaining_offsets)} 片")
 
     t_start = time.monotonic()
-    while remaining_offsets:
+    verified_ok = bool(args.no_verify and not args.write_wbi)
+    rounds = 0
+    while (remaining_offsets or not verified_ok) and rounds < args.max_rounds:
+        rounds += 1
         client = ToolkitFastbootClient()
         try:
             client.connect(timeout=60.0, allow_writer=True, verbose=True)
@@ -125,35 +132,36 @@ def main() -> int:
                     f"分区 {PARTITION_NAME} 参数异常: start=0x{part_start:x} size={part_size}"
                 )
 
-            round_start = time.monotonic()
-            with FACTORY_IMAGE.open("rb") as f:
-                for idx, off in enumerate(list(remaining_offsets), 1):
-                    want = min(MAX_RAW_BYTES_PER_SLICE, IMAGE_SIZE - off)
-                    f.seek(off)
-                    data = f.read(want)
-                    if len(data) != want:
-                        raise RuntimeError(f"读取镜像偏移 0x{off:x} 截断")
+            if remaining_offsets:
+                round_start = time.monotonic()
+                with FACTORY_IMAGE.open("rb") as f:
+                    for idx, off in enumerate(list(remaining_offsets), 1):
+                        want = min(MAX_RAW_BYTES_PER_SLICE, IMAGE_SIZE - off)
+                        f.seek(off)
+                        data = f.read(want)
+                        if len(data) != want:
+                            raise RuntimeError(f"读取镜像偏移 0x{off:x} 截断")
 
-                    t0 = time.monotonic()
-                    client.flash_sparse_slices(PARTITION_NAME, IMAGE_SIZE, [(off, data)])
-                    dt = time.monotonic() - t0
+                        t0 = time.monotonic()
+                        client.flash_sparse_slices(PARTITION_NAME, IMAGE_SIZE, [(off, data)])
+                        dt = time.monotonic() - t0
 
-                    completed_offsets.add(off)
-                    remaining_offsets.pop(0)
-                    if len(completed_offsets) % 5 == 0 or not remaining_offsets:
-                        save_progress(completed_offsets)
+                        completed_offsets.add(off)
+                        remaining_offsets.pop(0)
+                        if len(completed_offsets) % 5 == 0 or not remaining_offsets:
+                            save_progress(completed_offsets)
 
-                    done_cnt = len(completed_offsets)
-                    pct = done_cnt / len(slice_offsets) * 100.0
-                    speed = (want / (1024 * 1024)) / dt if dt > 0 else 0.0
-                    el = time.monotonic() - round_start
-                    eta = (el / idx) * len(remaining_offsets) if idx > 0 else 0.0
-                    if done_cnt % 10 == 0 or not remaining_offsets:
-                        print(
-                            f"[{done_cnt:3d}/{len(slice_offsets)} | {pct:5.1f}%] off=0x{off:08x} "
-                            f"OKAY ({dt:.2f}s, {speed:5.2f} MB/s) | 剩余: {format_duration(eta)}",
-                            flush=True,
-                        )
+                        done_cnt = len(completed_offsets)
+                        pct = done_cnt / len(slice_offsets) * 100.0
+                        speed = (want / (1024 * 1024)) / dt if dt > 0 else 0.0
+                        el = time.monotonic() - round_start
+                        eta = (el / idx) * len(remaining_offsets) if idx > 0 else 0.0
+                        if done_cnt % 10 == 0 or not remaining_offsets:
+                            print(
+                                f"[{done_cnt:3d}/{len(slice_offsets)} | {pct:5.1f}%] off=0x{off:08x} "
+                                f"OKAY ({dt:.2f}s, {speed:5.2f} MB/s) | 剩余: {format_duration(eta)}",
+                                flush=True,
+                            )
 
             if not args.no_verify:
                 print("[*] 正在通过 fetch:nflasha15 执行全分区 SHA-256 回读核验...", flush=True)
@@ -167,22 +175,26 @@ def main() -> int:
                     ),
                 )
                 if readback_sha != EXPECTED_SHA256:
-                    raise RuntimeError(f"回读校验失败: {readback_sha} != {EXPECTED_SHA256}")
+                    raise FatalConfigError(f"回读校验失败: {readback_sha} != {EXPECTED_SHA256}")
                 print(f"[+] 全盘回读 SHA-256 核验 100% 一致: {readback_sha}", flush=True)
 
-            if args.write_wbi and FACTORY_A5.exists():
+            if args.write_wbi:
+                if "nflasha5" not in parts:
+                    raise FatalConfigError("已指定 --write-wbi 但分区表中未找到 nflasha5")
                 print("[*] 正在写回原厂 WBI1 引导头 (nflasha5 @ 0x2C000)...", flush=True)
                 a5_start, _, _ = parts["nflasha5"]
                 if a5_start != 0x2C000 * 512:
-                    raise RuntimeError(f"nflasha5 起始偏移异常: 0x{a5_start:x}")
+                    raise FatalConfigError(f"nflasha5 起始偏移异常: 0x{a5_start:x}")
                 fac_wbi = FACTORY_A5.read_bytes()[:512]
                 client.flash_raw("nflasha5", fac_wbi)
                 back_wbi = client.fetch_exact("nflasha5", 0, 512)
                 if back_wbi != fac_wbi:
-                    raise RuntimeError("WBI1 回读校验不一致")
+                    raise FatalConfigError("WBI1 回读校验不一致")
                 print("[+] 原厂 WBI1 引导头固化并回读校验通过！", flush=True)
             else:
                 print("[*] [SAFETY] 已跳过 nflasha5 (0x2C000 WBI1) 写入，保持原厂引导头完好无损。", flush=True)
+
+            verified_ok = True
 
         except FatalConfigError as e:
             print(f"\n[FATAL] {e}", flush=True)
@@ -194,6 +206,14 @@ def main() -> int:
             time.sleep(1.0)
         finally:
             client.close()
+
+    if remaining_offsets or not verified_ok:
+        print(
+            f"\n[FATAL] 达到最大重连轮次 ({args.max_rounds})，恢复未完成 "
+            f"(剩余分片={len(remaining_offsets)}, verified_ok={verified_ok})。",
+            flush=True,
+        )
+        return 1
 
     print("\n==================================================================")
     print(f" [★] 恭喜！Sony ZV-E10 全量 300MB 原厂固件已 100% 恢复完成 (耗时 {format_duration(time.monotonic() - t_start)})！")

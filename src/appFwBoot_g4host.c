@@ -35,6 +35,9 @@
 #ifndef SYS_tgkill
 #define SYS_tgkill 268
 #endif
+#ifndef SYS_exit
+#define SYS_exit 1
+#endif
 
 #ifndef ASTRA_STACK_SIZE
 #define ASTRA_STACK_SIZE (16u * 1024u * 1024u)
@@ -364,12 +367,18 @@ static int g5_present_unpack(unsigned char *dst, size_t ds,
 
 #endif /* !ZVE10_REAL_DEVICE */
 
-/* Thumb 绝对跳转安装器（8 字节：ldr.w pc, [pc, #0] + 4 字节绝对目标） */
+/* Thumb 绝对跳转安装器（8 字节：ldr.w pc, [pc, #0] + 4 字节绝对目标，要求 4B 对齐） */
 static void patch_thumb_jump(void *target, void *replacement, const char *name)
 {
     uintptr_t addr = (uintptr_t)target & ~1u;
+    if ((addr & 3u) != 0u) {
+        logf_("HOOK_ERR: %s (%p) 非 4 字节对齐，拒绝写入 8B Thumb 跳板（请改用 patch_thumb_jump_unaligned12）",
+              name, (void *)addr);
+        return;
+    }
     uintptr_t page = addr & ~4095u;
-    if (mprotect((void *)page, 4096 * 2, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+    size_t mlen = ((addr & 4095u) + 8u > 4096u) ? 8192u : 4096u;
+    if (mprotect((void *)page, mlen, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
         unsigned char *p = (unsigned char *)addr;
         p[0] = 0xdf; p[1] = 0xf8; p[2] = 0x00; p[3] = 0xf0; /* ldr.w pc, [pc, #0] */
         uint32_t to = (uint32_t)(uintptr_t)replacement;
@@ -377,7 +386,7 @@ static void patch_thumb_jump(void *target, void *replacement, const char *name)
         __builtin___clear_cache((char *)addr, (char *)addr + 8);
         logf_("HOOK: %s (%p -> %p) 安装成功", name, (void *)addr, replacement);
     } else {
-        logf_("HOOK: %s (%p) mprotect 失败 errno=%d", name, (void *)addr, errno);
+        logf_("HOOK: %s (%p) mprotect(%zu) 失败 errno=%d", name, (void *)addr, mlen, errno);
     }
 }
 
@@ -4151,19 +4160,19 @@ static void logf_(const char *fmt, ...)
     va_end(ap);
     if (n > (int)sizeof buf - 2) n = sizeof buf - 2;
     buf[n++] = '\n';
+    int fd = __atomic_load_n(&g_logfd, __ATOMIC_ACQUIRE);
     pthread_mutex_lock(&g_logmu);
-    write(2, buf, n); /* 实时输出至控制台/QEMU串口 */
-    if (g_logfd >= 0) { (void)write(g_logfd, buf, n); /* 生产优化：去除 fsync，由内核 page cache 异步刷入 Flash，彻底消除 Flash I/O 阻塞 */ }
+    (void)write(2, buf, n); /* 实时输出至控制台/QEMU串口 */
+    if (fd >= 0) { (void)write(fd, buf, n); /* 生产优化：去除 fsync，由内核 page cache 异步刷入 Flash，彻底消除 Flash I/O 阻塞 */ }
     pthread_mutex_unlock(&g_logmu);
 }
 
 static void logf_flush_sync(void)
 {
-    pthread_mutex_lock(&g_logmu);
-    if (g_logfd >= 0) {
-        (void)fsync(g_logfd);
+    int fd = __atomic_load_n(&g_logfd, __ATOMIC_ACQUIRE);
+    if (fd >= 0) {
+        (void)fsync(fd);
     }
-    pthread_mutex_unlock(&g_logmu);
 }
 
 static int read_int(const char *path, int dflt)
@@ -4332,78 +4341,168 @@ static void init_libobj_context_stub(void)
 __attribute__((minsize, cold))
 static int fallback_g4(const char *why);
 
-/* ---------- 增强崩溃取证：宿主免疫模式 ---------- */
+/* ---------- 增强崩溃取证：宿主免疫模式（strict async-signal-safe） ---------- */
 static struct sigaction g_old[32];
+static uint8_t s_crash_altstack[32768] __attribute__((aligned(16)));
+
+static void crash_append_str(char *buf, size_t cap, size_t *pos, const char *s)
+{
+    if (!s) return;
+    while (*s && *pos + 1u < cap) {
+        buf[(*pos)++] = *s++;
+    }
+}
+
+static void crash_append_hex(char *buf, size_t cap, size_t *pos, unsigned long v)
+{
+    static const char k_hex[] = "0123456789abcdef";
+    crash_append_str(buf, cap, pos, "0x");
+    char tmp[16];
+    int n = 0;
+    do {
+        tmp[n++] = k_hex[v & 0xfu];
+        v >>= 4;
+    } while (v != 0ul && n < (int)sizeof(tmp));
+    while (n > 0 && *pos + 1u < cap) {
+        buf[(*pos)++] = tmp[--n];
+    }
+}
+
+static void crash_append_dec(char *buf, size_t cap, size_t *pos, long v)
+{
+    unsigned long uv;
+    if (v < 0) {
+        if (*pos + 1u < cap) buf[(*pos)++] = '-';
+        uv = (unsigned long)(-(v + 1)) + 1ul;
+    } else {
+        uv = (unsigned long)v;
+    }
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + (uv % 10ul));
+        uv /= 10ul;
+    } while (uv != 0ul && n < (int)sizeof(tmp));
+    while (n > 0 && *pos + 1u < cap) {
+        buf[(*pos)++] = tmp[--n];
+    }
+}
+
+static void crash_write_raw(const char *buf, size_t len)
+{
+    if (!buf || len == 0u) return;
+    (void)write(2, buf, len);
+    int fd = __atomic_load_n(&g_logfd, __ATOMIC_ACQUIRE);
+    if (fd >= 0) {
+        (void)write(fd, buf, len);
+    }
+}
+
+static void crash_bump_failcnt_async_safe(void)
+{
+    int fails = 0;
+    int fd = open(FAILCNT_PATH, O_RDONLY);
+    if (fd >= 0) {
+        char b[16];
+        ssize_t n = read(fd, b, sizeof(b) - 1u);
+        close(fd);
+        for (ssize_t i = 0; i < n; i++) {
+            if (b[i] >= '0' && b[i] <= '9') {
+                fails = fails * 10 + (b[i] - '0');
+            } else {
+                break;
+            }
+        }
+    }
+    fails++;
+    char out[24];
+    size_t pos = 0u;
+    crash_append_dec(out, sizeof(out), &pos, (long)fails);
+    if (pos < sizeof(out)) out[pos++] = '\n';
+    int wfd = open(FAILCNT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (wfd >= 0) {
+        (void)write(wfd, out, pos);
+        close(wfd);
+    }
+}
 
 static void crash_handler(int sig, siginfo_t *si, void *uc_)
 {
     ucontext_t *uc = (ucontext_t *)uc_;
-    Dl_info a = {0}, b = {0};
-    uintptr_t pc = uc->uc_mcontext.arm_pc, lr = uc->uc_mcontext.arm_lr;
-    dladdr((void *)pc, &a);
-    dladdr((void *)lr, &b);
-    logf_("CRASH sig=%d tid=%ld fault=%p pc=%p(%s+0x%lx %s) lr=%p(%s+0x%lx %s) sp=%p",
-          sig, (long)syscall(224), si->si_addr,
-          (void *)pc, a.dli_sname ? a.dli_sname : "?", (unsigned long)(pc - (uintptr_t)a.dli_fbase), a.dli_fname ? a.dli_fname : "?",
-          (void *)lr, b.dli_sname ? b.dli_sname : "?", (unsigned long)(lr - (uintptr_t)b.dli_fbase), b.dli_fname ? b.dli_fname : "?",
-          (void *)uc->uc_mcontext.arm_sp);
+    char out[512];
+    size_t pos = 0u;
 
-    logf_("REG R0=%#lx R1=%#lx R2=%#lx R3=%#lx",
-          (unsigned long)uc->uc_mcontext.arm_r0, (unsigned long)uc->uc_mcontext.arm_r1,
-          (unsigned long)uc->uc_mcontext.arm_r2, (unsigned long)uc->uc_mcontext.arm_r3);
-    logf_("REG R4=%#lx R5=%#lx R6=%#lx R7=%#lx R8=%#lx R9=%#lx R10=%#lx FP=%#lx IP=%#lx",
-          (unsigned long)uc->uc_mcontext.arm_r4, (unsigned long)uc->uc_mcontext.arm_r5,
-          (unsigned long)uc->uc_mcontext.arm_r6, (unsigned long)uc->uc_mcontext.arm_r7,
-          (unsigned long)uc->uc_mcontext.arm_r8, (unsigned long)uc->uc_mcontext.arm_r9,
-          (unsigned long)uc->uc_mcontext.arm_r10, (unsigned long)uc->uc_mcontext.arm_fp,
-          (unsigned long)uc->uc_mcontext.arm_ip);
-
-    /* 栈回溯：扫描栈上指针解析函数调用链 */
-    uintptr_t *sp_ptr = (uintptr_t *)uc->uc_mcontext.arm_sp;
-    logf_("=== STACK UNWIND (sp=%p) ===", sp_ptr);
-    logf_("SP RAW: [0..3]=%08lx %08lx %08lx %08lx [4..7]=%08lx %08lx %08lx %08lx",
-          (unsigned long)sp_ptr[0], (unsigned long)sp_ptr[1], (unsigned long)sp_ptr[2], (unsigned long)sp_ptr[3],
-          (unsigned long)sp_ptr[4], (unsigned long)sp_ptr[5], (unsigned long)sp_ptr[6], (unsigned long)sp_ptr[7]);
-    for (int i = 0; i < 48; i++) {
-        uintptr_t val = sp_ptr[i];
-        Dl_info dli = {0};
-        if (dladdr((void *)val, &dli) && dli.dli_fbase) {
-            if (dli.dli_sname) {
-                logf_("  [#%02d +%03d] 0x%08lx: %s+0x%lx (%s)",
-                      i, i * 4, (unsigned long)val,
-                      dli.dli_sname,
-                      (unsigned long)(val - (uintptr_t)dli.dli_saddr),
-                      dli.dli_fname ? dli.dli_fname : "?");
-            } else {
-                logf_("  [#%02d +%03d] 0x%08lx: ?+0x%lx (%s)",
-                      i, i * 4, (unsigned long)val,
-                      (unsigned long)(val - (uintptr_t)dli.dli_fbase),
-                      dli.dli_fname ? dli.dli_fname : "?");
-            }
-        }
+    crash_append_str(out, sizeof(out), &pos, "[CRASH] sig=");
+    crash_append_dec(out, sizeof(out), &pos, (long)sig);
+    crash_append_str(out, sizeof(out), &pos, " tid=");
+    crash_append_dec(out, sizeof(out), &pos, (long)syscall(SYS_gettid));
+    crash_append_str(out, sizeof(out), &pos, " fault=");
+    crash_append_hex(out, sizeof(out), &pos, si ? (unsigned long)(uintptr_t)si->si_addr : 0ul);
+    if (uc != NULL) {
+        crash_append_str(out, sizeof(out), &pos, " pc=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_pc);
+        crash_append_str(out, sizeof(out), &pos, " lr=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_lr);
+        crash_append_str(out, sizeof(out), &pos, " sp=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_sp);
     }
-    logf_("=== END STACK UNWIND ===");
+    crash_append_str(out, sizeof(out), &pos, "\n");
+    crash_write_raw(out, pos);
 
-    /* 若为诊断抓栈信号 SIGUSR2 或软件 raise(SIGTRAP) 断言，记录栈快照后放行返回 */
+    if (uc != NULL) {
+        pos = 0u;
+        crash_append_str(out, sizeof(out), &pos, "[REG] R0=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r0);
+        crash_append_str(out, sizeof(out), &pos, " R1=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r1);
+        crash_append_str(out, sizeof(out), &pos, " R2=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r2);
+        crash_append_str(out, sizeof(out), &pos, " R3=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r3);
+        crash_append_str(out, sizeof(out), &pos, " R4=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r4);
+        crash_append_str(out, sizeof(out), &pos, " R5=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r5);
+        crash_append_str(out, sizeof(out), &pos, " R6=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r6);
+        crash_append_str(out, sizeof(out), &pos, " R7=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r7);
+        crash_append_str(out, sizeof(out), &pos, " R8=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r8);
+        crash_append_str(out, sizeof(out), &pos, " R9=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r9);
+        crash_append_str(out, sizeof(out), &pos, " R10=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_r10);
+        crash_append_str(out, sizeof(out), &pos, " FP=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_fp);
+        crash_append_str(out, sizeof(out), &pos, " IP=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_ip);
+        crash_append_str(out, sizeof(out), &pos, "\n");
+        crash_write_raw(out, pos);
+    }
+
+    /* 若为诊断抓栈信号 SIGUSR2 或软件 raise(SIGTRAP) 断言，记录寄存器后放行返回 */
     if (sig == SIGUSR2 || (sig == SIGTRAP && (!si || si->si_code <= 0))) {
         if (sig == SIGTRAP) {
-            logf_("ASTRA_SIGTRAP_BYPASSED: raise(5) 软断言已拦截记录并安全放行 (si_code=%d)", si ? si->si_code : 0);
+            static const char k_trap[] = "[CRASH] ASTRA_SIGTRAP_BYPASSED: soft SIGTRAP bypassed\n";
+            crash_write_raw(k_trap, sizeof(k_trap) - 1u);
         }
         return;
     }
 
-    /* 宿主保护机制：不向宿主 raise(sig)，区分主 UI 线程与后台辅助子线程 */
+    /* 宿主保护机制：不向宿主 raise(sig)，仅终止崩溃线程以保全 im.elf */
     pthread_t me = pthread_self();
     int is_main = g_astra_th && pthread_equal(me, g_astra_th);
     if (is_main) {
-        g_astra_running = 0;
-        int fails = read_int(FAILCNT_PATH, 0);
-        write_int(FAILCNT_PATH, fails + 1);
-        logf_("IMMUNITY PROTECTION: Main AppFw thread crashed (sig=%d), host im.elf preserved!", sig);
+        __atomic_store_n(&g_astra_running, 0, __ATOMIC_RELEASE);
+        crash_bump_failcnt_async_safe();
+        static const char k_main[] = "[CRASH] IMMUNITY: Main AppFw thread crashed, host im.elf preserved\n";
+        crash_write_raw(k_main, sizeof(k_main) - 1u);
     } else {
-        logf_("IMMUNITY PROTECTION: Background sub-thread crashed (sig=%d), terminating sub-thread and keeping ASTRA main UI alive!", sig);
+        static const char k_sub[] = "[CRASH] IMMUNITY: Sub-thread crashed, terminating thread only\n";
+        crash_write_raw(k_sub, sizeof(k_sub) - 1u);
     }
-    pthread_exit(NULL);
+    (void)syscall(SYS_exit, 0);
 }
 
 static void dump_all_threads_status(void)
@@ -4480,6 +4579,15 @@ static void dump_all_threads_status(void)
 
 static void install_crash_logger(void)
 {
+    stack_t ss;
+    memset(&ss, 0, sizeof ss);
+    ss.ss_sp = s_crash_altstack;
+    ss.ss_size = sizeof(s_crash_altstack);
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0) {
+        logf_("CRASH_WARN: sigaltstack(32KB) 失败 errno=%d", errno);
+    }
+
     static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP };
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -6766,6 +6874,8 @@ static volatile int g_rep_boot_key_patched = 0;
 static volatile int g_menu_boot_completed = 0;
 static volatile int g_menu_fallback_queued = 0;
 static volatile int g_in_poweroff_seq = 0;
+static volatile uint32_t g_poweroff_seq_ts_ms = 0u;
+#define G5_POWEROFF_SEQ_TIMEOUT_MS 15000u
 
 static pcm_open_screen_fn_t         g_orig_pcm_open_screen = NULL;
 static scr0039_open_fn_t            g_orig_scr0039_open = NULL;
@@ -7100,6 +7210,8 @@ static uint32_t g5_hook_caution_nolens_check(void)
 static void g5_hook_mpr_power_off(const void *in, uint32_t *out_err)
 {
     (void)in;
+    uint32_t now_ms = (uint32_t)g5_msec_now();
+    __atomic_store_n(&g_poweroff_seq_ts_ms, (now_ms == 0u) ? 1u : now_ms, __ATOMIC_RELEASE);
     __atomic_store_n(&g_in_poweroff_seq, 1, __ATOMIC_RELEASE);
     int fl = g4backup_flush_if_dirty();
     sync();
@@ -7117,12 +7229,20 @@ static void g5_hook_panel_out_busy(const void *in, uint32_t *out_busy)
     } else if (out_busy) {
         *out_busy = 0u;
     }
-    if (__atomic_load_n(&g_in_poweroff_seq, __ATOMIC_ACQUIRE) != 0 &&
-        out_busy != NULL && *out_busy != 0u) {
-        uint32_t orig = *out_busy;
-        *out_busy = 0u;
-        logf_("POWEROFF_STAGE: 拦截 panel_out_busy (0x02b14f8a): 关机态 orig=%u -> 置 0，解除菜单页 set_panel_out_comp wait 死等",
-              orig);
+    if (__atomic_load_n(&g_in_poweroff_seq, __ATOMIC_ACQUIRE) != 0) {
+        uint32_t ts = __atomic_load_n(&g_poweroff_seq_ts_ms, __ATOMIC_ACQUIRE);
+        uint32_t now = (uint32_t)g5_msec_now();
+        if (ts != 0u && (uint32_t)(now - ts) > G5_POWEROFF_SEQ_TIMEOUT_MS) {
+            __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
+            logf_("POWEROFF_STAGE: g_in_poweroff_seq 超过 %u ms 自动失效复位",
+                  (unsigned)G5_POWEROFF_SEQ_TIMEOUT_MS);
+        } else if (out_busy != NULL && *out_busy != 0u) {
+            uint32_t orig = *out_busy;
+            *out_busy = 0u;
+            logf_("POWEROFF_STAGE: 拦截 panel_out_busy (0x02b14f8a): 关机态 orig=%u -> 置 0，解除菜单页 set_panel_out_comp wait 死等",
+                  orig);
+        }
     }
 }
 
@@ -7135,11 +7255,12 @@ static void g5_hook_upm_cmp_on_ok(const void *in, uint32_t *out_err)
         *out_err = 0u;
     }
     logf_("WBI_WAKE: upm_cmp_on_ok EXIT -> err=0x%x", out_err ? *out_err : 0u);
-    logf_flush_sync();
 }
 
 static void g5_hook_mpr_power_on(const void *in, uint32_t *out_err)
 {
+    __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
     uint32_t in0 = 0u;
     uint32_t in1 = 0u;
     if (in != NULL) {
@@ -7152,12 +7273,12 @@ static void g5_hook_mpr_power_on(const void *in, uint32_t *out_err)
     }
     logf_("WBI_WAKE: 拦截 mpr::PowerOn(0x02b1bd08) in=(0x%x,0x%x): 跳过 0x1025 死等，放行唤醒 UI 恢复",
           in0, in1);
-    logf_flush_sync();
 }
 
 static void g5_hook_seq_power_on_run(void *self)
 {
     __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
     uint8_t  f100 = 0u;
     uint32_t f104 = 0u;
     uint32_t f108 = 0u;
@@ -7310,9 +7431,6 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
         }
 #endif
 
-        if (strstr(sym_name, "_res") != NULL) {
-            logf_flush_sync();
-        }
         return rc;
     }
     if (sym_name && g5_is_im_power_sym(sym_name)) {
@@ -7324,9 +7442,6 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
         int rc = g_orig_im_call_sym ? g_orig_im_call_sym(dl_handle, sym_name, no_arg_flag) : 0;
         logf_("%s: EXIT '%s' -> rc=%d (%llu ms)",
               tag, sym_name, rc, (unsigned long long)(g5_msec_now() - t0));
-        if (strcmp(tag, "POWEROFF_IM_RES") == 0) {
-            logf_flush_sync();
-        }
         return rc;
     }
     return g_orig_im_call_sym ? g_orig_im_call_sym(dl_handle, sym_name, no_arg_flag) : 0;
@@ -7474,6 +7589,7 @@ static int g5_hook_im_write_power_state(int is_warm)
     logf_flush_sync();
     int rc = g_orig_im_write_power_state ? g_orig_im_write_power_state(is_warm) : -1;
     __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
     logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) EXIT (唤醒返回或失败) -> rc=%d", rc);
     logf_flush_sync();
     return rc;
@@ -8654,7 +8770,7 @@ int Application_System_Init(void *arg)
     if (stat(LOG_PATH, &log_st) == 0 && log_st.st_size > 512 * 1024) {
         (void)rename(LOG_PATH, LOG_DIR "/boot.prev.log");
     }
-    g_logfd = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    __atomic_store_n(&g_logfd, open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644), __ATOMIC_RELEASE);
     snprintf(g_runid, sizeof g_runid, "R%08lx-%d", (unsigned long)time(NULL), (int)getpid());
 #ifdef ZVE10_REAL_DEVICE
     logf_("==== appFwBoot(g4host) v0.5 REAL-DEVICE Application_System_Init arg=%p ====", arg);

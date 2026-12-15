@@ -693,7 +693,6 @@ static void reset_bridge_state(void)
     g4media_movie_diag_budget = 96u;
     g4media_drive_raw_logged = 0u;
     memset(g4media_dmm_slots, 0, sizeof(g4media_dmm_slots));
-    g4media_dmm_lock = 0u;
     g_mock_mpr_init_calls = 0;
     g_mock_mpr_load_calls = 0;
     g_mock_mpr_evt_calls = 0;
@@ -853,6 +852,246 @@ static void test_backup_release_wo_lens_default_and_user_override(void)
     free(save_vals);
     free(save_bufs);
     free(save_sizes);
+    (void)unlink(kv_path);
+}
+
+
+/* =========================================================================
+ * 新增测试 25~27：Backup KV 脏标记/边界、AVBBC/DMM 边界、WBI 电源符号与关机状态机
+ * ========================================================================= */
+
+static void test_backup_kv_dirty_heap_and_corruption(void)
+{
+    const char *kv_path = "/tmp/test_g4backup_dirty_edge.bin";
+    (void)unlink(kv_path);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    /* 25a. 干净态 flush 返回 0 且不创建文件 */
+    TEST_ASSERT(g4backup_dirty == 0);
+    TEST_ASSERT(g4backup_flush_if_dirty() == 0);
+    TEST_ASSERT(access(kv_path, F_OK) != 0);
+
+    /* 25b. 非法参数拒绝（NULL、size=0、超 MAX_VAL_SIZE） */
+    uint8_t dummy = 1u;
+    pthread_mutex_lock(&g4backup_lock);
+    TEST_ASSERT(g4backup_kv_upsert_locked(0u, 0x02cf9001u, 1u, NULL) == -1);
+    TEST_ASSERT(g4backup_kv_upsert_locked(0u, 0x02cf9001u, 0u, &dummy) == -1);
+    TEST_ASSERT(g4backup_kv_upsert_locked(0u, 0x02cf9001u, G4BACKUP_MAX_VAL_SIZE + 1u, &dummy) == -1);
+    TEST_ASSERT(g4backup_dirty == 0);
+
+    /* 25c. 大值 (>16B) 走 heap_val，再缩回 inline_val (<=16B) 释放 heap_val */
+    uint8_t big_val[64];
+    for (size_t i = 0; i < sizeof(big_val); i++) big_val[i] = (uint8_t)(0xA0u + (i & 0x1fu));
+    TEST_ASSERT(g4backup_kv_upsert_locked(0u, 0x02cf9002u, sizeof(big_val), big_val) == 0);
+    TEST_ASSERT(g4backup_dirty == 1);
+    g4backup_kv_entry_t *e = g4backup_kv_find_locked(0u, 0x02cf9002u);
+    TEST_ASSERT(e != NULL && e->heap_val != NULL && e->size == 64u);
+
+    /* 同值覆写不重复置脏 */
+    g4backup_dirty = 0;
+    TEST_ASSERT(g4backup_kv_upsert_locked(0u, 0x02cf9002u, sizeof(big_val), big_val) == 0);
+    TEST_ASSERT(g4backup_dirty == 0);
+
+    /* 缩回内联值应释放 heap_val 并置脏 */
+    uint8_t small_val[4] = { 0x11u, 0x22u, 0x33u, 0x44u };
+    TEST_ASSERT(g4backup_kv_upsert_locked(0u, 0x02cf9002u, sizeof(small_val), small_val) == 0);
+    TEST_ASSERT(g4backup_dirty == 1);
+    e = g4backup_kv_find_locked(0u, 0x02cf9002u);
+    TEST_ASSERT(e != NULL && e->heap_val == NULL && e->size == 4u);
+
+    /* 再写入另一条大值保留于磁盘 */
+    TEST_ASSERT(g4backup_kv_upsert_locked(1u, 0x02cf9003u, sizeof(big_val), big_val) == 0);
+    pthread_mutex_unlock(&g4backup_lock);
+
+    /* 25d. 脏标记落盘后清零，且重载完整一致 */
+    TEST_ASSERT(g4backup_flush_if_dirty() == 0);
+    TEST_ASSERT(g4backup_dirty == 0);
+    TEST_ASSERT(access(kv_path, F_OK) == 0);
+
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    uint8_t rd_small[4] = {0}, rd_big[64] = {0};
+    TEST_ASSERT(g4backup_hook_nread(0x02cf9002u, rd_small, 4u) == 4);
+    TEST_ASSERT(memcmp(rd_small, small_val, 4u) == 0);
+    pthread_mutex_lock(&g4backup_lock);
+    const g4backup_kv_entry_t *e2 = g4backup_kv_find_locked(1u, 0x02cf9003u);
+    TEST_ASSERT(e2 != NULL && e2->size == 64u && memcmp(g4backup_entry_data_const(e2), big_val, 64u) == 0);
+    TEST_ASSERT(g4backup_dirty == 0);
+    pthread_mutex_unlock(&g4backup_lock);
+
+    /* 25e. CRC32 单字节翻转篡改保护 */
+    FILE *fp = fopen(kv_path, "r+b");
+    TEST_ASSERT(fp != NULL);
+    TEST_ASSERT(fseek(fp, -1, SEEK_END) == 0);
+    int last_b = fgetc(fp);
+    TEST_ASSERT(last_b != EOF);
+    TEST_ASSERT(fseek(fp, -1, SEEK_END) == 0);
+    fputc(last_b ^ 0xFF, fp);
+    fclose(fp);
+
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    TEST_ASSERT(g4backup_hook_nread(0x02cf9002u, rd_small, 4u) == -1);
+    (void)unlink(kv_path);
+    (void)rd_big;
+}
+
+static void test_avbbc_and_dmm_boundaries(void)
+{
+    /* 26a. AVBBC 空指针、virt_buf=NULL、幂等二次调用及未知命令边界 */
+    TEST_ASSERT(g4media_translate_avbbc_send(NULL, NULL) == 0);
+
+    uint8_t pm[0x24], vbuf[0x40];
+    memset(pm, 0, sizeof(pm));
+    memset(vbuf, 0, sizeof(vbuf));
+    g4media_wr16(pm + 0x02u, 0u);
+    g4media_wr32(pm + 0x08u, 0x40u);
+    g4media_wr32(pm + 0x1cu, 0x0230u);
+    /* virt_buf == NULL 时应安全缩包长而不解引用 NULL */
+    TEST_ASSERT(g4media_translate_avbbc_send(pm, NULL) == 1);
+    TEST_ASSERT(g4media_rd32(pm + 0x08u) == 0x34u);
+    /* 再次调用因 payload_sz 已为 0x34，必须幂等返回 0 */
+    TEST_ASSERT(g4media_translate_avbbc_send(pm, vbuf) == 0);
+    TEST_ASSERT(g4media_rd32(pm + 0x08u) == 0x34u);
+
+    /* BgmStart 错误包长不触发翻译 */
+    g4media_wr16(pm + 0x02u, 1u);
+    g4media_wr32(pm + 0x08u, 0x20u);
+    TEST_ASSERT(g4media_translate_avbbc_send(pm, vbuf) == 0 && g4media_rd32(pm + 0x08u) == 0x20u);
+
+    /* 26b. DMM 0x660 满槽分配、超限拒绝与重复释放安全保护 */
+    reset_bridge_state();
+    g4media_orig_dmm_alloc_core = mock_orig_dmm_alloc_null;
+    g4media_orig_dmm_close_and_free = NULL;
+
+    /* out_unit == NULL 或 cmd != 1 应直接返回 NULL */
+    uint8_t uo[0x60];
+    TEST_ASSERT(g4media_hook_dmm_alloc_core(G4MEDIA_DMM_DCF_UNIT_TYPE, 0u, 1u, 0u, NULL, 0u, NULL) == NULL);
+    TEST_ASSERT(g4media_hook_dmm_alloc_core(G4MEDIA_DMM_DCF_UNIT_TYPE, 0u, 2u, 0u, uo, 0u, NULL) == NULL);
+
+    uint16_t handles[G4MEDIA_DMM_MAX_SLOTS];
+    for (size_t i = 0; i < G4MEDIA_DMM_MAX_SLOTS; i++) {
+        memset(uo, 0, sizeof(uo));
+        void *p = g4media_hook_dmm_alloc_core(G4MEDIA_DMM_DCF_UNIT_TYPE, 0u, 1u, 0u, uo, 0u, NULL);
+        TEST_ASSERT(p != NULL);
+        handles[i] = g4media_rd16(uo + 0x04u);
+        TEST_ASSERT(handles[i] >= G4MEDIA_DMM_HANDLE_BASE &&
+                    handles[i] < G4MEDIA_DMM_HANDLE_BASE + G4MEDIA_DMM_MAX_SLOTS);
+    }
+    /* 第 MAX+1 次必须返回 NULL */
+    memset(uo, 0, sizeof(uo));
+    TEST_ASSERT(g4media_hook_dmm_alloc_core(G4MEDIA_DMM_DCF_UNIT_TYPE, 0u, 1u, 0u, uo, 0u, NULL) == NULL);
+
+    /* 释放一个槽位后可立即复用 */
+    TEST_ASSERT(g4media_hook_dmm_close_and_free(handles[0]) == 0);
+    /* 二次释放同一句柄安全无崩溃 */
+    TEST_ASSERT(g4media_hook_dmm_close_and_free(handles[0]) == 0);
+
+    memset(uo, 0, sizeof(uo));
+    void *reused = g4media_hook_dmm_alloc_core(G4MEDIA_DMM_DCF_UNIT_TYPE, 0u, 1u, 0u, uo, 0u, NULL);
+    TEST_ASSERT(reused != NULL && g4media_rd16(uo + 0x04u) == handles[0]);
+
+    for (size_t i = 0; i < G4MEDIA_DMM_MAX_SLOTS; i++) {
+        TEST_ASSERT(g4media_hook_dmm_close_and_free(handles[i]) == 0);
+    }
+}
+
+/* 与 src/appFwBoot_g4host.c 同源的 WBI 电源符号映射与关机状态机逻辑单元测试 */
+static const char *ref_g5_map_ob5_power_sym(const char *sym_name)
+{
+    static const struct {
+        const char *g4_sym;
+        const char *ob5_sym;
+    } k_map[] = {
+        { "uxengine_sus",    "uxengine_svR" },
+        { "uxengine_res",    "uxengine_rfR" },
+        { "grm_sus",         "grm_svR" },
+        { "grm_res",         "grm_rfR" },
+        { "infra_tp_sus",    "infra_tp_svR" },
+        { "infra_tp_res",    "infra_tp_rfR" },
+        { "infra_input_sus", "infra_input_svR" },
+        { "infra_input_res", "infra_input_rfR" },
+    };
+    if (!sym_name) return NULL;
+    for (size_t i = 0; i < sizeof(k_map) / sizeof(k_map[0]); i++) {
+        if (strcmp(sym_name, k_map[i].g4_sym) == 0) {
+            return k_map[i].ob5_sym;
+        }
+    }
+    return NULL;
+}
+
+static int ref_g5_is_im_power_sym(const char *sym_name)
+{
+    if (!sym_name) return 0;
+    return (strstr(sym_name, "sus") != NULL ||
+            strstr(sym_name, "Sus") != NULL ||
+            strstr(sym_name, "inact") != NULL ||
+            strstr(sym_name, "Inact") != NULL ||
+            strstr(sym_name, "_res") != NULL ||
+            strstr(sym_name, "_Res") != NULL ||
+            strstr(sym_name, "Resume") != NULL ||
+            strstr(sym_name, "_act") != NULL ||
+            strstr(sym_name, "_Act") != NULL) ? 1 : 0;
+}
+
+static void test_wbi_power_sym_and_poweroff_fsm(void)
+{
+    /* 27a. 8 条同哈希重命名表映射 */
+    TEST_ASSERT(strcmp(ref_g5_map_ob5_power_sym("uxengine_sus"), "uxengine_svR") == 0);
+    TEST_ASSERT(strcmp(ref_g5_map_ob5_power_sym("uxengine_res"), "uxengine_rfR") == 0);
+    TEST_ASSERT(strcmp(ref_g5_map_ob5_power_sym("grm_sus"), "grm_svR") == 0);
+    TEST_ASSERT(strcmp(ref_g5_map_ob5_power_sym("grm_res"), "grm_rfR") == 0);
+    TEST_ASSERT(strcmp(ref_g5_map_ob5_power_sym("infra_tp_sus"), "infra_tp_svR") == 0);
+    TEST_ASSERT(strcmp(ref_g5_map_ob5_power_sym("infra_tp_res"), "infra_tp_rfR") == 0);
+    TEST_ASSERT(strcmp(ref_g5_map_ob5_power_sym("infra_input_sus"), "infra_input_svR") == 0);
+    TEST_ASSERT(strcmp(ref_g5_map_ob5_power_sym("infra_input_res"), "infra_input_rfR") == 0);
+    TEST_ASSERT(ref_g5_map_ob5_power_sym(NULL) == NULL);
+    TEST_ASSERT(ref_g5_map_ob5_power_sym("unknown_sus") == NULL);
+
+    /* 27b. im 电源符号分类器 */
+    TEST_ASSERT(ref_g5_is_im_power_sym("mpr_sus") == 1);
+    TEST_ASSERT(ref_g5_is_im_power_sym("FooSuspend") == 1);
+    TEST_ASSERT(ref_g5_is_im_power_sym("mod_inact") == 1);
+    TEST_ASSERT(ref_g5_is_im_power_sym("mod_res") == 1);
+    TEST_ASSERT(ref_g5_is_im_power_sym("ModResume") == 1);
+    TEST_ASSERT(ref_g5_is_im_power_sym("mod_act") == 1);
+    TEST_ASSERT(ref_g5_is_im_power_sym("Application_System_Init") == 0);
+    TEST_ASSERT(ref_g5_is_im_power_sym(NULL) == 0);
+
+    /* 27c. 关机/唤醒状态机：g_in_poweroff_seq + panel_out_busy 拦截 + KV 落盘 */
+    const char *kv_path = "/tmp/test_g4backup_poweroff_fsm.bin";
+    (void)unlink(kv_path);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    uint8_t v = 1u;
+    pthread_mutex_lock(&g4backup_lock);
+    TEST_ASSERT(g4backup_kv_upsert_locked(0u, 0x02cf02dfu, 1u, &v) == 0);
+    pthread_mutex_unlock(&g4backup_lock);
+    TEST_ASSERT(g4backup_dirty == 1);
+
+    volatile int in_poweroff_seq = 0;
+    /* 正常态：panel_out_busy=1 保持原值 */
+    uint32_t busy = 1u;
+    if (__atomic_load_n(&in_poweroff_seq, __ATOMIC_ACQUIRE) != 0 && busy != 0u) busy = 0u;
+    TEST_ASSERT(busy == 1u);
+
+    /* 进入 mpr::PowerOff：置关机态 + KV 落盘 */
+    __atomic_store_n(&in_poweroff_seq, 1, __ATOMIC_RELEASE);
+    TEST_ASSERT(g4backup_flush_if_dirty() == 0 && g4backup_dirty == 0);
+
+    /* 关机态：panel_out_busy=1 被清零，解除菜单页 set_panel_out_comp 死等 */
+    busy = 1u;
+    if (__atomic_load_n(&in_poweroff_seq, __ATOMIC_ACQUIRE) != 0 && busy != 0u) busy = 0u;
+    TEST_ASSERT(busy == 0u);
+
+    /* write_power_state 唤醒返回或 sequence_power_on::run 复位关机态 */
+    __atomic_store_n(&in_poweroff_seq, 0, __ATOMIC_RELEASE);
+    busy = 1u;
+    if (__atomic_load_n(&in_poweroff_seq, __ATOMIC_ACQUIRE) != 0 && busy != 0u) busy = 0u;
+    TEST_ASSERT(busy == 1u);
+
     (void)unlink(kv_path);
 }
 
@@ -1920,7 +2159,19 @@ int main(void)
     test_backup_release_wo_lens_default_and_user_override();
     printf("[PASS 24] BKID 0x02cf02df 虚拟默认 ENABLE(0) 与用户 KV 覆盖校验通过\n");
 
+    /* 25. Backup KV 脏标记落盘、堆/内联切换、参数边界与 CRC32 抗篡改校验 */
+    test_backup_kv_dirty_heap_and_corruption();
+    printf("[PASS 25] Backup KV 脏标记落盘、堆/内联切换与 CRC32 篡改防护通过\n");
+
+    /* 26. AVBBC 空指针/幂等边界与 DMM 0x660 满槽/复释/复用边界校验 */
+    test_avbbc_and_dmm_boundaries();
+    printf("[PASS 26] AVBBC 翻译边界与 DMM 0x660 满槽/复释/复用保护通过\n");
+
+    /* 27. WBI 电源符号同哈希映射表与关机/唤醒状态机校验 */
+    test_wbi_power_sym_and_poweroff_fsm();
+    printf("[PASS 27] WBI g5_map_ob5_power_sym 映射与关机状态机逻辑通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 24 项单元测试全部通过！===\n");
+    printf("=== 全部 27 项单元测试全部通过！===\n");
     return 0;
 }

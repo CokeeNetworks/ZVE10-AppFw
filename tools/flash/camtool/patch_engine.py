@@ -124,6 +124,61 @@ def load_local_firmware_bytes(recipe: dict, local_file: str = None):
             reader.close()
     return None, None
 
+def _patch_size(patch: dict) -> int:
+    tgt = bytes.fromhex(patch["patch"])
+    if patch.get("orig"):
+        orig = bytes.fromhex(patch["orig"])
+        if len(orig) != len(tgt):
+            raise ValueError(f"补丁项 {patch.get('name')} 长度不一致: orig={len(orig)} vs patch={len(tgt)}")
+    return len(tgt)
+
+
+def _matches_orig(actual: bytes, patch: dict) -> bool:
+    if patch.get("orig"):
+        return actual == bytes.fromhex(patch["orig"])
+    if patch.get("orig_sha256"):
+        return sha256_bytes(actual).lower() == str(patch["orig_sha256"]).strip().lower()
+    raise ValueError(f"补丁项 {patch.get('name')} 缺少 orig 或 orig_sha256 校验字段")
+
+
+def _orig_expect_desc(patch: dict) -> str:
+    if patch.get("orig"):
+        return patch["orig"].lower()
+    return f"sha256:{str(patch.get('orig_sha256', '')).strip().lower()}"
+
+
+def _resolve_orig_bytes(
+    patch: dict,
+    recipe: dict,
+    cached_orig: dict[int, bytes] | None = None,
+    local_fw_cache: list | None = None,
+) -> bytes:
+    off = int(str(patch.get("offset_hex", patch.get("offset"))), 0)
+    sz = _patch_size(patch)
+    if patch.get("orig"):
+        return bytes.fromhex(patch["orig"])
+    if cached_orig is not None and off in cached_orig:
+        data = cached_orig[off]
+        if len(data) == sz and _matches_orig(data, patch):
+            return data
+    if local_fw_cache is not None and local_fw_cache:
+        src_desc, fw_bytes = local_fw_cache[0]
+    else:
+        src_desc, fw_bytes = load_local_firmware_bytes(recipe)
+        if local_fw_cache is not None:
+            local_fw_cache.append((src_desc, fw_bytes))
+    if fw_bytes is not None:
+        data = bytes(fw_bytes[off:off + sz])
+        if len(data) == sz and _matches_orig(data, patch):
+            return data
+        raise RuntimeError(
+            f"本地备份 {src_desc} 在偏移 0x{off:06x} 处内容与 {_orig_expect_desc(patch)} 不匹配，拒绝回滚"
+        )
+    raise RuntimeError(
+        f"补丁项 {patch.get('name')} 仅配置 orig_sha256，需要本地原厂备份（firmware/gen4/lib 或 firmware/backup/nflasha15.bin）才能离线还原"
+    )
+
+
 def cmd_dryrun(recipe_arg: str, local_file: str = None):
     recipe = load_recipe(recipe_arg)
     print("=" * 70)
@@ -167,16 +222,14 @@ def cmd_dryrun(recipe_arg: str, local_file: str = None):
         p_name = patch["name"]
         p_desc = patch.get("desc", "")
         off = int(str(patch.get("offset_hex", patch.get("offset"))), 0)
-        orig_hex = patch["orig"]
         patch_hex = patch["patch"]
         ctx_b_hex = patch.get("ctx_before", "")
         ctx_a_hex = patch.get("ctx_after", "")
 
-        exp_orig = bytes.fromhex(orig_hex)
         tgt_patch = bytes.fromhex(patch_hex)
         ctx_b = bytes.fromhex(ctx_b_hex) if ctx_b_hex else b""
         ctx_a = bytes.fromhex(ctx_a_hex) if ctx_a_hex else b""
-        sz = len(exp_orig)
+        sz = _patch_size(patch)
 
         print(f"\n  ▶ 补丁项: {p_name} ({p_desc})")
         print(f"    - 文件偏移: 0x{off:06x} (长度: {sz} 字节)")
@@ -188,8 +241,11 @@ def cmd_dryrun(recipe_arg: str, local_file: str = None):
                 return 1
 
         actual_orig = bytes(orig_data[off:off + sz])
-        if actual_orig != exp_orig:
-            print(f"    [!] 目标原始字节不匹配: 实际 {actual_orig.hex()} vs 预期 {exp_orig.hex()}")
+        if not _matches_orig(actual_orig, patch):
+            print(
+                f"    [!] 目标原始字节不匹配: 实际 sha256={sha256_bytes(actual_orig)} "
+                f"vs 预期 {_orig_expect_desc(patch)}"
+            )
             return 1
 
         if ctx_a:
@@ -199,7 +255,7 @@ def cmd_dryrun(recipe_arg: str, local_file: str = None):
                 return 1
 
         if md:
-            orig_dis = list(md.disasm(exp_orig, off))
+            orig_dis = list(md.disasm(actual_orig, off))
             patch_dis = list(md.disasm(tgt_patch, off))
             orig_str = "; ".join(f"{i.mnemonic} {i.op_str}" for i in orig_dis)
             patch_str = "; ".join(f"{i.mnemonic} {i.op_str}" for i in patch_dis)
@@ -209,7 +265,7 @@ def cmd_dryrun(recipe_arg: str, local_file: str = None):
             print(f"    - 原厂字节: {actual_orig.hex()} -> 修补: {tgt_patch.hex()}")
 
         for b_i in range(sz):
-            if exp_orig[b_i] != tgt_patch[b_i]:
+            if actual_orig[b_i] != tgt_patch[b_i]:
                 total_changed_bytes += 1
         patched_data[off:off + sz] = tgt_patch
         print("    [✓] 上下文与机器码校验 100% 吻合！")
@@ -263,19 +319,18 @@ def cmd_check(recipe_arg: str):
     for patch in recipe.get("patches", []):
         p_name = patch["name"]
         off = int(str(patch.get("offset_hex", patch.get("offset"))), 0)
-        exp_orig = patch["orig"].lower()
-        tgt_patch = patch["patch"].lower()
-        sz = len(bytes.fromhex(exp_orig))
+        tgt_patch = bytes.fromhex(patch["patch"])
+        sz = _patch_size(patch)
 
         cmd = f"dd if={target_file} of=/tmp/probe_slice.bin bs=1 skip={off} count={sz} 2>/dev/null"
         cam.sh(cmd)
         resp, data = cam.read("/tmp/probe_slice.bin")
         hex_data = data.hex().lower()
 
-        if hex_data == exp_orig:
+        if len(data) == sz and _matches_orig(data, patch):
             status = "[原厂官方状态]"
             all_patched = False
-        elif hex_data == tgt_patch:
+        elif data == tgt_patch:
             status = "[已修补激活状态]"
             all_orig = False
         else:
@@ -332,7 +387,20 @@ def cmd_apply(recipe_arg: str, confirm: bool = False):
         return 1
     print("[+] 分区已安全提升为读写模式。")
 
-    print("\n=== [步骤 2/3: 原地精准覆写补丁机器码 (Surgical In-Place Write)] ===")
+    print("\n=== [步骤 2/3: 写前缓存原始切片并原地精准覆写 (Surgical In-Place Write)] ===")
+    orig_slices: dict[int, bytes] = {}
+    for patch in recipe.get("patches", []):
+        off = int(str(patch.get("offset_hex", patch.get("offset"))), 0)
+        sz = _patch_size(patch)
+        cam.sh(f"dd if={target_file} of=/tmp/orig_backup_slice.bin bs=1 skip={off} count={sz} 2>/dev/null")
+        _, raw_orig = cam.read("/tmp/orig_backup_slice.bin")
+        if len(raw_orig) != sz or not _matches_orig(raw_orig, patch):
+            cam.sh("rm -f /tmp/orig_backup_slice.bin && sync && mount -o remount,ro /usr && sync")
+            print(f"[!] 写前缓存校验失败: {patch['name']} @ 0x{off:06x}，已安全中止并恢复只读")
+            return 1
+        orig_slices[off] = raw_orig
+    cam.sh("rm -f /tmp/orig_backup_slice.bin")
+
     patch_writer_local = ensure_patch_writer()
     cam.write("/tmp/patch_writer", open(patch_writer_local, "rb").read())
     cam.sh("chmod +x /tmp/patch_writer")
@@ -350,7 +418,7 @@ def cmd_apply(recipe_arg: str, confirm: bool = False):
     except Exception as e:
         print(f"[!] 写入异常中断: {e}")
         print("[!] 正在立即触发自动原子回滚救援...")
-        cmd_revert(recipe_arg, confirm=True)
+        cmd_revert(recipe_arg, confirm=True, cached_orig=orig_slices)
         return 1
     finally:
         cam.sh("sync && mount -o remount,ro /usr && sync")
@@ -369,10 +437,10 @@ def cmd_apply(recipe_arg: str, confirm: bool = False):
         return 0
     else:
         print("[!] 严重警告: 回读校验失败！正在自动回滚原厂备份...")
-        cmd_revert(recipe_arg, confirm=True)
+        cmd_revert(recipe_arg, confirm=True, cached_orig=orig_slices)
         return 1
 
-def cmd_revert(recipe_arg: str, confirm: bool = False):
+def cmd_revert(recipe_arg: str, confirm: bool = False, cached_orig: dict[int, bytes] | None = None):
     recipe = load_recipe(recipe_arg)
     target_file = recipe.get("target_file")
     print("=" * 70)
@@ -383,6 +451,17 @@ def cmd_revert(recipe_arg: str, confirm: bool = False):
         print(f"    cam.py patch revert {recipe_arg} --confirm")
         return 0
 
+    # 先在宿主机解析全部原始字节，缺失本地备份时提前失败而不触碰相机 /usr
+    resolved_slices: list[tuple[str, int, bytes]] = []
+    local_fw_cache: list = []
+    for patch in recipe.get("patches", []):
+        p_name = patch["name"]
+        off = int(str(patch.get("offset_hex", patch.get("offset"))), 0)
+        orig_bytes = _resolve_orig_bytes(
+            patch, recipe, cached_orig=cached_orig, local_fw_cache=local_fw_cache
+        )
+        resolved_slices.append((p_name, off, orig_bytes))
+
     cam = get_cam()
     print("[*] 正在执行原厂字节写回事务...")
     patch_writer_local = ensure_patch_writer()
@@ -390,12 +469,11 @@ def cmd_revert(recipe_arg: str, confirm: bool = False):
     cam.sh("chmod +x /tmp/patch_writer")
     cam.sh("mount -o remount,rw /usr && sync")
     try:
-        for patch in recipe.get("patches", []):
-            p_name = patch["name"]
-            off = int(str(patch.get("offset_hex", patch.get("offset"))), 0)
-            orig_bytes = bytes.fromhex(patch["orig"])
+        for p_name, off, orig_bytes in resolved_slices:
             cam.write("/tmp/orig_chunk.bin", orig_bytes)
             code, out = cam.sh(f"/tmp/patch_writer {target_file} 0x{off:x} /tmp/orig_chunk.bin 2>&1")
+            if code != 0:
+                raise RuntimeError(f"还原 {p_name} 失败 (code {code}): {out}")
             print(f"  [✓] 已恢复原厂字节: {p_name} @ 0x{off:06x} -> {orig_bytes.hex()}")
         cam.sh("rm -f /tmp/orig_chunk.bin /tmp/patch_writer")
     finally:
