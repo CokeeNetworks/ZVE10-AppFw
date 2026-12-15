@@ -6708,6 +6708,9 @@ static void g5_dump_threads_wchan(int sample_app_stacks)
 #define APPFW_OFF_MPR_POWER_OFF_WRAP       0x02b1bce4u /* sequence_power_off -> mpr::PowerOff(0x1024) 阻塞等待封装 */
 #define APPFW_OFF_UPM_CMP_I_INV_WRAP       0x02b1e888u /* UPM_CMD_INPUT_INVALID_CMP (0x0092014a) 封装 */
 #define APPFW_OFF_UPM_CMP_OFF_OK_WRAP      0x02b1e8acu /* UPM_CMD_OFF_CMP (0x00920144) + 等 0x00920147 封装 */
+#define IM_ELF_BASE_ADDR                   0x00008000u /* 真机宿主 /usr/bin/im.elf 加载基址 */
+#define IM_ELF_ADDR_CALL_SYM               0x0000ae1cu /* im.elf 模块 inact/sus 分发器: int(void *dl_h, const char *sym, int no_arg) */
+#define IM_ELF_ADDR_WRITE_POWER_STATE      0x00009548u /* im.elf /sys/power/state 写入器: int(int is_warm) */
 #define ASTRA_WAKE_EVT_ID                  0x5a564551u
 
 typedef int  (*pcm_open_screen_fn_t)(void *pcm_obj, const uint32_t *cur_scr, const uint32_t *next_scr,
@@ -6727,6 +6730,8 @@ typedef void (*g5_global_inhibit_fn_t)(void *mgr, uint32_t *out_evt);
 typedef volatile uint32_t *(*g5_u32_ptr_getter_fn_t)(void);
 typedef uint32_t (*g5_caution_nolens_check_fn_t)(void);
 typedef void (*g5_infra_io_fn_t)(const void *in, uint32_t *out_err);
+typedef int  (*im_call_sym_fn_t)(void *dl_handle, const char *sym_name, int no_arg_flag);
+typedef int  (*im_write_power_state_fn_t)(int is_warm);
 
 static void *volatile g_pcm_obj = NULL;
 static volatile uint32_t g_last_cur_scr = ASTRA_SCR_INVALID;
@@ -6753,6 +6758,8 @@ static g5_caution_nolens_check_fn_t g_orig_caution_nolens_check = NULL;
 static g5_infra_io_fn_t             g_orig_mpr_power_off = NULL;
 static g5_infra_io_fn_t             g_orig_upm_cmp_i_inv = NULL;
 static g5_infra_io_fn_t             g_orig_upm_cmp_off_ok = NULL;
+static im_call_sym_fn_t             g_orig_im_call_sym = NULL;
+static im_write_power_state_fn_t    g_orig_im_write_power_state = NULL;
 
 static volatile uint32_t g_g5_tr3_dial_log_cnt = 0;
 static volatile uint32_t g_g5_remap_log_cnt = 0;
@@ -6760,6 +6767,7 @@ static volatile uint32_t g_g5_remap_same_log_cnt = 0;
 static volatile uint32_t g_g5_inhibit_bypass_cnt = 0;
 static volatile uint32_t g_caution_nolens_hook_cnt = 0u;
 static volatile uint32_t g_poweroff_i_inv_cnt = 0u;
+static volatile uint32_t g_remote_regist_guard_cnt = 0u;
 
 /* 安全替换 16 字节 ARM PLT/long-branch veneer（前 8B 为 ldr pc, [pc, #-4] + 目标地址），直接返回原 Thumb 目标 (+1) */
 static void *patch_arm_veneer_jump(uintptr_t veneer_va, const uint8_t exp_veneer16[16],
@@ -7089,6 +7097,61 @@ static void g5_hook_upm_cmp_off_ok(const void *in, uint32_t *out_err)
     }
     logf_("POWEROFF_STAGE: upm_cmp_off_ok EXIT (收到 0x00920147) -> err=0x%x",
           out_err ? *out_err : 0u);
+}
+
+static int g5_should_skip_im_sus_sym(const char *sym_name)
+{
+    if (!sym_name) return 0;
+    return (strcmp(sym_name, "uxengine_sus") == 0 ||
+            strcmp(sym_name, "grm_sus") == 0 ||
+            strcmp(sym_name, "infra_tp_sus") == 0 ||
+            strcmp(sym_name, "infra_input_sus") == 0) ? 1 : 0;
+}
+
+static int g5_is_im_power_sym(const char *sym_name)
+{
+    if (!sym_name) return 0;
+    return (strstr(sym_name, "sus") != NULL ||
+            strstr(sym_name, "Sus") != NULL ||
+            strstr(sym_name, "inact") != NULL ||
+            strstr(sym_name, "Inact") != NULL) ? 1 : 0;
+}
+
+static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg_flag)
+{
+    if (sym_name && g5_should_skip_im_sus_sym(sym_name)) {
+        logf_("POWEROFF_IM_SUS: SKIP 已退役四代符号 '%s' -> 0", sym_name);
+        return 0;
+    }
+    if (sym_name && g5_is_im_power_sym(sym_name)) {
+        uint64_t t0 = g5_msec_now();
+        logf_("POWEROFF_IM_SUS: ENTER '%s' (flag=%d)", sym_name, no_arg_flag);
+        int rc = g_orig_im_call_sym ? g_orig_im_call_sym(dl_handle, sym_name, no_arg_flag) : 0;
+        logf_("POWEROFF_IM_SUS: EXIT '%s' -> rc=%d (%llu ms)",
+              sym_name, rc, (unsigned long long)(g5_msec_now() - t0));
+        return rc;
+    }
+    return g_orig_im_call_sym ? g_orig_im_call_sym(dl_handle, sym_name, no_arg_flag) : 0;
+}
+
+static int g5_hook_im_write_power_state(int is_warm)
+{
+    int fl = g4backup_flush_if_dirty();
+    sync();
+    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) ENTER is_warm=%d kv_flush=%d -> /sys/power/state='%s'",
+          is_warm, fl, (is_warm == 1) ? "warm" : "mem");
+    int rc = g_orig_im_write_power_state ? g_orig_im_write_power_state(is_warm) : -1;
+    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) EXIT (唤醒返回或失败) -> rc=%d", rc);
+    return rc;
+}
+
+static void g5_hook_remote_regist_board_info(void *obj_msg)
+{
+    uint32_t c = __sync_add_and_fetch(&g_remote_regist_guard_cnt, 1u);
+    if (c <= 16u || (c % 20u) == 0u) {
+        logf_("REMOTE_GUARD: 拦截不兼容跨代调用 MrpwAppBoardManager::RegistBoardInfo(msg=%p) 防 350MB memcpy 崩溃 (#%u)",
+              obj_msg, c);
+    }
 }
 
 static int g5_is_wizard_screen(uint32_t scr_id)
@@ -7527,6 +7590,52 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     } else {
         logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 upm_cmp_off_ok hook",
               (unsigned)APPFW_OFF_UPM_CMP_OFF_OK_WRAP);
+    }
+
+    /* 拦截 im.elf 关机挂起分发器 (0xae1c) 与 /sys/power/state 写入器 (0x9548) */
+    uintptr_t im_base = get_module_base_maps("/im.elf");
+    if (im_base == IM_ELF_BASE_ADDR) {
+        static const uint8_t sig_im_call_sym[16] = {
+            0xf8u, 0xb5u, 0x04u, 0x46u, 0x00u, 0xafu, 0x15u, 0x46u,
+            0x0eu, 0x46u, 0x21u, 0xb3u, 0x0bu, 0x78u, 0xe3u, 0xb1u
+        };
+        static const uint8_t sig_im_write_power_state[16] = {
+            0xb0u, 0xb5u, 0x41u, 0xf2u, 0x01u, 0x01u, 0x00u, 0xafu,
+            0x05u, 0x46u, 0x11u, 0x48u, 0xffu, 0xf7u, 0xeau, 0xedu
+        };
+        if (memcmp((const void *)IM_ELF_ADDR_CALL_SYM, sig_im_call_sym, sizeof(sig_im_call_sym)) == 0) {
+            g_orig_im_call_sym = (im_call_sym_fn_t)make_thumb_trampoline_8(
+                IM_ELF_ADDR_CALL_SYM, (void *)g5_hook_im_call_sym, "im.elf call_sym");
+        } else {
+            logf_("HOOK_WARN: im.elf 0x%x 签名不匹配，跳过 call_sym hook",
+                  (unsigned)IM_ELF_ADDR_CALL_SYM);
+        }
+        if (memcmp((const void *)IM_ELF_ADDR_WRITE_POWER_STATE, sig_im_write_power_state,
+                   sizeof(sig_im_write_power_state)) == 0) {
+            g_orig_im_write_power_state = (im_write_power_state_fn_t)make_thumb_trampoline_8(
+                IM_ELF_ADDR_WRITE_POWER_STATE, (void *)g5_hook_im_write_power_state, "im.elf write_power_state");
+        } else {
+            logf_("HOOK_WARN: im.elf 0x%x 签名不匹配，跳过 write_power_state hook",
+                  (unsigned)IM_ELF_ADDR_WRITE_POWER_STATE);
+        }
+    } else {
+        logf_("HOOK: 非真机 im.elf 宿主 (im_base=0x%lx)，跳过 im.elf 关机挂起钩子",
+              (unsigned long)im_base);
+    }
+
+    /* 全周期防护四代 libInfraRemote:MrpwAppBoardManager::RegistBoardInfo (前 4B 含 PC 相对 ldr，严禁用 trampoline_8) */
+    void *p_reg = dlsym(RTLD_DEFAULT, "_ZN19MrpwAppBoardManager15RegistBoardInfoEPN3MWF6ObjMsgE");
+    if (p_reg != NULL) {
+        uintptr_t reg_addr = ((uintptr_t)p_reg) & ~(uintptr_t)1u;
+        static const uint8_t sig_regist_board[12] = {
+            0x45u, 0x49u, 0x46u, 0x4au, 0x2du, 0xe9u, 0xf0u, 0x43u, 0x83u, 0xb0u, 0x06u, 0x46u
+        };
+        if (memcmp((const void *)reg_addr, sig_regist_board, sizeof(sig_regist_board)) == 0) {
+            patch_thumb_jump((void *)reg_addr, (void *)g5_hook_remote_regist_board_info,
+                             "REMOTE:MrpwAppBoardManager::RegistBoardInfo");
+        } else {
+            logf_("HOOK_WARN: RegistBoardInfo (%p) 签名不匹配，跳过防护", (void *)reg_addr);
+        }
     }
 }
 

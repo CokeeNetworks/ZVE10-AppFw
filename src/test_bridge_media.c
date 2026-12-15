@@ -1390,8 +1390,24 @@ int main(void)
     g4media_orig_mpr_set_issue_event = mock_real_mpr_set_issue_event;
     g4media_install_c_fsys_got_hooks(0x10000000u, 0x20000000u, 0x30000000u);
     g4media_custom_got_hook_cb = NULL;
-    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam + 1 SendMsgToAvbbc) + libOb5 (11) + appFw (11 + 12 mpr) = 58 GOT slots */
-    TEST_ASSERT(g_mock_got_rec_cnt == 58u);
+    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam + 1 SendMsgToAvbbc) + libOb5 (11) + appFw (11 + 17 mpr) = 63 GOT slots */
+    TEST_ASSERT(g_mock_got_rec_cnt == 63u);
+    {
+        static const uintptr_t new_mpr_slots[5] = {
+            0x0377b4f8u, 0x0377b598u, 0x0377b0a0u, 0x0377b3ccu, 0x0377b1e8u
+        };
+        for (size_t k = 0u; k < 5u; k++) {
+            int found = 0;
+            for (size_t j = 0u; j < g_mock_got_rec_cnt; j++) {
+                if (g_mock_got_recs[j].mod_base == 0x10000000u &&
+                    g_mock_got_recs[j].got_off == new_mpr_slots[k]) {
+                    found = 1;
+                    break;
+                }
+            }
+            TEST_ASSERT(found == 1);
+        }
+    }
 
     uint8_t fake_load_param[0x30];
     memset(fake_load_param, 0, sizeof(fake_load_param));

@@ -2010,8 +2010,13 @@ static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_pb_start  
 static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_pb_stop                     = NULL;
 static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_audio_dec_start             = NULL;
 static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_audio_dec_stop              = NULL;
+static g4media_mpr_record_still_fn_t                 g4media_orig_mpr_prepare_rec_start           = NULL;
+static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_rec_start                   = NULL;
+static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_rec_stop                    = NULL;
+static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_pb_pause                    = NULL;
+static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_pb_pause_release            = NULL;
 static g4media_got_hook_cb_t                         g4media_custom_got_hook_cb                   = NULL;
-static volatile uint32_t                             g4media_avbbc_log_budget                     = 128u;
+static volatile uint32_t                             g4media_avbbc_log_budget                     = 256u;
 static uintptr_t                                     g4media_mp5_base                             = 0u;
 static volatile uint32_t                             g4media_cfys_log_budget                      = 256u;
 static volatile uint32_t                             g4media_movie_diag_budget                    = 96u;
@@ -3164,47 +3169,139 @@ static int g4media_wrap_codec_send_msg_to_avbbc(void *payload_mpr, void *payload
     int tr = g4media_translate_avbbc_send(pm, virt_buf);
     uint32_t new_sz = pm ? g4media_rd32(pm + 0x08u) : 0u;
 
-    int rc = g4media_orig_send_msg_to_avbbc ? g4media_orig_send_msg_to_avbbc(payload_mpr, payload_codec) : -1;
+    int do_log = 0;
+    uint32_t b = __atomic_load_n(&g4media_avbbc_log_budget, __ATOMIC_RELAXED);
+    while (b > 0u) {
+        if (__sync_bool_compare_and_swap(&g4media_avbbc_log_budget, b, b - 1u)) {
+            do_log = 1;
+            break;
+        }
+        b = __atomic_load_n(&g4media_avbbc_log_budget, __ATOMIC_RELAXED);
+    }
 
-    if (tr != 0 || rc == 0 || msg_id == 0x0220u || msg_id == 0x1620u || msg_id == 0x0230u) {
-        uint32_t b = __atomic_load_n(&g4media_avbbc_log_budget, __ATOMIC_RELAXED);
-        if (b > 0u && __sync_bool_compare_and_swap(&g4media_avbbc_log_budget, b, b - 1u)) {
-            const uint8_t *pc = (const uint8_t *)payload_codec;
-            uint32_t rep0 = pc ? g4media_rd32(pc + 0x00u) : 0u;
-            uint32_t rep1 = pc ? g4media_rd32(pc + 0x04u) : 0u;
-            logf_("G4_MEDIA_AVBBC: msg=0x%x cmd=0x%x codec=0x%x fmt=0x%x sz=0x%x->0x%x phys=0x%x virt=%p tr=%d -> rc=%d rep=[0x%x 0x%x]",
+    if (do_log) {
+        if (virt_buf != NULL && new_sz >= 4u) {
+            uint32_t dump_sz = (new_sz < 32u) ? new_sz : 32u;
+            uint32_t v[8] = { 0u };
+            uint32_t n_dw = dump_sz / 4u;
+            for (uint32_t i = 0u; i < n_dw && i < 8u; i++) {
+                v[i] = g4media_rd32(virt_buf + i * 4u);
+            }
+            logf_("G4_MEDIA_AVBBC_TX: msg=0x%x cmd=0x%x codec=0x%x fmt=0x%x sz=0x%x->0x%x phys=0x%x virt=%p tr=%d v0..7=[0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x]",
                   msg_id, (unsigned)cmd_id, (unsigned)codec_t, (unsigned)file_fmt,
-                  orig_sz, new_sz, phys_buf, (void *)virt_buf, tr, rc, rep0, rep1);
+                  orig_sz, new_sz, phys_buf, (void *)virt_buf, tr,
+                  v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+        } else {
+            logf_("G4_MEDIA_AVBBC_TX: msg=0x%x cmd=0x%x codec=0x%x fmt=0x%x sz=0x%x->0x%x phys=0x%x virt=%p tr=%d",
+                  msg_id, (unsigned)cmd_id, (unsigned)codec_t, (unsigned)file_fmt,
+                  orig_sz, new_sz, phys_buf, (void *)virt_buf, tr);
         }
     }
+
+    int rc = g4media_orig_send_msg_to_avbbc ? g4media_orig_send_msg_to_avbbc(payload_mpr, payload_codec) : -1;
+
+    if (do_log) {
+        const uint8_t *pc = (const uint8_t *)payload_codec;
+        uint32_t rep0 = pc ? g4media_rd32(pc + 0x00u) : 0u;
+        uint32_t rep1 = pc ? g4media_rd32(pc + 0x04u) : 0u;
+        logf_("G4_MEDIA_AVBBC_RX: msg=0x%x cmd=0x%x -> rc=%d rep=[0x%x 0x%x]",
+              msg_id, (unsigned)cmd_id, rc, rep0, rep1);
+    }
+    return rc;
+}
+
+static inline void g4media_log_in_param_4(const char *tag, const char *fn_name, const void *in_param)
+{
+    const uint8_t *p = (const uint8_t *)in_param;
+    logf_("%s %s ENTER(param=%p p0..3=[0x%x 0x%x 0x%x 0x%x])",
+          tag, fn_name, in_param,
+          p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
+          p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u);
+}
+
+static int g4media_wrap_mpr_prepare_rec_start(const void *in_param, void *out_param)
+{
+    g4media_log_in_param_4("G4_MEDIA_MOV:", "mpr::PrepareRecStart", in_param);
+    int rc = g4media_orig_mpr_prepare_rec_start ? g4media_orig_mpr_prepare_rec_start(in_param, out_param) : -1;
+    const uint8_t *op = (const uint8_t *)out_param;
+    logf_("G4_MEDIA_MOV: mpr::PrepareRecStart EXIT -> rc=%d out0=0x%x",
+          rc, op ? g4media_rd32(op + 0x00u) : 0u);
+    return rc;
+}
+
+static int g4media_wrap_mpr_rec_start(const void *in_param)
+{
+    const uint8_t *p = (const uint8_t *)in_param;
+    logf_("G4_MEDIA_MOV: mpr::RecStart ENTER(param=%p p0..7=[0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x])",
+          in_param,
+          p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
+          p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u,
+          p ? g4media_rd32(p + 0x10u) : 0u, p ? g4media_rd32(p + 0x14u) : 0u,
+          p ? g4media_rd32(p + 0x18u) : 0u, p ? g4media_rd32(p + 0x1cu) : 0u);
+    int rc = g4media_orig_mpr_rec_start ? g4media_orig_mpr_rec_start(in_param) : -1;
+    logf_("G4_MEDIA_MOV: mpr::RecStart EXIT -> rc=%d", rc);
+    return rc;
+}
+
+static int g4media_wrap_mpr_rec_stop(const void *in_param)
+{
+    g4media_log_in_param_4("G4_MEDIA_MOV:", "mpr::RecStop", in_param);
+    int rc = g4media_orig_mpr_rec_stop ? g4media_orig_mpr_rec_stop(in_param) : -1;
+    logf_("G4_MEDIA_MOV: mpr::RecStop EXIT -> rc=%d", rc);
     return rc;
 }
 
 static int g4media_wrap_mpr_pb_start(const void *in_param)
 {
+    const uint8_t *p = (const uint8_t *)in_param;
+    logf_("G4_MEDIA_PB: mpr::PbStart ENTER(param=%p p0..7=[0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x])",
+          in_param,
+          p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
+          p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u,
+          p ? g4media_rd32(p + 0x10u) : 0u, p ? g4media_rd32(p + 0x14u) : 0u,
+          p ? g4media_rd32(p + 0x18u) : 0u, p ? g4media_rd32(p + 0x1cu) : 0u);
     int rc = g4media_orig_mpr_pb_start ? g4media_orig_mpr_pb_start(in_param) : -1;
-    logf_("G4_MEDIA_PB: mpr::PbStart(param=%p) -> rc=%d", in_param, rc);
+    logf_("G4_MEDIA_PB: mpr::PbStart EXIT(param=%p) -> rc=%d", in_param, rc);
     return rc;
 }
 
 static int g4media_wrap_mpr_pb_stop(const void *in_param)
 {
+    g4media_log_in_param_4("G4_MEDIA_PB:", "mpr::PbStop", in_param);
     int rc = g4media_orig_mpr_pb_stop ? g4media_orig_mpr_pb_stop(in_param) : -1;
-    logf_("G4_MEDIA_PB: mpr::PbStop(param=%p) -> rc=%d", in_param, rc);
+    logf_("G4_MEDIA_PB: mpr::PbStop EXIT(param=%p) -> rc=%d", in_param, rc);
+    return rc;
+}
+
+static int g4media_wrap_mpr_pb_pause(const void *in_param)
+{
+    g4media_log_in_param_4("G4_MEDIA_PB:", "mpr::PbPause", in_param);
+    int rc = g4media_orig_mpr_pb_pause ? g4media_orig_mpr_pb_pause(in_param) : -1;
+    logf_("G4_MEDIA_PB: mpr::PbPause EXIT(param=%p) -> rc=%d", in_param, rc);
+    return rc;
+}
+
+static int g4media_wrap_mpr_pb_pause_release(const void *in_param)
+{
+    g4media_log_in_param_4("G4_MEDIA_PB:", "mpr::PbPauseRelease", in_param);
+    int rc = g4media_orig_mpr_pb_pause_release ? g4media_orig_mpr_pb_pause_release(in_param) : -1;
+    logf_("G4_MEDIA_PB: mpr::PbPauseRelease EXIT(param=%p) -> rc=%d", in_param, rc);
     return rc;
 }
 
 static int g4media_wrap_mpr_audio_dec_start(const void *in_param)
 {
+    g4media_log_in_param_4("G4_MEDIA_PB:", "mpr::AudioDecStart", in_param);
     int rc = g4media_orig_mpr_audio_dec_start ? g4media_orig_mpr_audio_dec_start(in_param) : -1;
-    logf_("G4_MEDIA_PB: mpr::AudioDecStart(param=%p) -> rc=%d", in_param, rc);
+    logf_("G4_MEDIA_PB: mpr::AudioDecStart EXIT(param=%p) -> rc=%d", in_param, rc);
     return rc;
 }
 
 static int g4media_wrap_mpr_audio_dec_stop(const void *in_param)
 {
+    g4media_log_in_param_4("G4_MEDIA_PB:", "mpr::AudioDecStop", in_param);
     int rc = g4media_orig_mpr_audio_dec_stop ? g4media_orig_mpr_audio_dec_stop(in_param) : -1;
-    logf_("G4_MEDIA_PB: mpr::AudioDecStop(param=%p) -> rc=%d", in_param, rc);
+    logf_("G4_MEDIA_PB: mpr::AudioDecStop EXIT(param=%p) -> rc=%d", in_param, rc);
     return rc;
 }
 
@@ -3401,10 +3498,50 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
             g4media_orig_mpr_audio_dec_stop = sym ? (g4media_mpr_in_only_fn_t)sym
                                                   : (g4media_mpr_in_only_fn_t)(mp5_base + 0x000b7809u);
         }
+        if (!g4media_orig_mpr_prepare_rec_start) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr15PrepareRecStartERKNS_22prepareRecStartInParamEPNS_23prepareRecStartOutParamE");
+            if (!sym && g4media_custom_got_hook_cb == NULL) {
+                sym = *(void **)(app_base + 0x0377b4f8u);
+            }
+            g4media_orig_mpr_prepare_rec_start = (g4media_mpr_record_still_fn_t)sym;
+        }
+        if (!g4media_orig_mpr_rec_start) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr8RecStartERKNS_15recStartInParamE");
+            if (!sym && g4media_custom_got_hook_cb == NULL) {
+                sym = *(void **)(app_base + 0x0377b598u);
+            }
+            g4media_orig_mpr_rec_start = (g4media_mpr_in_only_fn_t)sym;
+        }
+        if (!g4media_orig_mpr_rec_stop) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr7RecStopERKNS_14recStopInParamE");
+            if (!sym && g4media_custom_got_hook_cb == NULL) {
+                sym = *(void **)(app_base + 0x0377b0a0u);
+            }
+            g4media_orig_mpr_rec_stop = (g4media_mpr_in_only_fn_t)sym;
+        }
+        if (!g4media_orig_mpr_pb_pause) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr7PbPauseERKNS_14pbPauseInParamE");
+            if (!sym && g4media_custom_got_hook_cb == NULL) {
+                sym = *(void **)(app_base + 0x0377b3ccu);
+            }
+            g4media_orig_mpr_pb_pause = (g4media_mpr_in_only_fn_t)sym;
+        }
+        if (!g4media_orig_mpr_pb_pause_release) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr14PbPauseReleaseERKNS_21pbPauseReleaseInParamE");
+            if (!sym && g4media_custom_got_hook_cb == NULL) {
+                sym = *(void **)(app_base + 0x0377b1e8u);
+            }
+            g4media_orig_mpr_pb_pause_release = (g4media_mpr_in_only_fn_t)sym;
+        }
         g4media_apply_got_slot(app_base, 0x0377b3bcu, (void *)g4media_wrap_mpr_pb_start, "appFw.so GOT[mpr::PbStart]");
         g4media_apply_got_slot(app_base, 0x0377af70u, (void *)g4media_wrap_mpr_pb_stop, "appFw.so GOT[mpr::PbStop]");
         g4media_apply_got_slot(app_base, 0x0377b2b8u, (void *)g4media_wrap_mpr_audio_dec_start, "appFw.so GOT[mpr::AudioDecStart]");
         g4media_apply_got_slot(app_base, 0x0377b160u, (void *)g4media_wrap_mpr_audio_dec_stop, "appFw.so GOT[mpr::AudioDecStop]");
+        g4media_apply_got_slot(app_base, 0x0377b4f8u, (void *)g4media_wrap_mpr_prepare_rec_start, "appFw.so GOT[mpr::PrepareRecStart]");
+        g4media_apply_got_slot(app_base, 0x0377b598u, (void *)g4media_wrap_mpr_rec_start, "appFw.so GOT[mpr::RecStart]");
+        g4media_apply_got_slot(app_base, 0x0377b0a0u, (void *)g4media_wrap_mpr_rec_stop, "appFw.so GOT[mpr::RecStop]");
+        g4media_apply_got_slot(app_base, 0x0377b3ccu, (void *)g4media_wrap_mpr_pb_pause, "appFw.so GOT[mpr::PbPause]");
+        g4media_apply_got_slot(app_base, 0x0377b1e8u, (void *)g4media_wrap_mpr_pb_pause_release, "appFw.so GOT[mpr::PbPauseRelease]");
     }
 
     if (mp5_base && g4media_custom_got_hook_cb == NULL) {
