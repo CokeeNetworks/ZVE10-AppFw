@@ -2381,8 +2381,13 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                 uint32_t hit = __sync_add_and_fetch(&g_model_wait_hit, 1);
                 struct timespec ts;
                 /* libstdc++.so.6 std::condition_variable::wait 实测即对 cv+0/lk+0 调用默认 CLOCK_REALTIME pthread_cond_wait */
-                ts.tv_sec = time(NULL) + 2; /* 留足 1~2s 窗口，正常模型消息优先自行完成 */
-                ts.tv_nsec = 0;
+                if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+                    ts.tv_sec = time(NULL);
+                    ts.tv_nsec = 0;
+                }
+                /* model_future::get 放宽至精确 6s（避免 time(NULL)+2 秒对齐仅 1.2s 就提前拆毁栈上 cv/model_lock）；
+                 * model_setting_value::commit 保持 3s。 */
+                ts.tv_sec += is_commit_wait ? 3 : 6;
                 if (hit <= 20 || (hit % 50) == 0) {
                     logf_("PATCH: %s cond_wait 超时保护 #%u (offset=0x%lx cv=%p mtx=%p)",
                           tag, hit, (unsigned long)off, cv, (void *)mtx);
@@ -2395,8 +2400,8 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                     }
                     uint32_t to = __sync_add_and_fetch(&g_model_wait_timeout, 1);
                     if (to <= 30 || (to % 50) == 0) {
-                        logf_("PATCH: %s cond_wait 超时放行! #%u (offset=0x%lx rc=%d)",
-                              tag, to, (unsigned long)off, rc);
+                        logf_("PATCH: %s cond_wait 超时放行! #%u (offset=0x%lx rc=%d cv=%p mtx=%p)",
+                              tag, to, (unsigned long)off, rc, cv, (void *)mtx);
                     }
                 } else if (rc != 0) {
                     logf_("PATCH: %s cond_wait 异常返回 rc=%d (offset=0x%lx)",
@@ -4426,6 +4431,18 @@ static void crash_bump_failcnt_async_safe(void)
     }
 }
 
+static int crash_safe_read_async_safe(uintptr_t addr, void *dst, size_t len)
+{
+    if (addr < 0x10000u || len == 0u || len > 64u) return 0;
+    int pfd[2];
+    if (pipe(pfd) != 0) return 0;
+    ssize_t wn = write(pfd[1], (const void *)addr, len);
+    ssize_t rn = (wn == (ssize_t)len) ? read(pfd[0], dst, len) : -1;
+    close(pfd[0]);
+    close(pfd[1]);
+    return (rn == (ssize_t)len) ? 1 : 0;
+}
+
 static void crash_handler(int sig, siginfo_t *si, void *uc_)
 {
     ucontext_t *uc = (ucontext_t *)uc_;
@@ -4445,6 +4462,8 @@ static void crash_handler(int sig, siginfo_t *si, void *uc_)
         crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_lr);
         crash_append_str(out, sizeof(out), &pos, " sp=");
         crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_sp);
+        crash_append_str(out, sizeof(out), &pos, " cpsr=");
+        crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_cpsr);
     }
     crash_append_str(out, sizeof(out), &pos, "\n");
     crash_write_raw(out, pos);
@@ -4479,6 +4498,52 @@ static void crash_handler(int sig, siginfo_t *si, void *uc_)
         crash_append_hex(out, sizeof(out), &pos, (unsigned long)uc->uc_mcontext.arm_ip);
         crash_append_str(out, sizeof(out), &pos, "\n");
         crash_write_raw(out, pos);
+
+        if (sig != SIGUSR2) {
+            uintptr_t sp_base = (uintptr_t)uc->uc_mcontext.arm_sp & ~(uintptr_t)3u;
+            uint32_t stk[16];
+            size_t stk_words = 0u;
+            if (crash_safe_read_async_safe(sp_base, stk, sizeof(stk))) {
+                stk_words = 16u;
+            } else if (crash_safe_read_async_safe(sp_base, stk, 32u)) {
+                stk_words = 8u;
+            }
+            if (stk_words >= 8u) {
+                pos = 0u;
+                crash_append_str(out, sizeof(out), &pos, "[STK] sp[0..7]=");
+                for (size_t i = 0u; i < 8u; i++) {
+                    if (i > 0u) crash_append_str(out, sizeof(out), &pos, " ");
+                    crash_append_hex(out, sizeof(out), &pos, (unsigned long)stk[i]);
+                }
+                crash_append_str(out, sizeof(out), &pos, "\n");
+                crash_write_raw(out, pos);
+            }
+            if (stk_words == 16u) {
+                pos = 0u;
+                crash_append_str(out, sizeof(out), &pos, "[STK] sp[8..15]=");
+                for (size_t i = 8u; i < 16u; i++) {
+                    if (i > 8u) crash_append_str(out, sizeof(out), &pos, " ");
+                    crash_append_hex(out, sizeof(out), &pos, (unsigned long)stk[i]);
+                }
+                crash_append_str(out, sizeof(out), &pos, "\n");
+                crash_write_raw(out, pos);
+            }
+
+            uintptr_t pc_base = (uintptr_t)uc->uc_mcontext.arm_pc & ~(uintptr_t)3u;
+            if (pc_base >= 0x10004u) {
+                uint32_t ins[4];
+                if (crash_safe_read_async_safe(pc_base - 4u, ins, sizeof(ins))) {
+                    pos = 0u;
+                    crash_append_str(out, sizeof(out), &pos, "[INS] pc-4..+8=");
+                    for (size_t i = 0u; i < 4u; i++) {
+                        if (i > 0u) crash_append_str(out, sizeof(out), &pos, " ");
+                        crash_append_hex(out, sizeof(out), &pos, (unsigned long)ins[i]);
+                    }
+                    crash_append_str(out, sizeof(out), &pos, "\n");
+                    crash_write_raw(out, pos);
+                }
+            }
+        }
     }
 
     /* 若为诊断抓栈信号 SIGUSR2 或软件 raise(SIGTRAP) 断言，记录寄存器后放行返回 */
