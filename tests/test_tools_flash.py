@@ -219,3 +219,70 @@ def test_flash_robust_verify_failure_rolls_back_done_and_uses_sha_pkey(tmp_path:
     img_sha = fr.sha256_file(img)
     expected_pkey = f"toolkit:nflasha15:{img.name}:{img_sha[:16]}@256k"
     assert fr.load_progress(expected_pkey) == set()
+
+
+# ---------------------------------------------------------------------------
+# 5. camtool/patch_engine.py orig_sha256 双模式与回滚解析测试
+# ---------------------------------------------------------------------------
+
+def test_patch_engine_orig_sha256_dual_mode_matching():
+    orig_bytes = b"\x00\xbf\x01\x20\x70\x47\xde\xad"
+    patch_bytes = b"\x00\xbf\x00\x20\x70\x47\xbe\xef"
+    orig_sha = pe.sha256_bytes(orig_bytes)
+
+    # 1) Legacy orig hex mode
+    legacy_patch = {"name": "legacy_item", "orig": orig_bytes.hex(), "patch": patch_bytes.hex()}
+    assert pe._patch_size(legacy_patch) == len(patch_bytes)
+    assert pe._matches_orig(orig_bytes, legacy_patch) is True
+    assert pe._matches_orig(patch_bytes, legacy_patch) is False
+    assert pe._orig_expect_desc(legacy_patch) == orig_bytes.hex()
+
+    # 2) New orig_sha256 mode (case-insensitive hex, no plaintext orig required)
+    sha_patch = {"name": "sha_item", "orig_sha256": orig_sha.upper(), "patch": patch_bytes.hex()}
+    assert pe._patch_size(sha_patch) == len(patch_bytes)
+    assert pe._matches_orig(orig_bytes, sha_patch) is True
+    assert pe._matches_orig(patch_bytes, sha_patch) is False
+    assert pe._orig_expect_desc(sha_patch) == f"sha256:{orig_sha}"
+
+    # 3) Missing both orig and orig_sha256 must raise ValueError
+    with pytest.raises(ValueError, match="缺少 orig 或 orig_sha256"):
+        pe._matches_orig(orig_bytes, {"name": "bad_item", "patch": patch_bytes.hex()})
+
+    # 4) Length mismatch in legacy mode must raise ValueError
+    with pytest.raises(ValueError, match="长度不一致"):
+        pe._patch_size({"name": "len_bad", "orig": "0011", "patch": "00112233"})
+
+
+def test_patch_engine_resolve_orig_bytes_cached_and_local_backup(monkeypatch):
+    orig_bytes = b"\x10\x20\x30\x40\x50\x60\x70\x80"
+    patch_bytes = b"\xaa" * 8
+    orig_sha = pe.sha256_bytes(orig_bytes)
+    sha_patch = {
+        "name": "sha_cave",
+        "offset_hex": "0x10",
+        "orig_sha256": orig_sha,
+        "patch": patch_bytes.hex(),
+    }
+    recipe = {"name": "dummy", "target_file": "/usr/lib/libObj.so"}
+
+    # 1) Prefer verified cached_orig (cmd_apply auto-rollback path)
+    resolved = pe._resolve_orig_bytes(sha_patch, recipe, cached_orig={0x10: orig_bytes})
+    assert resolved == orig_bytes
+
+    # 2) Fallback to local firmware backup when cached_orig is absent or mismatched
+    fw_img = bytearray(b"\x00" * 0x10 + orig_bytes + b"\xff" * 0x10)
+    monkeypatch.setattr(pe, "load_local_firmware_bytes", lambda r, lf=None: ("local_fw.so", fw_img))
+    cache_list = []
+    assert pe._resolve_orig_bytes(sha_patch, recipe, cached_orig=None, local_fw_cache=cache_list) == orig_bytes
+    assert len(cache_list) == 1
+
+    # 3) Reject corrupted local backup whose hash does not match orig_sha256
+    bad_fw = bytearray(b"\x00" * 0x28)
+    monkeypatch.setattr(pe, "load_local_firmware_bytes", lambda r, lf=None: ("bad_fw.so", bad_fw))
+    with pytest.raises(RuntimeError, match="拒绝回滚"):
+        pe._resolve_orig_bytes(sha_patch, recipe)
+
+    # 4) Reject when neither cached_orig nor local firmware backup is available
+    monkeypatch.setattr(pe, "load_local_firmware_bytes", lambda r, lf=None: (None, None))
+    with pytest.raises(RuntimeError, match="需要本地原厂备份"):
+        pe._resolve_orig_bytes(sha_patch, recipe)

@@ -686,6 +686,8 @@ static void reset_bridge_state(void)
     g4media_orig_sidb_get_remain = NULL;
     g4media_orig_dmm_alloc_core = NULL;
     g4media_orig_dmm_close_and_free = NULL;
+    g4media_orig_appfw_dmm_alloc_core = NULL;
+    g4media_orig_appfw_dmm_get_unit_size = NULL;
     g4media_orig_dcf_load = NULL;
     g4media_orig_dcf_remain_folders = NULL;
     g4media_mp5_base = 0u;
@@ -1093,6 +1095,39 @@ static void test_wbi_power_sym_and_poweroff_fsm(void)
     TEST_ASSERT(busy == 1u);
 
     (void)unlink(kv_path);
+}
+
+static uint32_t s_mock_389_avail = 4u;
+static uint32_t s_mock_50b3f_avail = 1u;
+
+static int mock_appfw_dmm_alloc(uint32_t unit_type, uint32_t flag, void *out_unit)
+{
+    (void)flag;
+    uint8_t *uo = (uint8_t *)out_unit;
+    g4media_wr32(uo + 0x00u, unit_type);
+    if (unit_type == 0x00000389u && s_mock_389_avail > 0u) {
+        g4media_wr32(uo + 0x04u, 0x1860u + s_mock_389_avail);
+        g4media_wr32(uo + 0x08u, 0x003fc000u);
+        s_mock_389_avail--;
+        return 0;
+    }
+    if (unit_type == 0x00050b3fu && s_mock_50b3f_avail > 0u) {
+        g4media_wr32(uo + 0x04u, 0x1870u);
+        g4media_wr32(uo + 0x08u, 0x003fc000u);
+        s_mock_50b3f_avail--;
+        return 0;
+    }
+    g4media_wr32(uo + 0x04u, 0xffffu);
+    return -3;
+}
+
+static int mock_appfw_dmm_size(uint32_t unit_type, uint32_t *out_size)
+{
+    if (unit_type == 0x00000389u) {
+        *out_size = 0x003fc000u;
+        return 0;
+    }
+    return -3;
 }
 
 int main(void)
@@ -2053,11 +2088,34 @@ int main(void)
     }
     printf("[PASS 20] Track 1 五代 Backup KV Overlay 持久化、部分叠写与 NVRAM 隔离通过\n");
 
-    /* 21. Track 2: appFw 回放滑屏 VGA 缓存 DMM unit_type=0x64d -> 0x00050b3f 映射校验 */
-    TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x0000064du) == 0x00050b3fu);
+    /* 21. Track 2: appFw 回放缓存 DMM unit_type=0x64d -> 0x00000389 (4 槽主池) + 0x00050b3f (1 槽备选) */
+    TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x0000064du) == 0x00000389u);
+    TEST_ASSERT(g4media_remap_appfw_dmm_fallback_unit_type(0x0000064du) == 0x00050b3fu);
     TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x000e0b00u) == 0x000e0b00u);
+    TEST_ASSERT(g4media_remap_appfw_dmm_fallback_unit_type(0x000e0b00u) == 0u);
     TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x00000243u) == 0x00000243u);
-    printf("[PASS 21] Track 2 appFw DMM 0x64d -> 0x00050b3f 重映射校验通过\n");
+    {
+        reset_bridge_state();
+        s_mock_389_avail = 4u;
+        s_mock_50b3f_avail = 1u;
+        g4media_orig_appfw_dmm_alloc_core = mock_appfw_dmm_alloc;
+        g4media_orig_appfw_dmm_get_unit_size = mock_appfw_dmm_size;
+        uint32_t usz = 0u;
+        TEST_ASSERT(g4media_hook_appfw_dmm_get_unit_size(0x0000064du, &usz) == 0 && usz == 0x003fc000u);
+        uint8_t out_u[16];
+        for (int s = 0; s < 4; s++) {
+            memset(out_u, 0, sizeof(out_u));
+            TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 0u, out_u) == 0);
+            TEST_ASSERT(g4media_rd32(out_u + 0u) == 0x00000389u);
+        }
+        /* 第 5 槽主池满后自动回落至 0x00050b3f */
+        memset(out_u, 0, sizeof(out_u));
+        TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 0u, out_u) == 0);
+        TEST_ASSERT(g4media_rd32(out_u + 0u) == 0x00050b3fu);
+        /* 第 6 槽两池皆满返回 -3 */
+        TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 0u, out_u) == -3);
+    }
+    printf("[PASS 21] Track 2 appFw DMM 0x64d -> 0x00000389 (4 槽主池) + 0x00050b3f (1 槽备选) 校验通过\n");
 
     /* 22. DMM 透传验证（不再抢先重映射 codec unit_type，避免回放 munmap EINVAL）+ 纯映射表 & AvbbcApi BgmOpen/BgmStart 翻译 */
     {
