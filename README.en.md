@@ -1,112 +1,152 @@
-# ZVE10-AppFw (ZV-E10 ASTRA Port)
+# ZVE10-AppFw
 
-**English** | [简体中文](README.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
+**Sony ZV-E10 (Gen 4) × Gen 5 ASTRA Open Firmware Enhancement Project**
 
-> Community-maintained continuation for porting the **Sony ZV-1M2 (Gen 5 ASTRA)** touch menu UI and full interaction framework onto the **Sony ZV-E10 (Gen 4)**. Forked/continued from upstream [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) (GPLv3) with ongoing cross-generation protocol fixes for daily camera usability.
+[简体中文](README.md) | **English** | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
+
+> **CokeeNetworks/ZVE10-AppFw** is a community-maintained open firmware engineering repository for porting the **Sony ZV-1M2 (Gen 5 ASTRA)** touch menu UI and full interaction stack onto **Sony ZV-E10 (Gen 4)** hardware. Continued independently under GNU GPLv3 from upstream [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public), it focuses on cross-generation protocol reverse engineering, real-hardware stability, and daily camera usability.
 
 <p>
   <img src="https://img.shields.io/badge/Audience-Developers%20Only-critical" height="20" alt="Audience: Developers Only">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" height="20" alt="License: GPLv3"></a>
   <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/stargazers"><img src="https://img.shields.io/github/stars/CokeeNetworks/ZVE10-AppFw?style=flat" height="20" alt="GitHub Stars"></a>
   <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/issues"><img src="https://img.shields.io/github/issues/CokeeNetworks/ZVE10-AppFw" height="20" alt="GitHub Issues"></a>
-  <a href="https://discord.gg/wdF3y3xCYR"><img src="https://img.shields.io/badge/Discord-Join%20Dev%20Chat-5865F2?logo=discord&logoColor=white" height="20" alt="Discord"></a>
-  <a href="#sponsor"><img src="https://img.shields.io/badge/Sponsor-Token%20Support-ff69b4?logo=githubsponsors&logoColor=white" height="20" alt="Sponsor"></a>
+  <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/pulls"><img src="https://img.shields.io/github/issues-pr/CokeeNetworks/ZVE10-AppFw" height="20" alt="GitHub Pull Requests"></a>
+  <a href="#sponsor"><img src="https://img.shields.io/badge/Sponsor-Support%20Dev-ff69b4?logo=githubsponsors&logoColor=white" height="20" alt="Sponsor"></a>
 </p>
 
 > [!CAUTION]
 > **Developers Only · Do NOT Flash by End Users (Anti-Brick Warning)**
-> This project is an experimental engineering research effort **intended strictly for developers** experienced in embedded Linux, ARM reverse engineering, Fastboot/UART hardware debugging, and brick recovery. **End users are strictly prohibited from building or flashing firmware onto physical cameras**, as mismatched partition baselines, unreset fuse counters, or accidental writes to the `WBI1` sector can hard-brick the device.
+> This project is an active experimental R&D codebase **intended strictly for developers** experienced in embedded Linux, ARM reverse engineering, Fastboot/UART hardware debugging, and brick recovery. **End users must NOT build or flash firmware onto physical cameras**—mismatched partition baselines, unreset protection counters, or accidental writes to sector `0x2C000` (`WBI1`) on `nflasha5` can hard-brick the device.
 
 > [!WARNING]
-> **Copyright, Disclaimers & Current Limitations (Must Read)**
-> 1. **Zero Proprietary Firmware Distribution**: This repository **does NOT contain** any Sony proprietary firmware, partition dumps, shared libraries, or UI assets (`appFw.so`, `libObj.so`, `nflasha15.bin`, etc.). Reproducers must extract required baseline files from their own legally owned devices or official firmware packages into the local `firmware/` directory (ignored by `.gitignore`).
-> 2. **Bundled Non-Sony Payloads**: The repository only includes non-Sony low-level flashing helpers (`tools/flash/stage2.bin`, `tools/flash/stage2_turbo_cmd25.bin`, `tools/flash/hardware/fastboot_zve10.bin`) and open-source `pmca` components (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
-> 3. **Known Unimplemented Capabilities (FL/VV Creative Looks & Custom LUTs)**:
->    - **Creative Looks / Filters (`FL`, `VV`, etc.)**: The underlying look tables and rendering pipeline are not yet wired up. You must extract and bridge them from other supported camera models yourself (see [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)).
->    - **Custom User LUTs**: Custom LUT support requires training/generating LUTs using the custom LUT pipeline from [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware).
-> 4. **Mandatory Pre-Flash Backup**: Always back up your camera's stock `nflasha15.bin` and `nflasha5.bin` before any write operation, and strictly obey the `0x2C000` (`WBI1`) sector protection rules.
+> **Copyright, Disclaimers & Current Limitations**
+> 1. **Zero Proprietary Firmware Distribution**: This repository **does NOT contain** any Sony proprietary firmware, partition dumps, shared libraries, or UI assets (`appFw.so`, `libObj.so`, `nflasha15.bin`, etc.). Developers must extract baseline files from legally owned cameras or official updates into the local `firmware/` directory (ignored by `.gitignore`).
+> 2. **Bundled Non-Sony Flashing Helpers**: Only non-Sony low-level payloads (`tools/flash/stage2.bin`, `tools/flash/stage2_turbo_cmd25.bin`, `tools/flash/hardware/fastboot_zve10.bin`) and open-source `pmca` components are bundled (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+> 3. **Known Capability Boundaries (Creative Looks & User LUTs)**:
+>    - **Creative Looks / Filters (`FL`, `VV`, etc.)**: Only menu selection is currently exposed in UI; underlying ISP lookup tables and rendering pipelines are not yet wired and must be adapted externally (see [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)).
+>    - **Custom User LUTs**: Require external training/generation workflows via [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware).
+> 4. **Mandatory Pre-Flash Backup**: Always dump full factory backups of `nflasha15.bin` (`/usr`) and `nflasha5.bin` (`WBI1`) before any write operation, and obey the `0x2C000` lockout rules.
 
 ---
 
 ## Showcase (Real Hardware & QEMU Emulation)
 
-| Shooting Main UI (Gen 5 Touch OSD) | New Vertical Grouped Menu | Creative Look `FL` UI (UI only; see limitations) |
+| Shooting Main UI (Gen 5 Touch OSD) | New Vertical Grouped Menu | Creative Look `FL` UI (UI only) |
 | :---: | :---: | :---: |
 | ![Shooting Main UI](docs/assets/demo-shooting-ui.jpg) | ![New Vertical Menu](docs/assets/demo-new-menu.jpg) | ![Creative Look FL UI](docs/assets/demo-creative-look-fl.jpg) |
 
-**QEMU (`-M zve10`) Web UI Emulation & Touch Interaction Screencast:**
+<details>
+<summary><b>Expand: QEMU (<code>-M zve10</code>) Web UI Software Rasterizer & Touch Screencast</b></summary>
 
-![QEMU Web UI Screencast](docs/assets/demo-qemu-screencast.gif)
+<p align="center">
+  <img src="docs/assets/demo-qemu-screencast.gif" alt="QEMU Web UI Screencast">
+</p>
+
+</details>
 
 ---
 
-## Real-Hardware Status (WIP)
+## Hardware Verification Matrix & Engineering Roadmap
 
-| Feature | Status | Notes |
+| Subsystem | Status | Implementation & Verification Notes |
 | :--- | :--- | :--- |
-| Boot into Still Mode + New Touch UI | ✅ Verified | Enforced via `0x01d6eb5a` + `0x02cf1111` clamp |
-| Still Capture to SD (incl. Manual Lens `0x4085=1`) | ✅ Verified | `NID 0x1006` alignment + `osal_msg_size` bucket fix |
-| Exposure / ISO / VDF / DISP Sync | ✅ Verified | Creative Look rendering (`FL`/`VV`) see limitations above |
-| Still Photo Playback | ✅ Verified | 6000×4000 display working; extra swipe DMM pools deferred to separate PR |
-| Gen 5 `0x02cf` Isolated Settings KV | 🧪 PR #4 Testing | Write-through atomic store `/setting/astra/g5_backup.kv` (never touches `BACKUP.BIN`) |
-| System Beep & Shutter Sound | 🧪 PR #4 Testing | `GOT[fopen]` remap to `/usr/share/avsystemsound/Dslr_Emnt_*.bin` |
-| Movie Rec Stop / Video Playback / PMIC Power-Off | 🚧 In Progress | `AVBBC Enc*`, `MprIfMcmd::Play` cmd bridge, `sen.elf`/PMIC channel |
+| **Still-Mode Boot + New Touch UI** | ✅ Verified | `0x01d6eb5a` branch patch + `0x02cf1111` clamp forces Still mode on boot; touch & vertical menu stable |
+| **Still Capture to SD (`DSC*.JPG`)** | ✅ Verified | Fixed `osal_msg_size` pool-bucket `>=` check and `NID 0x1006` Gen4→Gen5 `+0x20 B` alignment (`mpr_err = 0`) |
+| **Manual Lens Shutter Release** | ✅ Verified | `CamUserIf` `0x4074` in-place protocol rewrite + `0x4085 = 1` manual lens shutter unlock |
+| **Exposure / ISO / VDF / DISP Sync** | ✅ Verified | VDF passthrough with zero timeouts; exposure controls, half-press & `DISP_MODE_OPTION` working (`FL`/`VV` rendering excluded) |
+| **Still Photo Playback** | ✅ Verified | 6000×4000 decoding verified; extra swipe-thumbnail DMM pool remaps isolated to a separate branch to protect playback stability |
+| **Gen 5 `0x02cf` Isolated Settings KV** | 🧪 PR #4 Testing | Atomic CRC32 write-through KV store at `/setting/astra/g5_backup.kv` (`GBK5`, **never touches stock `BACKUP.BIN`**) |
+| **System Beep & Shutter Sound** | 🧪 PR #4 Testing | `appFw.so GOT[fopen]` (`0x0377ad38`) bridge remapping `/usr/share/avsystemsound/*.bin` to `Dslr_Emnt_*.bin` |
+| **Movie Rec Stop / Video Playback / PMIC Power-Off** | 🚧 In Progress | Bridging `MprIfMcmd::RecSubCmd` / `AVBBC Enc*`, `MprIfMcmd::Play` imperative player, and `sen.elf` ↔ PMIC power-cut path |
+| **Custom Skins / Color Workflows / 5GHz Wi-Fi & FTP** | 🔭 Long-Term Vision | Planned milestones once core recording, playback, persistence, and power-off closures are completed |
 
 ---
 
-## Core Capabilities
-
-- **Cross-Generation Runtime Shim (`src/appFwBoot_g4host.c`)**:
-  - Dedicated **16 MB thread stack** for loading `appFw.so`, avoiding default-stack overflow and 32-bit VMA exhaustion caused by 2,730 `.init_array` global constructors (up to 3.28 MB single frame).
-  - **Same-Length GNU Hash Symbol Isolation** (`tools/build/elf_samehash_rename.py` + `manifests/rename_plan.json`): Renames 557 colliding symbols between Gen 4 and Gen 5 to eliminate vtable mismatch crashes (`fault=0x234`).
-  - **Gen 4 Hardware Chassis Reuse & Handoff**: Preserves Gen 4 `im.elf`, `libObj.so`, `libInfraSKD.so` (plaintext), `libInfraLensCommunicator.so`, and `/sabin/`, enabling E-mount lens communication, native touch (`0x026c`), and hardware GLES handoff via `libMWF.so` shadow inheritance and `g4_handoff_real_device`.
-- **QEMU Software Rasterizer & Web Touch Console (`tools/qemu/`)**:
-  - Runs the full ZV-1M2 menu inside QEMU `-M zve10` without real camera hardware, syncing **640×480 Morton Z-order RGBA4444** VRAM.
-  - Provides a browser-based interactive canvas (`astra_web_qemu.py` + `astra_web_ui.html`) supporting pointer click/drag touch, tactile keys, cold-boot mode routing (`menu` / `shooting` / `normal`), and live serial logs.
-- **USB Sandbox Pre-check, Differential Flashing & Recovery (`tools/flash/`)**:
-  - `camtool` (Jiritsu/MSC) online diagnostics and zero-flash `/log/g5/` closure verification.
-  - `flash_robust.py` with chunked resume, fast `--diff-from` differential flashing, and hard lockouts protecting sector `0x2C000` (`WBI1`).
-  - `restore_factory_pure.py` and `restore_wbi_auto.py` for full factory rollback and `WBI1` no-LED recovery.
-- **AI Agent Skills (`.agents/skills/`)**:
-  - Includes 4 standardized skills for Antigravity / Claude Code / Codex covering project routing, QEMU debugging, hardware flashing, and cross-generation RE methodology.
-
----
-
-## Architecture Overview
+## Cross-Generation Bridge Architecture
 
 ```mermaid
-flowchart LR
-    Inputs["User Firmware\nZV-E10 nflasha15.bin + ZV-1M2 Dump"] --> Prep["tools/build/prepare_inputs.py\nExtract baselines into firmware/"]
-    Prep --> Build["Cross-Compile & Binary Patches\nappFwBoot_g4host.c / libObjShim.S\nelf_samehash_rename / patch_mwf_shadow"]
-    Build --> Target{Target}
-    Target -->|"QEMU Emulation"| Qemu["prepare_astra_qemu.sh -> astra.cpio\nstart-astra-web.ps1 (Web Touch QA)"]
-    Target -->|"Real Hardware"| Prod["build_prod_image.py -> 300MB ext2\nflash_robust.py (WBI1-safe diff flash)"]
+flowchart TB
+    subgraph G5["Gen 5 ASTRA Userland (Same-Hash Symbol Isolation)"]
+        AppFw["appFw.so (ZV-1M2 UI / Sequence Engine)"]
+        LibMp5["libmp5.so / libOb5.so / libFsys5.so"]
+    end
+
+    subgraph Shim["Cross-Gen Bootloader & Runtime Shim (src/)"]
+        Loader["appFwBoot_g4host.c\n16 MB Stack Loader · GOT/IPC Router"]
+        Bridges["Modular Protocol Bridges\nisp / optics / input / media / backup / usb / sched"]
+        ObjShim["libObjShim.S\nMinimal Compatibility Stubs"]
+    end
+
+    subgraph G4["Gen 4 Native Host & Hardware Chassis (ZV-E10)"]
+        Host["im.elf (Relay) · libObj.so · libmpr.so"]
+        Drivers["libInfraSKD.so · libInfraLensCommunicator.so · /sabin/"]
+    end
+
+    AppFw --> Loader
+    LibMp5 --> Loader
+    Loader --> Bridges
+    AppFw --> ObjShim
+    Bridges --> Host
+    ObjShim --> Host
+    Host --> Drivers
 ```
 
-See [docs/architecture.md](docs/architecture.md) for all 4 detailed architecture diagrams and [docs/methodology.md](docs/methodology.md) for the four engineering axioms.
+### Core Source Modules ([src/](src/))
+
+| File | Responsibility |
+| :--- | :--- |
+| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | Main shim loader: spawns a **16 MB dedicated stack thread** (prevents overflow across 2,730 `.init_array` ctors), installs GOT/IPC hooks, performs `g4_handoff_real_device` |
+| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP/exposure translation, `NID 0x1006` capture payload alignment, `0x4074` in-place rewrite, and forced Still-mode boot patch |
+| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF, optics, and `libMWF.so` shadow-inheritance bridges for both electronic E-mount and manual lenses |
+| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | Hardware key mapping (shutter half-press/REC/MENU) and Gen 4 touch coordinate (`0x026c`) translation |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | DMM/DCF probes, AVBBC diagnostics, `avsystemsound` `fopen` sound remapper, and `MprIfMcmd` inspection |
+| `src/g4host_bridge_backup.h` *(PR #4)* | Isolated Gen 5 `0x02cf` KV store (`GBK5` + CRC32 + `fsync` write-through; strictly isolated from Gen 4 `BACKUP.BIN`) |
+| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB connection and PTP/MTP cross-generation bridge |
+| [src/g4host_bridge_sched.h](src/g4host_bridge_sched.h) | Scheduling and `osal_msg_size` pool-bucket compatibility helpers |
+| [src/libObjShim.S](src/libObjShim.S) | Minimal ELF compatibility stub library exporting essential missing Gen 5 entrypoints |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | Standalone host C unit test suite (zero Sony dependencies; tests IPC rewrites, DMM safety, beep remapping, etc.) |
 
 ---
 
-## Prerequisites & Upstream Repositories
+## Repository Layout
 
-| Resource / Component | Source / Description | Local Path / Env Convention |
+```text
+ZVE10-AppFw/
+├── src/                      # C/ASM runtime shims, protocol bridge headers, and host unit tests
+├── tools/
+│   ├── build/                # Input preparation, same-hash ELF symbol renaming, binary patches, ext2 packaging
+│   ├── qemu/                 # QEMU (-M zve10) initramfs builder, soft-rasterizer, and Web touch console
+│   └── flash/                # camtool (Jiritsu/MSC), toolkit_fastboot, WBI1-safe differential flasher & recovery
+├── manifests/                # Deterministic build manifests (prod_image_manifest.json, rename_plan.json, etc.)
+├── docs/                     # Architecture diagrams, engineering axioms, extraction, QEMU & flashing guides
+│   └── assets/               # Real-hardware photos, QEMU screencast, and maintainer sponsor QR codes
+├── .agents/skills/           # 4 standardized AI agent skills (overview, QEMU, porting, RE methodology)
+├── LICENSE                   # GNU General Public License v3.0
+├── CITATION.cff              # Citation metadata & upstream attribution
+└── THIRD_PARTY_NOTICES.md    # Third-party open-source components & non-Sony helper notices
+```
+
+---
+
+## Quickstart (Developer Workflow)
+
+### Prerequisites & Upstream Credits
+
+| Resource / Component | Upstream Source | Local Convention / Role |
 | :--- | :--- | :--- |
-| **ZV-E10 2.03 Firmware Update** | [Sony Official Downloads](https://www.sony.com/electronics/support/e-mount-body-zv-e-series/zv-e10/downloads) | `Update_ZVE10V203.dmg` |
-| **Sony Linux Kernel Source** | [linux-kernel.tar.gz](https://prodgpl.blob.core.windows.net/download/DI/ZV-E10_Ver.2.02/linux-kernel.tar.gz) | `work/linux-kernel.tar.gz` |
-| **QEMU 11.1.2 Source** | [qemu-11.1.2.tar.xz](https://download.qemu.org/qemu-11.1.2.tar.xz) | `work/qemu-11.1.2.tar.xz` |
-| **ARM Cross Toolchain** | [Bootlin armv7-eabihf, 2020.08-1](https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2020.08-1.tar.bz2) | `work/armv7-toolchain.tar.bz2` |
-| **Prerequisite Research Repos** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu)<br>[chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu)<br>[DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[erlla/sony-a7m4-custom-firmware](https://github.com/erlla/sony-a7m4-custom-firmware)<br>[751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | QEMU `-M zve10` machine model, firmware unpacking, custom LUT training, and Creative Look (`FL`/`VV`) bridging |
-| **USB & Camtool Suite** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Upstream ZV-E10 USB Jiritsu/MSC debugging & patching toolkit (bundled in `tools/flash/camtool/`) |
-| **Fastboot & Flashing Toolkit** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | Upstream Fastboot architecture for Sony Alpha cameras: `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse flashing, Darwin `0x16` watchdog immunity keepalive, and native Windows `libusb-package` backend (bundled in `tools/flash/toolkit_fastboot/`) |
-| **Python & Zig Toolchain** | [`uv`](https://docs.astral.sh/uv/) (auto-fetches `ziglang`, `pyelftools`, `pyusb`, etc.) | Host `uv` + WSL2 (for `e2fsck`/`debugfs`/QEMU) |
-
----
-
-## Quickstart (Reproduction Workflow)
+| **ZV-E10 2.03 Firmware Update** | [Sony Official Downloads](https://www.sony.com/electronics/support/e-mount-body-zv-e-series/zv-e10/downloads) | User-supplied `Update_ZVE10V203.dmg` (`nflasha15.bin` baseline) |
+| **Sony Linux Kernel Source** | [linux-kernel.tar.gz](https://prodgpl.blob.core.windows.net/download/DI/ZV-E10_Ver.2.02/linux-kernel.tar.gz) | `work/linux-kernel.tar.gz` (for building the QEMU kernel) |
+| **QEMU 11.1.2 & Toolchain** | [qemu-11.1.2.tar.xz](https://download.qemu.org/qemu-11.1.2.tar.xz) / [Bootlin armv7-eabihf 2020.08-1](https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2020.08-1.tar.bz2) | Required for `-M zve10` QEMU emulation |
+| **Host Toolchain** | [`uv`](https://docs.astral.sh/uv/) (auto-fetches `ziglang`, `pyelftools`, `pyusb`, etc.) | Host `uv` + WSL2 (`e2fsck` / `debugfs` / QEMU) |
+| **Original Port Upstream** | [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | Original GPLv3 base repository this project continues from |
+| **USB & Camtool Suite** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Jiritsu/MSC online debugging & patching (`tools/flash/camtool/`) |
+| **Fastboot Flasher Upstream** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse flashing & Darwin `0x16` keepalive (`tools/flash/toolkit_fastboot/`) |
+| **QEMU / RE / LUT Research** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu) · [chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu) · [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) · [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | `-M zve10` machine model, firmware unpacking, User LUTs & Creative Look bridging |
 
 ### Step 1: Prepare Firmware Inputs
 
-Extract your legal backups/firmware according to [docs/firmware-extraction.md](docs/firmware-extraction.md), then run:
+Follow [docs/firmware-extraction.md](docs/firmware-extraction.md) to populate local baselines under `firmware/`, then run:
 
 ```powershell
 uv run python tools/build/prepare_inputs.py `
@@ -114,16 +154,16 @@ uv run python tools/build/prepare_inputs.py `
   --gen5-root <path_to_unpacked_ZV1M2>
 ```
 
-### Step 2: Build Patched Libraries & Cross-Gen Bootloader
+### Step 2: Patch Libraries & Cross-Compile Shims
 
 ```powershell
-# 1. Gen 4 host preprocessing (im.elf relay patch + libMWF shadow + libIMDB trim)
+# 1. Gen 4 host preprocessing (im.elf relay + libMWF shadow + libIMDB trim)
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
 uv run python tools/build/patch_libobj.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
 
-# 2. Gen 5 SONAME rewrite & same-hash symbol renaming
+# 2. Gen 5 SONAME rewrite & same-hash symbol isolation
 uv run python tools/build/p2_patch_soname.py
 uv run python tools/build/batch_rename_g5.py
 
@@ -132,23 +172,33 @@ uv run --with ziglang python tools/build/build_libobjshim.py
 uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
 ```
 
-### Step 3A: Verify Menu & Touch in QEMU Web UI
+### Step 3A: Run Host Unit Tests (No Proprietary Binaries Needed)
 
-Ensure `-M zve10` QEMU, kernel `Image`, and baseline `initramfs-ui` are set up per [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) (defaults to `~/zve10-qemu/work`, overridable via `ZVE10_QEMU_WORK`):
+Verify IPC rewrites, DMM protections, and beep path mapping locally under Linux / WSL2 / MSYS2:
+
+```bash
+gcc -Wall -Wextra -Werror -O2 src/test_bridge_media.c -o /tmp/test_bridge_media && /tmp/test_bridge_media
+```
+
+### Step 3B: Verify Menu & Touch in QEMU (`-M zve10`) Web UI
+
+After preparing the QEMU workspace per [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) (defaults to `~/zve10-qemu/work`, overridable via `ZVE10_QEMU_WORK`):
 
 ```powershell
 wsl -e bash tools/qemu/prepare_astra_qemu.sh
 .\tools\qemu\start-astra-web.ps1 -Port 8765 -OpenBrowser
 ```
 
-### Step 3B: Build Production Image & Flash Safely (Developers Only)
+### Step 3C: Build Production Image & Flash Safely (Developers Only)
 
-Read [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md) carefully first:
+Read [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md) in full before running:
 
 ```powershell
+# 1. Build and validate the 300 MB ext2 production image
 uv run python tools/build/build_prod_image.py --output build_out/nflasha15_astra_prod.bin
 uv run python tools/build/verify_prod_image.py --image build_out/nflasha15_astra_prod.bin
 
+# 2. Fingerprint check + WBI1-safe differential flash
 uv run python tools/flash/check_image.py
 uv run python tools/flash/flash_robust.py `
   --image build_out/nflasha15_astra_prod.bin `
@@ -158,35 +208,43 @@ uv run python tools/flash/flash_robust.py `
 
 ---
 
-## Documentation & AI Skills Index
+## Documentation & AI Agent Skills
 
-- **Technical Guides** *(currently in Chinese)*:
-  - [docs/architecture.md](docs/architecture.md) — 4 Mermaid architecture diagrams & file map
-  - [docs/methodology.md](docs/methodology.md) — 4 engineering axioms & porting methodology
-  - [docs/firmware-extraction.md](docs/firmware-extraction.md) — Firmware extraction & baseline verification
-  - [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) — QEMU `-M zve10` & kernel setup
-  - [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md) — Hardware injection, USB sandbox, diff flashing & brick recovery
-- **Built-in Project Skills (`.agents/skills/`)**:
-  - [`zve10-astra-overview`](.agents/skills/zve10-astra-overview/SKILL.md)
-  - [`zve10-astra-qemu`](.agents/skills/zve10-astra-qemu/SKILL.md)
-  - [`zve10-astra-porting`](.agents/skills/zve10-astra-porting/SKILL.md)
-  - [`zve10-astra-methodology`](.agents/skills/zve10-astra-methodology/SKILL.md)
+### Technical Guides *(under [docs/](docs/))*
+
+- [docs/architecture.md](docs/architecture.md) — 4 Mermaid architecture diagrams, boot sequence & file mapping
+- [docs/methodology.md](docs/methodology.md) — 4 engineering axioms & cross-generation RE methodology
+- [docs/firmware-extraction.md](docs/firmware-extraction.md) — Firmware unpacking, hardware dumps & baseline hash checks
+- [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) — Setting up QEMU `-M zve10`, kernel & `initramfs-ui`
+- [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md) — Pico UART injection, USB sandbox verification, diff flashing & brick recovery
+- [docs/OPERATIONS_RUNBOOK.md](docs/OPERATIONS_RUNBOOK.md) — Daily hardware command cheatsheet & troubleshooting
+
+### Built-in Project Skills (*[`.agents/skills/`](.agents/skills/zve10-astra-overview/SKILL.md)*)
+
+- [`zve10-astra-overview`](.agents/skills/zve10-astra-overview/SKILL.md) — Repository overview & task router
+- [`zve10-astra-qemu`](.agents/skills/zve10-astra-qemu/SKILL.md) — QEMU builds, software rasterizer & Web touch console debugging
+- [`zve10-astra-porting`](.agents/skills/zve10-astra-porting/SKILL.md) — USB sandbox checks, image packaging, differential flashing & recovery
+- [`zve10-astra-methodology`](.agents/skills/zve10-astra-methodology/SKILL.md) — Symbol isolation, stack analysis & crash triage methodology
 
 ---
 
-## Community
+## Contributing
 
-Developers interested in Sony camera reverse engineering, QEMU emulation, and cross-generation porting are welcome to join our Discord server (**Note: technical discussion for developers only; no one-click flash bundles or flashing services are provided — please read the safety rules above before joining**):
+Contributions from developers working on Sony camera reverse engineering, embedded ARM Linux, and driver bridging are warmly welcome:
 
-<p>
-  <a href="https://discord.gg/wdF3y3xCYR"><img src="https://img.shields.io/badge/Discord-Join%20Dev%20Chat-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="28" alt="Discord"></a>
-</p>
+- **Bug Reports & Roadmap Tracking**: [GitHub Issues](https://github.com/CokeeNetworks/ZVE10-AppFw/issues) (please include boot/UART logs and exact steps to reproduce)
+- **Code & Documentation**: [GitHub Pull Requests](https://github.com/CokeeNetworks/ZVE10-AppFw/pulls)
+
+**Before opening a PR, please ensure**:
+1. Zero Sony proprietary binaries, partition dumps, or keys are committed;
+2. Bridge changes under `src/` include passing host unit tests in [src/test_bridge_media.c](src/test_bridge_media.c) under `-Wall -Wextra -Werror`;
+3. Changes touching NVRAM (`BACKUP.BIN`) or DMM pools are strictly isolated and verified without breaking still capture or playback.
 
 ---
 
 ## Sponsor
 
-If this project helps your research in Sony camera reverse engineering or cross-generation firmware porting, feel free to support the maintainers (**h** & **Cokee**) for ongoing R&D, hardware wear, and **AI token costs** via WeChat appreciation codes:
+If this project helps your research in Sony camera reverse engineering or cross-generation firmware porting, feel free to support the maintainers (**h** & **Cokee**) to help cover real-hardware wear, test rigs, and **AI-assisted RE costs**:
 
 | Sponsor h (WeChat) | Sponsor Cokee (WeChat) |
 | :---: | :---: |
@@ -194,6 +252,6 @@ If this project helps your research in Sony camera reverse engineering or cross-
 
 ---
 
-## License
+## License & Attribution
 
-This repository (including all code, scripts, and original documentation) is licensed under the **[GNU General Public License v3.0 (GPLv3)](LICENSE)**. Any use, modification, or redistribution of code from this project must preserve copyright and source attribution (see [CITATION.cff](CITATION.cff)) and license derivative works under GPLv3. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attributions.
+All source code, build scripts, and original documentation in this repository are licensed under the **[GNU General Public License v3.0 (GPLv3)](LICENSE)**. Any derivative work, modification, or redistribution must preserve upstream attribution ([nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) and [CITATION.cff](CITATION.cff)) and release modifications under GPLv3. Third-party notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
