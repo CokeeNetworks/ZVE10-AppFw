@@ -5136,6 +5136,71 @@ static volatile uint8_t  g_g4_tp_saved_dir0  = 1;
 static volatile uint8_t  g_g4_tp_saved_dir1  = 1;
 static volatile uint8_t  g_g4_tp_saved_sw    = 0;
 static volatile uint8_t  g_g4_tp_saved_raw   = 0;
+static volatile uint8_t  g_g4_tp_saved_calib_valid = 0;
+static volatile uint32_t g_g4_tp_saved_area[4]     = { 0u, 0u, 0u, 0u };
+static volatile uint32_t g_g4_tp_saved_max[2]      = { 0u, 0u };
+static volatile int32_t  g_g4_tp_saved_disp_min[2] = { 0, 0 };
+static volatile int32_t  g_g4_tp_saved_raw_min[2]  = { 0, 0 };
+static volatile int32_t  g_g4_tp_saved_disp_max[2] = { 0, 0 };
+static volatile int32_t  g_g4_tp_saved_raw_max[2]  = { 0, 0 };
+static volatile int32_t  g_g4_tp_saved_scale[2]    = { 0, 0 };
+
+static void g5_apply_g4_tp_calib(void *pG5Tp, const char *stage)
+{
+    if (!pG5Tp || !g_g4_tp_saved_valid) return;
+
+    int has_scale = (g_g4_tp_saved_scale[0] > 0 && g_g4_tp_saved_scale[1] > 0);
+    int has_area  = ((g_g4_tp_saved_area[0] | g_g4_tp_saved_area[1] |
+                      g_g4_tp_saved_area[2] | g_g4_tp_saved_area[3]) != 0u);
+    int has_max   = (g_g4_tp_saved_max[0] > 0u && g_g4_tp_saved_max[1] > 0u);
+
+    if (!g_g4_tp_saved_calib_valid && !has_scale && !has_area) {
+        logf_("REAL_INPUT [%s]: 四代 InfraTp 校准参数为空，保留 libOb5 默认参数",
+              stage ? stage : "?");
+        return;
+    }
+
+    uintptr_t base = (uintptr_t)pG5Tp;
+    /* 严格只写入 +0x34 与 +0x48..+0x84 校准标量区；+0x88 起为 C++ 触摸队列容器子对象，严禁越界覆写 */
+    if (has_area) {
+        *(volatile uint32_t *)(base + 0x48u) = g_g4_tp_saved_area[0];
+        *(volatile uint32_t *)(base + 0x4cu) = g_g4_tp_saved_area[1];
+        *(volatile uint32_t *)(base + 0x50u) = g_g4_tp_saved_area[2];
+        *(volatile uint32_t *)(base + 0x54u) = g_g4_tp_saved_area[3];
+    }
+    if (has_max) {
+        *(volatile uint32_t *)(base + 0x58u) = g_g4_tp_saved_max[0];
+        *(volatile uint32_t *)(base + 0x5cu) = g_g4_tp_saved_max[1];
+    }
+    if (has_scale) {
+        *(volatile int32_t *)(base + 0x60u) = g_g4_tp_saved_disp_min[0];
+        *(volatile int32_t *)(base + 0x64u) = g_g4_tp_saved_disp_min[1];
+        *(volatile int32_t *)(base + 0x68u) = g_g4_tp_saved_raw_min[0];
+        *(volatile int32_t *)(base + 0x6cu) = g_g4_tp_saved_raw_min[1];
+        *(volatile int32_t *)(base + 0x70u) = g_g4_tp_saved_disp_max[0];
+        *(volatile int32_t *)(base + 0x74u) = g_g4_tp_saved_disp_max[1];
+        *(volatile int32_t *)(base + 0x78u) = g_g4_tp_saved_raw_max[0];
+        *(volatile int32_t *)(base + 0x7cu) = g_g4_tp_saved_raw_max[1];
+        *(volatile int32_t *)(base + 0x80u) = g_g4_tp_saved_scale[0];
+        *(volatile int32_t *)(base + 0x84u) = g_g4_tp_saved_scale[1];
+        *(volatile uint8_t *)(base + 0x34u) = g_g4_tp_saved_calib_valid ? g_g4_tp_saved_calib_valid : 1u;
+    } else if (g_g4_tp_saved_calib_valid) {
+        *(volatile uint8_t *)(base + 0x34u) = g_g4_tp_saved_calib_valid;
+    }
+    __sync_synchronize();
+
+    logf_("REAL_INPUT [%s]: 已继承 Gen4 InfraTp 校准 -> valid=%u area=(%u,%u,%u,%u) max=(%u,%u) disp=(%d,%d)..(%d,%d) raw=(%d,%d)..(%d,%d) scale=(%d,%d)",
+          stage ? stage : "?",
+          (unsigned)*(const volatile uint8_t *)(base + 0x34u),
+          *(const volatile uint32_t *)(base + 0x48u), *(const volatile uint32_t *)(base + 0x4cu),
+          *(const volatile uint32_t *)(base + 0x50u), *(const volatile uint32_t *)(base + 0x54u),
+          *(const volatile uint32_t *)(base + 0x58u), *(const volatile uint32_t *)(base + 0x5cu),
+          *(const volatile int32_t *)(base + 0x60u), *(const volatile int32_t *)(base + 0x64u),
+          *(const volatile int32_t *)(base + 0x70u), *(const volatile int32_t *)(base + 0x74u),
+          *(const volatile int32_t *)(base + 0x68u), *(const volatile int32_t *)(base + 0x6cu),
+          *(const volatile int32_t *)(base + 0x78u), *(const volatile int32_t *)(base + 0x7cu),
+          *(const volatile int32_t *)(base + 0x80u), *(const volatile int32_t *)(base + 0x84u));
+}
 
 static void g4_handoff_real_device(void)
 {
@@ -5186,11 +5251,37 @@ static void g4_handoff_real_device(void)
             g_g4_tp_saved_s1   = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x3cu);
             g_g4_tp_saved_s2   = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x40u);
             g_g4_tp_saved_mode = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x44u);
+            g_g4_tp_saved_calib_valid = *(const volatile uint8_t  *)((uintptr_t)pG4Tp + 0x34u);
+            g_g4_tp_saved_area[0]     = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x48u);
+            g_g4_tp_saved_area[1]     = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x4cu);
+            g_g4_tp_saved_area[2]     = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x50u);
+            g_g4_tp_saved_area[3]     = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x54u);
+            g_g4_tp_saved_max[0]      = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x58u);
+            g_g4_tp_saved_max[1]      = *(const volatile uint32_t *)((uintptr_t)pG4Tp + 0x5cu);
+            g_g4_tp_saved_disp_min[0] = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x60u);
+            g_g4_tp_saved_disp_min[1] = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x64u);
+            g_g4_tp_saved_raw_min[0]  = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x68u);
+            g_g4_tp_saved_raw_min[1]  = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x6cu);
+            g_g4_tp_saved_disp_max[0] = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x70u);
+            g_g4_tp_saved_disp_max[1] = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x74u);
+            g_g4_tp_saved_raw_max[0]  = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x78u);
+            g_g4_tp_saved_raw_max[1]  = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x7cu);
+            g_g4_tp_saved_scale[0]    = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x80u);
+            g_g4_tp_saved_scale[1]    = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x84u);
             g_g4_tp_saved_valid = 1;
             logf_("G4_HANDOFF [3/5]: 采集 Gen4 pInfraTp=%p 状态: sus=%u dir=(%u,%u) sw=%u raw=%u mode=%u settings=(%u,%u,%u)",
                   pG4Tp, (unsigned)g_g4_tp_saved_sus, (unsigned)g_g4_tp_saved_dir0, (unsigned)g_g4_tp_saved_dir1,
                   (unsigned)g_g4_tp_saved_sw, (unsigned)g_g4_tp_saved_raw,
                   g_g4_tp_saved_mode, g_g4_tp_saved_s0, g_g4_tp_saved_s1, g_g4_tp_saved_s2);
+            logf_("G4_HANDOFF [3/5]: 采集 Gen4 pInfraTp 校准: valid=%u area=(%u,%u,%u,%u) max=(%u,%u) disp=(%d,%d)..(%d,%d) raw=(%d,%d)..(%d,%d) scale=(%d,%d)",
+                  (unsigned)g_g4_tp_saved_calib_valid,
+                  g_g4_tp_saved_area[0], g_g4_tp_saved_area[1], g_g4_tp_saved_area[2], g_g4_tp_saved_area[3],
+                  g_g4_tp_saved_max[0], g_g4_tp_saved_max[1],
+                  g_g4_tp_saved_disp_min[0], g_g4_tp_saved_disp_min[1],
+                  g_g4_tp_saved_disp_max[0], g_g4_tp_saved_disp_max[1],
+                  g_g4_tp_saved_raw_min[0], g_g4_tp_saved_raw_min[1],
+                  g_g4_tp_saved_raw_max[0], g_g4_tp_saved_raw_max[1],
+                  g_g4_tp_saved_scale[0], g_g4_tp_saved_scale[1]);
         }
     }
     g_real_handoff_stage = "3_infra_tp_sus";
@@ -5698,6 +5789,8 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
                     logf_("REAL_INPUT: libOb5 InfraTp 校准参数: area=(%u,%u,%u,%u) off=(%d,%d) raw_min=(%d,%d) scale=(%d,%d)",
                           area0, area1, area2, area3, off_x, off_y, min_x, min_y, scl_x, scl_y);
                 }
+
+                g5_apply_g4_tp_calib(pG5Tp, "COLD_BOOT");
 
                 /* 向 LIRO 0x01010227 下发 VdfDisplayCmdSetPanelOut(cmd=4,1) 与 VdfInputCmdSetTouchPanel(cmd=3,1) 唤醒物理触摸 IC */
                 {
@@ -7419,6 +7512,9 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
         if (strcmp(sym_name, "infra_tp_res") == 0) {
             void *tp = g_real_g5_tp_obj;
             g5_ob5_send_msg_fn_t send_fn = g_g5tp_ob5_send_msg;
+            if (tp != NULL) {
+                g5_apply_g4_tp_calib(tp, "WBI_WAKE");
+            }
             if (tp != NULL && send_fn != NULL) {
                 uint32_t cmd4[2] = { 4u, 1u };
                 uint32_t cmd3[2] = { 3u, 1u };
