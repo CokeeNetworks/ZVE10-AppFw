@@ -6700,6 +6700,14 @@ static void g5_dump_threads_wchan(int sample_app_stacks)
 #define APPFW_OFF_RELEASE_LOCK_SYNC        0x0743161cu /* uint32_t release_lock sync */
 #define APPFW_OFF_RELEASE_WO_LENS_VAL      0x07435a5cu /* uint32_t setting_release_wo_lens val (0=ENABLE, 1=DISABLE) */
 #define APPFW_OFF_RELEASE_WO_LENS_SYNC     0x07435a60u /* uint32_t setting_release_wo_lens sync */
+#define APPFW_OFF_GET_RELEASE_WO_LENS_VAL  0x01f388d4u /* lock-free getter returning &setting_release_wo_lens.val */
+#define APPFW_OFF_GET_RELEASE_WO_LENS_SYNC 0x01f388ecu /* lock-free getter returning &setting_release_wo_lens.sync */
+#define APPFW_OFF_CAUTION_NOLENS_FN        0x00794a9au /* dlt25 (PCM 0x2e3) predicate checker */
+#define APPFW_OFF_CAUTION_NOLENS_SLOT      0x0388c8bcu /* .data caution table function pointer slot */
+#define APPFW_OFF_CAUTION_NOLENS_SCR_ID    0x0388c8ccu /* .data caution table screen id (0x2e3) */
+#define APPFW_OFF_MPR_POWER_OFF_WRAP       0x02b1bce4u /* sequence_power_off -> mpr::PowerOff(0x1024) 阻塞等待封装 */
+#define APPFW_OFF_UPM_CMP_I_INV_WRAP       0x02b1e888u /* UPM_CMD_INPUT_INVALID_CMP (0x0092014a) 封装 */
+#define APPFW_OFF_UPM_CMP_OFF_OK_WRAP      0x02b1e8acu /* UPM_CMD_OFF_CMP (0x00920144) + 等 0x00920147 封装 */
 #define ASTRA_WAKE_EVT_ID                  0x5a564551u
 
 typedef int  (*pcm_open_screen_fn_t)(void *pcm_obj, const uint32_t *cur_scr, const uint32_t *next_scr,
@@ -6716,6 +6724,9 @@ typedef void (*g5_translate_3_evs_fn_t)(void *mgr, uint32_t *ev1, uint32_t *ev2,
 typedef void (*g5_custom_key_remap_fn_t)(void *mgr, uint32_t *out_ev, uint32_t *out_saved,
                                          const void *raw_ptr, uint32_t mode_arg);
 typedef void (*g5_global_inhibit_fn_t)(void *mgr, uint32_t *out_evt);
+typedef volatile uint32_t *(*g5_u32_ptr_getter_fn_t)(void);
+typedef uint32_t (*g5_caution_nolens_check_fn_t)(void);
+typedef void (*g5_infra_io_fn_t)(const void *in, uint32_t *out_err);
 
 static void *volatile g_pcm_obj = NULL;
 static volatile uint32_t g_last_cur_scr = ASTRA_SCR_INVALID;
@@ -6730,19 +6741,25 @@ static volatile int g_rep_boot_key_patched = 0;
 static volatile int g_menu_boot_completed = 0;
 static volatile int g_menu_fallback_queued = 0;
 
-static pcm_open_screen_fn_t     g_orig_pcm_open_screen = NULL;
-static scr0039_open_fn_t        g_orig_scr0039_open = NULL;
-static rep_boot_init_fn_t       g_orig_rep_boot_init = NULL;
-static rep_boot_can_open_fn_t   g_orig_rep_boot_can_open = NULL;
-static app_get_next_evt_fn_t    g_orig_app_get_next_evt = NULL;
-static g5_translate_3_evs_fn_t  g_orig_translate_3_evs = NULL;
-static g5_custom_key_remap_fn_t g_orig_custom_key_remap = NULL;
-static g5_global_inhibit_fn_t   g_orig_global_inhibit = NULL;
+static pcm_open_screen_fn_t         g_orig_pcm_open_screen = NULL;
+static scr0039_open_fn_t            g_orig_scr0039_open = NULL;
+static rep_boot_init_fn_t           g_orig_rep_boot_init = NULL;
+static rep_boot_can_open_fn_t       g_orig_rep_boot_can_open = NULL;
+static app_get_next_evt_fn_t        g_orig_app_get_next_evt = NULL;
+static g5_translate_3_evs_fn_t      g_orig_translate_3_evs = NULL;
+static g5_custom_key_remap_fn_t     g_orig_custom_key_remap = NULL;
+static g5_global_inhibit_fn_t       g_orig_global_inhibit = NULL;
+static g5_caution_nolens_check_fn_t g_orig_caution_nolens_check = NULL;
+static g5_infra_io_fn_t             g_orig_mpr_power_off = NULL;
+static g5_infra_io_fn_t             g_orig_upm_cmp_i_inv = NULL;
+static g5_infra_io_fn_t             g_orig_upm_cmp_off_ok = NULL;
 
 static volatile uint32_t g_g5_tr3_dial_log_cnt = 0;
 static volatile uint32_t g_g5_remap_log_cnt = 0;
 static volatile uint32_t g_g5_remap_same_log_cnt = 0;
 static volatile uint32_t g_g5_inhibit_bypass_cnt = 0;
+static volatile uint32_t g_caution_nolens_hook_cnt = 0u;
+static volatile uint32_t g_poweroff_i_inv_cnt = 0u;
 
 /* 安全替换 16 字节 ARM PLT/long-branch veneer（前 8B 为 ldr pc, [pc, #-4] + 目标地址），直接返回原 Thumb 目标 (+1) */
 static void *patch_arm_veneer_jump(uintptr_t veneer_va, const uint8_t exp_veneer16[16],
@@ -6911,7 +6928,7 @@ static void g5_set_prop_19ba_ready_once(const char *ctx_tag)
           (unsigned)APPFW_OFF_PROP_19BA_SYNC, v_sync);
 }
 
-/* 方案 1：无锁直写 Model BSS，在进入拍摄/菜单时同步无镜头释放快门状态；严禁在 PCM_OPEN 内拿 model_lock */
+/* 方案 1：带严格只读校验与运行期 getter 验证的无锁 Model BSS 同步（严禁无护栏写或拿 model_lock） */
 static void g5_sync_release_wo_lens_boot_once(const char *ctx_tag)
 {
     static volatile int s_nolens_sync_done = 0;
@@ -6919,28 +6936,159 @@ static void g5_sync_release_wo_lens_boot_once(const char *ctx_tag)
     if (!app_base) return;
     if (__atomic_exchange_n(&s_nolens_sync_done, 1, __ATOMIC_ACQ_REL)) return;
 
+    const char *tag = ctx_tag ? ctx_tag : "";
+    static const uint8_t sig_get_wo[16] = {
+        0x04u, 0x48u, 0x80u, 0xb5u, 0x78u, 0x44u, 0x00u, 0xf5u,
+        0x94u, 0x30u, 0x00u, 0xafu, 0x00u, 0xf5u, 0x13u, 0x70u
+    };
+    static const uint8_t sig_get_wo_sync[16] = {
+        0x04u, 0x48u, 0x80u, 0xb5u, 0x78u, 0x44u, 0x00u, 0xf5u,
+        0x94u, 0x30u, 0x00u, 0xafu, 0x00u, 0xf5u, 0x14u, 0x70u
+    };
+
+    const uintptr_t get_wo_va = app_base + APPFW_OFF_GET_RELEASE_WO_LENS_VAL;
+    const uintptr_t get_wo_sync_va = app_base + APPFW_OFF_GET_RELEASE_WO_LENS_SYNC;
+    if (memcmp((const void *)get_wo_va, sig_get_wo, sizeof(sig_get_wo)) != 0 ||
+        memcmp((const void *)get_wo_sync_va, sig_get_wo_sync, sizeof(sig_get_wo_sync)) != 0) {
+        logf_("NOLENS_GUARD(%s): getter 前言不匹配，停止写入以保护相机", tag);
+        return;
+    }
+
+    g5_u32_ptr_getter_fn_t get_wo_fn = (g5_u32_ptr_getter_fn_t)(get_wo_va + 1u);
+    g5_u32_ptr_getter_fn_t get_wo_sync_fn = (g5_u32_ptr_getter_fn_t)(get_wo_sync_va + 1u);
+    volatile uint32_t *wo_ptr = get_wo_fn();
+    volatile uint32_t *wo_sync_ptr = get_wo_sync_fn();
+
+    if (!wo_ptr || !wo_sync_ptr) {
+        logf_("NOLENS_GUARD(%s): getter 返回空指针 (wo=%p sync=%p)，停止写入以保护相机",
+              tag, (const void *)wo_ptr, (const void *)wo_sync_ptr);
+        return;
+    }
+
+    uint32_t cur_wo        = *(const volatile uint32_t *)wo_ptr;
+    uint32_t cur_wo_sync   = *(const volatile uint32_t *)wo_sync_ptr;
+    uint32_t cur_lock      = *(const volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_LOCK_VAL);
+    uint32_t cur_lock_sync = *(const volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_LOCK_SYNC);
+    uint8_t  cur_nl        = *(const volatile uint8_t *)(app_base + APPFW_OFF_NOLENS_LOCK_VAL);
+    uint8_t  cur_nl_sync   = *(const volatile uint8_t *)(app_base + APPFW_OFF_NOLENS_LOCK_SYNC);
+
+    logf_("NOLENS_PROBE(%s): app_base=0x%08x wo_ptr=%p(off=0x%x val=0x%08x sync=0x%08x) lock=0x%08x/0x%08x nl=0x%02x/0x%02x",
+          tag, (unsigned)app_base, (const void *)wo_ptr,
+          (unsigned)((uintptr_t)wo_ptr - app_base),
+          cur_wo, cur_wo_sync, cur_lock, cur_lock_sync,
+          (unsigned)cur_nl, (unsigned)cur_nl_sync);
+
+    if ((uintptr_t)wo_ptr != app_base + APPFW_OFF_RELEASE_WO_LENS_VAL ||
+        (uintptr_t)wo_sync_ptr != app_base + APPFW_OFF_RELEASE_WO_LENS_SYNC) {
+        logf_("NOLENS_GUARD(%s): wo 指针偏移不符 (off=0x%x/0x%x != 0x%x/0x%x)，停止写入以保护相机",
+              tag,
+              (unsigned)((uintptr_t)wo_ptr - app_base),
+              (unsigned)((uintptr_t)wo_sync_ptr - app_base),
+              (unsigned)APPFW_OFF_RELEASE_WO_LENS_VAL,
+              (unsigned)APPFW_OFF_RELEASE_WO_LENS_SYNC);
+        return;
+    }
+
+    if (cur_wo > 1u || cur_wo_sync > 1u) {
+        logf_("NOLENS_GUARD(%s): wo 异常值 val=0x%08x sync=0x%08x (期望 0/1)，停止写入以保护相机",
+              tag, cur_wo, cur_wo_sync);
+        return;
+    }
+
     uint8_t want_val = 0u;
     int from_kv = 0;
     (void)g4backup_read_effective_release_wo_lens(&want_val, &from_kv);
 
-    uint32_t cur_wo   = *(const volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_WO_LENS_VAL);
-    uint32_t cur_lock = *(const volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_LOCK_VAL);
-    uint8_t  cur_nl   = *(const volatile uint8_t *)(app_base + APPFW_OFF_NOLENS_LOCK_VAL);
-
     if (want_val == 0u) {
-        *(volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_WO_LENS_VAL)  = 0u;
-        *(volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_WO_LENS_SYNC) = 0u;
-        *(volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_LOCK_VAL)     = 3u;
-        *(volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_LOCK_SYNC)    = 3u;
-        *(volatile uint8_t *)(app_base + APPFW_OFF_NOLENS_LOCK_VAL)       = 0u;
-        *(volatile uint8_t *)(app_base + APPFW_OFF_NOLENS_LOCK_SYNC)      = 0u;
+        *wo_ptr = 0u;
+        *wo_sync_ptr = 0u;
+
+        int lock_written = 0;
+        if (cur_lock <= 3u && cur_lock_sync <= 3u) {
+            *(volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_LOCK_VAL)  = 3u;
+            *(volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_LOCK_SYNC) = 3u;
+            lock_written = 1;
+        } else {
+            logf_("NOLENS_GUARD(%s): release_lock 异常值 0x%08x/0x%08x (期望 <=3)，跳过写入",
+                  tag, cur_lock, cur_lock_sync);
+        }
+
+        int nl_written = 0;
+        if (cur_nl <= 1u && cur_nl_sync <= 1u) {
+            *(volatile uint8_t *)(app_base + APPFW_OFF_NOLENS_LOCK_VAL)  = 0u;
+            *(volatile uint8_t *)(app_base + APPFW_OFF_NOLENS_LOCK_SYNC) = 0u;
+            nl_written = 1;
+        } else {
+            logf_("NOLENS_GUARD(%s): is_no_lens_release_lock_on 异常值 0x%02x/0x%02x (期望 0/1)，跳过写入",
+                  tag, (unsigned)cur_nl, (unsigned)cur_nl_sync);
+        }
+
         __sync_synchronize();
-        logf_("NOLENS_UNLOCK(%s): from_kv=%d want=0 cur=(wo=%u,lock=%u,nl=%u) -> wo=0 lock=3 nl=0",
-              ctx_tag ? ctx_tag : "", from_kv, cur_wo, cur_lock, (unsigned)cur_nl);
+        logf_("NOLENS_UNLOCK(%s): from_kv=%d want=0 cur=(wo=%u,lock=%u,nl=%u) -> wo=0 lock_w=%d nl_w=%d",
+              tag, from_kv, cur_wo, cur_lock, (unsigned)cur_nl, lock_written, nl_written);
     } else {
         logf_("NOLENS_UNLOCK(%s): 尊重 KV 用户值 release_wo_lens=%u (cur wo=%u lock=%u nl=%u)",
-              ctx_tag ? ctx_tag : "", (unsigned)want_val, cur_wo, cur_lock, (unsigned)cur_nl);
+              tag, (unsigned)want_val, cur_wo, cur_lock, (unsigned)cur_nl);
     }
+}
+
+/* 方案 B：接管 caution 表 PCM 0x2e3 (dlt25, 0x00794a9a)，直接控制弹窗判定而不依赖写 BSS */
+static uint32_t g5_hook_caution_nolens_check(void)
+{
+    uint8_t want_val = 0u;
+    int from_kv = 0;
+    (void)g4backup_read_effective_release_wo_lens(&want_val, &from_kv);
+    uint32_t c = __sync_add_and_fetch(&g_caution_nolens_hook_cnt, 1u);
+    if (want_val == 0u) {
+        if (c <= 10u || (c % 50u) == 0u) {
+            logf_("NOLENS_CAUTION_HOOK #%u: PCM 0x2e3 (dlt25) 放行 -> 返回 false (release_wo_lens=0, from_kv=%d)",
+                  c, from_kv);
+        }
+        return 0u;
+    }
+    if (c <= 10u) {
+        logf_("NOLENS_CAUTION_HOOK #%u: 尊重 KV 用户值 release_wo_lens=%u -> 透传原生 0x00794a9a",
+              c, (unsigned)want_val);
+    }
+    return g_orig_caution_nolens_check ? g_orig_caution_nolens_check() : 0u;
+}
+
+/* 硬件关机断电修复：跳过五代 mpr::PowerOff(0x1024) 无限等待，先 KV 落盘 + sync 再放行至 UPM 握手 -> /sys/power/state=mem */
+static void g5_hook_mpr_power_off(const void *in, uint32_t *out_err)
+{
+    (void)in;
+    int fl = g4backup_flush_if_dirty();
+    sync();
+    if (out_err) {
+        *out_err = 0u;
+    }
+    logf_("POWEROFF_STAGE: [1/4] 拦截 mpr::PowerOff (0x02b1bce4): kv_flush=%d + sync() 完成，跳过 0x1024 死等放行进入 UPM 断电链",
+          fl);
+}
+
+static void g5_hook_upm_cmp_i_inv(const void *in, uint32_t *out_err)
+{
+    uint32_t c = __sync_add_and_fetch(&g_poweroff_i_inv_cnt, 1u);
+    logf_("POWEROFF_STAGE: upm_cmp_input_invalid #%u ENTER (发 0x0092014a 给 upm.ko)", c);
+    if (g_orig_upm_cmp_i_inv) {
+        g_orig_upm_cmp_i_inv(in, out_err);
+    } else if (out_err) {
+        *out_err = 0u;
+    }
+    logf_("POWEROFF_STAGE: upm_cmp_input_invalid #%u EXIT -> err=0x%x",
+          c, out_err ? *out_err : 0u);
+}
+
+static void g5_hook_upm_cmp_off_ok(const void *in, uint32_t *out_err)
+{
+    logf_("POWEROFF_STAGE: upm_cmp_off_ok ENTER (发 0x00920144 给 upm.ko 并等 0x00920147)");
+    if (g_orig_upm_cmp_off_ok) {
+        g_orig_upm_cmp_off_ok(in, out_err);
+    } else if (out_err) {
+        *out_err = 0u;
+    }
+    logf_("POWEROFF_STAGE: upm_cmp_off_ok EXIT (收到 0x00920147) -> err=0x%x",
+          out_err ? *out_err : 0u);
 }
 
 static int g5_is_wizard_screen(uint32_t scr_id)
@@ -7324,6 +7472,61 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     } else {
         logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 global_inhibit_filter 12B 跳板",
               (unsigned)APPFW_OFF_INHIBIT_FILTER_TGT);
+    }
+
+    /* 方案 B：接管 .data caution 表 PCM 0x2e3 (dlt25) 函数指针槽位 0x0388c8bc */
+    uintptr_t caution_slot = app_base + APPFW_OFF_CAUTION_NOLENS_SLOT;
+    uintptr_t caution_scr  = app_base + APPFW_OFF_CAUTION_NOLENS_SCR_ID;
+    uint32_t slot_val = *(const uint32_t *)caution_slot;
+    uint32_t scr_val  = *(const uint32_t *)caution_scr;
+    uint32_t exp_fn   = (uint32_t)(app_base + APPFW_OFF_CAUTION_NOLENS_FN + 1u);
+    if (slot_val == exp_fn && scr_val == 0x000002e3u) {
+        g_orig_caution_nolens_check = (g5_caution_nolens_check_fn_t)(uintptr_t)slot_val;
+        *(volatile uintptr_t *)caution_slot = (uintptr_t)&g5_hook_caution_nolens_check;
+        __sync_synchronize();
+        logf_("HOOK: appFw.so caution dlt25 (PCM 0x2e3) 槽位 0x0388c8bc 已接管 -> 方案 B 生效");
+    } else {
+        logf_("HOOK_WARN: caution dlt25 校验失败 slot=0x%08x (期望 0x%08x) scr=0x%x (期望 0x2e3)，跳过",
+              slot_val, exp_fn, scr_val);
+    }
+
+    /* 硬件关机断电修复：跳过 0x02b1bce4 mpr::PowerOff(0x1024) 阻塞并追踪 UPM 0x0092014a/0x00920144/0x00920147 */
+    static const uint8_t sig_mpr_poweroff[12] = {
+        0xb0u, 0xb5u, 0x05u, 0x46u, 0x00u, 0xafu, 0x0cu, 0x46u, 0x10u, 0x20u, 0x36u, 0x21u
+    };
+    static const uint8_t sig_upm_cmp_i_inv[12] = {
+        0xb0u, 0xb5u, 0x05u, 0x46u, 0x00u, 0xafu, 0x0cu, 0x46u, 0x1au, 0x20u, 0x24u, 0x21u
+    };
+    static const uint8_t sig_upm_cmp_off_ok[12] = {
+        0xb0u, 0xb5u, 0x05u, 0x46u, 0x00u, 0xafu, 0x0cu, 0x46u, 0x1au, 0x20u, 0x25u, 0x21u
+    };
+
+    uintptr_t p_mpr_poff = app_base + APPFW_OFF_MPR_POWER_OFF_WRAP;
+    if (memcmp((const void *)p_mpr_poff, sig_mpr_poweroff, sizeof(sig_mpr_poweroff)) == 0) {
+        g_orig_mpr_power_off = (g5_infra_io_fn_t)make_thumb_trampoline_8(
+            p_mpr_poff, (void *)g5_hook_mpr_power_off, "appFw.so mpr_power_off_wrap");
+        (void)g_orig_mpr_power_off;
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 mpr_power_off_wrap hook",
+              (unsigned)APPFW_OFF_MPR_POWER_OFF_WRAP);
+    }
+
+    uintptr_t p_upm_i_inv = app_base + APPFW_OFF_UPM_CMP_I_INV_WRAP;
+    if (memcmp((const void *)p_upm_i_inv, sig_upm_cmp_i_inv, sizeof(sig_upm_cmp_i_inv)) == 0) {
+        g_orig_upm_cmp_i_inv = (g5_infra_io_fn_t)make_thumb_trampoline_8(
+            p_upm_i_inv, (void *)g5_hook_upm_cmp_i_inv, "appFw.so upm_cmp_input_invalid");
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 upm_cmp_input_invalid hook",
+              (unsigned)APPFW_OFF_UPM_CMP_I_INV_WRAP);
+    }
+
+    uintptr_t p_upm_off_ok = app_base + APPFW_OFF_UPM_CMP_OFF_OK_WRAP;
+    if (memcmp((const void *)p_upm_off_ok, sig_upm_cmp_off_ok, sizeof(sig_upm_cmp_off_ok)) == 0) {
+        g_orig_upm_cmp_off_ok = (g5_infra_io_fn_t)make_thumb_trampoline_8(
+            p_upm_off_ok, (void *)g5_hook_upm_cmp_off_ok, "appFw.so upm_cmp_off_ok");
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 upm_cmp_off_ok hook",
+              (unsigned)APPFW_OFF_UPM_CMP_OFF_OK_WRAP);
     }
 }
 
