@@ -1,14 +1,14 @@
-# ZV-E10 ASTRA Port
+# ZVE10-AppFw (ZV-E10 ASTRA Port)
 
 [English](README.en.md) | **简体中文** | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
 
-> 将 **Sony ZV-1M2（Gen 5 ASTRA）** 新版触控菜单 UI 与全交互体系跨代移植至 **Sony ZV-E10（Gen 4）** 的工程工具链、QEMU 仿真环境、构建脚本、方法论与 AI Agent Skills。
+> **Sony ZV-E10（Gen 4）** 移植 **Sony ZV-1M2（Gen 5 ASTRA）** 新版触控菜单 UI 与全交互体系的社区持续维护仓库，基于上游开源项目 [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public)（GPLv3）持续修复跨代协议并推进真机日常可用性。
 
 <p>
   <img src="https://img.shields.io/badge/Audience-Developers%20Only-critical" height="20" alt="Audience: Developers Only">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" height="20" alt="License: GPLv3"></a>
-  <a href="https://github.com/nolan2628/ZVE10-Astra-Public/stargazers"><img src="https://img.shields.io/github/stars/nolan2628/ZVE10-Astra-Public?style=flat" height="20" alt="GitHub Stars"></a>
-  <a href="https://github.com/nolan2628/ZVE10-Astra-Public/issues"><img src="https://img.shields.io/github/issues/nolan2628/ZVE10-Astra-Public" height="20" alt="GitHub Issues"></a>
+  <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/stargazers"><img src="https://img.shields.io/github/stars/CokeeNetworks/ZVE10-AppFw?style=flat" height="20" alt="GitHub Stars"></a>
+  <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/issues"><img src="https://img.shields.io/github/issues/CokeeNetworks/ZVE10-AppFw" height="20" alt="GitHub Issues"></a>
   <a href="https://discord.gg/wdF3y3xCYR"><img src="https://img.shields.io/badge/Discord-Join%20Dev%20Chat-5865F2?logo=discord&logoColor=white" height="20" alt="Discord"></a>
   <a href="#赞助支持--sponsor"><img src="https://img.shields.io/badge/Sponsor-Token%20Support-ff69b4?logo=githubsponsors&logoColor=white" height="20" alt="Sponsor"></a>
 </p>
@@ -37,6 +37,20 @@
 **QEMU (`-M zve10`) Web UI 仿真与触控交互录屏：**
 
 ![QEMU Web UI 仿真录屏](docs/assets/demo-qemu-screencast.gif)
+
+---
+
+## 当前真机功能状态（持续推进中）
+
+| 功能模块 | 状态 | 说明 |
+| :--- | :--- | :--- |
+| 开机直入静态拍照模式 + 新 UI/触控 | ✅ 已验证 | `0x01d6eb5a` + `0x02cf1111` 钳位直入拍照 |
+| 拍照存盘（含手动镜头 `0x4085=1`） | ✅ 已验证 | `NID 0x1006` 对齐 + `osal_msg_size` 池桶判据修复后正常出图 |
+| 曝光 / ISO / VDF / DISP 联锁 | ✅ 已验证 | 创意外观底层渲染（`FL`/`VV`）需见上方限制说明 |
+| 照片回放预览 | ✅ 已验证 | 6000×4000 正常打开；部分滑动缩略图 DMM 池待独立分支验证 |
+| 五代 `0x02cf` 设置隔离持久化 | 🧪 PR #4 待实测 | `/setting/astra/g5_backup.kv` 写透落盘（绝不触碰原厂 `BACKUP.BIN`） |
+| 系统提示音 / 快门音 | 🧪 PR #4 待实测 | `GOT[fopen]` 桥接 `/usr/share/avsystemsound/Dslr_Emnt_*.bin` |
+| 视频录制收尾 / 视频回放 / 关机断电 | 🚧 开发中 | `AVBBC Enc*` 桥接、`MprIfMcmd::Play` 命令式入口、`sen.elf`/PMIC 通道排查中 |
 
 ---
 
@@ -177,11 +191,11 @@ uv run python tools/flash/flash_robust.py `
 
 ## 赞助支持 / Sponsor
 
-如果本项目对你开展索尼相机固件逆向或跨代移植研究有所帮助，欢迎通过微信或支付宝扫码赞助支持——**希望多多赞助 token 费用**，用于持续推进 AI 辅助逆向分析、工程开发与设备测试开销：
+如果本项目对你开展索尼相机固件逆向或跨代移植研究有所帮助，欢迎通过微信赞赏码支持开发维护团队（**h** 与 **Cokee**），用于持续推进 AI 辅助逆向分析、工程开发与真机测试开销：
 
-| 微信支付 (WeChat Pay) | 支付宝 (Alipay) |
+| h 的赞赏码 | Cokee 的赞赏码 |
 | :---: | :---: |
-| <img src="docs/assets/sponsor-wechat.jpg" width="220" alt="微信赞助"> | <img src="docs/assets/sponsor-alipay.jpg" width="220" alt="支付宝赞助"> |
+| <img src="docs/assets/sponsor-h.jpg" width="220" alt="h 的赞赏码"> | <img src="docs/assets/sponsor-cokee.jpg" width="220" alt="Cokee 的赞赏码"> |
 
 ---
 

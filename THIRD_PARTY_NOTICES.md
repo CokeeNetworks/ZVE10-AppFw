@@ -5,7 +5,12 @@ All Sony firmware binaries, libraries, assets, and update packages remain the
 intellectual property of Sony Group Corporation and are **NOT** distributed in this
 repository.
 
-## Bundled Third-Party Components
+## Original Base Repository & Bundled Third-Party Components
+
+0. **ZVE10-Astra-Public (Original Base Project)**
+   - Upstream: https://github.com/nolan2628/ZVE10-Astra-Public
+   - Usage: Original Gen 5 ASTRA on Gen 4 ZV-E10 boot/shim architecture, symbol isolation, QEMU harness, flashing safety tooling, and methodology documentation upon which `CokeeNetworks/ZVE10-AppFw` continues community maintenance.
+   - License: GNU General Public License v3.0 (GPLv3).
 
 1. **Sony-PMCA-RE (`tools/flash/camtool/vendor/pmca/`)**
    - Upstream: https://github.com/ma1co/Sony-PMCA-RE

@@ -1,14 +1,14 @@
-# ZV-E10 ASTRA Port
+# ZVE10-AppFw (ZV-E10 ASTRA Port)
 
 **English** | [简体中文](README.md) | [繁體中文](README.zh-TW.md) | [日本語](README.ja.md)
 
-> Engineering toolchain, QEMU emulation environment, build/patching scripts, porting methodology, and AI Agent Skills for cross-generation porting of the **Sony ZV-1M2 (Gen 5 ASTRA)** touch menu UI and full interaction system onto the **Sony ZV-E10 (Gen 4)**.
+> Community-maintained continuation for porting the **Sony ZV-1M2 (Gen 5 ASTRA)** touch menu UI and full interaction framework onto the **Sony ZV-E10 (Gen 4)**. Forked/continued from upstream [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) (GPLv3) with ongoing cross-generation protocol fixes for daily camera usability.
 
 <p>
   <img src="https://img.shields.io/badge/Audience-Developers%20Only-critical" height="20" alt="Audience: Developers Only">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" height="20" alt="License: GPLv3"></a>
-  <a href="https://github.com/nolan2628/ZVE10-Astra-Public/stargazers"><img src="https://img.shields.io/github/stars/nolan2628/ZVE10-Astra-Public?style=flat" height="20" alt="GitHub Stars"></a>
-  <a href="https://github.com/nolan2628/ZVE10-Astra-Public/issues"><img src="https://img.shields.io/github/issues/nolan2628/ZVE10-Astra-Public" height="20" alt="GitHub Issues"></a>
+  <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/stargazers"><img src="https://img.shields.io/github/stars/CokeeNetworks/ZVE10-AppFw?style=flat" height="20" alt="GitHub Stars"></a>
+  <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/issues"><img src="https://img.shields.io/github/issues/CokeeNetworks/ZVE10-AppFw" height="20" alt="GitHub Issues"></a>
   <a href="https://discord.gg/wdF3y3xCYR"><img src="https://img.shields.io/badge/Discord-Join%20Dev%20Chat-5865F2?logo=discord&logoColor=white" height="20" alt="Discord"></a>
   <a href="#sponsor"><img src="https://img.shields.io/badge/Sponsor-Token%20Support-ff69b4?logo=githubsponsors&logoColor=white" height="20" alt="Sponsor"></a>
 </p>
@@ -37,6 +37,20 @@
 **QEMU (`-M zve10`) Web UI Emulation & Touch Interaction Screencast:**
 
 ![QEMU Web UI Screencast](docs/assets/demo-qemu-screencast.gif)
+
+---
+
+## Real-Hardware Status (WIP)
+
+| Feature | Status | Notes |
+| :--- | :--- | :--- |
+| Boot into Still Mode + New Touch UI | ✅ Verified | Enforced via `0x01d6eb5a` + `0x02cf1111` clamp |
+| Still Capture to SD (incl. Manual Lens `0x4085=1`) | ✅ Verified | `NID 0x1006` alignment + `osal_msg_size` bucket fix |
+| Exposure / ISO / VDF / DISP Sync | ✅ Verified | Creative Look rendering (`FL`/`VV`) see limitations above |
+| Still Photo Playback | ✅ Verified | 6000×4000 display working; extra swipe DMM pools deferred to separate PR |
+| Gen 5 `0x02cf` Isolated Settings KV | 🧪 PR #4 Testing | Write-through atomic store `/setting/astra/g5_backup.kv` (never touches `BACKUP.BIN`) |
+| System Beep & Shutter Sound | 🧪 PR #4 Testing | `GOT[fopen]` remap to `/usr/share/avsystemsound/Dslr_Emnt_*.bin` |
+| Movie Rec Stop / Video Playback / PMIC Power-Off | 🚧 In Progress | `AVBBC Enc*`, `MprIfMcmd::Play` cmd bridge, `sen.elf`/PMIC channel |
 
 ---
 
@@ -172,11 +186,11 @@ Developers interested in Sony camera reverse engineering, QEMU emulation, and cr
 
 ## Sponsor
 
-If this project helps your research in Sony camera reverse engineering or cross-generation firmware porting, feel free to support ongoing R&D, hardware wear, and **AI token costs** via WeChat Pay or Alipay:
+If this project helps your research in Sony camera reverse engineering or cross-generation firmware porting, feel free to support the maintainers (**h** & **Cokee**) for ongoing R&D, hardware wear, and **AI token costs** via WeChat appreciation codes:
 
-| WeChat Pay | Alipay |
+| Sponsor h (WeChat) | Sponsor Cokee (WeChat) |
 | :---: | :---: |
-| <img src="docs/assets/sponsor-wechat.jpg" width="220" alt="WeChat Sponsor"> | <img src="docs/assets/sponsor-alipay.jpg" width="220" alt="Alipay Sponsor"> |
+| <img src="docs/assets/sponsor-h.jpg" width="220" alt="Sponsor h"> | <img src="docs/assets/sponsor-cokee.jpg" width="220" alt="Sponsor Cokee"> |
 
 ---
 

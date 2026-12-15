@@ -1,14 +1,14 @@
-# ZV-E10 ASTRA Port
+# ZVE10-AppFw (ZV-E10 ASTRA Port)
 
 [English](README.en.md) | [简体中文](README.md) | [繁體中文](README.zh-TW.md) | **日本語**
 
-> **Sony ZV-1M2（Gen 5 ASTRA）** の新タッチメニュー UI とフル操作系を **Sony ZV-E10（Gen 4）** へ世代を超えて移植するためのエンジニアリング・ツールチェーン、QEMU エミュレーション環境、ビルド／パッチスクリプト、開発手法、および AI Agent Skills です。
+> **Sony ZV-1M2（Gen 5 ASTRA）** の新タッチメニュー UI とフル操作系を **Sony ZV-E10（Gen 4）** へ世代を超えて移植するためのコミュニティ継続メンテナンスリポジトリです。上流の [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public)（GPLv3）をベースに、世代間プロトコルの修正と実機実用性の向上を進めています。
 
 <p>
   <img src="https://img.shields.io/badge/Audience-Developers%20Only-critical" height="20" alt="Audience: Developers Only">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" height="20" alt="License: GPLv3"></a>
-  <a href="https://github.com/nolan2628/ZVE10-Astra-Public/stargazers"><img src="https://img.shields.io/github/stars/nolan2628/ZVE10-Astra-Public?style=flat" height="20" alt="GitHub Stars"></a>
-  <a href="https://github.com/nolan2628/ZVE10-Astra-Public/issues"><img src="https://img.shields.io/github/issues/nolan2628/ZVE10-Astra-Public" height="20" alt="GitHub Issues"></a>
+  <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/stargazers"><img src="https://img.shields.io/github/stars/CokeeNetworks/ZVE10-AppFw?style=flat" height="20" alt="GitHub Stars"></a>
+  <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/issues"><img src="https://img.shields.io/github/issues/CokeeNetworks/ZVE10-AppFw" height="20" alt="GitHub Issues"></a>
   <a href="https://discord.gg/wdF3y3xCYR"><img src="https://img.shields.io/badge/Discord-Join%20Dev%20Chat-5865F2?logo=discord&logoColor=white" height="20" alt="Discord"></a>
   <a href="#スポンサー--sponsor"><img src="https://img.shields.io/badge/Sponsor-Token%20Support-ff69b4?logo=githubsponsors&logoColor=white" height="20" alt="Sponsor"></a>
 </p>
@@ -37,6 +37,20 @@
 **QEMU (`-M zve10`) Web UI エミュレーションおよびタッチ操作録画：**
 
 ![QEMU Web UI 録画](docs/assets/demo-qemu-screencast.gif)
+
+---
+
+## 実機機能の現状（継続開発中）
+
+| 機能モジュール | 状態 | 備考 |
+| :--- | :--- | :--- |
+| 静止画モード直起動 + 新 UI／タッチ操作 | ✅ 検証済み | `0x01d6eb5a` + `0x02cf1111` クランプで静止画起動 |
+| 静止画 SD 保存（MF レンズ `0x4085=1` 含む） | ✅ 検証済み | `NID 0x1006` アライン修正 + `osal_msg_size` 判定修正 |
+| 露出 / ISO / VDF / DISP 連動 | ✅ 検証済み | クリエイティブルック（`FL`/`VV`）の内部パイプラインは上記参照 |
+| 静止画再生プレビュー | ✅ 検証済み | 6000×4000 表示確認済み；一部スワイプ DMM プールは別 PR 予定 |
+| Gen 5 `0x02cf` 設定の隔離永続化 | 🧪 PR #4 実機確認待ち | `/setting/astra/g5_backup.kv` へライトスルー保存（`BACKUP.BIN` 非接触） |
+| システムビープ音 / シャッター音 | 🧪 PR #4 実機確認待ち | `GOT[fopen]` 経由で `/usr/share/avsystemsound/Dslr_Emnt_*.bin` へ解決 |
+| 動画録画停止 / 動画再生 / 電源 PMIC 遮断 | 🚧 開発中 | `AVBBC Enc*`、`MprIfMcmd::Play`、`sen.elf`/PMIC 経路を調査中 |
 
 ---
 
@@ -172,11 +186,11 @@ uv run python tools/flash/flash_robust.py `
 
 ## スポンサー / Sponsor
 
-本プロジェクトがソニー製カメラのファームウェア解析や世代間移植の研究にお役に立ちましたら、WeChat Pay または Alipay からのご支援をお待ちしております（**AI トークン費用のサポート**や検証機材・開発継続の励みになります）：
+本プロジェクトがソニー製カメラのファームウェア解析や世代間移植の研究にお役に立ちましたら、開発メンテナー（**h** および **Cokee**）の **AI トークン費用**や実機検証コストへのご支援をお願いいたします：
 
-| WeChat Pay (微信支付) | Alipay (支付宝) |
+| h の応援コード | Cokee の応援コード |
 | :---: | :---: |
-| <img src="docs/assets/sponsor-wechat.jpg" width="220" alt="WeChat Sponsor"> | <img src="docs/assets/sponsor-alipay.jpg" width="220" alt="Alipay Sponsor"> |
+| <img src="docs/assets/sponsor-h.jpg" width="220" alt="Sponsor h"> | <img src="docs/assets/sponsor-cokee.jpg" width="220" alt="Sponsor Cokee"> |
 
 ---
 
