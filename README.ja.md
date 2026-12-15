@@ -30,20 +30,18 @@
 
 ---
 
-## 動作デモ（実機撮影 & QEMU エミュレーション）
+## 実機動作デモ（静止画・動画 UI & タッチ操作実演）
 
-| 実機撮影メイン画面（Gen 5 タッチ OSD） | 実機 新・縦型グループメニュー | 実機 クリエイティブルック `FL` メニュー（UI のみ） |
+| 実機 静止画撮影タッチメイン画面 | 実機 動画・CineVlog タッチ画面 | 実機 再生・タッチズーム (`Zoom I/O`) |
 | :---: | :---: | :---: |
-| ![実機撮影メイン画面](docs/assets/demo-shooting-ui.jpg) | ![実機新メニュー](docs/assets/demo-new-menu.jpg) | ![実機 FL メニュー](docs/assets/demo-creative-look-fl.jpg) |
+| ![実機 静止画撮影タッチメイン画面](docs/assets/demo-shooting-still.jpg) | ![実機 動画・CineVlog タッチ画面](docs/assets/demo-shooting-movie.jpg) | ![実機 再生・タッチズーム](docs/assets/demo-playback-touch.jpg) |
 
-<details>
-<summary><b>展開する：QEMU (<code>-M zve10</code>) Web UI ソフトウェアラスタライザ＆タッチ操作録画</b></summary>
+**実機タッチ操作実録（9 分割サムネイル選択 → タッチ拡大・移動 → 撮影 UI → スワイプ切替）：**
 
 <p align="center">
-  <img src="docs/assets/demo-qemu-screencast.gif" alt="QEMU Web UI 録画">
+  <img src="docs/assets/demo-real-touch.gif" width="480" alt="ZV-E10 実機タッチ操作デモ GIF"><br>
+  <sub>音声付きフル解像度 MP4 動画：<a href="docs/assets/demo-real-touch.mp4"><code>docs/assets/demo-real-touch.mp4</code></a></sub>
 </p>
-
-</details>
 
 ---
 
