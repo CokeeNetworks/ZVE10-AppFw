@@ -80,8 +80,8 @@ static int g4input_hook_callback_tp_raw(uintptr_t a0, uintptr_t a1, uintptr_t a2
 {
     (void)a0; (void)a2; (void)a3;
     if (a1 > 0x1000u && (a1 & 3u) == 0) {
-        uint16_t x   = *(const uint16_t *)(a1 + 4u);
-        uint16_t y   = *(const uint16_t *)(a1 + 6u);
+        uint16_t y   = *(const uint16_t *)(a1 + 4u); /* libObj:callback_tp_raw 0x11cb84 */
+        uint16_t x   = *(const uint16_t *)(a1 + 6u); /* libObj:callback_tp_raw 0x11cb80 */
         uint32_t act = *(const uint32_t *)(a1 + 8u); /* 1=Down, 2=Up, 3=Move */
 
         /* 1. 注入五代 WindowSurface 原生指针交互 */
