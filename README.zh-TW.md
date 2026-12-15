@@ -1,98 +1,152 @@
-# ZV-E10 ASTRA Port
+# ZVE10-AppFw
 
-[English](README.en.md) | [简体中文](README.md) | **繁體中文** | [日本語](README.ja.md)
+**Sony ZV-E10（Gen 4）× Gen 5 ASTRA 開放韌體增強專案**
 
-> 將 **Sony ZV-1M2（Gen 5 ASTRA）** 新版觸控選單 UI 與完整互動體系跨代移植至 **Sony ZV-E10（Gen 4）** 的工程工具鏈、QEMU 模擬環境、建置腳本、方法論與 AI Agent Skills。
+[简体中文](README.md) | [English](README.en.md) | **繁體中文** | [日本語](README.ja.md)
+
+> **CokeeNetworks/ZVE10-AppFw** 是一個面向開發者的社群持續維護開源韌體增強工程，旨在將 **Sony ZV-1M2（Gen 5 ASTRA）** 的新版觸控選單 UI 與完整互動架構移植到 **Sony ZV-E10（Gen 4）** 硬體平台。本專案基於上游開源儲存庫 [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public)（GNU GPLv3）獨立演進，持續推進跨代協定逆向工程、實機穩定性修補與日常可用性強化。
 
 <p>
   <img src="https://img.shields.io/badge/Audience-Developers%20Only-critical" height="20" alt="Audience: Developers Only">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" height="20" alt="License: GPLv3"></a>
-  <a href="https://github.com/nolan2628/ZVE10-Astra-Public/stargazers"><img src="https://img.shields.io/github/stars/nolan2628/ZVE10-Astra-Public?style=flat" height="20" alt="GitHub Stars"></a>
-  <a href="https://github.com/nolan2628/ZVE10-Astra-Public/issues"><img src="https://img.shields.io/github/issues/nolan2628/ZVE10-Astra-Public" height="20" alt="GitHub Issues"></a>
-  <a href="https://discord.gg/wdF3y3xCYR"><img src="https://img.shields.io/badge/Discord-Join%20Dev%20Chat-5865F2?logo=discord&logoColor=white" height="20" alt="Discord"></a>
-  <a href="#贊助支持--sponsor"><img src="https://img.shields.io/badge/Sponsor-Token%20Support-ff69b4?logo=githubsponsors&logoColor=white" height="20" alt="Sponsor"></a>
+  <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/stargazers"><img src="https://img.shields.io/github/stars/CokeeNetworks/ZVE10-AppFw?style=flat" height="20" alt="GitHub Stars"></a>
+  <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/issues"><img src="https://img.shields.io/github/issues/CokeeNetworks/ZVE10-AppFw" height="20" alt="GitHub Issues"></a>
+  <a href="https://github.com/CokeeNetworks/ZVE10-AppFw/pulls"><img src="https://img.shields.io/github/issues-pr/CokeeNetworks/ZVE10-AppFw" height="20" alt="GitHub Pull Requests"></a>
+  <a href="#贊助支持"><img src="https://img.shields.io/badge/Sponsor-Support%20Dev-ff69b4?logo=githubsponsors&logoColor=white" height="20" alt="Sponsor"></a>
 </p>
 
 > [!CAUTION]
-> **僅面向開發者 · 禁止一般使用者刷入（防變磚警示）**
-> 本專案目前處於實驗性工程研發階段，**僅面向具備嵌入式 Linux、ARM 逆向、Fastboot/UART 硬體除錯及救磚能力的開發者**。**嚴禁一般使用者直接編譯或向實機刷入韌體**，否則極易因分區基線不符、熔斷計數未重置或誤操作 `WBI1` 磁區導致相機無法開機（變磚）。
+> **僅限開發者 · 嚴禁一般使用者直接刷入（防變磚警告）**
+> 本專案目前處於實驗性工程研發階段，**僅面向具備嵌入式 Linux、ARM 逆向工程、Fastboot/UART 硬體除錯與救磚能力的開發者**。**嚴禁一般使用者直接編譯或向實機刷入韌體**——分割區基線不符、未重設保護計數或誤寫 `nflasha5` 的 `0x2C000` (`WBI1`) 磁區皆會導致相機無法開機（硬變磚）。
 
 > [!WARNING]
-> **版權、免責與目前功能邊界聲明（必讀）**
-> 1. **零專有韌體分發**：本儲存庫**不包含**任何索尼專有韌體、映像檔、共享函式庫或 UI 資源（`appFw.so`、`libObj.so`、`nflasha15.bin` 等）。重現者需自行從合法擁有的裝置或官方更新檔中提取所需基線檔案至本地 `firmware/` 目錄（已由 `.gitignore` 忽略）。
-> 2. **保留載荷說明**：儲存庫僅額外保留非索尼的底層刷機輔助載荷（`tools/flash/stage2.bin`、`tools/flash/stage2_turbo_cmd25.bin`、`tools/flash/hardware/fastboot_zve10.bin`）及開源 `pmca` 元件（詳見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
-> 3. **已知未打通能力（FL / VV 風格外觀與自訂 LUT）**：
->    - **風格外觀 / 濾鏡（`FL`、`VV` 等）**：目前底層參數表與管線尚未打通，需開發者自行從其他支援機型提取適配（參考：[751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)）。
->    - **自訂 LUT**：關於 User LUT 支援，需配合 [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) 的自訂 LUT 方案進行訓練與生成。
-> 4. **刷機前置備份**：實機進行任何寫入操作前，務必完整備份本機原廠 `nflasha15.bin` 與 `nflasha5.bin`，並嚴格遵守 `0x2C000` (`WBI1`) 磁區保護規程。
+> **版權、免責與目前功能邊界聲明**
+> 1. **零專有韌體分發**：本儲存庫**不包含**任何 Sony 專有韌體、分割區映像、共用函式庫或 UI 資源（`appFw.so`、`libObj.so`、`nflasha15.bin` 等）。開發者須自行從合法擁有的裝置或官方更新檔擷取基線至本地 `firmware/` 目錄（已由 `.gitignore` 忽略）。
+> 2. **保留非 Sony 開源/刷機載荷**：儲存庫僅包含非 Sony 的底層 Fastboot 刷機載荷（`tools/flash/stage2.bin`、`tools/flash/stage2_turbo_cmd25.bin`、`tools/flash/hardware/fastboot_zve10.bin`）與開源 `pmca` 元件（詳見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
+> 3. **已知功能邊界（創意外觀 / 自訂 LUT）**：
+>    - **創意外觀（`FL`、`VV` 等）**：目前僅於 UI 選單顯示，底層 ISP 查表與渲染管線尚未打通，須由開發者自行擷取適配（參考：[751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)）。
+>    - **自訂 User LUT**：須配合 [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) 之流程進行訓練與生成。
+> 4. **刷機前置備份**：執行任何實機寫入操作前，務必完整備份原廠 `nflasha15.bin`（`/usr`）與 `nflasha5.bin`（`WBI1`），並嚴格遵守 `0x2C000` 磁區保護規程。
 
 ---
 
-## 成果展示（實機實拍 & QEMU 模擬）
+## 成果展示（實機拍攝 & QEMU 模擬）
 
-| 實機拍攝主畫面（新觸控 OSD） | 實機新版直向選單 | 實機風格外觀 `FL` 選單（僅 UI，底層見限制說明） |
+| 實機拍攝主畫面（Gen 5 觸控 OSD） | 實機新版直向分組選單 | 實機創意外觀 `FL` 選單（僅 UI） |
 | :---: | :---: | :---: |
-| ![實機拍攝主畫面](docs/assets/demo-shooting-ui.jpg) | ![實機新版直向選單](docs/assets/demo-new-menu.jpg) | ![實機風格外觀 FL 選單](docs/assets/demo-creative-look-fl.jpg) |
+| ![實機拍攝主畫面](docs/assets/demo-shooting-ui.jpg) | ![實機新版直向選單](docs/assets/demo-new-menu.jpg) | ![實機創意外觀 FL 選單](docs/assets/demo-creative-look-fl.jpg) |
 
-**QEMU (`-M zve10`) Web UI 模擬與觸控互動錄影：**
+<details>
+<summary><b>點擊展開：QEMU (<code>-M zve10</code>) Web UI 軟體光柵模擬與觸控操作錄影</b></summary>
 
-![QEMU Web UI 模擬錄影](docs/assets/demo-qemu-screencast.gif)
+<p align="center">
+  <img src="docs/assets/demo-qemu-screencast.gif" alt="QEMU Web UI 模擬錄影">
+</p>
 
----
-
-## 核心能力
-
-- **跨代執行期墊片（`src/appFwBoot_g4host.c`）**：
-  - 獨立 **16MB 專屬堆疊執行緒**載入 `appFw.so`，規避 2,730 個 `.init_array` 建構函式（單幀最高 3.28MB）導致的預設執行緒堆疊溢位與 32-bit VMA 耗盡。
-  - **等長同 GNU Hash 符號隔離**（`tools/build/elf_samehash_rename.py` + `manifests/rename_plan.json`）：消除四代與五代 557 個衝突符號（如 `fault=0x234` 崩潰）。
-  - **四代硬體底盤復用與交接**：保留四代 `im.elf`、`libObj.so`、`libInfraSKD.so`（明文）、`libInfraLensCommunicator.so` 與 `/sabin/`，透過 `libMWF.so` 影子繼承補丁與 `g4_handoff_real_device` 實現 E 接環鏡頭、觸控（`0x026c`）與硬體顯示記憶體無縫交接。
-- **QEMU 軟體光柵模擬與 Web 觸控台（`tools/qemu/`）**：
-  - 支援在無實機的情況下透過 QEMU `-M zve10` 執行完整 ZV-1M2 新選單，軟體光柵同步輸出 **640×480 Morton Z-order RGBA4444** 畫面緩衝。
-  - 提供基於瀏覽器畫布的即時 Web UI（`astra_web_qemu.py` + `astra_web_ui.html`），支援滑鼠點擊/拖曳觸控、實體按鍵、冷開機模式直達（`menu` / `shooting` / `normal`）與即時序列埠日誌監控。
-- **實機 USB 沙盒預檢、差量刷寫與救磚（`tools/flash/`）**：
-  - `camtool`（Jiritsu/MSC）線上健康檢查與 `/log/g5/` 零刷機沙盒閉包驗證。
-  - `flash_robust.py` 支援斷點續傳與秒級 `--diff-from` 差量刷寫，並於程式碼層級鎖定保護 `0x2C000` (`WBI1`) 磁區。
-  - `restore_factory_pure.py` 與 `restore_wbi_auto.py` 提供完整原廠回退與紅燈不亮救磚能力。
-- **AI 協作 Skills（`.agents/skills/`）**：
-  - 內建 4 套面向 Antigravity / Claude Code / Codex 的標準化 Skill，涵蓋總覽導覽、QEMU 除錯、實機刷寫與跨代逆向方法論。
+</details>
 
 ---
 
-## 系統架構速覽
+## 實機功能矩陣與工程路線圖
+
+| 功能模組 | 目前狀態 | 技術實作與關鍵結論 |
+| :--- | :--- | :--- |
+| **開機直入靜態拍照 + 新觸控 UI** | ✅ 實機已驗證 | 透過 `0x01d6eb5a` 分支修補與 `0x02cf1111` 鉗位直入拍照模式，觸控與直向選單穩定運作 |
+| **靜態拍照存檔（`DSC*.JPG`）** | ✅ 實機已驗證 | 修補 `osal_msg_size` 池桶 `>=` 判據與 `NID 0x1006` Gen4→Gen5 `+0x20 B` 對齊偏移，`mpr::RecordStill` 回傳 `mpr_err = 0` |
+| **手動鏡頭無鏡頭釋放快門** | ✅ 實機已驗證 | `CamUserIf` 訊息 `0x4074` 原地協定重寫 + `0x4085 = 1` 解鎖無鏡頭快門釋放 |
+| **曝光 / ISO / VDF / DISP 連動** | ✅ 實機已驗證 | VDF 透傳零逾時，曝光參數、半按快門與 `DISP_MODE_OPTION` 遮罩正常連動（`FL`/`VV` 渲染見上方邊界聲明） |
+| **靜態相片回放預覽** | ✅ 實機已驗證 | `6000×4000` 正常開啟；部分滑動縮圖 DMM 池將於獨立分支逐項驗證，避免影響主回放 |
+| **五代 `0x02cf` 隔離設定持久化** | 🧪 PR #4 實測中 | 於 `/setting/astra/g5_backup.kv` 實作 `GBK5` + CRC32 寫透原子落盤（**絕不觸碰原廠 `BACKUP.BIN`**） |
+| **全系統提示音 / 快門音** | 🧪 PR #4 實測中 | 掛鉤 `appFw.so GOT[fopen]`（`0x0377ad38`），將 `/usr/share/avsystemsound/*.bin` 映射至 `Dslr_Emnt_*.bin` |
+| **錄影收尾 / 影片回放 / 關機斷電** | 🚧 研發攻堅中 | 推進 `MprIfMcmd::RecSubCmd` / `AVBBC Enc*` 編碼橋接、`MprIfMcmd::Play` 命令式播放與 `sen.elf` ↔ PMIC 斷電通道 |
+| **自訂皮膚 / HNCS 色彩 / 5GHz Wi-Fi & FTP** | 🔭 長期演進目標 | 待基礎拍照/錄影/設定/電源閉環完成後逐步推進 UI 皮膚客製化、色彩工作流與無線傳圖增強 |
+
+---
+
+## 跨代執行時期橋接架構
 
 ```mermaid
-flowchart LR
-    Inputs["自備韌體\nZV-E10 nflasha15.bin + ZV-1M2 解包"] --> Prep["tools/build/prepare_inputs.py\n提取基線至 firmware/"]
-    Prep --> Build["交叉編譯與二進位補丁\nappFwBoot_g4host.c / libObjShim.S\nelf_samehash_rename / patch_mwf_shadow"]
-    Build --> Target{驗證目標}
-    Target -->|"QEMU 模擬"| Qemu["prepare_astra_qemu.sh -> astra.cpio\nstart-astra-web.ps1 (Web 觸控驗收)"]
-    Target -->|"實機生產"| Prod["build_prod_image.py -> 300MB ext2\nflash_robust.py (保護 0x2C000 差量刷入)"]
+flowchart TB
+    subgraph G5["Gen 5 ASTRA 使用者態（等長同 Hash 符號隔離）"]
+        AppFw["appFw.so (ZV-1M2 UI / 序列引擎)"]
+        LibMp5["libmp5.so / libOb5.so / libFsys5.so"]
+    end
+
+    subgraph Shim["跨代引導與執行時期墊片 (src/)"]
+        Loader["appFwBoot_g4host.c\n16 MB 專屬堆疊載入器 · GOT/IPC 匯流排路由"]
+        Bridges["模組化協定橋接層\nisp / optics / input / media / backup / usb / sched"]
+        ObjShim["libObjShim.S\n最小相容性符號樁"]
+    end
+
+    subgraph G4["Gen 4 原生宿主與硬體底盤 (ZV-E10)"]
+        Host["im.elf (背景接力) · libObj.so · libmpr.so"]
+        Drivers["libInfraSKD.so · libInfraLensCommunicator.so · /sabin/"]
+    end
+
+    AppFw --> Loader
+    LibMp5 --> Loader
+    Loader --> Bridges
+    AppFw --> ObjShim
+    Bridges --> Host
+    ObjShim --> Host
+    Host --> Drivers
 ```
 
-完整 4 張詳細架構圖請查閱 [docs/architecture.md](docs/architecture.md)，工程原理與四大公理請查閱 [docs/methodology.md](docs/methodology.md)。
+### 核心原始碼模組（[src/](src/)）
+
+| 檔案 | 職責說明 |
+| :--- | :--- |
+| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | 核心引導墊片：建立 **16 MB 專屬堆疊執行緒**（規避 2,730 個 `.init_array` 建構函式堆疊溢位）、掛載 GOT/IPC 鉤子、執行 `g4_handoff_real_device` 顯存/硬體交接 |
+| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP、曝光參數、`NID 0x1006` 拍照載荷對齊、`0x4074` 原地協定改寫與開機強制拍照分支修補 |
+| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、光學與 `libMWF.so` 影子繼承橋接，兼顧電子接點 E 接環鏡頭與純手動鏡頭 |
+| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | 實體按鍵（半按快門/REC/選單）與 Gen 4 原生觸控座標（`0x026c`）協定映射 |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | DMM/DCF 媒體探測、AVBBC 影音診斷、`avsystemsound` `fopen` 音效路徑橋接與 `MprIfMcmd` 介面探測 |
+| `src/g4host_bridge_backup.h` *(PR #4)* | 五代 `0x02cf` 設定隔離 KV 持久化層（`GBK5` + CRC32 + `fsync` 寫透落盤，嚴禁污染四代 `BACKUP.BIN`） |
+| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB 連線與 PTP/MTP 跨代相容橋接 |
+| [src/g4host_bridge_sched.h](src/g4host_bridge_sched.h) | 執行緒排程與 `osal_msg_size` 池桶訊息相容輔助 |
+| [src/libObjShim.S](src/libObjShim.S) | 提供五代相依的最小 ELF 符號相容樁（僅匯出必要進入點） |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | 無專有依賴的宿主機 C 單元測試套件（驗證 IPC 載荷改寫、DMM 保護、音效路徑映射等核心邏輯） |
 
 ---
 
-## 前置依賴與開源上游
+## 儲存庫目錄結構
 
-| 資源 / 元件 | 來源 / 說明 | 本地放置 / 環境變數約定 |
+```text
+ZVE10-AppFw/
+├── src/                      # C/ASM 執行時期墊片、跨代橋接標頭檔與宿主機單元測試
+├── tools/
+│   ├── build/                # 輸入準備、等長同 Hash 符號重新命名、二進位修補與 300 MB ext2 打包校驗
+│   ├── qemu/                 # QEMU (-M zve10) initramfs 打包、軟體光柵與 Web 觸控控制台
+│   └── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保護差分刷寫與救磚工具
+├── manifests/                # prod_image_manifest.json、rename_plan.json 等確定性清單
+├── docs/                     # 架構圖、工程公理、韌體擷取、QEMU 建置與實機刷寫手冊
+│   └── assets/               # 實機截圖、QEMU 錄影與贊助 QR Code
+├── .agents/skills/           # 4 套標準化 AI 協作 Skill（總覽/QEMU/移植/逆向方法論）
+├── LICENSE                   # GNU General Public License v3.0
+├── CITATION.cff              # 學術與工程引用中繼資料
+└── THIRD_PARTY_NOTICES.md    # 第三方開源元件與刷機載荷聲明
+```
+
+---
+
+## 快速開始（開發者工作流程）
+
+### 前置相依與開源致謝
+
+| 資源 / 元件 | 來源 / 上游專案 | 本地約定 / 用途說明 |
 | :--- | :--- | :--- |
-| **ZV-E10 2.03 韌體更新包** | [Sony 官方下載頁面](https://www.sony.com/electronics/support/e-mount-body-zv-e-series/zv-e10/downloads) | 儲存庫根目錄或工作區下的 `Update_ZVE10V203.dmg` |
-| **Sony Linux 原始碼** | [linux-kernel.tar.gz](https://prodgpl.blob.core.windows.net/download/DI/ZV-E10_Ver.2.02/linux-kernel.tar.gz) | `work/linux-kernel.tar.gz` |
-| **QEMU 11.1.2 原始碼** | [qemu-11.1.2.tar.xz](https://download.qemu.org/qemu-11.1.2.tar.xz) | `work/qemu-11.1.2.tar.xz` |
-| **ARM 交叉工具鏈** | [Bootlin armv7-eabihf，2020.08-1](https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2020.08-1.tar.bz2) | `work/armv7-toolchain.tar.bz2` |
-| **前置開源研究儲存庫** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu)<br>[chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu)<br>[DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[erlla/sony-a7m4-custom-firmware](https://github.com/erlla/sony-a7m4-custom-firmware)<br>[751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | 用於搭建 `-M zve10` QEMU 機器模型、韌體解包、自訂 LUT 訓練與風格外觀（`FL`/`VV`）提取適配 |
-| **USB 除錯與 Camtool 工具鏈** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | 實機 USB Jiritsu/MSC 通訊、線上除錯與補丁套件上游（內建於 `tools/flash/camtool/`） |
-| **Fastboot 與硬體刷寫工具鏈** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | 索尼相機 Fastboot 協定與刷寫架構上游：`stage1.bin` + `stage2-flash.bin` 1 MiB Sparse 分片刷寫、Darwin `0x16` 硬體看門狗保活長會話，與 Windows `libusb-package` 原生直連（內建於 `tools/flash/toolkit_fastboot/`） |
-| **Python & Zig 工具鏈** | [`uv`](https://docs.astral.sh/uv/)（自動按需拉取 `ziglang`、`pyelftools`、`pyusb` 等） | 宿主機安裝 `uv` 與 WSL2（用於 `e2fsck`/`debugfs`/QEMU） |
+| **ZV-E10 2.03 官方韌體** | [Sony 官方下載](https://www.sony.com/electronics/support/e-mount-body-zv-e-series/zv-e10/downloads) | 自備 `Update_ZVE10V203.dmg` 擷取 `nflasha15.bin` |
+| **Sony Linux 核心原始碼** | [linux-kernel.tar.gz](https://prodgpl.blob.core.windows.net/download/DI/ZV-E10_Ver.2.02/linux-kernel.tar.gz) | `work/linux-kernel.tar.gz`（用於 QEMU 核心編譯） |
+| **QEMU 11.1.2 & 工具鏈** | [qemu-11.1.2.tar.xz](https://download.qemu.org/qemu-11.1.2.tar.xz) / [Bootlin armv7-eabihf 2020.08-1](https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2020.08-1.tar.bz2) | 用於 `-M zve10` 模擬環境 |
+| **宿主機基礎工具鏈** | [`uv`](https://docs.astral.sh/uv/)（自動拉取 `ziglang`、`pyelftools`、`pyusb` 等） | 宿主機安裝 `uv` 與 WSL2（用於 `e2fsck`/`debugfs`/QEMU） |
+| **基礎移植上游** | [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | 本儲存庫的原始開源上游基礎（GPLv3） |
+| **USB / Camtool 套件** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Jiritsu/MSC 線上除錯與修補注入（已整合至 `tools/flash/camtool/`） |
+| **Fastboot 刷寫架構** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse 刷寫與 Darwin `0x16` 保活（整合至 `tools/flash/toolkit_fastboot/`） |
+| **QEMU / 逆向 / LUT 研究** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu) · [chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu) · [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) · [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | `-M zve10` 機器模型、韌體解包、自訂 LUT 與創意外觀橋接研究 |
 
----
+### Step 1：準備基線韌體輸入
 
-## 快速開始（重現流程）
-
-### Step 1：準備韌體輸入
-
-按照 [docs/firmware-extraction.md](docs/firmware-extraction.md) 從個人備份/官方更新包提取基線後執行：
+依 [docs/firmware-extraction.md](docs/firmware-extraction.md) 從個人實機備份或官方安裝包擷取檔案至本地 `firmware/` 後執行：
 
 ```powershell
 uv run python tools/build/prepare_inputs.py `
@@ -100,41 +154,51 @@ uv run python tools/build/prepare_inputs.py `
   --gen5-root <你的_ZV1M2_解包根目錄>
 ```
 
-### Step 2：建置補丁庫與跨代引導墊片
+### Step 2：預處理宿主函式庫與交叉編譯墊片
 
 ```powershell
-# 1. 四代宿主前置處理（im.elf 後台接力補丁 + libMWF 影子繼承 + libIMDB 裁剪）
+# 1. 四代宿主預處理（im.elf 背景接力 + libMWF 影子繼承 + libIMDB 裁剪）
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
 uv run python tools/build/patch_libobj.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
 
-# 2. 五代函式庫 SONAME 改寫與等長同 Hash 符號重新命名
+# 2. 五代函式庫 SONAME 改寫與等長同 Hash 符號隔離
 uv run python tools/build/p2_patch_soname.py
 uv run python tools/build/batch_rename_g5.py
 
-# 3. 交叉編譯樁庫與跨代引導墊片 (e_flags=0x05000002, GLIBC<=2.4)
+# 3. 交叉編譯樁函式庫與跨代引導墊片 (e_flags=0x05000002, GLIBC<=2.4)
 uv run --with ziglang python tools/build/build_libobjshim.py
 uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
 ```
 
-### Step 3A：在 QEMU Web UI 中驗證新選單與觸控
+### Step 3A：執行宿主機單元測試（零專有韌體相依）
 
-確認已參照 [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) 準備好 `-M zve10` QEMU、核心與基礎 `initramfs-ui`（預設位於 `~/zve10-qemu/work`，可透過 `ZVE10_QEMU_WORK` 覆蓋）：
+無須任何 Sony 二進位檔案即可於 Linux / WSL2 / MSYS2 環境驗證橋接邏輯：
+
+```bash
+gcc -Wall -Wextra -Werror -O2 src/test_bridge_media.c -o /tmp/test_bridge_media && /tmp/test_bridge_media
+```
+
+### Step 3B：QEMU (`-M zve10`) Web UI 模擬驗證
+
+依 [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) 設定模擬環境（預設位於 `~/zve10-qemu/work`，可透過 `ZVE10_QEMU_WORK` 覆寫）：
 
 ```powershell
 wsl -e bash tools/qemu/prepare_astra_qemu.sh
 .\tools\qemu\start-astra-web.ps1 -Port 8765 -OpenBrowser
 ```
 
-### Step 3B：建置實機生產映像檔並安全刷入
+### Step 3C：建置生產映像並安全差分刷入（僅限開發者）
 
-請先閱讀完整安全規程 [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md)：
+刷機前務必詳閱 [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md)：
 
 ```powershell
+# 1. 打包並校驗 300 MB ext2 生產映像
 uv run python tools/build/build_prod_image.py --output build_out/nflasha15_astra_prod.bin
 uv run python tools/build/verify_prod_image.py --image build_out/nflasha15_astra_prod.bin
 
+# 2. 指紋核對 + 保護 0x2C000 (WBI1) 之差分刷入
 uv run python tools/flash/check_image.py
 uv run python tools/flash/flash_robust.py `
   --image build_out/nflasha15_astra_prod.bin `
@@ -146,40 +210,48 @@ uv run python tools/flash/flash_robust.py `
 
 ## 文件與 AI Skills 索引
 
-- **架構與方法論文件** *(目前提供簡體中文版本)*：
-  - [docs/architecture.md](docs/architecture.md) —— 4 張系統架構圖與核心元件對映
-  - [docs/methodology.md](docs/methodology.md) —— 跨代移植四大工程公理與逆向方法論
-  - [docs/firmware-extraction.md](docs/firmware-extraction.md) —— 韌體提取與基線校驗教學
-  - [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) —— QEMU `-M zve10` 與核心搭建指南
-  - [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md) —— 硬體注入、USB 沙盒、差量刷機與救磚指南
-- **內建 Project Skills（`.agents/skills/`）**：
-  - [`zve10-astra-overview`](.agents/skills/zve10-astra-overview/SKILL.md)
-  - [`zve10-astra-qemu`](.agents/skills/zve10-astra-qemu/SKILL.md)
-  - [`zve10-astra-porting`](.agents/skills/zve10-astra-porting/SKILL.md)
-  - [`zve10-astra-methodology`](.agents/skills/zve10-astra-methodology/SKILL.md)
+### 工程文件（[docs/](docs/) · 目前以簡體中文為主）
+
+- [docs/architecture.md](docs/architecture.md) —— 4 張系統架構圖、載入時序與關鍵檔案映射
+- [docs/methodology.md](docs/methodology.md) —— 跨代移植四大工程公理與逆向定位方法論
+- [docs/firmware-extraction.md](docs/firmware-extraction.md) —— 官方韌體解包、實機備份與基線雜湊核對
+- [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) —— QEMU `-M zve10`、核心與 `initramfs-ui` 建置教學
+- [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md) —— Pico 串列注入、USB 沙盒驗證、差分刷寫與救磚規程
+- [docs/OPERATIONS_RUNBOOK.md](docs/OPERATIONS_RUNBOOK.md) —— 實機日常開發指令速查表與常見問題排查
+
+### 內建 AI Agent Skills（[`.agents/skills/`](.agents/skills/zve10-astra-overview/SKILL.md)）
+
+- [`zve10-astra-overview`](.agents/skills/zve10-astra-overview/SKILL.md) —— 儲存庫結構總覽與任務路由入口
+- [`zve10-astra-qemu`](.agents/skills/zve10-astra-qemu/SKILL.md) —— QEMU 模擬建置、軟體光柵與 Web 觸控控制台除錯
+- [`zve10-astra-porting`](.agents/skills/zve10-astra-porting/SKILL.md) —— USB 沙盒預檢、生產映像建置、差分刷寫與救磚
+- [`zve10-astra-methodology`](.agents/skills/zve10-astra-methodology/SKILL.md) —— 跨代符號隔離、堆疊幀分析與崩潰定位方法論
 
 ---
 
-## 開發者交流 / Community
+## 參與貢獻與協作
 
-歡迎對索尼相機逆向、QEMU 模擬與跨代移植感興趣的開發者加入 Discord 頻道交流除錯經驗（**註：本群僅面向開發者技術討論，不提供一鍵刷機包或代刷服務，入群前請務必閱讀上方安全紅線**）：
+歡迎所有從事 Sony 微單逆向工程、嵌入式 ARM 與跨代驅動移植的開發者參與協作：
 
-<p>
-  <a href="https://discord.gg/wdF3y3xCYR"><img src="https://img.shields.io/badge/Discord-Join%20Dev%20Chat-5865F2?style=for-the-badge&logo=discord&logoColor=white" height="28" alt="Discord"></a>
-</p>
+- **問題回報與任務追蹤**：[GitHub Issues](https://github.com/CokeeNetworks/ZVE10-AppFw/issues)（請盡量附上實機串列/開機日誌與重現步驟）
+- **提交程式碼**：[GitHub Pull Requests](https://github.com/CokeeNetworks/ZVE10-AppFw/pulls)
+
+**提交 PR 前請確認遵守以下工程規範**：
+1. 嚴禁提交任何 Sony 專有二進位檔、韌體碎片或解密金鑰；
+2. 對 `src/` 橋接程式碼的修改須附帶並通過 [src/test_bridge_media.c](src/test_bridge_media.c) 宿主機單元測試（`-Wall -Wextra -Werror`）；
+3. 任何涉及 NVRAM（`BACKUP.BIN`）或高風險 DMM 重映射的改動，必須先經獨立驗證並提供隔離兜底方案。
 
 ---
 
-## 贊助支持 / Sponsor
+## 贊助支持
 
-如果本專案對你展開索尼相機韌體逆向或跨代移植研究有所幫助，歡迎透過微信或支付寶掃碼贊助支持——**希望多多贊助 token 費用**，用於持續推進 AI 輔助逆向分析、工程開發與設備測試開銷：
+如果本專案對您研究 Sony 相機逆向或跨代韌體移植有所幫助，歡迎透過微信贊賞碼支持開發維護團隊（**h** 與 **Cokee**），以持續支應實機損耗、硬體除錯設備與 **AI 輔助逆向開銷**：
 
-| 微信支付 (WeChat Pay) | 支付寶 (Alipay) |
+| h 的贊賞碼 | Cokee 的贊賞碼 |
 | :---: | :---: |
-| <img src="docs/assets/sponsor-wechat.jpg" width="220" alt="微信贊助"> | <img src="docs/assets/sponsor-alipay.jpg" width="220" alt="支付寶贊助"> |
+| <img src="docs/assets/sponsor-h.jpg" width="220" alt="h 的贊賞碼"> | <img src="docs/assets/sponsor-cokee.jpg" width="220" alt="Cokee 的贊賞碼"> |
 
 ---
 
-## License
+## 開源授權與署名（License）
 
-本儲存庫中的全部程式碼、腳本與原創文件均採用 **[GNU General Public License v3.0 (GPLv3)](LICENSE)** 開源。任何借鑑、修改或二次分發本專案程式碼之衍生作品，均須保留原版權與出處署名（參見 [CITATION.cff](CITATION.cff)）並以相同 GPLv3 授權條款開源；第三方元件聲明見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本儲存庫中的所有原始碼、建置腳本與原創文件皆以 **[GNU General Public License v3.0 (GPLv3)](LICENSE)** 授權開源。任何基於本專案的二次開發、修改或分發行為，均須保留原始版權與上游儲存庫出處署名（[nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) 及 [CITATION.cff](CITATION.cff)），並以相同的 GPLv3 授權公開衍生作品原始碼；第三方元件版權詳見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
