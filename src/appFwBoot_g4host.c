@@ -7206,17 +7206,28 @@ static void g5_hook_upm_cmp_off_ok(const void *in, uint32_t *out_err)
           out_err ? *out_err : 0u);
 }
 
-static int g5_should_skip_im_sus_sym(const char *sym_name)
+static const char *g5_map_ob5_power_sym(const char *sym_name)
 {
-    if (!sym_name) return 0;
-    return (strcmp(sym_name, "uxengine_sus") == 0 ||
-            strcmp(sym_name, "uxengine_res") == 0 ||
-            strcmp(sym_name, "grm_sus") == 0 ||
-            strcmp(sym_name, "grm_res") == 0 ||
-            strcmp(sym_name, "infra_tp_sus") == 0 ||
-            strcmp(sym_name, "infra_tp_res") == 0 ||
-            strcmp(sym_name, "infra_input_sus") == 0 ||
-            strcmp(sym_name, "infra_input_res") == 0) ? 1 : 0;
+    static const struct {
+        const char *g4_sym;
+        const char *ob5_sym;
+    } k_map[] = {
+        { "uxengine_sus",    "uxengine_svR" },
+        { "uxengine_res",    "uxengine_rfR" },
+        { "grm_sus",         "grm_svR" },
+        { "grm_res",         "grm_rfR" },
+        { "infra_tp_sus",    "infra_tp_svR" },
+        { "infra_tp_res",    "infra_tp_rfR" },
+        { "infra_input_sus", "infra_input_svR" },
+        { "infra_input_res", "infra_input_rfR" },
+    };
+    if (!sym_name) return NULL;
+    for (size_t i = 0; i < sizeof(k_map) / sizeof(k_map[0]); i++) {
+        if (strcmp(sym_name, k_map[i].g4_sym) == 0) {
+            return k_map[i].ob5_sym;
+        }
+    }
+    return NULL;
 }
 
 static int g5_is_im_power_sym(const char *sym_name)
@@ -7251,7 +7262,8 @@ static void *g5_get_wbi_ob5_dl_handle(void)
 
 static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg_flag)
 {
-    if (sym_name && g5_should_skip_im_sus_sym(sym_name)) {
+    const char *ob5_sym = g5_map_ob5_power_sym(sym_name);
+    if (ob5_sym != NULL) {
         const char *tag = (strstr(sym_name, "_res") != NULL) ? "POWEROFF_IM_RES" : "POWEROFF_IM_SUS";
         void *h_ob5 = g5_get_wbi_ob5_dl_handle();
         void *fn = NULL;
@@ -7259,14 +7271,12 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
 
         if (h_ob5 != NULL) {
             (void)dlerror();
-            fn = dlsym(h_ob5, sym_name);
+            fn = dlsym(h_ob5, ob5_sym);
             if (fn != NULL) {
                 Dl_info di;
                 memset(&di, 0, sizeof(di));
-                void *orig_fn = dl_handle ? dlsym(dl_handle, sym_name) : NULL;
                 if (dladdr(fn, &di) != 0 && di.dli_fname != NULL &&
-                    strstr(di.dli_fname, "libOb5") != NULL &&
-                    (dl_handle == NULL || fn != orig_fn)) {
+                    strstr(di.dli_fname, "libOb5") != NULL) {
                     valid_ob5_fn = 1;
                 }
             }
@@ -7275,13 +7285,13 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
         int rc = 0;
         if (valid_ob5_fn) {
             uint64_t t0 = g5_msec_now();
-            logf_("%s: FORWARD '%s' -> libOb5.so (%p, flag=%d)", tag, sym_name, fn, no_arg_flag);
-            rc = g_orig_im_call_sym ? g_orig_im_call_sym(h_ob5, sym_name, no_arg_flag) : 0;
-            logf_("%s: FORWARD EXIT '%s' -> rc=%d (%llu ms)",
-                  tag, sym_name, rc, (unsigned long long)(g5_msec_now() - t0));
+            logf_("%s: FORWARD '%s' -> libOb5.so:'%s' (%p, flag=%d)", tag, sym_name, ob5_sym, fn, no_arg_flag);
+            rc = g_orig_im_call_sym ? g_orig_im_call_sym(h_ob5, ob5_sym, no_arg_flag) : 0;
+            logf_("%s: FORWARD EXIT '%s' -> '%s' rc=%d (%llu ms)",
+                  tag, sym_name, ob5_sym, rc, (unsigned long long)(g5_msec_now() - t0));
         } else {
-            logf_("%s: SKIP 四代 '%s' (libOb5.so 未导出或非本模块符号 h_ob5=%p fn=%p) -> 0",
-                  tag, sym_name, h_ob5, fn);
+            logf_("%s: SKIP 四代 '%s' (libOb5.so 未找到 '%s' h_ob5=%p fn=%p) -> 0",
+                  tag, sym_name, ob5_sym, h_ob5, fn);
         }
 
 #ifdef ZVE10_REAL_DEVICE
