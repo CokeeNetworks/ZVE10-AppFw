@@ -53,6 +53,8 @@ static void patch_thumb_jump(void *target, void *replacement, const char *name)
 #include "g4host_bridge_media.h"
 #include "g4host_bridge_usb.h"
 #include "g4host_bridge_backup.h"
+#define G4HOST_TOOL_DECLS
+#include "g4host_bridge_isp.h"
 
 /* 测试可控硬件状态 */
 static int         g_mock_sd_inserted   = 0;
@@ -361,6 +363,8 @@ static int g_mock_mpr_load_calls = 0;
 static int g_mock_mpr_evt_calls  = 0;
 static int g_mock_mpr_enter_rec_calls = 0;
 static int g_mock_mpr_exit_rec_calls = 0;
+static int g_mock_mpr_enter_rec_rc = 0;
+static int g_mock_mpr_exit_rec_rc = 0;
 static int g_mock_mpr_record_still_calls = 0;
 static uint32_t g_mock_mpr_last_evt = 0u;
 static uint32_t g_mock_mpr_last_evt_size = 0u;
@@ -397,14 +401,14 @@ static int mock_real_mpr_enter_rec(const void *p)
 {
     (void)p;
     g_mock_mpr_enter_rec_calls++;
-    return -1;
+    return g_mock_mpr_enter_rec_rc;
 }
 
 static int mock_real_mpr_exit_rec(const void *p)
 {
     (void)p;
     g_mock_mpr_exit_rec_calls++;
-    return -1;
+    return g_mock_mpr_exit_rec_rc;
 }
 
 static int mock_real_mpr_record_still(const void *in_param, void *out_param)
@@ -700,6 +704,8 @@ static void reset_bridge_state(void)
     g_mock_mpr_evt_calls = 0;
     g_mock_mpr_enter_rec_calls = 0;
     g_mock_mpr_exit_rec_calls = 0;
+    g_mock_mpr_enter_rec_rc = 0;
+    g_mock_mpr_exit_rec_rc = 0;
     g_mock_mpr_record_still_calls = 0;
     g_mock_mpr_last_evt = 0u;
     g_mock_mpr_last_evt_size = 0u;
@@ -1217,13 +1223,14 @@ static void test_avbbc_reply_cb_bridge(void)
                 s_mock_mp5_avbbc_last_arg == &dummy_mp5_arg);
     TEST_ASSERT(s_mock_g4_avbbc_cb_calls == 1); /* 未再调用四代吞包回调 */
 
-    /* 4. qid == 0x00c70047 且原生注册成功 (orig_rc == 0)：禁止四代重复转发或吞包 */
+    /* 4. qid == 0x00c70047 且原生注册成功 (orig_rc == 0)：依然转发给五代回调，防止静默吞包 */
     s_mock_reg_cb_ret = 0;
     TEST_ASSERT(g4media_hook_osal_reg_msg_queue_cb(G4MEDIA_AVBBC_REPLY_QID, &dummy_out,
                                                    (void *)mock_mp5_avbbc_cb, &dummy_mp5_arg) == 0);
     TEST_ASSERT(g4media_mp5_avbbc_reg_rc == 0);
     g4media_hook_g4mpr_avbbc_cb(msg, &dummy_g4_arg);
-    TEST_ASSERT(s_mock_mp5_avbbc_cb_calls == 1);
+    TEST_ASSERT(s_mock_mp5_avbbc_cb_calls == 2 && s_mock_mp5_avbbc_last_msg == msg &&
+                s_mock_mp5_avbbc_last_arg == &dummy_mp5_arg);
     TEST_ASSERT(s_mock_g4_avbbc_cb_calls == 1);
 
     g4media_orig_osal_reg_msg_queue_cb = saved_orig_reg;
@@ -1232,6 +1239,119 @@ static void test_avbbc_reply_cb_bridge(void)
     g4media_mp5_avbbc_cb_arg = saved_mp5_arg;
     g4media_mp5_avbbc_reg_rc = saved_reg_rc;
     g4media_mpr_base = saved_mpr_base;
+}
+
+static int s_mock_isp_send_calls = 0;
+static uint32_t s_mock_isp_last_qid = 0u;
+
+static int mock_isp_send_and_wait_cmp(uint32_t queue_id, const void *req, uint32_t req_len,
+                                      void *resp, uint32_t resp_len)
+{
+    (void)req;
+    (void)req_len;
+    s_mock_isp_send_calls++;
+    s_mock_isp_last_qid = queue_id;
+    if (resp != NULL && resp_len >= 16u) {
+        memset(resp, 0, 16u);
+    }
+    return 0;
+}
+
+static int mock_avbbc_tx_send(void *payload_mpr, void *payload_codec)
+{
+    (void)payload_mpr;
+    if (payload_codec != NULL) {
+        g4media_wr32((uint8_t *)payload_codec + 0x00u, 0x10000u);
+        g4media_wr32((uint8_t *)payload_codec + 0x04u, 0u);
+    }
+    return 1;
+}
+
+static void test_avbbc_210_dump_and_adf_peak_tbl(void)
+{
+    g4media_send_msg_to_avbbc_fn_t saved_tx = g4media_orig_send_msg_to_avbbc;
+    uint32_t saved_budget = g4media_avbbc_log_budget;
+    g4isp_send_cmp_fn_t saved_isp_orig = g_orig_g4isp_send_and_wait_cmp;
+    g4isp_context_t saved_isp_ctx = g_g4isp_ctx;
+
+    g4media_orig_send_msg_to_avbbc = mock_avbbc_tx_send;
+    g4media_avbbc_log_budget = 16u;
+
+    /* 1. 验证 msg=0x210 cmd=0 (0x5c=23*u32) 与 cmd=1 (0x80=32*u32) 安全 dump 且不越界 */
+    uint8_t pm[0x24];
+    uint8_t rep[0x10];
+    uint32_t buf0[23];
+    uint32_t buf1[32];
+    for (uint32_t i = 0u; i < 23u; i++) buf0[i] = 0xA0000000u + i;
+    for (uint32_t i = 0u; i < 32u; i++) buf1[i] = 0xB0000000u + i;
+
+    memset(pm, 0, sizeof(pm));
+    memset(rep, 0, sizeof(rep));
+    g4media_wr16(pm + 0x02u, 0u);
+    g4media_wr32(pm + 0x08u, 0x5cu);
+    pm[0x10u] = 0x20u;
+    pm[0x14u] = 0x05u;
+    g4media_wr32(pm + 0x1cu, 0x210u);
+    g4media_wr32(pm + 0x20u, (uint32_t)(uintptr_t)buf0);
+    s_last_log[0] = '\0';
+    TEST_ASSERT(g4media_wrap_codec_send_msg_to_avbbc(pm, rep) == 1);
+
+    memset(pm, 0, sizeof(pm));
+    g4media_wr16(pm + 0x02u, 1u);
+    g4media_wr32(pm + 0x08u, 0x80u);
+    pm[0x10u] = 0x20u;
+    pm[0x14u] = 0x05u;
+    g4media_wr32(pm + 0x1cu, 0x210u);
+    g4media_wr32(pm + 0x20u, (uint32_t)(uintptr_t)buf1);
+    TEST_ASSERT(g4media_wrap_codec_send_msg_to_avbbc(pm, rep) == 1);
+
+    /* 2. 验证峰值阈值表检查与自动补表函数 */
+    TEST_ASSERT(g4isp_check_and_seed_peak_thresh_tbl(NULL) == 0);
+    uint16_t tbl[G4ISP_PEAK_THRESH_COUNT];
+    memset(tbl, 0, sizeof(tbl));
+    TEST_ASSERT(g4isp_check_and_seed_peak_thresh_tbl(tbl) == 1);
+    TEST_ASSERT(tbl[0] > 0u && tbl[15] < 32768u);
+    for (uint32_t i = 0u; i + 1u < G4ISP_PEAK_THRESH_COUNT; i++) {
+        TEST_ASSERT(tbl[i] < tbl[i + 1u]);
+    }
+    /* 已非全0时保持原样，不二次覆盖 */
+    tbl[0] = 42u;
+    TEST_ASSERT(g4isp_check_and_seed_peak_thresh_tbl(tbl) == 0);
+    TEST_ASSERT(tbl[0] == 42u);
+
+    /* 3. 验证 0x0058003f cmd=0x0456 快速伪造回执与 cmd=0x0123 透传+计数 */
+    memset(&g_g4isp_ctx, 0, sizeof(g_g4isp_ctx));
+    g_orig_g4isp_send_and_wait_cmp = mock_isp_send_and_wait_cmp;
+    s_mock_isp_send_calls = 0;
+
+    uint8_t req456[8];
+    uint8_t resp[16];
+    memset(req456, 0, sizeof(req456));
+    memset(resp, 0xaa, sizeof(resp));
+    ((uint16_t *)req456)[0] = G4ISP_SUBSYS_ADF;
+    ((uint16_t *)req456)[1] = G4ISP_CMD_ADF_0456;
+    ((uint16_t *)req456)[2] = 8u;
+    ((uint16_t *)req456)[3] = 1u;
+    TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, req456, sizeof(req456), resp, sizeof(resp)) == 0);
+    TEST_ASSERT(s_mock_isp_send_calls == 0);
+    TEST_ASSERT(g_g4isp_ctx.adf_stub_count == 1u);
+
+    uint8_t req123[12];
+    memset(req123, 0, sizeof(req123));
+    ((uint16_t *)req123)[0] = G4ISP_SUBSYS_ADF;
+    ((uint16_t *)req123)[1] = G4ISP_CMD_ADF_SET_PEAK_DETECT;
+    ((uint16_t *)req123)[2] = 12u;
+    ((uint16_t *)req123)[3] = 1u;
+    req123[8] = 1u;
+    TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, req123, sizeof(req123), resp, sizeof(resp)) == 0);
+    TEST_ASSERT(s_mock_isp_send_calls == 1);
+    TEST_ASSERT(s_mock_isp_last_qid == G4ISP_QUEUE_ADF_DN);
+    TEST_ASSERT(g_g4isp_ctx.adf_peak_log_count == 1u);
+
+    g_g4isp_ctx = saved_isp_ctx;
+    g_orig_g4isp_send_and_wait_cmp = saved_isp_orig;
+    g4media_avbbc_log_budget = saved_budget;
+    g4media_orig_send_msg_to_avbbc = saved_tx;
 }
 
 int main(void)
@@ -2043,32 +2163,54 @@ int main(void)
     TEST_ASSERT(g_mock_last_movie_remain_in[0x20u] == 0u);
     printf("[PASS 18] v36 单卡 MovieRecParam 位宽保护与 AAPCS 结构体布局校验通过\n");
 
-    /* 19. P0+P2+P1 mpr::EnterRec/ExitRec 同步死锁绕过与 mpr::RecordStill 透传诊断校验 */
+    /* 19. P0+P2+P1 mpr::EnterRec/ExitRec 透传放行、非0/NULL回退合成及 RecordStill 透传校验 */
     reset_bridge_state();
     g4media_orig_mpr_set_issue_event = mock_real_mpr_set_issue_event;
     g4media_orig_mpr_enter_rec = mock_real_mpr_enter_rec;
     g4media_orig_mpr_exit_rec = mock_real_mpr_exit_rec;
     g4media_orig_mpr_record_still = mock_real_mpr_record_still;
 
+    /* 19a. 原函数返回 0：正常透传，不重复伪造 0x1030 / 0x1031 */
     uint32_t enter_in[2] = { 0x1000u, 1u };
+    g_mock_mpr_enter_rec_rc = 0;
     TEST_ASSERT(g4media_wrap_mpr_enter_rec(enter_in) == 0);
-    TEST_ASSERT(g_mock_mpr_enter_rec_calls == 0); /* 严禁进入 libmp5::EnterRec 死锁与泄露 g_integApiMutex */
+    TEST_ASSERT(g_mock_mpr_enter_rec_calls == 1);
+    TEST_ASSERT(g_mock_mpr_evt_calls == 0);
+
+    uint32_t exit_in[1] = { 0x1000u };
+    g_mock_mpr_exit_rec_rc = 0;
+    TEST_ASSERT(g4media_wrap_mpr_exit_rec(exit_in) == 0);
+    TEST_ASSERT(g_mock_mpr_exit_rec_calls == 1);
+    TEST_ASSERT(g_mock_mpr_evt_calls == 0);
+
+    /* 19b. 原函数返回非 0：调用后回退合成 EVTID 0x1030 / 0x1031 */
+    g_mock_mpr_enter_rec_rc = -1;
+    TEST_ASSERT(g4media_wrap_mpr_enter_rec(enter_in) == 0);
+    TEST_ASSERT(g_mock_mpr_enter_rec_calls == 2);
     TEST_ASSERT(g_mock_mpr_evt_calls == 1 && g_mock_mpr_last_evt == 0x1030u);
     TEST_ASSERT(g_mock_mpr_last_evt_size == 0x0cu);
     TEST_ASSERT(g_mock_mpr_last_evt_words[0] == 0x1030u && g_mock_mpr_last_evt_words[1] == 0u);
 
-    uint32_t exit_in[1] = { 0x1000u };
+    g_mock_mpr_exit_rec_rc = -1;
     TEST_ASSERT(g4media_wrap_mpr_exit_rec(exit_in) == 0);
-    TEST_ASSERT(g_mock_mpr_exit_rec_calls == 0);
+    TEST_ASSERT(g_mock_mpr_exit_rec_calls == 2);
     TEST_ASSERT(g_mock_mpr_evt_calls == 2 && g_mock_mpr_last_evt == 0x1031u);
     TEST_ASSERT(g_mock_mpr_last_evt_size == 0x0cu);
     TEST_ASSERT(g_mock_mpr_last_evt_words[0] == 0x1031u && g_mock_mpr_last_evt_words[1] == 0u);
+
+    /* 19c. 原函数为 NULL：直接回退合成完成事件 */
+    g4media_orig_mpr_enter_rec = NULL;
+    g4media_orig_mpr_exit_rec = NULL;
+    TEST_ASSERT(g4media_wrap_mpr_enter_rec(enter_in) == 0);
+    TEST_ASSERT(g_mock_mpr_evt_calls == 3 && g_mock_mpr_last_evt == 0x1030u);
+    TEST_ASSERT(g4media_wrap_mpr_exit_rec(exit_in) == 0);
+    TEST_ASSERT(g_mock_mpr_evt_calls == 4 && g_mock_mpr_last_evt == 0x1031u);
 
     uint32_t still_in[4] = { 1u, 2u, 3u, 4u };
     uint32_t still_out[2] = { 0u, 0u };
     TEST_ASSERT(g4media_wrap_mpr_record_still(still_in, still_out) == 7);
     TEST_ASSERT(g_mock_mpr_record_still_calls == 1 && still_out[0] == 0x12345678u);
-    printf("[PASS 19] P0+P2 mpr::EnterRec/ExitRec 合成完成事件与 RecordStill 透传包装校验通过\n");
+    printf("[PASS 19] P0+P2 mpr::EnterRec/ExitRec 透传与回退事件及 RecordStill 校验通过\n");
 
     /* 20. Track 1: Gen5 Backup KV Overlay 持久化、尺寸捕获、部分叠写与 Gen4 NVRAM 隔离校验 */
     {
@@ -2337,7 +2479,11 @@ int main(void)
     test_avbbc_reply_cb_bridge();
     printf("[PASS 28] AVBBC 0x00c70047 回调劫持屏蔽与五代转发逻辑通过\n");
 
+    /* 29. AVBBC 0x210 全包 dump 边界与 ADF 0x0123 / 峰值阈值表自动补全校验 */
+    test_avbbc_210_dump_and_adf_peak_tbl();
+    printf("[PASS 29] AVBBC 0x210 全包 dump 与 ADF 0x0123 峰值阈值表校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 28 项单元测试全部通过！===\n");
+    printf("=== 全部 29 项单元测试全部通过！===\n");
     return 0;
 }

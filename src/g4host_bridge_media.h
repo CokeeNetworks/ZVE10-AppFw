@@ -2981,8 +2981,19 @@ static int g4media_wrap_mpr_set_playback_param(const void *param)
 static int g4media_wrap_mpr_enter_rec(const void *in_param)
 {
     const uint8_t *p = (const uint8_t *)in_param;
-    logf_("G4_MEDIA_MPR: EnterRec intercepted (p0=0x%x p4=0x%x) -> synth EVTID 0x1030",
-          p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u);
+    uint32_t p0 = p ? g4media_rd32(p + 0x00u) : 0u;
+    uint32_t p4 = p ? g4media_rd32(p + 0x04u) : 0u;
+    if (g4media_orig_mpr_enter_rec != NULL) {
+        logf_("G4_MEDIA_MPR: EnterRec ENTER(param=%p p0=0x%x p4=0x%x)", in_param, p0, p4);
+        int rc = g4media_orig_mpr_enter_rec(in_param);
+        logf_("G4_MEDIA_MPR: EnterRec EXIT -> rc=%d", rc);
+        if (rc == 0) {
+            return 0;
+        }
+        logf_("G4_MEDIA_MPR: EnterRec 返回非0 (%d)，回退合成 EVTID 0x1030", rc);
+    } else {
+        logf_("G4_MEDIA_MPR: EnterRec orig=NULL (p0=0x%x p4=0x%x) -> synth EVTID 0x1030", p0, p4);
+    }
     if (g4media_orig_mpr_set_issue_event) {
         uint32_t ev[4] = { 0x1030u, 0u, 0u, 0u };
         int ev_rc = g4media_orig_mpr_set_issue_event(0x1030u, ev, 0x0cu);
@@ -2994,8 +3005,18 @@ static int g4media_wrap_mpr_enter_rec(const void *in_param)
 static int g4media_wrap_mpr_exit_rec(const void *in_param)
 {
     const uint8_t *p = (const uint8_t *)in_param;
-    logf_("G4_MEDIA_MPR: ExitRec intercepted (p0=0x%x) -> synth EVTID 0x1031",
-          p ? g4media_rd32(p + 0x00u) : 0u);
+    uint32_t p0 = p ? g4media_rd32(p + 0x00u) : 0u;
+    if (g4media_orig_mpr_exit_rec != NULL) {
+        logf_("G4_MEDIA_MPR: ExitRec ENTER(param=%p p0=0x%x)", in_param, p0);
+        int rc = g4media_orig_mpr_exit_rec(in_param);
+        logf_("G4_MEDIA_MPR: ExitRec EXIT -> rc=%d", rc);
+        if (rc == 0) {
+            return 0;
+        }
+        logf_("G4_MEDIA_MPR: ExitRec 返回非0 (%d)，回退合成 EVTID 0x1031", rc);
+    } else {
+        logf_("G4_MEDIA_MPR: ExitRec orig=NULL (p0=0x%x) -> synth EVTID 0x1031", p0);
+    }
     if (g4media_orig_mpr_set_issue_event) {
         uint32_t ev[4] = { 0x1031u, 0u, 0u, 0u };
         int ev_rc = g4media_orig_mpr_set_issue_event(0x1031u, ev, 0x0cu);
@@ -3288,19 +3309,12 @@ static void g4media_hook_g4mpr_avbbc_cb(void *msg, void *user_arg)
     uint16_t cid = msg ? g4media_rd16((const uint8_t *)msg + 0x02u) : 0u;
 
     if (mp5_cb != NULL) {
-        if (reg_rc != 0) {
-            void *mp5_arg = __atomic_load_n(&g4media_mp5_avbbc_cb_arg, __ATOMIC_ACQUIRE);
-            if (cnt <= 64u || (cnt % 50u) == 0u) {
-                logf_("G4_MEDIA_AVBBC_CB #%u: 转发四代 0x00c70047 回执 (msg=%p mid=0x%x cid=0x%x) -> 五代 cb=%p arg=%p",
-                      cnt, msg, mid, (unsigned)cid, (void *)mp5_cb, mp5_arg);
-            }
-            mp5_cb(msg, mp5_arg);
-            return;
+        void *mp5_arg = __atomic_load_n(&g4media_mp5_avbbc_cb_arg, __ATOMIC_ACQUIRE);
+        if (cnt <= 64u || (cnt % 50u) == 0u) {
+            logf_("G4_MEDIA_AVBBC_CB #%u: 转发四代 0x00c70047 回执 (msg=%p mid=0x%x cid=0x%x reg_rc=%d) -> 五代 cb=%p arg=%p",
+                  cnt, msg, mid, (unsigned)cid, reg_rc, (void *)mp5_cb, mp5_arg);
         }
-        if (cnt <= 16u) {
-            logf_("G4_MEDIA_AVBBC_CB #%u: 五代注册已成功 (reg_rc=0)，屏蔽四代重复吞包 (msg=%p mid=0x%x cid=0x%x)",
-                  cnt, msg, mid, (unsigned)cid);
-        }
+        mp5_cb(msg, mp5_arg);
         return;
     }
 
@@ -3352,6 +3366,28 @@ static int g4media_wrap_codec_send_msg_to_avbbc(void *payload_mpr, void *payload
                   msg_id, (unsigned)cmd_id, (unsigned)codec_t, (unsigned)file_fmt,
                   orig_sz, new_sz, phys_buf, (void *)virt_buf, tr,
                   v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+            if (msg_id == 0x210u && new_sz > 32u) {
+                uint32_t max_sz = (new_sz < 0x80u) ? new_sz : 0x80u;
+                uint32_t total_dw = max_sz / 4u;
+                for (uint32_t off_dw = 8u; off_dw < total_dw; off_dw += 8u) {
+                    uint32_t n_left = total_dw - off_dw;
+                    if (n_left > 8u) n_left = 8u;
+                    char hex_buf[144];
+                    size_t pos = 0u;
+                    hex_buf[0] = '\0';
+                    for (uint32_t i = 0u; i < n_left; i++) {
+                        uint32_t word = g4media_rd32(virt_buf + (off_dw + i) * 4u);
+                        int w = snprintf(hex_buf + pos, sizeof(hex_buf) - pos,
+                                         "%s0x%x", (i > 0u) ? " " : "", word);
+                        if (w <= 0 || (size_t)w >= sizeof(hex_buf) - pos) {
+                            break;
+                        }
+                        pos += (size_t)w;
+                    }
+                    logf_("G4_MEDIA_AVBBC_TX[0x210 cmd=0x%x +0x%02x n=%u]: [%s]",
+                          (unsigned)cmd_id, (unsigned)(off_dw * 4u), (unsigned)n_left, hex_buf);
+                }
+            }
         } else {
             logf_("G4_MEDIA_AVBBC_TX: msg=0x%x cmd=0x%x codec=0x%x fmt=0x%x sz=0x%x->0x%x phys=0x%x virt=%p tr=%d",
                   msg_id, (unsigned)cmd_id, (unsigned)codec_t, (unsigned)file_fmt,
