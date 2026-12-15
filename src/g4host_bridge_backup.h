@@ -59,8 +59,9 @@ extern "C" {
 
 static void logf_(const char *fmt, ...);
 
-#define G4BACKUP_SUBSYS_G5          0x02cfu
-#define G4BACKUP_FILE_MAGIC         0x354B4247u /* "GBK5" */
+#define G4BACKUP_SUBSYS_G5            0x02cfu
+#define G4BACKUP_BKID_RELEASE_WO_LENS 0x02cf02dfu /* BKID_APP_setting_release_wo_lens: 0=ENABLE, 1=DISABLE (1 B) */
+#define G4BACKUP_FILE_MAGIC           0x354B4247u /* "GBK5" */
 #define G4BACKUP_FILE_VERSION       1u
 #define G4BACKUP_MAX_VAL_SIZE       4096u
 #define G4BACKUP_SCHEMA_INIT_CAP    4096u
@@ -253,6 +254,12 @@ static inline g4backup_kv_entry_t *g4backup_kv_find_locked(uint32_t attr, uint32
         }
     }
     return NULL;
+}
+
+static inline int g4backup_is_default_zero_bkid_locked(uint32_t id)
+{
+    return (id == G4BACKUP_BKID_RELEASE_WO_LENS &&
+            g4backup_kv_find_locked(0u, id) == NULL);
 }
 
 static inline int g4backup_kv_upsert_locked(uint32_t attr, uint32_t id, uint16_t size, const void *data)
@@ -529,6 +536,32 @@ static inline int g4backup_load_locked(void)
     return 0;
 }
 
+/* 读取无镜头释放快门有效设置：KV 有用户值则尊重用户值，否则虚拟默认返回 0 (ENABLE) 且不写盘 */
+static inline int g4backup_read_effective_release_wo_lens(uint8_t *out_val, int *out_from_kv)
+{
+    uint8_t val = 0u;
+    int from_kv = 0;
+
+    pthread_mutex_lock(&g4backup_lock);
+    if (!g4backup_loaded) {
+        (void)g4backup_load_locked();
+    }
+    const g4backup_kv_entry_t *e = g4backup_kv_find_locked(0u, G4BACKUP_BKID_RELEASE_WO_LENS);
+    if (e != NULL && e->size > 0u) {
+        val = g4backup_entry_data_const(e)[0];
+        from_kv = 1;
+    }
+    pthread_mutex_unlock(&g4backup_lock);
+
+    if (out_val != NULL) {
+        *out_val = val;
+    }
+    if (out_from_kv != NULL) {
+        *out_from_kv = from_kv;
+    }
+    return 0;
+}
+
 static inline int g4backup_flush_if_dirty(void)
 {
     pthread_mutex_lock(&g4backup_lock);
@@ -658,7 +691,7 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
         g4backup_schema_record_locked(ids[i], sizes[i]);
     }
 
-    /* 若上一批 save 返回 -1 让 appFw.so 填完出厂默认，现在在 mr 批入口叠写持久化 save 键 */
+    /* 若上一批 save 返回 -1 让 appFw.so 填完出厂默认，现在在 mr 批入口叠写持久化 save 键与虚拟默认键 */
     if (g4backup_pending_save_active && g4backup_pending_save != NULL) {
         uint32_t applied = 0u;
         for (size_t i = 0u; i < g4backup_pending_save_count; i++) {
@@ -671,6 +704,10 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                 uint32_t cpy = (e->size < it->size) ? (uint32_t)e->size : it->size;
                 memcpy(it->buf, g4backup_entry_data_const(e), cpy);
                 applied++;
+            } else if (g4backup_is_default_zero_bkid_locked(it->id)) {
+                memset(it->buf, 0, it->size);
+                applied++;
+                logf_("G4_BACKUP: 默认覆写 BKID 0x02cf02df (release_wo_lens) -> 0 (ENABLE, KV 无用户记录)");
             }
         }
         uint32_t total_save = (uint32_t)g4backup_pending_save_count;
@@ -679,32 +716,40 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
     }
 
     size_t hits = 0u;
+    size_t virtual_hits = 0u;
     for (size_t i = 0u; i < n; i++) {
         if (g4backup_kv_find_locked(0u, ids[i]) != NULL) {
             hits++;
+        } else if (g4backup_is_default_zero_bkid_locked(ids[i])) {
+            virtual_hits++;
         }
     }
 
-    if (hits > 0u && hits == n) {
+    if ((hits + virtual_hits) > 0u && (hits + virtual_hits) == n) {
         for (size_t i = 0u; i < n; i++) {
             const g4backup_kv_entry_t *e = g4backup_kv_find_locked(0u, ids[i]);
-            if (e != NULL && bufs[i] != NULL && sizes[i] > 0u) {
+            if (bufs[i] == NULL || sizes[i] == 0u) {
+                continue;
+            }
+            if (e != NULL) {
                 uint32_t cpy = (e->size < sizes[i]) ? (uint32_t)e->size : sizes[i];
                 if (e->size < sizes[i]) {
                     memset(bufs[i], 0, sizes[i]);
                 }
                 memcpy(bufs[i], g4backup_entry_data_const(e), cpy);
+            } else if (g4backup_is_default_zero_bkid_locked(ids[i])) {
+                memset(bufs[i], 0, sizes[i]);
             }
         }
         uint32_t call_id = ++g4backup_nread_multi_calls;
         size_t sc_cnt = g4backup_schema_count;
         pthread_mutex_unlock(&g4backup_lock);
-        logf_("G4_BACKUP: nread_multi #%u n=%u hits=%u schema=%u -> rc=%d (full snapshot)",
-              call_id, (unsigned)n, (unsigned)hits, (unsigned)sc_cnt, (int)n);
+        logf_("G4_BACKUP: nread_multi #%u n=%u hits=%u vhits=%u schema=%u -> rc=%d (full snapshot)",
+              call_id, (unsigned)n, (unsigned)hits, (unsigned)virtual_hits, (unsigned)sc_cnt, (int)n);
         return (int)n;
     }
 
-    if (hits > 0u && hits < n && n >= G4BACKUP_SAVE_OVERLAY_MIN_N) {
+    if ((hits + virtual_hits) > 0u && (hits + virtual_hits) < n && n >= G4BACKUP_SAVE_OVERLAY_MIN_N) {
         g4backup_clear_pending_save_locked();
         g4backup_pending_save = (g4backup_pending_item_t *)malloc(n * sizeof(g4backup_pending_item_t));
         if (g4backup_pending_save != NULL) {
@@ -715,8 +760,8 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
             }
             g4backup_pending_save_count = n;
             g4backup_pending_save_active = 1;
-            logf_("G4_BACKUP: defer partial save overlay (%u/%u persisted) until factory defaults finish",
-                  (unsigned)hits, (unsigned)n);
+            logf_("G4_BACKUP: defer partial save overlay (%u+%u/%u persisted+default) until factory defaults finish",
+                  (unsigned)hits, (unsigned)virtual_hits, (unsigned)n);
         }
     }
 
@@ -761,6 +806,12 @@ static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size)
         pthread_mutex_unlock(&g4backup_lock);
         return (int)size;
     }
+    if (g4backup_is_default_zero_bkid_locked(id)) {
+        memset(buf, 0, size);
+        g4backup_log_read_locked("nread", id, size, 1);
+        pthread_mutex_unlock(&g4backup_lock);
+        return (int)size;
+    }
     g4backup_log_read_locked("nread", id, size, 0);
     pthread_mutex_unlock(&g4backup_lock);
     return -1;
@@ -787,6 +838,12 @@ static int g4backup_hook_read(uint32_t id, void *buf)
         pthread_mutex_unlock(&g4backup_lock);
         return sz;
     }
+    if (g4backup_is_default_zero_bkid_locked(id)) {
+        ((uint8_t *)buf)[0] = 0u;
+        g4backup_log_read_locked("read", id, 1u, 1);
+        pthread_mutex_unlock(&g4backup_lock);
+        return 1;
+    }
     g4backup_log_read_locked("read", id, 0u, 0);
     pthread_mutex_unlock(&g4backup_lock);
     return -1;
@@ -811,6 +868,12 @@ static int g4backup_hook_read_4byte(uint32_t id, void *buf)
         uint32_t cpy = (e->size < 4u) ? (uint32_t)e->size : 4u;
         memcpy(tmp, g4backup_entry_data_const(e), cpy);
         memcpy(buf, tmp, 4u);
+        g4backup_log_read_locked("read_4Byte", id, 4u, 1);
+        pthread_mutex_unlock(&g4backup_lock);
+        return 4;
+    }
+    if (g4backup_is_default_zero_bkid_locked(id)) {
+        memset(buf, 0, 4u);
         g4backup_log_read_locked("read_4Byte", id, 4u, 1);
         pthread_mutex_unlock(&g4backup_lock);
         return 4;

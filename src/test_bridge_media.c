@@ -779,6 +779,83 @@ static int mock_g4usb_msc_configure(void *a0, void *out)
     return g_mock_msc_rc;
 }
 
+static void test_backup_release_wo_lens_default_and_user_override(void)
+{
+    const char *kv_path = "g5_backup_nolens_test.kv";
+    (void)unlink(kv_path);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    /* Case 1: 首次开机无 KV 记录 -> 虚拟默认 0 (ENABLE)，不污染 KV 且仍触发 save overlay */
+    uint8_t val = 0xffu;
+    int from_kv = -1;
+    TEST_ASSERT(g4backup_read_effective_release_wo_lens(&val, &from_kv) == 0);
+    TEST_ASSERT(val == 0u && from_kv == 0);
+    TEST_ASSERT(g4backup_dirty == 0 && g4backup_kv_count == 0u);
+
+    enum { N_SAVE = 2050 };
+    uint32_t *save_ids = (uint32_t *)calloc(N_SAVE + 1u, sizeof(uint32_t));
+    uint8_t  *save_vals = (uint8_t *)calloc(N_SAVE, sizeof(uint8_t));
+    void    **save_bufs = (void **)calloc(N_SAVE, sizeof(void *));
+    uint32_t *save_sizes = (uint32_t *)calloc(N_SAVE, sizeof(uint32_t));
+    TEST_ASSERT(save_ids && save_vals && save_bufs && save_sizes);
+
+    save_ids[0] = G4BACKUP_BKID_RELEASE_WO_LENS;
+    save_bufs[0] = &save_vals[0];
+    save_sizes[0] = 1u;
+    for (size_t i = 1u; i < N_SAVE; i++) {
+        save_ids[i] = 0x02cf1000u + (uint32_t)i;
+        save_bufs[i] = &save_vals[i];
+        save_sizes[i] = 1u;
+    }
+    save_ids[N_SAVE] = 0u;
+
+    TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
+    /* 模拟 appFw 填充出厂默认 DISABLE(1) */
+    save_vals[0] = 1u;
+    uint32_t mr_ids[2] = { 0x02cf2000u, 0u };
+    uint8_t mr_v = 0u;
+    void *mr_bufs[1] = { &mr_v };
+    uint32_t mr_sz[1] = { 1u };
+    (void)g4backup_hook_nread_multi(mr_ids, mr_bufs, mr_sz);
+    TEST_ASSERT(save_vals[0] == 0u);
+
+    uint8_t b = 0xffu;
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_RELEASE_WO_LENS, &b, 1u) == 1 && b == 0u);
+    TEST_ASSERT(g4backup_dirty == 0 && g4backup_kv_count == 0u);
+
+    /* Case 2: 用户经菜单改为 DISABLE(1) -> 重启后 KV 胜出 */
+    uint8_t one = 1u;
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_RELEASE_WO_LENS, &one) == 0);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    TEST_ASSERT(g4backup_read_effective_release_wo_lens(&val, &from_kv) == 0);
+    TEST_ASSERT(val == 1u && from_kv == 1);
+    save_vals[0] = 0u;
+    TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
+    save_vals[0] = 0u; /* 故意置 0 验证 KV=1 叠写生效 */
+    (void)g4backup_hook_nread_multi(mr_ids, mr_bufs, mr_sz);
+    TEST_ASSERT(save_vals[0] == 1u);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_RELEASE_WO_LENS, &b, 1u) == 1 && b == 1u);
+
+    /* Case 3: 用户改回 ENABLE(0) -> 重启后持久化保留为 0 且 from_kv == 1 */
+    uint8_t zero = 0u;
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_RELEASE_WO_LENS, &zero) == 0);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    TEST_ASSERT(g4backup_read_effective_release_wo_lens(&val, &from_kv) == 0);
+    TEST_ASSERT(val == 0u && from_kv == 1);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_RELEASE_WO_LENS, &b, 1u) == 1 && b == 0u);
+
+    free(save_ids);
+    free(save_vals);
+    free(save_bufs);
+    free(save_sizes);
+    (void)unlink(kv_path);
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -1823,7 +1900,11 @@ int main(void)
     }
     printf("[PASS 23] Priority #1 avsystemsound 12 条五代音效路径映射与兜底校验通过\n");
 
+    /* 24. 无镜头释放快门 BKID 0x02cf02df 虚拟默认 ENABLE(0) 与用户 KV 持久化覆写校验 */
+    test_backup_release_wo_lens_default_and_user_override();
+    printf("[PASS 24] BKID 0x02cf02df 虚拟默认 ENABLE(0) 与用户 KV 覆盖校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 23 项单元测试全部通过！===\n");
+    printf("=== 全部 24 项单元测试全部通过！===\n");
     return 0;
 }

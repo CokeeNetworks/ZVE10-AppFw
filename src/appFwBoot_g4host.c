@@ -3006,6 +3006,43 @@ static void patch_boot_still_exposure_mode(uintptr_t app_base) {
     }
 }
 
+/* 方案 2（文件开关门控）：若存在 /log/astra/lens_menu，则覆写 feature_manager::get_lens_mount() 返回 0 (INTERCHANGEABLE)，
+ * 让隐藏的“无镜头释放快门”菜单项解禁；不存在该文件时保持原生 FIXED (1)，避免暴露其余 E 卡口互斥菜单项。 */
+#define ASTRA_LENS_MENU_FLAG_PATH "/log/astra/lens_menu"
+#define APPFW_OFF_GET_LENS_MOUNT  0x0054e204u
+
+static void patch_lens_mount_menu_flag(uintptr_t app_base)
+{
+    if (access(ASTRA_LENS_MENU_FLAG_PATH, F_OK) != 0) {
+        logf_("PATCH: 未检测到 %s，保持原生 get_lens_mount() (FIXED)", ASTRA_LENS_MENU_FLAG_PATH);
+        return;
+    }
+
+    uintptr_t target = app_base + APPFW_OFF_GET_LENS_MOUNT;
+    static const uint8_t exp_pro[8] = {
+        0x04u, 0x4bu, 0x05u, 0x4au, 0x7bu, 0x44u, 0x7au, 0x44u
+    };
+    if (memcmp((const void *)target, exp_pro, sizeof(exp_pro)) != 0) {
+        const uint8_t *b = (const uint8_t *)target;
+        logf_("PATCH: get_lens_mount (0x%08x) 前言不匹配 (%02x %02x %02x %02x %02x %02x %02x %02x)，跳过",
+              (unsigned)target, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+        return;
+    }
+
+    uintptr_t page = target & ~(uintptr_t)4095u;
+    if (mprotect((void *)page, 4096u * 2u, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        logf_("PATCH: get_lens_mount (0x%08x) mprotect 失败 errno=%d", (unsigned)target, errno);
+        return;
+    }
+
+    /* Thumb-1 叶子直返：movs r0, #0; bx lr */
+    static const uint8_t ret0[4] = { 0x00u, 0x20u, 0x70u, 0x47u };
+    memcpy((void *)target, ret0, sizeof(ret0));
+    __builtin___clear_cache((char *)target, (char *)target + 8);
+    logf_("PATCH: 检测到 %s -> get_lens_mount (0x%08x) 覆写为 0 (TYPE_LENS_MOUNT_INTERCHANGEABLE)",
+          ASTRA_LENS_MENU_FLAG_PATH, (unsigned)target);
+}
+
 /* 彻底清除 UI 字体乱码：恢复显存行宽 Stride 与字库原生栅格化
  * 严禁调用 set_w(640)/set_h(480)，严禁 Hook 0x02b2757c 与 0x02b274f4 */
 static void patch_panel_device_info(uintptr_t app_base)
@@ -3252,6 +3289,7 @@ static g5_osal_free_msg_fn_t        g_probe_osal_free_msg        = NULL;
 
 static volatile uint32_t g_probe_g5_gain_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_4074_fix_cnt  = 0;
+static volatile uint32_t g_probe_g5_4049_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_204e_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_rxpad_fix_cnt = 0;
 static volatile uint32_t g_probe_g5_1006_fix_cnt  = 0;
@@ -3416,23 +3454,54 @@ static inline int g5_rewrite_nid_1006_g4_to_g5(const uint8_t *in, uint32_t in_sz
     return 1;
 }
 
+static inline int g4backup_read_effective_release_wo_lens(uint8_t *out_val, int *out_from_kv);
+
+/* 拦截 CamUserIf PID 0x4049 (PID_SET_RELEASE_LOCK, mask=0x200000 缺省无镜头锁):
+ * 当有效 setting_release_wo_lens == 0 (ENABLE) 且 UI 仍尝试下发无镜头锁 (enable=1) 时改写为 0。 */
+static inline int g5_sanitize_pid_4049_nolens_lock(uint8_t *buf, uint32_t sz, uint8_t effective_release_wo_lens)
+{
+    if (buf == NULL || sz < 13u || effective_release_wo_lens != 0u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_probe_u16le(&buf[2]) != 0x4049u) {
+        return 0;
+    }
+    if (g5_probe_u32le(&buf[8]) != 0x200000u || buf[12] != 1u) {
+        return 0;
+    }
+    buf[12] = 0u;
+    return 1;
+}
+
 static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
 {
     uint32_t msz = 0u;
 
-    if (msg != NULL && qid == 0x00030001u) {
+    if (msg != NULL && (qid == 0x00030001u || qid == 0x00040193u)) {
         msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
         uint8_t *msg_rw = (uint8_t *)msg;
         uint16_t pid = g5_probe_u16le(&msg_rw[2]);
-        if (msg_rw[0] == 5u && pid == G4ISP_PID_SET_COLOR_MODE && (msz == 0u || msz >= 9u)) {
+        if (qid == 0x00030001u && msg_rw[0] == 5u && pid == G4ISP_PID_SET_COLOR_MODE && (msz == 0u || msz >= 9u)) {
             (void)g4isp_normalize_color_mode_wire(&msg_rw[8]);
-        } else if (msg_rw[0] == 5u && pid == 0x4074u && msz >= 0x704u) {
+        } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x4074u && msz >= 0x704u) {
             int nolens = 0;
             if (g5_rewrite_pid_4074_g5_to_g4_inplace(msg_rw, msz, &nolens)) {
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
                 if (fc <= 20u || (fc % 50u) == 0u) {
                     logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d)",
                           fc, msz, nolens);
+                }
+            }
+        } else if (msg_rw[0] == 5u && pid == 0x4049u && msz >= 13u &&
+                   g5_probe_u32le(&msg_rw[8]) == 0x200000u && msg_rw[12] == 1u) {
+            uint8_t eff_val = 0u;
+            int from_kv = 0;
+            (void)g4backup_read_effective_release_wo_lens(&eff_val, &from_kv);
+            if (g5_sanitize_pid_4049_nolens_lock(msg_rw, msz, eff_val)) {
+                uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4049_fix_cnt, 1u);
+                if (fc <= 20u || (fc % 50u) == 0u) {
+                    logf_("G5_CAM_TX_FIX_4049 #%u: qid=0x%08x mask=0x200000 enable 1->0 (release_wo_lens=0, from_kv=%d)",
+                          fc, qid, from_kv);
                 }
             }
         }
@@ -3931,7 +4000,8 @@ static void park_libobj_rm_thread(uintptr_t libobj_base)
 
     long self_tid = (long)syscall(224);
     pid_t pid = getpid();
-    for (int round = 0; round < 3 && !g_g4_rm_parked; round++) {
+    /* 真机实测 3 轮重试后两轮均无效且额外耗费 ~0.84s，收敛为 1 轮 */
+    for (int round = 0; round < 1 && !g_g4_rm_parked; round++) {
         DIR *dir = opendir("/proc/self/task");
         int kicked = 0;
         if (dir) {
@@ -5728,6 +5798,7 @@ static void *astra_thread(void *unused)
         patch_disp_mode_option_log(app_base);
         patch_get_model_name(app_base);
         patch_boot_still_exposure_mode(app_base);
+        patch_lens_mount_menu_flag(app_base);
 
         /* 统一安装五代菜单与屏幕生命周期钩子（QEMU 与真机全生效，挂载 HUD 与焦点控件） */
         g5_install_menu_boot_hooks(app_base);
@@ -6623,6 +6694,12 @@ static void g5_dump_threads_wchan(int sample_app_stacks)
 #define APPFW_OFF_PROP_19BA_VAL            0x0749452cu
 #define APPFW_OFF_PROP_19BA_SYNC           0x07494530u
 #define APPFW_OFF_BOOT_INFO_BSS            0x0742d18cu
+#define APPFW_OFF_NOLENS_LOCK_VAL          0x0742cd42u /* uint8_t  is_no_lens_release_lock_on val */
+#define APPFW_OFF_NOLENS_LOCK_SYNC         0x0742cd43u /* uint8_t  is_no_lens_release_lock_on sync */
+#define APPFW_OFF_RELEASE_LOCK_VAL         0x07431618u /* uint32_t release_lock val (2=LOCK, 3=UNLOCK) */
+#define APPFW_OFF_RELEASE_LOCK_SYNC        0x0743161cu /* uint32_t release_lock sync */
+#define APPFW_OFF_RELEASE_WO_LENS_VAL      0x07435a5cu /* uint32_t setting_release_wo_lens val (0=ENABLE, 1=DISABLE) */
+#define APPFW_OFF_RELEASE_WO_LENS_SYNC     0x07435a60u /* uint32_t setting_release_wo_lens sync */
 #define ASTRA_WAKE_EVT_ID                  0x5a564551u
 
 typedef int  (*pcm_open_screen_fn_t)(void *pcm_obj, const uint32_t *cur_scr, const uint32_t *next_scr,
@@ -6834,6 +6911,38 @@ static void g5_set_prop_19ba_ready_once(const char *ctx_tag)
           (unsigned)APPFW_OFF_PROP_19BA_SYNC, v_sync);
 }
 
+/* 方案 1：无锁直写 Model BSS，在进入拍摄/菜单时同步无镜头释放快门状态；严禁在 PCM_OPEN 内拿 model_lock */
+static void g5_sync_release_wo_lens_boot_once(const char *ctx_tag)
+{
+    static volatile int s_nolens_sync_done = 0;
+    uintptr_t app_base = g_appfw_base;
+    if (!app_base) return;
+    if (__atomic_exchange_n(&s_nolens_sync_done, 1, __ATOMIC_ACQ_REL)) return;
+
+    uint8_t want_val = 0u;
+    int from_kv = 0;
+    (void)g4backup_read_effective_release_wo_lens(&want_val, &from_kv);
+
+    uint32_t cur_wo   = *(const volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_WO_LENS_VAL);
+    uint32_t cur_lock = *(const volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_LOCK_VAL);
+    uint8_t  cur_nl   = *(const volatile uint8_t *)(app_base + APPFW_OFF_NOLENS_LOCK_VAL);
+
+    if (want_val == 0u) {
+        *(volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_WO_LENS_VAL)  = 0u;
+        *(volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_WO_LENS_SYNC) = 0u;
+        *(volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_LOCK_VAL)     = 3u;
+        *(volatile uint32_t *)(app_base + APPFW_OFF_RELEASE_LOCK_SYNC)    = 3u;
+        *(volatile uint8_t *)(app_base + APPFW_OFF_NOLENS_LOCK_VAL)       = 0u;
+        *(volatile uint8_t *)(app_base + APPFW_OFF_NOLENS_LOCK_SYNC)      = 0u;
+        __sync_synchronize();
+        logf_("NOLENS_UNLOCK(%s): from_kv=%d want=0 cur=(wo=%u,lock=%u,nl=%u) -> wo=0 lock=3 nl=0",
+              ctx_tag ? ctx_tag : "", from_kv, cur_wo, cur_lock, (unsigned)cur_nl);
+    } else {
+        logf_("NOLENS_UNLOCK(%s): 尊重 KV 用户值 release_wo_lens=%u (cur wo=%u lock=%u nl=%u)",
+              ctx_tag ? ctx_tag : "", (unsigned)want_val, cur_wo, cur_lock, (unsigned)cur_nl);
+    }
+}
+
 static int g5_is_wizard_screen(uint32_t scr_id)
 {
     if (scr_id == 0x10du || scr_id == 0x194u || scr_id == 0x1aau || scr_id == 0x1adu) {
@@ -6971,6 +7080,9 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
     if (seq <= 40u || n != prev_n) {
         logf_("PCM_OPEN #%u: pcm=%p tid=%ld cur=0x%x next=0x%x opt=0x%x b=(%u,%u)",
               seq, pcm_obj, tid, c, n, o, b1, b2);
+    }
+    if (n == ASTRA_SCR_SHOOTING || c == ASTRA_SCR_SHOOTING || n == ASTRA_SCR_MENU_CTRL) {
+        g5_sync_release_wo_lens_boot_once("rep_shooting");
     }
     if (n == ASTRA_SCR_MENU_CTRL || n == ASTRA_SCR_MENU_UI) {
         __atomic_store_n(&g_menu_boot_completed, 1, __ATOMIC_RELEASE);
