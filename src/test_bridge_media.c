@@ -1492,6 +1492,79 @@ static void test_backup_async_debounce_and_pending_range(void)
     (void)unlink(kv_path);
 }
 
+static int s_mock_fsys_unmount_calls = 0;
+static uint8_t s_mock_fsys_unmount_last_drv = 0u;
+static int mock_g4_fsys_unmount_ok(uint8_t drv_letter, uint32_t opt)
+{
+    (void)opt;
+    s_mock_fsys_unmount_calls++;
+    s_mock_fsys_unmount_last_drv = drv_letter;
+    g_mock_sd_mounted = 0;
+    return 0;
+}
+
+static int s_mock_on_unmount_cb_calls = 0;
+static void mock_on_unmount_cb(uint8_t drv_letter)
+{
+    (void)drv_letter;
+    s_mock_on_unmount_cb_calls++;
+}
+
+static void test_media_cache_unmount_and_eject_clear(void)
+{
+    g4media_fsys_api_t saved_fsys = g4media_g4_fsys;
+    g4media_unmount_cb_t saved_cb = g4media_on_unmount_cb;
+    g4media_query_inout_fn_t saved_qio = g4media_custom_query_inout;
+    int saved_ins = g_mock_sd_inserted;
+    int saved_mnt = g_mock_sd_mounted;
+    const char *saved_dev = g_mock_real_dev;
+    uint16_t saved_dev_id = g_mock_real_dev_id;
+
+    g4media_g4_fsys.resolved = 1;
+    g4media_g4_fsys.available = 1;
+    g4media_g4_fsys.get_mount_drives = mock_g4_get_mount_drives;
+    g4media_g4_fsys.get_drive_letter = mock_g4_get_drive_letter;
+    g4media_g4_fsys.fsys_unmount = mock_g4_fsys_unmount_ok;
+    g4media_custom_query_inout = mock_query_inout_g4;
+    g4media_on_unmount_cb = mock_on_unmount_cb;
+
+    s_mock_fsys_unmount_calls = 0;
+    s_mock_on_unmount_cb_calls = 0;
+    g_mock_sd_inserted = 1;
+    g_mock_sd_mounted = 1;
+    g_mock_real_dev = "/dev/mmcaa";
+    g_mock_real_dev_id = 0xd110u;
+
+    /* 1. Fsys_Unmount('A', 0) 清空旧 /dev/mmcaa 缓存并触发卸载回调 */
+    g4media_cache_store(0x1000u, "/dev/mmcaa", 'A');
+    g4media_dev_cache_entry_t ce;
+    TEST_ASSERT(g4media_cache_lookup_copy(0x1000u, &ce) == 1 && strcmp(ce.dev_name, "/dev/mmcaa") == 0);
+    TEST_ASSERT(g4media_c_fsys_unmount('A', 0u) == 0);
+    TEST_ASSERT(s_mock_fsys_unmount_calls == 1 && s_mock_fsys_unmount_last_drv == 'A');
+    TEST_ASSERT(s_mock_on_unmount_cb_calls == 1);
+    TEST_ASSERT(g4media_cache_lookup_copy(0x1000u, &ce) == 0);
+
+    /* 2. 换卡插入 /dev/mmca -> 重新缓存为 /dev/mmca */
+    g_mock_real_dev = "/dev/mmca";
+    g_mock_real_dev_id = 0xd100u;
+    char dev_out[32] = {0};
+    TEST_ASSERT(g4media_probe_phys_card_present_in_g4(0x1000u, dev_out, sizeof(dev_out), NULL) == 1);
+    TEST_ASSERT(g4media_cache_lookup_copy(0x1000u, &ce) == 1 && strcmp(ce.dev_name, "/dev/mmca") == 0);
+
+    /* 3. GetInOutStatus 返回 inserted == 0 时立即清理缓存 */
+    g_mock_sd_inserted = 0;
+    TEST_ASSERT(g4media_probe_phys_card_present_in_g4(0x1000u, NULL, 0u, NULL) == 0);
+    TEST_ASSERT(g4media_cache_lookup_copy(0x1000u, &ce) == 0);
+
+    g4media_g4_fsys = saved_fsys;
+    g4media_on_unmount_cb = saved_cb;
+    g4media_custom_query_inout = saved_qio;
+    g_mock_sd_inserted = saved_ins;
+    g_mock_sd_mounted = saved_mnt;
+    g_mock_real_dev = saved_dev;
+    g_mock_real_dev_id = saved_dev_id;
+}
+
 static void test_avbbc_210_dump_and_adf_peak_tbl(void)
 {
     g4media_send_msg_to_avbbc_fn_t saved_tx = g4media_orig_send_msg_to_avbbc;
@@ -1972,7 +2045,10 @@ int main(void)
     g4media_cache_store(0x1000u, "/dev/mmcaa", 'A');
     /* 静态 "/dev/ms" 不得覆盖已缓存的 "/dev/mmcaa" */
     g4media_cache_store(0x1000u, "/dev/ms", 0u);
-    TEST_ASSERT(strcmp(g4media_cache_lookup(0x1000u)->dev_name, "/dev/mmcaa") == 0);
+    {
+        g4media_dev_cache_entry_t ce;
+        TEST_ASSERT(g4media_cache_lookup_copy(0x1000u, &ce) && strcmp(ce.dev_name, "/dev/mmcaa") == 0);
+    }
 
     g4media_fsys_mount_in_t fin_sim = { "/nondev/simulate", 1u, {0} };
     g4media_hook_fsys_mount(&fin_sim, &fout);
@@ -2002,7 +2078,10 @@ int main(void)
     st = 99u;
     g4media_hook_rpc_11000(&mid_sd, &st);
     TEST_ASSERT(st == 0u && g_mock_in_cb_calls == 1u);
-    TEST_ASSERT(g4media_cache_lookup(0x1000u) == NULL);
+    {
+        g4media_dev_cache_entry_t ce;
+        TEST_ASSERT(g4media_cache_lookup_copy(0x1000u, &ce) == 0);
+    }
 
     g_mock_sd_inserted = 1;
     st = 99u;
@@ -2715,7 +2794,11 @@ int main(void)
     test_backup_async_debounce_and_pending_range();
     printf("[PASS 32] Backup KV 异步防抖落盘与 pending_save 指针区间保护通过\n");
 
+    /* 33. I6: Fsys_Unmount 与热拔卡清理介质设备缓存及互斥锁按值拷贝 */
+    test_media_cache_unmount_and_eject_clear();
+    printf("[PASS 33] Fsys_Unmount / 热拔卡设备缓存清理与热换卡校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 32 项单元测试全部通过！===\n");
+    printf("=== 全部 33 项单元测试全部通过！===\n");
     return 0;
 }

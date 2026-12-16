@@ -353,6 +353,9 @@ static g4media_fsys_api_t                g4media_g4_fsys                  = {0};
 static g4media_infra_input_cb_t          g4media_custom_input_cb          = NULL;
 static g4media_query_inout_fn_t          g4media_custom_query_inout       = NULL;
 static g4media_dev_cache_entry_t         g4media_dev_cache[G4MEDIA_DEV_CACHE_CAP] = {{0}};
+static pthread_mutex_t                   g4media_cache_lock               = PTHREAD_MUTEX_INITIALIZER;
+typedef void (*g4media_unmount_cb_t)(uint8_t drv_letter);
+static g4media_unmount_cb_t              g4media_on_unmount_cb            = NULL;
 
 static g4media_init_media_fn_t           g4media_orig_init_media          = NULL;
 static g4media_get_media_info_fn_t       g4media_orig_get_media_info      = NULL;
@@ -486,11 +489,27 @@ static inline void g4media_cache_clear(uint32_t media_id)
     if (media_id == 0u) {
         return;
     }
+    pthread_mutex_lock(&g4media_cache_lock);
     for (uint32_t i = 0u; i < G4MEDIA_DEV_CACHE_CAP; i++) {
         if (g4media_dev_cache[i].media_id == media_id) {
             memset(&g4media_dev_cache[i], 0, sizeof(g4media_dev_cache[i]));
         }
     }
+    pthread_mutex_unlock(&g4media_cache_lock);
+}
+
+static inline void g4media_cache_clear_by_drv(uint8_t drv_letter)
+{
+    if (drv_letter == 0u) {
+        return;
+    }
+    pthread_mutex_lock(&g4media_cache_lock);
+    for (uint32_t i = 0u; i < G4MEDIA_DEV_CACHE_CAP; i++) {
+        if (g4media_dev_cache[i].media_id != 0u && g4media_dev_cache[i].drv_letter == drv_letter) {
+            memset(&g4media_dev_cache[i], 0, sizeof(g4media_dev_cache[i]));
+        }
+    }
+    pthread_mutex_unlock(&g4media_cache_lock);
 }
 
 static inline void g4media_cache_store(uint32_t media_id, const char *dev_name, uint8_t drv_letter)
@@ -498,6 +517,14 @@ static inline void g4media_cache_store(uint32_t media_id, const char *dev_name, 
     if (media_id == 0u) {
         return;
     }
+    char dev_copy[32];
+    int has_dev = 0;
+    if (g4media_is_plausible_cstr(dev_name)) {
+        g4media_copy_str(dev_copy, sizeof(dev_copy), dev_name);
+        has_dev = 1;
+    }
+
+    pthread_mutex_lock(&g4media_cache_lock);
     int slot = -1;
     for (uint32_t i = 0u; i < G4MEDIA_DEV_CACHE_CAP; i++) {
         if (g4media_dev_cache[i].media_id == media_id) {
@@ -515,28 +542,33 @@ static inline void g4media_cache_store(uint32_t media_id, const char *dev_name, 
     if (drv_letter != 0u) {
         g4media_dev_cache[slot].drv_letter = drv_letter;
     }
-    if (g4media_is_plausible_cstr(dev_name) && dev_name != g4media_dev_cache[slot].dev_name) {
+    if (has_dev) {
         /* 避免静态默认 "/dev/ms" 覆盖已探明的物理 "/dev/mmca*" 节点 */
-        if (strcmp(dev_name, "/dev/ms") == 0 &&
-            strncmp(g4media_dev_cache[slot].dev_name, "/dev/mmc", 8) == 0) {
-            return;
+        if (!(strcmp(dev_copy, "/dev/ms") == 0 &&
+              strncmp(g4media_dev_cache[slot].dev_name, "/dev/mmc", 8) == 0)) {
+            g4media_copy_str(g4media_dev_cache[slot].dev_name,
+                             sizeof(g4media_dev_cache[slot].dev_name), dev_copy);
         }
-        g4media_copy_str(g4media_dev_cache[slot].dev_name,
-                         sizeof(g4media_dev_cache[slot].dev_name), dev_name);
     }
+    pthread_mutex_unlock(&g4media_cache_lock);
 }
 
-static inline const g4media_dev_cache_entry_t *g4media_cache_lookup(uint32_t media_id)
+static inline int g4media_cache_lookup_copy(uint32_t media_id, g4media_dev_cache_entry_t *out)
 {
-    if (media_id == 0u) {
-        return NULL;
+    if (media_id == 0u || !out) {
+        return 0;
     }
+    int found = 0;
+    pthread_mutex_lock(&g4media_cache_lock);
     for (uint32_t i = 0u; i < G4MEDIA_DEV_CACHE_CAP; i++) {
         if (g4media_dev_cache[i].media_id == media_id) {
-            return &g4media_dev_cache[i];
+            *out = g4media_dev_cache[i];
+            found = 1;
+            break;
         }
     }
-    return NULL;
+    pthread_mutex_unlock(&g4media_cache_lock);
+    return found;
 }
 
 /**
@@ -759,14 +791,15 @@ static inline int g4media_probe_real_sd(uint32_t media_id,
         return 0;
     }
 
-    const g4media_dev_cache_entry_t *cached = g4media_cache_lookup(media_id);
-    if (cached && cached->dev_name[0] != '\0' && strncmp(cached->dev_name, "/nondev/", 8) != 0) {
-        uint8_t drv = api->get_drive_letter(cached->dev_name);
+    g4media_dev_cache_entry_t cached;
+    if (g4media_cache_lookup_copy(media_id, &cached) &&
+        cached.dev_name[0] != '\0' && strncmp(cached.dev_name, "/nondev/", 8) != 0) {
+        uint8_t drv = api->get_drive_letter(cached.dev_name);
         if (drv != 0u) {
-            g4media_cache_store(media_id, cached->dev_name, drv);
+            g4media_cache_store(media_id, cached.dev_name, drv);
             if (out_drv_letter) *out_drv_letter = drv;
             if (out_dev_name && out_dev_cap > 0u) {
-                g4media_copy_str(out_dev_name, out_dev_cap, cached->dev_name);
+                g4media_copy_str(out_dev_name, out_dev_cap, cached.dev_name);
             }
             return 1;
         }
@@ -882,26 +915,29 @@ static inline int g4media_probe_phys_card_present_in_g4(uint32_t media_id,
 
     uint8_t inserted = 0u;
     uint16_t dev_id = 0u;
-    if (g4media_query_inout_status_g4(media_id, &inserted, &dev_id) == 0 && inserted != 0u) {
-        const char *mapped = g4media_dev_id_to_path(dev_id);
-        const char *chosen = NULL;
-        if (mapped && mapped[0] != '\0') {
-            chosen = mapped;
-        } else {
-            const g4media_dev_cache_entry_t *c = g4media_cache_lookup(media_id);
-            if (c && c->dev_name[0] != '\0' && strncmp(c->dev_name, "/nondev/", 8) != 0) {
-                chosen = c->dev_name;
+    if (g4media_query_inout_status_g4(media_id, &inserted, &dev_id) == 0) {
+        if (inserted != 0u) {
+            const char *mapped = g4media_dev_id_to_path(dev_id);
+            const char *chosen = NULL;
+            g4media_dev_cache_entry_t c;
+            if (mapped && mapped[0] != '\0') {
+                chosen = mapped;
+            } else if (g4media_cache_lookup_copy(media_id, &c) &&
+                       c.dev_name[0] != '\0' && strncmp(c.dev_name, "/nondev/", 8) != 0) {
+                chosen = c.dev_name;
             } else {
                 chosen = "/dev/mmca";
             }
+            g4media_cache_store(media_id, chosen, 0u);
+            if (out_dev_name && out_dev_cap > 0u) {
+                g4media_copy_str(out_dev_name, out_dev_cap, chosen);
+            }
+            logf_("G4_MEDIA: GetInOutStatus(0x11002, id=0x%x) 确认物理卡在位 (inserted=1 dev_id=0x%04x -> '%s')",
+                  media_id, (unsigned)dev_id, chosen);
+            return 1;
         }
-        g4media_cache_store(media_id, chosen, 0u);
-        if (out_dev_name && out_dev_cap > 0u) {
-            g4media_copy_str(out_dev_name, out_dev_cap, chosen);
-        }
-        logf_("G4_MEDIA: GetInOutStatus(0x11002, id=0x%x) 确认物理卡在位 (inserted=1 dev_id=0x%04x -> '%s')",
-              media_id, (unsigned)dev_id, chosen);
-        return 1;
+        /* 热拔卡 (inserted==0) 时立即清除旧设备名与盘符缓存，防止换卡后误用旧节点 */
+        g4media_cache_clear(media_id);
     }
     return 0;
 }
@@ -921,9 +957,10 @@ static inline const char *g4media_pick_dev_name_for_media(uint32_t media_id, cha
     if (g4media_probe_phys_card_present_in_g4(media_id, buf, cap, NULL) && buf[0] != '\0') {
         return buf;
     }
-    const g4media_dev_cache_entry_t *c = g4media_cache_lookup(media_id);
-    if (c && c->dev_name[0] != '\0' && strncmp(c->dev_name, "/nondev/", 8) != 0) {
-        g4media_copy_str(buf, cap, c->dev_name);
+    g4media_dev_cache_entry_t c;
+    if (g4media_cache_lookup_copy(media_id, &c) &&
+        c.dev_name[0] != '\0' && strncmp(c.dev_name, "/nondev/", 8) != 0) {
+        g4media_copy_str(buf, cap, c.dev_name);
         return buf;
     }
     if (media_id == g4media_get_slot1_media_id()) {
@@ -1547,9 +1584,10 @@ static void g4media_hook_fsys_get_drive_letter(g4media_fsys_devname_in_t *in, ui
         *out_drv = api->get_drive_letter(dev_name);
     }
     if (*out_drv == 0u && g4media_is_slot1_dev_name_eligible(dev_name)) {
-        const g4media_dev_cache_entry_t *c = g4media_cache_lookup(g4media_get_slot1_media_id());
-        if (c && c->dev_name[0] != '\0' && api->get_drive_letter) {
-            *out_drv = api->get_drive_letter(c->dev_name);
+        g4media_dev_cache_entry_t c;
+        if (g4media_cache_lookup_copy(g4media_get_slot1_media_id(), &c) &&
+            c.dev_name[0] != '\0' && api->get_drive_letter) {
+            *out_drv = api->get_drive_letter(c.dev_name);
         }
     }
 }
@@ -1642,13 +1680,15 @@ static void g4media_hook_fsys_get_device_info(g4media_fsys_devname_in_t *in, g4m
         g4_rc = api->get_device_info(dev_name, g4_buf);
     }
     if (g4_rc != 0 && g4media_is_slot1_dev_name_eligible(dev_name)) {
-        const g4media_dev_cache_entry_t *c = g4media_cache_lookup(g4media_get_slot1_media_id());
-        if (c && c->dev_name[0] != '\0' && (!dev_name || strcmp(c->dev_name, dev_name) != 0)) {
+        g4media_dev_cache_entry_t c;
+        if (g4media_cache_lookup_copy(g4media_get_slot1_media_id(), &c) &&
+            c.dev_name[0] != '\0' && (!dev_name || strcmp(c.dev_name, dev_name) != 0)) {
             memset(g4_buf, 0, sizeof(g4_buf));
-            int rc2 = api->get_device_info(c->dev_name, g4_buf);
+            int rc2 = api->get_device_info(c.dev_name, g4_buf);
             if (rc2 == 0) {
                 g4_rc = 0;
-                dev_name = c->dev_name;
+                g4media_translate_g4_fsys_buf(1, c.dev_name, g4_rc, g4_buf, out);
+                return;
             }
         }
     }
@@ -2473,6 +2513,21 @@ static int g4media_c_fsys_unmount(uint8_t drv_letter, uint32_t opt)
 {
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
     int rc = api->fsys_unmount ? api->fsys_unmount(drv_letter, opt) : (int)0x80010002u;
+    if (rc == 0) {
+        if (drv_letter != 0u) {
+            g4media_cache_clear_by_drv(drv_letter);
+        }
+        uint32_t s1_id = g4media_get_slot1_media_id();
+        g4media_dev_cache_entry_t slot1_c;
+        if (drv_letter == 0u ||
+            (g4media_cache_lookup_copy(s1_id, &slot1_c) &&
+             (slot1_c.drv_letter == drv_letter || slot1_c.drv_letter == 0u))) {
+            g4media_cache_clear(s1_id);
+        }
+        if (g4media_on_unmount_cb != NULL) {
+            g4media_on_unmount_cb(drv_letter);
+        }
+    }
     logf_("G4_MEDIA_CFYS: Unmount(drv='%c'/0x%02x, opt=0x%x) -> rc=0x%x",
           (drv_letter >= 0x20u && drv_letter < 0x7fu) ? (int)drv_letter : '.',
           (unsigned)drv_letter, opt, (unsigned)rc);

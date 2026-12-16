@@ -6067,6 +6067,12 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
 }
 #endif /* ZVE10_REAL_DEVICE */
 
+static void g4astra_on_sd_unmounted_cb(uint8_t drv_letter)
+{
+    (void)drv_letter;
+    g4astra_cfg_reset_sd_sync_flag();
+}
+
 static void g5_install_menu_boot_hooks(uintptr_t app_base);
 
 static void *astra_thread(void *unused)
@@ -6257,6 +6263,7 @@ static void *astra_thread(void *unused)
          * ========================================================================= */
         /* DAG 2: 存储挂载与拍摄联锁层 (根除 No SD Card，获取 DCF 句柄，解锁 allowRecord: 1) */
         uintptr_t mpr_base = get_module_base_maps("libmpr.so");
+        g4media_on_unmount_cb = g4astra_on_sd_unmounted_cb;
         init_bridge_media(app_base, mpr_base);
         uintptr_t v30_mp5_base = get_module_base_maps("libmp5.so");
         uintptr_t v30_ob5_base = get_module_base_maps("libOb5.so");
