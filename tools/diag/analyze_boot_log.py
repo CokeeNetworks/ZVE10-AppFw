@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Zero-dependency automated diagnostic analyzer for ZVE10-Astra boot.log files.
 
-Parses real-device boot logs and extracts structured health reports for:
+Parses real-device boot and runtime logs and extracts structured health reports for:
   1. WBI suspend / wake latency, stage progression, and stall points
   2. SDF IPC TX/RX pairing, error codes (e.g. 0x5), and DMM alloc_core errors
   3. MPR / AVBBC ENTER-without-EXIT hangs
   4. Touch coordinate out-of-bounds checks (against auto-detected or CLI max=(W,H))
   5. [CRASH] / legacy CRASH signal summaries and register dumps
+  6. Movie recording pipeline (RecStart/RecStop, AVBBC 0x210, AI_ADAPT, DMAC,
+     CallbackPointForMovieWriter, Fsys_Combine, NotifyMovieRecError, XAVCS_BLOG)
+  7. Movie playback pipeline (SetPlaybackParam, PbStart/PbPause/PbStop, AVBBC 0x220,
+     session duration, missing AVBBC receipt, rapid PbStart->PbPause freeze frames)
+  8. Backup KV health (loaded entries, flush count & write/flush intervals,
+     0x02f9 / 0x02cf read/write hit rates, warnings)
 
 Usage:
   python3 tools/diag/analyze_boot_log.py path/to/boot.log
@@ -25,9 +31,10 @@ from typing import Any
 
 # Line prefix: [R00000002-154 +174.412] <body...>
 RE_PREFIX = re.compile(r"^\[(?P<run>R[0-9A-Za-z-]+)\s+\+(?P<ts>\d+(?:\.\d+)?)\]\s*(?P<body>.*)$")
+RE_BOOT_BANNER = re.compile(r"====\s*appFwBoot\(g4host\)")
 
 # WBI / PowerOff / Wake patterns
-RE_POWEROFF_MPR = re.compile(r"POWEROFF_STAGE:\s*\[1/4\].*mpr::PowerOff")
+RE_POWEROFF_MPR = re.compile(r"POWEROFF_STAGE:\s*(?:\[1/4\]\s*)?.*mpr::PowerOff")
 RE_POWEROFF_WRITE_ENTER = re.compile(
     r"POWEROFF_STAGE:\s*\[4/4\]\s*im\.elf::write_power_state\([^)]*\)\s*ENTER\s+"
     r"is_warm=(?P<warm>\d+)\s+kv_flush=(?P<kv>\d+)\s*->\s*/sys/power/state='(?P<state>[^']*)'"
@@ -69,14 +76,91 @@ RE_MEDIA_ENTER_EXIT = re.compile(
     r"(?P<tag>G4_MEDIA_(?:MPR|STILL|MOV|PB|AVBBC)):\s*"
     r"(?P<fn>[A-Za-z0-9_:]+)\s+(?P<dir>ENTER|EXIT)\b(?P<rest>.*)"
 )
+RE_EXIT_RC = re.compile(r"->\s*rc=(?P<rc>-?\d+)")
 RE_SET_PB_PARAM_RET = re.compile(
     r"G4_MEDIA_PB:\s*SetPlaybackParam\([^)]*\)\s*->\s*rc=(?P<rc>-?\d+)"
 )
 RE_AVBBC_TX = re.compile(
     r"G4_MEDIA_AVBBC_TX:\s*msg=(?P<msg>0x[0-9a-fA-F]+)\s+cmd=(?P<cmd>0x[0-9a-fA-F]+)"
+    r"(?:\s+codec=(?P<codec>0x[0-9a-fA-F]+)\s+fmt=(?P<fmt>0x[0-9a-fA-F]+)"
+    r"\s+sz=(?P<orig_sz>0x[0-9a-fA-F]+)->(?P<new_sz>0x[0-9a-fA-F]+))?"
+    r"(?:.*?\btr=(?P<tr>-?\d+))?"
 )
 RE_AVBBC_RX = re.compile(
     r"G4_MEDIA_AVBBC_RX:\s*msg=(?P<msg>0x[0-9a-fA-F]+)\s+cmd=(?P<cmd>0x[0-9a-fA-F]+)\s*->\s*rc=(?P<rc>-?\d+)"
+    r"(?:\s+rep=\[(?P<rep>[^\]]+)\])?"
+)
+RE_AVBBC_CB = re.compile(
+    r"G4_MEDIA_AVBBC_CB\s+#(?P<seq>\d+):\s*(?P<desc>.*?)\(msg=(?P<msg>0x[0-9a-fA-F]+|\(nil\)|0)\s+"
+    r"mid=(?P<mid>0x[0-9a-fA-F]+)\s+cid=(?P<cid>0x[0-9a-fA-F]+)(?:\s+reg_rc=(?P<reg_rc>-?\d+))?\)"
+)
+
+# Movie recording pipeline patterns
+RE_AI_ADAPT = re.compile(
+    r"G4_MEDIA_AI_ADAPT:\s*stream=(?P<stream>\d+)\s+wp=(?P<wp>\d+)\s+cnt=(?P<cnt>\d+)\s+copied=(?P<copied>\d+)"
+    r"(?:\s+AI\[1\]=\[w0=(?P<w0>0x[0-9a-fA-F]+)\s+pts=(?P<pts>0x[0-9a-fA-F]+)\s+"
+    r"addr=(?P<addr>0x[0-9a-fA-F]+)\s+len=(?P<len>0x[0-9a-fA-F]+)\])?"
+)
+RE_DMAC_TRANSFER = re.compile(
+    r"G4_MEDIA_DMAC:\s*XdmacLib::Transfer\s+#(?P<seq>\d+)\s+\(self=(?P<self>[^)]+)\)\s*->\s*rc=(?P<rc>-?\d+)"
+)
+RE_MOVIE_WRITER_CB = re.compile(
+    r"G4_MEDIA_REC_EVT:\s*CallbackPointForMovieWriter\(p0=(?P<p0>0x[0-9a-fA-F]+),\s*"
+    r"evt=(?P<evt>0x[0-9a-fA-F]+),\s*p2=(?P<p2>-?\d+),\s*p4=(?P<p4>\d+)\)"
+)
+RE_FSYS_COMBINE_PF = re.compile(
+    r"G4_MEDIA_CFYS:\s*Fsys_Combine\('(?P<dst>[^']*)',\s*'(?P<src>[^']*)'\)\s*->\s*"
+    r"pf_rc=(?P<pf_rc>-?\d+)\s+errnum=(?P<errnum>-?\d+)"
+)
+RE_FSYS_COMBINE_COMPAT = re.compile(
+    r"G4_MEDIA_CFYS:\s*Fsys_Combine\('(?P<dst>[^']*)',\s*'(?P<src>[^']*)'\)\s*->\s*0\s+\(compat\)"
+)
+RE_FSYS_COMBINE_STAGE_FAIL = re.compile(
+    r"G4_MEDIA_CFYS:\s*Fsys_Combine\('(?P<dst>[^']*)',\s*'(?P<src>[^']*)'\)\s+"
+    r"(?P<stage>get_drive_info_from_path|get_device_mutex_id)\s+failed\s+rc=(?P<rc>0x[0-9a-fA-F]+|-?\d+)"
+)
+RE_NOTIFY_REC_ERR = re.compile(
+    r"G4_MEDIA_REC_ERR:\s*mpr::NotifyMovieRecError\(id=(?P<id>0x[0-9a-fA-F]+),\s*err=(?P<err>0x[0-9a-fA-F]+)\)"
+)
+RE_XAVCS_BLOG = re.compile(
+    r"G4_MEDIA_XAVCS_BLOG:\s*sub=(?P<sub>0x[0-9a-fA-F]+)\s+sz=(?P<sz>\d+)\s+w=\[(?P<w>[^\]]+)\]"
+)
+
+# Backup KV patterns (supports G4_BACKUP sync/deb, legacy flush=0/1, and early BK_READ/BK_WRITE probes)
+RE_BACKUP_LOAD = re.compile(
+    r"G4_BACKUP:\s*已从\s+'(?P<path>[^']+)'\s+加载\s+(?P<count>\d+)\s+条持久化设置"
+)
+RE_BACKUP_MOUNT = re.compile(
+    r"G4_BACKUP:\s*五代\s+0x02cf(?:/0x02f9)?\s+KV\s+持久化覆写层挂载完成\s*"
+    r"\([^)]*store='(?P<path>[^']+)'\s+loaded=(?P<count>\d+)(?:\s+boot_present=(?P<boot_present>[01]))?[^)]*\)"
+)
+RE_BACKUP_FLUSH = re.compile(
+    r"G4_BACKUP:\s*已原子落盘\s+(?P<count>\d+)\s+条设置\s*->\s*'(?P<path>[^']+)'\s*\((?P<bytes>\d+)\s*B\)"
+)
+RE_BACKUP_READ = re.compile(
+    r"G4_BACKUP:\s*(?P<mpr>mpr_02f9\s+)?(?P<fn>[A-Za-z0-9_]+)\s+#(?P<seq>\d+)\s+"
+    r"id=(?P<id>0x[0-9a-fA-F]+)\s+sz=(?P<sz>\d+)\s+hit=(?P<hit>-?\d+)"
+)
+RE_BACKUP_NREAD_MULTI = re.compile(
+    r"G4_BACKUP:\s*nread_multi\s+#(?P<seq>\d+)\s+n=(?P<n>\d+)\s+hits=(?P<hits>\d+)"
+    r"(?:\s+vhits=(?P<vhits>\d+))?\s+schema=(?P<schema>\d+)\s*->\s*rc=(?P<rc>-?\d+)"
+)
+RE_BACKUP_WRITE = re.compile(
+    r"G4_BACKUP:\s*(?P<fn>write(?:_vsize|_setting_attr)?)\s+#(?P<seq>\d+)"
+    r"(?:\s+attr=(?P<attr>\d+))?\s+subsys=(?P<subsys>0x[0-9a-fA-F]+)\s+"
+    r"id=(?P<id>0x[0-9a-fA-F]+)\s+sz=(?P<sz>\d+).*?->\s*rc=(?P<rc>-?\d+)"
+    r"(?:(?:\s+sync=(?P<sync>\d+)\s+deb=(?P<deb>\d+))|(?:\s+flush=(?P<flush>\d+)))?"
+)
+RE_BACKUP_OVERLAY = re.compile(
+    r"G4_BACKUP:\s*applied\s+(?P<applied>\d+)/(?P<total>\d+)\s+persisted save keys over factory defaults"
+    r"(?:\s+\(skipped_oob=(?P<skipped>\d+)\))?"
+)
+RE_BACKUP_WARN = re.compile(r"G4_BACKUP_WARN:\s*(?P<msg>.+)")
+RE_LEGACY_BK_READ = re.compile(
+    r"(?<![A-Z0-9_])BK_READ\s+#(?P<seq>\d+):\s*id=(?P<id>0x[0-9a-fA-F]+)\s+rc=(?P<rc>-?\d+)"
+)
+RE_LEGACY_BK_WRITE = re.compile(
+    r"(?<![A-Z0-9_])BK_WRITE\s+#(?P<seq>\d+):\s*id=(?P<id>0x[0-9a-fA-F]+)\s*->\s*rc=(?P<rc>-?\d+)"
 )
 
 # Touch patterns
@@ -95,6 +179,34 @@ RE_CRASH_LINE = re.compile(
 )
 RE_CRASH_REG = re.compile(r"\[REG\]\s*(?P<regs>R0=.*)")
 RE_CRASH_IMMUNITY = re.compile(r"\[CRASH\]\s+(?P<note>(?:IMMUNITY|ASTRA_SIGTRAP_BYPASSED):.*)")
+
+# Real-device AVBBC 0x210 (video encoder) & 0x220 (video decoder) command maps
+AVBBC_0X210_CMD_NAMES: dict[int, str] = {
+    0: "EncOpen",
+    1: "EncStart",
+    2: "EncPause",
+    3: "EncStop",
+    4: "EncClose",
+}
+
+AVBBC_0X220_CMD_NAMES: dict[int, str] = {
+    0: "DecOpen",
+    1: "DecStart",
+    2: "DecPause",
+    3: "DecResume",
+    4: "DecClose",
+    5: "DecStop",
+}
+
+# Rapid PbStart -> PbPause stop-frame window (ms); longer playbacks before PbPause are normal user pauses
+PB_FREEZE_PAUSE_WINDOW_MS = 2000.0
+
+XAVCS_BLOG_KNOWN_WARNING_SUBS: dict[int, str] = {
+    0xEB04: "xavcs_warn_0xeb04",
+    0xEB0A: "xavcs_warn_0xeb0a",
+    0xEB10: "xavcs_warn_0xeb10",
+    0xEB14: "xavcs_warn_0xeb14",
+}
 
 
 def _sdf_op_name(w0: int) -> str:
@@ -116,6 +228,93 @@ def _parse_hex_words(raw: str) -> list[int]:
     return out
 
 
+def _norm_hex(val: str) -> str:
+    return f"0x{int(val, 16):x}"
+
+
+def _is_avbbc_rx_ok(rc_val: int) -> bool:
+    """Sony mpr::Codec::SendMsgToAvbbc returns 1 (BOOL TRUE) on real hardware and 0 in synthetic stubs."""
+    return rc_val in (0, 1)
+
+
+def _classify_avbbc_cb_target(mid_int: int, cid_int: int) -> int | None:
+    """Map queue 0x00c70047 callback (mid, cid) to 0x210 (encoder) or 0x220 (decoder).
+
+    On real Gen4 hardware, InfraAvbbc replies on 0x00c70047 carry mid=0x4e0 and partition
+    events by cid: 0x0..0xb and 0x48 belong to 0x210 (movie encoder), while 0xc..0x3f
+    belong to 0x220 (movie decoder). Direct mid=0x210 / mid=0x220 synthetic logs are also supported.
+    """
+    if mid_int == 0x210:
+        return 0x210
+    if mid_int == 0x220:
+        return 0x220
+    if mid_int == 0x4E0:
+        if (0x0 <= cid_int <= 0xB) or cid_int == 0x48:
+            return 0x210
+        if 0xC <= cid_int <= 0x3F:
+            return 0x220
+    return None
+
+
+def _xavcs_blog_meta(sub_int: int) -> tuple[str, str]:
+    """Return (level, label) for an XAVCS_BLOG sub-code."""
+    if sub_int in XAVCS_BLOG_KNOWN_WARNING_SUBS:
+        return "warning", XAVCS_BLOG_KNOWN_WARNING_SUBS[sub_int]
+    if 0xEB00 <= sub_int <= 0xECFF:
+        return "warning", f"xavcs_warn_0x{sub_int:04x}"
+    if sub_int == 0xEE0E:
+        return "info", "xavcs_info_0xee0e"
+    return "info", f"xavcs_sub_0x{sub_int:04x}"
+
+
+def _avg_min_interval_ms(epoch_timestamps: list[tuple[int, float]]) -> tuple[float | None, float | None]:
+    """Compute (average, minimum) delta in ms across consecutive events within the same boot epoch."""
+    if len(epoch_timestamps) < 2:
+        return None, None
+    deltas = [
+        (epoch_timestamps[i][1] - epoch_timestamps[i - 1][1]) * 1000.0
+        for i in range(1, len(epoch_timestamps))
+        if epoch_timestamps[i][0] == epoch_timestamps[i - 1][0]
+        and epoch_timestamps[i][1] >= epoch_timestamps[i - 1][1]
+    ]
+    if not deltas:
+        return None, None
+    return round(sum(deltas) / len(deltas), 1), round(min(deltas), 1)
+
+
+def _new_subsys_stats() -> dict[str, int]:
+    return {
+        "reads": 0,
+        "read_hits": 0,
+        "read_misses": 0,
+        "writes": 0,
+        "write_ok": 0,
+        "write_errors": 0,
+    }
+
+
+def _finalize_subsys_stats(raw: dict[str, int]) -> dict[str, Any]:
+    reads = raw["reads"]
+    writes = raw["writes"]
+    rw_total = reads + writes
+    rw_hits = raw["read_hits"] + raw["write_ok"]
+    write_rate = round(raw["write_ok"] / writes, 4) if writes > 0 else None
+    return {
+        "reads": reads,
+        "read_hits": raw["read_hits"],
+        "read_misses": raw["read_misses"],
+        "read_hit_rate": round(raw["read_hits"] / reads, 4) if reads > 0 else None,
+        "writes": writes,
+        "write_ok": raw["write_ok"],
+        "write_errors": raw["write_errors"],
+        "write_hit_rate": write_rate,
+        "write_success_rate": write_rate,
+        "rw_total": rw_total,
+        "rw_hits": rw_hits,
+        "rw_hit_rate": round(rw_hits / rw_total, 4) if rw_total > 0 else None,
+    }
+
+
 def analyze_lines(
     lines: list[str],
     touch_max_override: tuple[int, int] | None = None,
@@ -126,6 +325,10 @@ def analyze_lines(
     last_ts: float | None = None
     runs_seen: list[str] = []
     runs_set: set[str] = set()
+    boot_epoch = 0
+    prev_run_id: str | None = None
+    prev_ts: float | None = None
+    epoch_bounds: dict[int, list[float]] = {}
 
     # 1. WBI / PowerOff / Wake state
     wbi_poweroff_start_ts: float | None = None
@@ -157,6 +360,8 @@ def analyze_lines(
     avbbc_open: dict[tuple[str, str], deque[dict[str, Any]]] = defaultdict(deque)
     avbbc_tx_count = 0
     avbbc_rx_count = 0
+    avbbc_cb_count = 0
+    avbbc_cb_unforwarded_count = 0
     avbbc_nonzero_rc: list[dict[str, Any]] = []
 
     # 4. Touch state
@@ -167,6 +372,159 @@ def analyze_lines(
 
     # 5. Crash state
     crashes: list[dict[str, Any]] = []
+
+    # 6. Movie recording pipeline state
+    rec_prepare_count = 0
+    rec_start_count = 0
+    rec_stop_count = 0
+    rec_nonzero_rc: list[dict[str, Any]] = []
+    rec_sessions: list[dict[str, Any]] = []
+    active_rec_session: dict[str, Any] | None = None
+
+    avbbc_210_tx_by_cmd: Counter[str] = Counter()
+    avbbc_210_rx_by_cmd: Counter[str] = Counter()
+    avbbc_210_cb_by_cmd: Counter[str] = Counter()
+    avbbc_210_open_by_cmd: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
+    avbbc_210_nonzero_rc: list[dict[str, Any]] = []
+
+    ai_adapt_count = 0
+    ai_adapt_total_copied = 0
+    ai_adapt_streams: set[int] = set()
+    ai_adapt_samples: list[dict[str, Any]] = []
+
+    dmac_logged_count = 0
+    dmac_max_seq = 0
+    dmac_ok_count = 0
+    dmac_errors: list[dict[str, Any]] = []
+
+    movie_writer_cb_by_evt: Counter[str] = Counter()
+    movie_writer_cb_events: list[dict[str, Any]] = []
+
+    fsys_combine_ok = 0
+    fsys_combine_fail = 0
+    fsys_combine_compat = 0
+    fsys_combine_events: list[dict[str, Any]] = []
+
+    notify_rec_errors: list[dict[str, Any]] = []
+
+    xavcs_blog_by_sub: Counter[str] = Counter()
+    xavcs_blog_warning_subs: set[str] = set()
+    xavcs_blog_warning_count = 0
+    xavcs_blog_events: list[dict[str, Any]] = []
+
+    # 7. Movie playback pipeline state
+    set_pb_param_count = 0
+    set_pb_param_nonzero_rc: list[dict[str, Any]] = []
+    pending_set_pb_param = False
+    pb_start_count = 0
+    pb_pause_count = 0
+    pb_pause_release_count = 0
+    pb_stop_count = 0
+    pb_nonzero_rc: list[dict[str, Any]] = []
+    pb_sessions: list[dict[str, Any]] = []
+    active_pb_session: dict[str, Any] | None = None
+    in_pb_pause_call = False
+    pb_pause_saw_avbbc_tx = False
+
+    avbbc_220_tx_by_cmd: Counter[str] = Counter()
+    avbbc_220_rx_by_cmd: Counter[str] = Counter()
+    avbbc_220_cb_by_cmd: Counter[str] = Counter()
+    avbbc_220_cb_unforwarded = 0
+    avbbc_220_open_by_cmd: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
+    avbbc_220_nonzero_rc: list[dict[str, Any]] = []
+
+    # 8. Backup KV health state
+    kv_store_path: str | None = None
+    kv_loaded_entries: int | None = None
+    kv_flush_count = 0
+    kv_flush_timestamps: list[tuple[int, float]] = []
+    kv_last_flush_entries: int | None = None
+    kv_last_flush_bytes: int | None = None
+    kv_write_timestamps: list[tuple[int, float]] = []
+    kv_subsys_stats: dict[str, dict[str, int]] = {
+        "0x02cf": _new_subsys_stats(),
+        "0x02f9": _new_subsys_stats(),
+    }
+    kv_other_subsys_stats: dict[str, dict[str, int]] = defaultdict(_new_subsys_stats)
+    kv_nread_multi_calls = 0
+    kv_nread_multi_total_keys = 0
+    kv_nread_multi_total_hits = 0
+    kv_nread_multi_total_vhits = 0
+    kv_overlay_info: dict[str, int] | None = None
+    kv_warnings: list[dict[str, Any]] = []
+
+    def _start_rec_session(line_no: int, cur_ts: float | None) -> dict[str, Any]:
+        nonlocal active_rec_session
+        if active_rec_session is not None and active_rec_session["status"] == "in_progress":
+            active_rec_session["status"] = "incomplete"
+        sess = {
+            "index": len(rec_sessions) + 1,
+            "start_line": line_no,
+            "start_ts": cur_ts,
+            "start_rc": None,
+            "stop_line": None,
+            "stop_ts": None,
+            "stop_rc": None,
+            "rec_stop_called": False,
+            "duration_ms": None,
+            "avbbc_0x210_cmds": [],
+            "writer_cb_count": 0,
+            "fsys_combine_ok": 0,
+            "fsys_combine_fail": 0,
+            "notify_rec_errors": 0,
+            "xavcs_blog_warnings": 0,
+            "status": "in_progress",
+        }
+        rec_sessions.append(sess)
+        active_rec_session = sess
+        return sess
+
+    def _start_pb_session(line_no: int, cur_ts: float | None) -> dict[str, Any]:
+        nonlocal active_pb_session, pending_set_pb_param, in_pb_pause_call, pb_pause_saw_avbbc_tx
+        in_pb_pause_call = False
+        pb_pause_saw_avbbc_tx = False
+        sess = {
+            "index": len(pb_sessions) + 1,
+            "start_line": line_no,
+            "start_ts": cur_ts,
+            "start_rc": None,
+            "stop_line": None,
+            "stop_ts": None,
+            "stop_rc": None,
+            "duration_ms": None,
+            "set_pb_param_seen": pending_set_pb_param,
+            "pause_count": 0,
+            "pause_release_count": 0,
+            "pause_without_avbbc": False,
+            "ops": ["PbStart"],
+            "immediate_pause_after_start": False,
+            "freeze_frame": False,
+            "pbstart_to_pbpause_ms": None,
+            "pbstart_to_pbpause_line": None,
+            "avbbc_0x220_tx_cmds": [],
+            "avbbc_0x220_rx_cmds": [],
+            "avbbc_0x220_cb_cmds": [],
+            "avbbc_0x220_cb_unforwarded": 0,
+            "avbbc_0x220_nonzero_rc": 0,
+            "status": "in_progress",
+        }
+        pending_set_pb_param = False
+        pb_sessions.append(sess)
+        active_pb_session = sess
+        return sess
+
+    def _on_reboot_boundary() -> None:
+        nonlocal active_rec_session, active_pb_session, pending_set_pb_param, in_pb_pause_call
+        if active_rec_session is not None:
+            if active_rec_session["status"] == "in_progress":
+                active_rec_session["status"] = "incomplete"
+            active_rec_session = None
+        if active_pb_session is not None:
+            if active_pb_session["status"] == "in_progress":
+                active_pb_session["status"] = "incomplete"
+            active_pb_session = None
+        pending_set_pb_param = False
+        in_pb_pause_call = False
 
     for lineno, raw_line in enumerate(lines, 1):
         line = raw_line.rstrip("\r\n")
@@ -179,10 +537,27 @@ def analyze_lines(
                 runs_set.add(run_id)
                 runs_seen.append(run_id)
             ts = float(m_pre.group("ts"))
+            body = m_pre.group("body")
+            is_new_boot = (
+                (prev_ts is not None and RE_BOOT_BANNER.search(body) is not None)
+                or (prev_run_id is not None and run_id != prev_run_id)
+                or (prev_ts is not None and ts < prev_ts - 1.0)
+            )
+            if is_new_boot:
+                boot_epoch += 1
+                _on_reboot_boundary()
+            prev_run_id = run_id
+            prev_ts = ts
+            if boot_epoch not in epoch_bounds:
+                epoch_bounds[boot_epoch] = [ts, ts]
+            else:
+                if ts < epoch_bounds[boot_epoch][0]:
+                    epoch_bounds[boot_epoch][0] = ts
+                if ts > epoch_bounds[boot_epoch][1]:
+                    epoch_bounds[boot_epoch][1] = ts
             if first_ts is None:
                 first_ts = ts
             last_ts = ts
-            body = m_pre.group("body")
 
         # --- 1. WBI / PowerOff / Wake ---
         if RE_POWEROFF_MPR.search(body):
@@ -352,10 +727,10 @@ def analyze_lines(
             })
             continue
 
-        # --- 3. MPR / AVBBC ENTER/EXIT ---
+        # --- 3. MPR / AVBBC ENTER/EXIT (+ Movie Recording & Playback session tracking) ---
         m = RE_MEDIA_ENTER_EXIT.search(body)
         if m:
-            tag, fn, direction = m.group("tag"), m.group("fn"), m.group("dir")
+            tag, fn, direction, rest = m.group("tag"), m.group("fn"), m.group("dir"), m.group("rest")
             key = (tag, fn)
             if direction == "ENTER":
                 media_open[key].append({"tag": tag, "fn": fn, "line": lineno, "ts": ts, "raw": body[:160]})
@@ -363,32 +738,517 @@ def analyze_lines(
                 if media_open[key]:
                     media_open[key].popleft()
                     media_completed_count += 1
+
+            m_rc = RE_EXIT_RC.search(rest) if direction == "EXIT" else None
+            rc_val = int(m_rc.group("rc")) if m_rc else None
+
+            if tag == "G4_MEDIA_MPR" and fn in ("EnterRec", "ExitRec") and direction == "ENTER":
+                if active_rec_session is not None and active_rec_session["status"] != "in_progress":
+                    active_rec_session = None
+
+            # Recording MPR lifecycle
+            elif tag == "G4_MEDIA_MOV":
+                if fn == "mpr::PrepareRecStart":
+                    if direction == "ENTER":
+                        rec_prepare_count += 1
+                        if active_rec_session is not None and active_rec_session["status"] != "in_progress":
+                            active_rec_session = None
+                    elif rc_val is not None and rc_val != 0:
+                        rec_nonzero_rc.append({"fn": fn, "rc": rc_val, "line": lineno, "ts": ts})
+                elif fn == "mpr::RecStart":
+                    if direction == "ENTER":
+                        rec_start_count += 1
+                        _start_rec_session(lineno, ts)
+                    elif direction == "EXIT":
+                        if active_rec_session is not None:
+                            active_rec_session["start_rc"] = rc_val
+                        if rc_val is not None and rc_val != 0:
+                            rec_nonzero_rc.append({"fn": fn, "rc": rc_val, "line": lineno, "ts": ts})
+                            if active_rec_session is not None:
+                                active_rec_session["status"] = "error"
+                elif fn == "mpr::RecStop":
+                    if direction == "ENTER":
+                        rec_stop_count += 1
+                        if active_rec_session is not None:
+                            active_rec_session["rec_stop_called"] = True
+                            active_rec_session["stop_line"] = lineno
+                            active_rec_session["stop_ts"] = ts
+                            if ts is not None and active_rec_session["start_ts"] is not None:
+                                active_rec_session["duration_ms"] = round((ts - active_rec_session["start_ts"]) * 1000.0, 1)
+                    elif direction == "EXIT":
+                        if active_rec_session is not None:
+                            active_rec_session["stop_rc"] = rc_val
+                            if not active_rec_session["rec_stop_called"] or active_rec_session["stop_line"] is None:
+                                active_rec_session["stop_line"] = lineno
+                                active_rec_session["stop_ts"] = ts
+                                if ts is not None and active_rec_session["start_ts"] is not None:
+                                    active_rec_session["duration_ms"] = round((ts - active_rec_session["start_ts"]) * 1000.0, 1)
+                            if (
+                                (rc_val is not None and rc_val != 0)
+                                or active_rec_session["notify_rec_errors"] > 0
+                                or active_rec_session["fsys_combine_fail"] > 0
+                                or active_rec_session["status"] == "error"
+                            ):
+                                active_rec_session["status"] = "error"
+                            else:
+                                active_rec_session["status"] = "completed"
+                        if rc_val is not None and rc_val != 0:
+                            rec_nonzero_rc.append({"fn": fn, "rc": rc_val, "line": lineno, "ts": ts})
+
+            # Playback MPR lifecycle
+            elif tag == "G4_MEDIA_PB":
+                if active_rec_session is not None and active_rec_session["status"] != "in_progress":
+                    active_rec_session = None
+                if fn == "SetPlaybackParam" and direction == "ENTER":
+                    set_pb_param_count += 1
+                    pending_set_pb_param = True
+                    if active_pb_session is not None and active_pb_session["status"] != "in_progress":
+                        active_pb_session = None
+                elif fn == "mpr::PbStart":
+                    if direction == "ENTER":
+                        pb_start_count += 1
+                        if active_pb_session is not None and active_pb_session["status"] == "in_progress":
+                            active_pb_session["status"] = "incomplete"
+                        _start_pb_session(lineno, ts)
+                    elif direction == "EXIT":
+                        if active_pb_session is not None:
+                            active_pb_session["start_rc"] = rc_val
+                        if rc_val is not None and rc_val != 0:
+                            pb_nonzero_rc.append({"fn": fn, "rc": rc_val, "line": lineno, "ts": ts})
+                            if active_pb_session is not None:
+                                active_pb_session["status"] = "error"
+                elif fn == "mpr::PbPause":
+                    if direction == "ENTER":
+                        pb_pause_count += 1
+                        in_pb_pause_call = True
+                        pb_pause_saw_avbbc_tx = False
+                        if active_pb_session is not None:
+                            if active_pb_session["ops"] and active_pb_session["ops"][-1] == "PbStart":
+                                delta_ms: float | None = None
+                                if ts is not None and active_pb_session["start_ts"] is not None:
+                                    delta_ms = round((ts - active_pb_session["start_ts"]) * 1000.0, 1)
+                                if delta_ms is None or delta_ms <= PB_FREEZE_PAUSE_WINDOW_MS:
+                                    active_pb_session["immediate_pause_after_start"] = True
+                                    active_pb_session["pbstart_to_pbpause_line"] = lineno
+                                    active_pb_session["pbstart_to_pbpause_ms"] = delta_ms
+                            active_pb_session["pause_count"] += 1
+                            active_pb_session["ops"].append("PbPause")
+                    elif direction == "EXIT":
+                        if in_pb_pause_call and active_pb_session is not None:
+                            if len(active_pb_session["avbbc_0x220_tx_cmds"]) > 0 and not pb_pause_saw_avbbc_tx:
+                                active_pb_session["pause_without_avbbc"] = True
+                        in_pb_pause_call = False
+                        if rc_val is not None and rc_val != 0:
+                            pb_nonzero_rc.append({"fn": fn, "rc": rc_val, "line": lineno, "ts": ts})
+                elif fn == "mpr::PbPauseRelease":
+                    if direction == "ENTER":
+                        pb_pause_release_count += 1
+                        if active_pb_session is not None:
+                            active_pb_session["pause_release_count"] += 1
+                            active_pb_session["ops"].append("PbPauseRelease")
+                    elif direction == "EXIT" and rc_val is not None and rc_val != 0:
+                        pb_nonzero_rc.append({"fn": fn, "rc": rc_val, "line": lineno, "ts": ts})
+                elif fn == "mpr::PbStop":
+                    if direction == "ENTER":
+                        pb_stop_count += 1
+                        if active_pb_session is not None:
+                            active_pb_session["stop_line"] = lineno
+                            active_pb_session["stop_ts"] = ts
+                            active_pb_session["ops"].append("PbStop")
+                            if ts is not None and active_pb_session["start_ts"] is not None:
+                                active_pb_session["duration_ms"] = round((ts - active_pb_session["start_ts"]) * 1000.0, 1)
+                    elif direction == "EXIT":
+                        if active_pb_session is not None:
+                            active_pb_session["stop_rc"] = rc_val
+                            if active_pb_session["stop_line"] is None:
+                                active_pb_session["stop_line"] = lineno
+                                active_pb_session["stop_ts"] = ts
+                                if ts is not None and active_pb_session["start_ts"] is not None:
+                                    active_pb_session["duration_ms"] = round((ts - active_pb_session["start_ts"]) * 1000.0, 1)
+                            if rc_val is not None and rc_val != 0:
+                                active_pb_session["status"] = "error"
+                            elif active_pb_session["status"] == "in_progress":
+                                active_pb_session["status"] = "completed"
+                        if rc_val is not None and rc_val != 0:
+                            pb_nonzero_rc.append({"fn": fn, "rc": rc_val, "line": lineno, "ts": ts})
             continue
 
         m = RE_SET_PB_PARAM_RET.search(body)
         if m:
+            if active_rec_session is not None and active_rec_session["status"] != "in_progress":
+                active_rec_session = None
             key = ("G4_MEDIA_PB", "SetPlaybackParam")
             if media_open[key]:
                 media_open[key].popleft()
                 media_completed_count += 1
+            else:
+                set_pb_param_count += 1
+                pending_set_pb_param = True
+                if active_pb_session is not None and active_pb_session["status"] != "in_progress":
+                    active_pb_session = None
+            rc_val = int(m.group("rc"))
+            if rc_val != 0:
+                set_pb_param_nonzero_rc.append({"rc": rc_val, "line": lineno, "ts": ts})
+                pb_nonzero_rc.append({"fn": "SetPlaybackParam", "rc": rc_val, "line": lineno, "ts": ts})
             continue
 
         m = RE_AVBBC_TX.search(body)
         if m:
             avbbc_tx_count += 1
-            key = (m.group("msg").lower(), m.group("cmd").lower())
-            avbbc_open[key].append({"msg": key[0], "cmd": key[1], "line": lineno, "ts": ts, "raw": body[:160]})
+            msg_norm = _norm_hex(m.group("msg"))
+            cmd_norm = _norm_hex(m.group("cmd"))
+            key = (msg_norm, cmd_norm)
+            tx_rec = {"msg": msg_norm, "cmd": cmd_norm, "line": lineno, "ts": ts, "raw": body[:160]}
+            avbbc_open[key].append(tx_rec)
+            msg_int = int(msg_norm, 16)
+            if msg_int == 0x210:
+                avbbc_210_tx_by_cmd[cmd_norm] += 1
+                avbbc_210_open_by_cmd[cmd_norm].append(tx_rec)
+                if active_rec_session is not None:
+                    active_rec_session["avbbc_0x210_cmds"].append(cmd_norm)
+            elif msg_int == 0x220:
+                avbbc_220_tx_by_cmd[cmd_norm] += 1
+                avbbc_220_open_by_cmd[cmd_norm].append(tx_rec)
+                if in_pb_pause_call:
+                    pb_pause_saw_avbbc_tx = True
+                if active_pb_session is not None:
+                    active_pb_session["avbbc_0x220_tx_cmds"].append(cmd_norm)
             continue
 
         m = RE_AVBBC_RX.search(body)
         if m:
             avbbc_rx_count += 1
-            key = (m.group("msg").lower(), m.group("cmd").lower())
+            msg_norm = _norm_hex(m.group("msg"))
+            cmd_norm = _norm_hex(m.group("cmd"))
+            key = (msg_norm, cmd_norm)
             rc_val = int(m.group("rc"))
+            rep_str = m.group("rep")
+            is_err_rc = not _is_avbbc_rx_ok(rc_val)
             if avbbc_open[key]:
                 avbbc_open[key].popleft()
-            if rc_val != 0:
-                avbbc_nonzero_rc.append({"msg": key[0], "cmd": key[1], "rc": rc_val, "line": lineno, "ts": ts})
+            if is_err_rc:
+                avbbc_nonzero_rc.append({"msg": msg_norm, "cmd": cmd_norm, "rc": rc_val, "line": lineno, "ts": ts})
+            msg_int = int(msg_norm, 16)
+            if msg_int == 0x210:
+                avbbc_210_rx_by_cmd[cmd_norm] += 1
+                if avbbc_210_open_by_cmd[cmd_norm]:
+                    avbbc_210_open_by_cmd[cmd_norm].popleft()
+                if is_err_rc:
+                    avbbc_210_nonzero_rc.append({
+                        "cmd": cmd_norm,
+                        "rc": rc_val,
+                        "rep": rep_str,
+                        "line": lineno,
+                        "ts": ts,
+                    })
+                    if active_rec_session is not None:
+                        active_rec_session["status"] = "error"
+            elif msg_int == 0x220:
+                avbbc_220_rx_by_cmd[cmd_norm] += 1
+                if avbbc_220_open_by_cmd[cmd_norm]:
+                    avbbc_220_open_by_cmd[cmd_norm].popleft()
+                if active_pb_session is not None:
+                    active_pb_session["avbbc_0x220_rx_cmds"].append(cmd_norm)
+                    if is_err_rc:
+                        active_pb_session["avbbc_0x220_nonzero_rc"] += 1
+                if is_err_rc:
+                    avbbc_220_nonzero_rc.append({
+                        "cmd": cmd_norm,
+                        "rc": rc_val,
+                        "rep": rep_str,
+                        "line": lineno,
+                        "ts": ts,
+                    })
+            continue
+
+        m = RE_AVBBC_CB.search(body)
+        if m:
+            avbbc_cb_count += 1
+            mid_int = int(m.group("mid"), 16)
+            cid_int = int(m.group("cid"), 16)
+            cid_norm = f"0x{cid_int:x}"
+            unforwarded = "尚未捕获" in m.group("desc")
+            if unforwarded:
+                avbbc_cb_unforwarded_count += 1
+            target = _classify_avbbc_cb_target(mid_int, cid_int)
+            if target == 0x210 and not unforwarded:
+                avbbc_210_cb_by_cmd[cid_norm] += 1
+            elif target == 0x220:
+                if unforwarded:
+                    avbbc_220_cb_unforwarded += 1
+                    if active_pb_session is not None:
+                        active_pb_session["avbbc_0x220_cb_unforwarded"] += 1
+                else:
+                    avbbc_220_cb_by_cmd[cid_norm] += 1
+                    if active_pb_session is not None:
+                        active_pb_session["avbbc_0x220_cb_cmds"].append(cid_norm)
+            continue
+
+        # --- 6. Movie Recording Pipeline ---
+        m = RE_AI_ADAPT.search(body)
+        if m:
+            ai_adapt_count += 1
+            stream_id = int(m.group("stream"))
+            copied = int(m.group("copied"))
+            ai_adapt_streams.add(stream_id)
+            ai_adapt_total_copied += copied
+            if len(ai_adapt_samples) < 20:
+                ai_adapt_samples.append({
+                    "line": lineno,
+                    "ts": ts,
+                    "stream": stream_id,
+                    "wp": int(m.group("wp")),
+                    "cnt": int(m.group("cnt")),
+                    "copied": copied,
+                    "ai1_pts": m.group("pts").lower() if m.group("pts") else None,
+                    "ai1_len": m.group("len").lower() if m.group("len") else None,
+                })
+            continue
+
+        m = RE_DMAC_TRANSFER.search(body)
+        if m:
+            dmac_logged_count += 1
+            seq = int(m.group("seq"))
+            rc_val = int(m.group("rc"))
+            if seq > dmac_max_seq:
+                dmac_max_seq = seq
+            if rc_val == 0:
+                dmac_ok_count += 1
+            else:
+                dmac_errors.append({
+                    "seq": seq,
+                    "self": m.group("self"),
+                    "rc": rc_val,
+                    "line": lineno,
+                    "ts": ts,
+                })
+            continue
+
+        m = RE_MOVIE_WRITER_CB.search(body)
+        if m:
+            evt_norm = _norm_hex(m.group("evt"))
+            movie_writer_cb_by_evt[evt_norm] += 1
+            movie_writer_cb_events.append({
+                "p0": _norm_hex(m.group("p0")),
+                "evt": evt_norm,
+                "p2": int(m.group("p2")),
+                "p4": int(m.group("p4")),
+                "line": lineno,
+                "ts": ts,
+            })
+            if active_rec_session is not None:
+                active_rec_session["writer_cb_count"] += 1
+            continue
+
+        m = RE_FSYS_COMBINE_PF.search(body)
+        if m:
+            pf_rc = int(m.group("pf_rc"))
+            errnum = int(m.group("errnum"))
+            status = "ok" if pf_rc == 0 else "fail"
+            if pf_rc == 0:
+                fsys_combine_ok += 1
+                if active_rec_session is not None:
+                    active_rec_session["fsys_combine_ok"] += 1
+            else:
+                fsys_combine_fail += 1
+                if active_rec_session is not None:
+                    active_rec_session["fsys_combine_fail"] += 1
+                    active_rec_session["status"] = "error"
+            fsys_combine_events.append({
+                "dst": m.group("dst"),
+                "src": m.group("src"),
+                "status": status,
+                "pf_rc": pf_rc,
+                "errnum": errnum,
+                "failed_stage": None,
+                "rc": None,
+                "line": lineno,
+                "ts": ts,
+            })
+            continue
+
+        m = RE_FSYS_COMBINE_COMPAT.search(body)
+        if m:
+            fsys_combine_compat += 1
+            fsys_combine_events.append({
+                "dst": m.group("dst"),
+                "src": m.group("src"),
+                "status": "compat",
+                "pf_rc": 0,
+                "errnum": 0,
+                "failed_stage": None,
+                "rc": None,
+                "line": lineno,
+                "ts": ts,
+            })
+            continue
+
+        m = RE_FSYS_COMBINE_STAGE_FAIL.search(body)
+        if m:
+            fsys_combine_fail += 1
+            if active_rec_session is not None:
+                active_rec_session["fsys_combine_fail"] += 1
+                active_rec_session["status"] = "error"
+            fsys_combine_events.append({
+                "dst": m.group("dst"),
+                "src": m.group("src"),
+                "status": "fail",
+                "pf_rc": None,
+                "errnum": None,
+                "failed_stage": m.group("stage"),
+                "rc": m.group("rc").lower(),
+                "line": lineno,
+                "ts": ts,
+            })
+            continue
+
+        m = RE_NOTIFY_REC_ERR.search(body)
+        if m:
+            notify_rec_errors.append({
+                "id": _norm_hex(m.group("id")),
+                "err": _norm_hex(m.group("err")),
+                "line": lineno,
+                "ts": ts,
+            })
+            if active_rec_session is not None:
+                active_rec_session["notify_rec_errors"] += 1
+                active_rec_session["status"] = "error"
+                if not active_rec_session["rec_stop_called"] and active_rec_session["stop_line"] is None:
+                    active_rec_session["stop_line"] = lineno
+                    active_rec_session["stop_ts"] = ts
+                    if ts is not None and active_rec_session["start_ts"] is not None:
+                        active_rec_session["duration_ms"] = round((ts - active_rec_session["start_ts"]) * 1000.0, 1)
+            continue
+
+        m = RE_XAVCS_BLOG.search(body)
+        if m:
+            sub_int = int(m.group("sub"), 16)
+            sub_hex = f"0x{sub_int:04x}"
+            level, label = _xavcs_blog_meta(sub_int)
+            xavcs_blog_by_sub[sub_hex] += 1
+            if level == "warning":
+                xavcs_blog_warning_count += 1
+                xavcs_blog_warning_subs.add(sub_hex)
+                if active_rec_session is not None:
+                    active_rec_session["xavcs_blog_warnings"] += 1
+            xavcs_blog_events.append({
+                "sub": sub_hex,
+                "level": level,
+                "label": label,
+                "sz": int(m.group("sz")),
+                "words": [f"0x{w:x}" for w in _parse_hex_words(m.group("w"))],
+                "line": lineno,
+                "ts": ts,
+            })
+            continue
+
+        # --- 8. Backup KV Health ---
+        m = RE_BACKUP_LOAD.search(body)
+        if m:
+            kv_store_path = m.group("path")
+            kv_loaded_entries = int(m.group("count"))
+            continue
+
+        m = RE_BACKUP_MOUNT.search(body)
+        if m:
+            kv_store_path = m.group("path")
+            if kv_loaded_entries is None:
+                kv_loaded_entries = int(m.group("count"))
+            continue
+
+        m = RE_BACKUP_FLUSH.search(body)
+        if m:
+            kv_flush_count += 1
+            kv_last_flush_entries = int(m.group("count"))
+            kv_last_flush_bytes = int(m.group("bytes"))
+            if kv_store_path is None:
+                kv_store_path = m.group("path")
+            if ts is not None:
+                kv_flush_timestamps.append((boot_epoch, ts))
+            continue
+
+        m = RE_BACKUP_READ.search(body)
+        if m:
+            bkid = int(m.group("id"), 16)
+            subsys_key = f"0x{(bkid >> 16):04x}"
+            hit = int(m.group("hit")) != 0
+            bucket = kv_subsys_stats[subsys_key] if subsys_key in kv_subsys_stats else kv_other_subsys_stats[subsys_key]
+            bucket["reads"] += 1
+            if hit:
+                bucket["read_hits"] += 1
+            else:
+                bucket["read_misses"] += 1
+            continue
+
+        m = RE_BACKUP_NREAD_MULTI.search(body)
+        if m:
+            kv_nread_multi_calls += 1
+            kv_nread_multi_total_keys += int(m.group("n"))
+            kv_nread_multi_total_hits += int(m.group("hits"))
+            if m.group("vhits") is not None:
+                kv_nread_multi_total_vhits += int(m.group("vhits"))
+            continue
+
+        m = RE_BACKUP_WRITE.search(body)
+        if m:
+            subsys_int = int(m.group("subsys"), 16)
+            bkid = int(m.group("id"), 16)
+            id_subsys = (bkid >> 16) & 0xFFFF
+            eff_subsys = id_subsys if id_subsys != 0 else subsys_int
+            subsys_key = f"0x{eff_subsys:04x}"
+            rc_val = int(m.group("rc"))
+            bucket = kv_subsys_stats[subsys_key] if subsys_key in kv_subsys_stats else kv_other_subsys_stats[subsys_key]
+            bucket["writes"] += 1
+            if rc_val == 0:
+                bucket["write_ok"] += 1
+            else:
+                bucket["write_errors"] += 1
+            if ts is not None:
+                kv_write_timestamps.append((boot_epoch, ts))
+            continue
+
+        m = RE_BACKUP_OVERLAY.search(body)
+        if m:
+            kv_overlay_info = {
+                "applied": int(m.group("applied")),
+                "total": int(m.group("total")),
+                "skipped_oob": int(m.group("skipped")) if m.group("skipped") is not None else 0,
+            }
+            continue
+
+        m = RE_BACKUP_WARN.search(body)
+        if m:
+            kv_warnings.append({"line": lineno, "ts": ts, "message": m.group("msg").strip()})
+            continue
+
+        m = RE_LEGACY_BK_READ.search(body)
+        if m:
+            bkid = int(m.group("id"), 16)
+            sub_val = ((bkid >> 16) & 0xFFFF) if ((bkid >> 16) != 0) else (bkid & 0xFFFF)
+            subsys_key = f"0x{sub_val:04x}"
+            hit = int(m.group("rc")) >= 0
+            bucket = kv_subsys_stats[subsys_key] if subsys_key in kv_subsys_stats else kv_other_subsys_stats[subsys_key]
+            bucket["reads"] += 1
+            if hit:
+                bucket["read_hits"] += 1
+            else:
+                bucket["read_misses"] += 1
+            continue
+
+        m = RE_LEGACY_BK_WRITE.search(body)
+        if m:
+            bkid = int(m.group("id"), 16)
+            sub_val = ((bkid >> 16) & 0xFFFF) if ((bkid >> 16) != 0) else (bkid & 0xFFFF)
+            subsys_key = f"0x{sub_val:04x}"
+            ok = int(m.group("rc")) >= 0
+            bucket = kv_subsys_stats[subsys_key] if subsys_key in kv_subsys_stats else kv_other_subsys_stats[subsys_key]
+            bucket["writes"] += 1
+            if ok:
+                bucket["write_ok"] += 1
+            else:
+                bucket["write_errors"] += 1
+            if ts is not None:
+                kv_write_timestamps.append((boot_epoch, ts))
             continue
 
         # --- 4. Touch ---
@@ -504,13 +1364,103 @@ def analyze_lines(
         if x < 0 or y < 0 or x > max_x or y > max_y:
             touch_oob.append({**s, "limit": [max_x, max_y]})
 
+    # Finalize Movie Recording summary
+    for rs in rec_sessions:
+        if rs["status"] == "in_progress":
+            rs["status"] = "incomplete"
+    avbbc_210_unmatched_tx = sum(len(dq) for dq in avbbc_210_open_by_cmd.values())
+
+    # Finalize Movie Playback summary
+    avbbc_220_unmatched_tx = sum(len(dq) for dq in avbbc_220_open_by_cmd.values())
+    pb_missing_receipt_sessions = 0
+    pbstart_to_pbpause_count = 0
+    pb_freeze_frame_sessions = 0
+    max_consecutive_pbstart_pbpause = 0
+    cur_pbstart_pbpause_streak = 0
+    pb_freeze_frame_suspected = False
+    pb_durations: list[float] = []
+
+    for sess in pb_sessions:
+        if sess["status"] == "in_progress":
+            sess["status"] = "incomplete"
+
+        no_avbbc_seen = (
+            len(sess["avbbc_0x220_tx_cmds"]) == 0
+            and len(sess["avbbc_0x220_rx_cmds"]) == 0
+            and len(sess["avbbc_0x220_cb_cmds"]) == 0
+        )
+        missing_rx = len(sess["avbbc_0x220_rx_cmds"]) < len(sess["avbbc_0x220_tx_cmds"])
+        unforwarded_cb = sess["avbbc_0x220_cb_unforwarded"] > 0
+        rx_err = sess["avbbc_0x220_nonzero_rc"] > 0
+        stalled_pause_no_avbbc = (
+            sess["pause_without_avbbc"]
+            and sess["pause_release_count"] == 0
+            and sess["status"] != "completed"
+        )
+
+        sess["missing_avbbc_rx"] = missing_rx
+        sess["missing_avbbc_cb"] = (
+            unforwarded_cb
+            or stalled_pause_no_avbbc
+            or (no_avbbc_seen and len(sess["avbbc_0x220_cb_cmds"]) == 0)
+        )
+        sess["missing_avbbc_receipt"] = (
+            no_avbbc_seen or missing_rx or unforwarded_cb or rx_err or stalled_pause_no_avbbc
+        )
+        if sess["missing_avbbc_receipt"]:
+            pb_missing_receipt_sessions += 1
+
+        resumed = sess["pause_release_count"] > 0 or ("0x3" in sess["avbbc_0x220_tx_cmds"])
+        if sess["immediate_pause_after_start"]:
+            pbstart_to_pbpause_count += 1
+        if sess["immediate_pause_after_start"] and not resumed:
+            sess["freeze_frame"] = True
+            pb_freeze_frame_sessions += 1
+            pb_freeze_frame_suspected = True
+            cur_pbstart_pbpause_streak += 1
+            if cur_pbstart_pbpause_streak > max_consecutive_pbstart_pbpause:
+                max_consecutive_pbstart_pbpause = cur_pbstart_pbpause_streak
+        else:
+            cur_pbstart_pbpause_streak = 0
+
+        if sess["duration_ms"] is not None:
+            pb_durations.append(sess["duration_ms"])
+
+    pb_total_duration_ms = round(sum(pb_durations), 1) if pb_durations else None
+    pb_avg_duration_ms = round(sum(pb_durations) / len(pb_durations), 1) if pb_durations else None
+
+    # Finalize Backup KV summary
+    avg_flush_interval_ms, min_flush_interval_ms = _avg_min_interval_ms(kv_flush_timestamps)
+    avg_write_interval_ms, min_write_interval_ms = _avg_min_interval_ms(kv_write_timestamps)
+    kv_subsys_final: dict[str, Any] = {
+        "0x02cf": _finalize_subsys_stats(kv_subsys_stats["0x02cf"]),
+        "0x02f9": _finalize_subsys_stats(kv_subsys_stats["0x02f9"]),
+    }
+    for sub_k, raw_v in sorted(kv_other_subsys_stats.items()):
+        kv_subsys_final[sub_k] = _finalize_subsys_stats(raw_v)
+    kv_total_write_errors = sum(v["write_errors"] for v in kv_subsys_final.values())
+    nread_multi_hit_rate = (
+        round(kv_nread_multi_total_hits / kv_nread_multi_total_keys, 4)
+        if kv_nread_multi_total_keys > 0
+        else None
+    )
+
+    boot_count = len(epoch_bounds) if epoch_bounds else (1 if total_lines > 0 else 0)
+    if len(epoch_bounds) > 1:
+        span_sec: float | None = round(sum(b[1] - b[0] for b in epoch_bounds.values()), 3)
+    elif first_ts is not None and last_ts is not None:
+        span_sec = round(last_ts - first_ts, 3)
+    else:
+        span_sec = None
+
     return {
         "meta": {
             "total_lines": total_lines,
             "runs": runs_seen,
+            "boot_count": boot_count,
             "first_ts": first_ts,
             "last_ts": last_ts,
-            "span_sec": round(last_ts - first_ts, 3) if (first_ts is not None and last_ts is not None) else None,
+            "span_sec": span_sec,
         },
         "wbi": {
             "poweroff_triggered": wbi_poweroff_start_ts is not None,
@@ -547,6 +1497,8 @@ def analyze_lines(
             "mpr_hangs": mpr_hangs,
             "avbbc_tx_count": avbbc_tx_count,
             "avbbc_rx_count": avbbc_rx_count,
+            "avbbc_cb_count": avbbc_cb_count,
+            "avbbc_cb_unforwarded_count": avbbc_cb_unforwarded_count,
             "avbbc_hangs": avbbc_hangs,
             "avbbc_nonzero_rc": avbbc_nonzero_rc,
         },
@@ -564,6 +1516,100 @@ def analyze_lines(
             "count": len(crashes),
             "events": crashes,
         },
+        "recording": {
+            "prepare_rec_start_count": rec_prepare_count,
+            "rec_start_count": rec_start_count,
+            "rec_stop_count": rec_stop_count,
+            "rec_nonzero_rc": rec_nonzero_rc,
+            "sessions": rec_sessions,
+            "avbbc_0x210": {
+                "tx_by_cmd": dict(sorted(avbbc_210_tx_by_cmd.items())),
+                "rx_by_cmd": dict(sorted(avbbc_210_rx_by_cmd.items())),
+                "cb_by_cmd": dict(sorted(avbbc_210_cb_by_cmd.items())),
+                "unmatched_tx": avbbc_210_unmatched_tx,
+                "nonzero_rc": avbbc_210_nonzero_rc,
+            },
+            "ai_adapt": {
+                "count": ai_adapt_count,
+                "total_copied": ai_adapt_total_copied,
+                "streams": sorted(ai_adapt_streams),
+                "samples": ai_adapt_samples,
+            },
+            "dmac": {
+                "logged_count": dmac_logged_count,
+                "max_seq": dmac_max_seq,
+                "ok_count": dmac_ok_count,
+                "error_count": len(dmac_errors),
+                "errors": dmac_errors,
+            },
+            "movie_writer_cb": {
+                "count": len(movie_writer_cb_events),
+                "by_evt": dict(sorted(movie_writer_cb_by_evt.items())),
+                "events": movie_writer_cb_events,
+            },
+            "fsys_combine": {
+                "total": fsys_combine_ok + fsys_combine_fail + fsys_combine_compat,
+                "ok_count": fsys_combine_ok,
+                "fail_count": fsys_combine_fail,
+                "compat_count": fsys_combine_compat,
+                "events": fsys_combine_events,
+            },
+            "notify_rec_errors": notify_rec_errors,
+            "xavcs_blog": {
+                "total": len(xavcs_blog_events),
+                "warning_count": xavcs_blog_warning_count,
+                "by_sub": dict(sorted(xavcs_blog_by_sub.items())),
+                "warning_subs": sorted(xavcs_blog_warning_subs),
+                "events": xavcs_blog_events,
+            },
+        },
+        "playback": {
+            "set_playback_param_count": set_pb_param_count,
+            "set_playback_param_nonzero_rc": set_pb_param_nonzero_rc,
+            "pb_start_count": pb_start_count,
+            "pb_pause_count": pb_pause_count,
+            "pb_pause_release_count": pb_pause_release_count,
+            "pb_stop_count": pb_stop_count,
+            "pb_nonzero_rc": pb_nonzero_rc,
+            "avbbc_0x220": {
+                "tx_by_cmd": dict(sorted(avbbc_220_tx_by_cmd.items())),
+                "rx_by_cmd": dict(sorted(avbbc_220_rx_by_cmd.items())),
+                "cb_by_cmd": dict(sorted(avbbc_220_cb_by_cmd.items())),
+                "cb_unforwarded_count": avbbc_220_cb_unforwarded,
+                "unmatched_tx": avbbc_220_unmatched_tx,
+                "nonzero_rc": avbbc_220_nonzero_rc,
+            },
+            "sessions": pb_sessions,
+            "total_duration_ms": pb_total_duration_ms,
+            "avg_duration_ms": pb_avg_duration_ms,
+            "missing_avbbc_receipt_sessions": pb_missing_receipt_sessions,
+            "pbstart_to_pbpause_count": pbstart_to_pbpause_count,
+            "freeze_frame_sessions": pb_freeze_frame_sessions,
+            "max_consecutive_pbstart_pbpause": max_consecutive_pbstart_pbpause,
+            "freeze_frame_suspected": pb_freeze_frame_suspected,
+        },
+        "backup_kv": {
+            "store_path": kv_store_path,
+            "loaded_entries": kv_loaded_entries,
+            "flush_count": kv_flush_count,
+            "last_flush_entries": kv_last_flush_entries,
+            "last_flush_bytes": kv_last_flush_bytes,
+            "avg_flush_interval_ms": avg_flush_interval_ms,
+            "min_flush_interval_ms": min_flush_interval_ms,
+            "avg_write_interval_ms": avg_write_interval_ms,
+            "min_write_interval_ms": min_write_interval_ms,
+            "subsystems": kv_subsys_final,
+            "nread_multi": {
+                "calls": kv_nread_multi_calls,
+                "total_keys": kv_nread_multi_total_keys,
+                "total_hits": kv_nread_multi_total_hits,
+                "total_vhits": kv_nread_multi_total_vhits,
+                "hit_rate": nread_multi_hit_rate,
+            },
+            "overlay": kv_overlay_info,
+            "write_errors": kv_total_write_errors,
+            "warnings": kv_warnings,
+        },
     }
 
 
@@ -575,6 +1621,25 @@ def analyze_file(path: str | Path, touch_max_override: tuple[int, int] | None = 
     return result
 
 
+def _fmt_cmd_counts(counts: dict[str, int], names: dict[int, str] | None = None) -> str:
+    if not counts:
+        return "none"
+    parts: list[str] = []
+    for k, v in counts.items():
+        cmd_i = int(k, 16)
+        nm = names.get(cmd_i) if names else None
+        parts.append(f"{k}({nm})={v}" if nm else f"{k}={v}")
+    return ", ".join(parts)
+
+
+def _fmt_rate(rate: float | None) -> str:
+    return f"{rate * 100.0:.1f}%" if rate is not None else "n/a"
+
+
+def _fmt_ms(val: float | None) -> str:
+    return f"{val}ms" if val is not None else "n/a"
+
+
 def format_report(report: dict[str, Any]) -> str:
     meta = report["meta"]
     wbi = report["wbi"]
@@ -582,11 +1647,15 @@ def format_report(report: dict[str, Any]) -> str:
     ma = report["mpr_avbbc"]
     tp = report["touch"]
     cr = report["crashes"]
+    rec = report["recording"]
+    pb = report["playback"]
+    kv = report["backup_kv"]
 
     out: list[str] = []
     out.append(f"=== Boot Log Diagnostic Report: {meta.get('file', '<stdin>')} ===")
+    boots_note = f" | Boots: {meta['boot_count']}" if meta.get("boot_count", 1) > 1 else ""
     out.append(
-        f"Lines: {meta['total_lines']} | Runs: {', '.join(meta['runs']) or 'none'} | "
+        f"Lines: {meta['total_lines']} | Runs: {', '.join(meta['runs']) or 'none'}{boots_note} | "
         f"Time span: +{meta['first_ts']}s .. +{meta['last_ts']}s ({meta['span_sec']}s)"
     )
 
@@ -645,7 +1714,8 @@ def format_report(report: dict[str, Any]) -> str:
     out.append("\n[3] MPR / AVBBC Hangs")
     out.append(
         f"  MPR completed pairs: {ma['mpr_completed_pairs']} | MPR hangs (ENTER w/o EXIT): {len(ma['mpr_hangs'])} | "
-        f"AVBBC TX/RX: {ma['avbbc_tx_count']}/{ma['avbbc_rx_count']} | AVBBC hangs: {len(ma['avbbc_hangs'])}"
+        f"AVBBC TX/RX/CB: {ma['avbbc_tx_count']}/{ma['avbbc_rx_count']}/{ma['avbbc_cb_count']} | "
+        f"AVBBC hangs: {len(ma['avbbc_hangs'])}"
     )
     for h in ma["mpr_hangs"][:10]:
         out.append(f"    - HANG {h['tag']}:{h['fn']} @ L{h['line']} (+{h['ts']}s)")
@@ -682,6 +1752,174 @@ def format_report(report: dict[str, Any]) -> str:
             if c["note"]:
                 out.append(f"      note: {c['note']}")
 
+    # 6. Movie Recording Pipeline
+    out.append("\n[6] Movie Recording Pipeline")
+    has_rec = (
+        rec["prepare_rec_start_count"] > 0
+        or rec["rec_start_count"] > 0
+        or rec["rec_stop_count"] > 0
+        or bool(rec["avbbc_0x210"]["tx_by_cmd"])
+        or rec["ai_adapt"]["count"] > 0
+        or rec["dmac"]["logged_count"] > 0
+        or rec["movie_writer_cb"]["count"] > 0
+        or rec["fsys_combine"]["total"] > 0
+        or bool(rec["notify_rec_errors"])
+        or rec["xavcs_blog"]["total"] > 0
+    )
+    if not has_rec:
+        out.append("  No movie recording events observed.")
+    else:
+        a210 = rec["avbbc_0x210"]
+        ai = rec["ai_adapt"]
+        dm = rec["dmac"]
+        mw = rec["movie_writer_cb"]
+        fc = rec["fsys_combine"]
+        xb = rec["xavcs_blog"]
+        out.append(
+            f"  MPR RecStart/RecStop: {rec['rec_start_count']}/{rec['rec_stop_count']} "
+            f"(PrepareRecStart={rec['prepare_rec_start_count']}, non-zero rc={len(rec['rec_nonzero_rc'])})"
+        )
+        out.append(
+            f"  AVBBC 0x210 TX: {_fmt_cmd_counts(a210['tx_by_cmd'], AVBBC_0X210_CMD_NAMES)} | "
+            f"RX: {_fmt_cmd_counts(a210['rx_by_cmd'], AVBBC_0X210_CMD_NAMES)} | "
+            f"CB: {_fmt_cmd_counts(a210['cb_by_cmd'])} | "
+            f"unmatched_tx={a210['unmatched_tx']}"
+        )
+        out.append(
+            f"  AI_ADAPT: {ai['count']} logs (copied={ai['total_copied']}, streams={ai['streams'] or 'none'}) | "
+            f"DMAC: logged={dm['logged_count']} max_seq=#{dm['max_seq']} ok={dm['ok_count']} err={dm['error_count']}"
+        )
+        out.append(
+            f"  MovieWriter CB: {mw['count']} (by evt={mw['by_evt'] or 'none'}) | "
+            f"Fsys_Combine: total={fc['total']} ok(pf_rc==0)={fc['ok_count']} fail={fc['fail_count']} compat={fc['compat_count']}"
+        )
+        out.append(
+            f"  NotifyMovieRecError: {len(rec['notify_rec_errors'])} | "
+            f"XAVCS_BLOG: total={xb['total']} warnings={xb['warning_count']} "
+            f"(subs={xb['by_sub'] or 'none'})"
+        )
+        for s in rec["sessions"][:10]:
+            out.append(
+                f"    - Session #{s['index']} [{s['status']}] L{s['start_line']}..L{s['stop_line']} "
+                f"dur={_fmt_ms(s['duration_ms'])} start_rc={s['start_rc']} stop_rc={s['stop_rc']} "
+                f"writer_cb={s['writer_cb_count']} combine(ok/fail)={s['fsys_combine_ok']}/{s['fsys_combine_fail']}"
+            )
+        for err in rec["notify_rec_errors"][:10]:
+            out.append(f"    - REC_ERR L{err['line']} (+{err['ts']}s) id={err['id']} err={err['err']}")
+        for ev in [e for e in fc["events"] if e["status"] == "fail"][:10]:
+            out.append(
+                f"    - Fsys_Combine FAIL L{ev['line']} (+{ev['ts']}s) '{ev['dst']}' <- '{ev['src']}' "
+                f"pf_rc={ev['pf_rc']} errnum={ev['errnum']} stage={ev['failed_stage']} rc={ev['rc']}"
+            )
+        for ev in dm["errors"][:10]:
+            out.append(f"    - DMAC ERR #{ev['seq']} L{ev['line']} (+{ev['ts']}s) rc={ev['rc']}")
+        for ev in [e for e in xb["events"] if e["level"] == "warning"][:10]:
+            out.append(
+                f"    - XAVCS_BLOG WARN L{ev['line']} (+{ev['ts']}s) sub={ev['sub']} ({ev['label']}) "
+                f"sz={ev['sz']} w={ev['words']}"
+            )
+
+    # 7. Movie Playback Pipeline
+    out.append("\n[7] Movie Playback Pipeline")
+    has_pb = (
+        pb["set_playback_param_count"] > 0
+        or pb["pb_start_count"] > 0
+        or pb["pb_pause_count"] > 0
+        or pb["pb_stop_count"] > 0
+        or bool(pb["avbbc_0x220"]["tx_by_cmd"])
+        or bool(pb["avbbc_0x220"]["cb_by_cmd"])
+    )
+    if not has_pb:
+        out.append("  No movie playback events observed.")
+    else:
+        a220 = pb["avbbc_0x220"]
+        out.append(
+            f"  SetPlaybackParam={pb['set_playback_param_count']} | "
+            f"PbStart/PbPause/PbPauseRelease/PbStop: "
+            f"{pb['pb_start_count']}/{pb['pb_pause_count']}/{pb['pb_pause_release_count']}/{pb['pb_stop_count']} | "
+            f"non-zero rc={len(pb['pb_nonzero_rc'])}"
+        )
+        out.append(
+            f"  AVBBC 0x220 TX: {_fmt_cmd_counts(a220['tx_by_cmd'], AVBBC_0X220_CMD_NAMES)} | "
+            f"RX: {_fmt_cmd_counts(a220['rx_by_cmd'], AVBBC_0X220_CMD_NAMES)} | "
+            f"CB: {_fmt_cmd_counts(a220['cb_by_cmd'])} | "
+            f"unmatched_tx={a220['unmatched_tx']} unforwarded_cb={a220['cb_unforwarded_count']}"
+        )
+        out.append(
+            f"  Sessions: {len(pb['sessions'])} | avg_dur={_fmt_ms(pb['avg_duration_ms'])} | "
+            f"missing_avbbc_receipt={pb['missing_avbbc_receipt_sessions']} | "
+            f"PbStart->PbPause={pb['pbstart_to_pbpause_count']} "
+            f"(freeze_sessions={pb['freeze_frame_sessions']}, "
+            f"max_streak={pb['max_consecutive_pbstart_pbpause']}, "
+            f"freeze_suspected={pb['freeze_frame_suspected']})"
+        )
+        for s in pb["sessions"][:10]:
+            flags: list[str] = []
+            if s["missing_avbbc_receipt"]:
+                flags.append("MISSING_AVBBC_RECEIPT")
+            if s["freeze_frame"]:
+                flags.append(f"PBSTART->PBPAUSE_FREEZE({_fmt_ms(s['pbstart_to_pbpause_ms'])})")
+            elif s["immediate_pause_after_start"]:
+                flags.append(f"PBSTART->PBPAUSE_RESUMED({_fmt_ms(s['pbstart_to_pbpause_ms'])})")
+            flag_str = f" [{' | '.join(flags)}]" if flags else ""
+            out.append(
+                f"    - Session #{s['index']} [{s['status']}] L{s['start_line']}..L{s['stop_line']} "
+                f"dur={_fmt_ms(s['duration_ms'])} 0x220(tx/rx/cb)="
+                f"{len(s['avbbc_0x220_tx_cmds'])}/{len(s['avbbc_0x220_rx_cmds'])}/{len(s['avbbc_0x220_cb_cmds'])}"
+                f"{flag_str}"
+            )
+
+    # 8. Backup KV Health
+    out.append("\n[8] Backup KV Health")
+    s_cf = kv["subsystems"]["0x02cf"]
+    s_f9 = kv["subsystems"]["0x02f9"]
+    has_kv = (
+        kv["loaded_entries"] is not None
+        or kv["flush_count"] > 0
+        or s_cf["reads"] > 0
+        or s_cf["writes"] > 0
+        or s_f9["reads"] > 0
+        or s_f9["writes"] > 0
+        or kv["nread_multi"]["calls"] > 0
+        or kv["overlay"] is not None
+        or bool(kv["warnings"])
+    )
+    if not has_kv:
+        out.append("  No Backup KV events observed.")
+    else:
+        out.append(
+            f"  Loaded: {kv['loaded_entries']} entries (store={kv['store_path']!r}) | "
+            f"Flushes: {kv['flush_count']} (last={kv['last_flush_entries']} entries, {kv['last_flush_bytes']} B)"
+        )
+        out.append(
+            f"  Intervals: avg_flush={_fmt_ms(kv['avg_flush_interval_ms'])} "
+            f"(min={_fmt_ms(kv['min_flush_interval_ms'])}) | "
+            f"avg_write={_fmt_ms(kv['avg_write_interval_ms'])} "
+            f"(min={_fmt_ms(kv['min_write_interval_ms'])})"
+        )
+        out.append(
+            f"  0x02cf: read_hit={s_cf['read_hits']}/{s_cf['reads']} ({_fmt_rate(s_cf['read_hit_rate'])}) | "
+            f"write_ok={s_cf['write_ok']}/{s_cf['writes']} ({_fmt_rate(s_cf['write_hit_rate'])}) | "
+            f"rw_hit={s_cf['rw_hits']}/{s_cf['rw_total']} ({_fmt_rate(s_cf['rw_hit_rate'])})"
+        )
+        out.append(
+            f"  0x02f9: read_hit={s_f9['read_hits']}/{s_f9['reads']} ({_fmt_rate(s_f9['read_hit_rate'])}) | "
+            f"write_ok={s_f9['write_ok']}/{s_f9['writes']} ({_fmt_rate(s_f9['write_hit_rate'])}) | "
+            f"rw_hit={s_f9['rw_hits']}/{s_f9['rw_total']} ({_fmt_rate(s_f9['rw_hit_rate'])})"
+        )
+        if kv["nread_multi"]["calls"] > 0 or kv["overlay"] is not None:
+            nm = kv["nread_multi"]
+            ov_str = ""
+            if kv["overlay"] is not None:
+                ov = kv["overlay"]
+                ov_str = f" | overlay={ov['applied']}/{ov['total']} (skipped_oob={ov['skipped_oob']})"
+            out.append(
+                f"  nread_multi: calls={nm['calls']} hits={nm['total_hits']}/{nm['total_keys']} "
+                f"({_fmt_rate(nm['hit_rate'])}, vhits={nm['total_vhits']}){ov_str}"
+            )
+        for w in kv["warnings"][:10]:
+            out.append(f"    - WARN L{w['line']} (+{w['ts']}s) {w['message']}")
+
     return "\n".join(out)
 
 
@@ -705,7 +1943,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fail-on-issue",
         action="store_true",
-        help="Exit with code 2 if crashes, hangs, stalls, SDF errors, or touch OOB are found",
+        help=(
+            "Exit with code 2 if crashes, hangs, stalls, SDF errors, touch OOB, "
+            "recording/playback errors, or Backup KV warnings are found"
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -721,6 +1962,9 @@ def main(argv: list[str] | None = None) -> int:
         print(format_report(report))
 
     if args.fail_on_issue:
+        rec = report["recording"]
+        pb = report["playback"]
+        kv = report["backup_kv"]
         has_issue = (
             report["crashes"]["count"] > 0
             or len(report["wbi"]["stalls"]) > 0
@@ -729,6 +1973,20 @@ def main(argv: list[str] | None = None) -> int:
             or len(report["mpr_avbbc"]["mpr_hangs"]) > 0
             or len(report["mpr_avbbc"]["avbbc_hangs"]) > 0
             or report["touch"]["oob_count"] > 0
+            or len(rec["notify_rec_errors"]) > 0
+            or rec["fsys_combine"]["fail_count"] > 0
+            or rec["dmac"]["error_count"] > 0
+            or rec["xavcs_blog"]["warning_count"] > 0
+            or rec["avbbc_0x210"]["unmatched_tx"] > 0
+            or len(rec["avbbc_0x210"]["nonzero_rc"]) > 0
+            or len(rec["rec_nonzero_rc"]) > 0
+            or pb["missing_avbbc_receipt_sessions"] > 0
+            or pb["freeze_frame_suspected"]
+            or pb["avbbc_0x220"]["unmatched_tx"] > 0
+            or len(pb["avbbc_0x220"]["nonzero_rc"]) > 0
+            or len(pb["pb_nonzero_rc"]) > 0
+            or kv["write_errors"] > 0
+            or len(kv["warnings"]) > 0
         )
         return 2 if has_issue else 0
     return 0
