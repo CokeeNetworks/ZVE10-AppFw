@@ -833,6 +833,7 @@ static void test_backup_release_wo_lens_default_and_user_override(void)
     /* Case 2: 用户经菜单改为 DISABLE(1) -> 重启后 KV 胜出 */
     uint8_t one = 1u;
     TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_RELEASE_WO_LENS, &one) == 0);
+    TEST_ASSERT(g4backup_hook_sync_subsystem(0x02cfu) == 0);
     g4backup_reset_all_state_for_test();
     g4backup_set_store_path(kv_path);
 
@@ -848,6 +849,7 @@ static void test_backup_release_wo_lens_default_and_user_override(void)
     /* Case 3: 用户改回 ENABLE(0) -> 重启后持久化保留为 0 且 from_kv == 1 */
     uint8_t zero = 0u;
     TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_RELEASE_WO_LENS, &zero) == 0);
+    TEST_ASSERT(g4backup_hook_sync_subsystem(0x02cfu) == 0);
     g4backup_reset_all_state_for_test();
     g4backup_set_store_path(kv_path);
 
@@ -1415,6 +1417,79 @@ static void test_usb_conflict_wait_and_key_cache(void)
     g_g4usb_real_host_ready = saved_host_ready;
     __atomic_store_n(&g_g4usb_jack_seen, saved_seen, __ATOMIC_RELEASE);
     __atomic_store_n(&g_g4usb_jack_state[1], saved_st1, __ATOMIC_RELEASE);
+}
+
+static void test_backup_async_debounce_and_pending_range(void)
+{
+    const char *kv_path = "/tmp/test_g4backup_async_deb.kv";
+    (void)unlink(kv_path);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    g4backup_set_debounce_ms(80u);
+
+    enum { N_SAVE = 2050 };
+    uint32_t *ids = (uint32_t *)calloc(N_SAVE + 1u, sizeof(uint32_t));
+    uint32_t *vals = (uint32_t *)calloc(N_SAVE, sizeof(uint32_t));
+    void    **bufs = (void **)calloc(N_SAVE, sizeof(void *));
+    uint32_t *sizes = (uint32_t *)calloc(N_SAVE, sizeof(uint32_t));
+    TEST_ASSERT(ids && vals && bufs && sizes);
+    for (size_t i = 0u; i < N_SAVE; i++) {
+        ids[i] = 0x02cf3000u + (uint32_t)i;
+        bufs[i] = &vals[i];
+        sizes[i] = 4u;
+    }
+    ids[N_SAVE] = 0u;
+    TEST_ASSERT(g4backup_hook_nread_multi(ids, bufs, sizes) == -1);
+
+    /* 1. 连续快速拨轮写入 10 次 -> 内存立即生效，磁盘仅在防抖窗结束后合并落盘 1 次 */
+    for (uint32_t step = 1u; step <= 10u; step++) {
+        TEST_ASSERT(g4backup_hook_write(0x02cfu, ids[0], &step) == 0);
+        usleep(10000);
+    }
+    uint32_t mem_v = 0u;
+    TEST_ASSERT(g4backup_hook_read_4byte(ids[0], &mem_v) == 4 && mem_v == 10u);
+    TEST_ASSERT(g4backup_flush_count == 0u);
+
+    usleep(250000);
+    TEST_ASSERT(g4backup_flush_count == 1u);
+    TEST_ASSERT(g4backup_dirty == 0);
+
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    uint32_t disk_v = 0u;
+    TEST_ASSERT(g4backup_hook_nread(ids[0], &disk_v, 4u) == 4 && disk_v == 10u);
+
+    /* 2. 验证 pending_save 目标地址段校验：仅允许落在 range_lo..range_hi 内的缓冲区被叠写 */
+    uint32_t kv_oob_v = 777u;
+    g4backup_set_debounce_ms(0u);
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, ids[1], &kv_oob_v) == 0);
+
+    uint32_t valid_slot = 0xDEADBEEFu;
+    uint32_t oob_slot = 0xCAFEBABEu;
+    bufs[0] = &valid_slot;
+    bufs[1] = &oob_slot;
+    uintptr_t lo = (uintptr_t)&valid_slot;
+    g4backup_set_pending_save_range(lo, lo + sizeof(valid_slot));
+
+    uint32_t expect_oob = 99u;
+    TEST_ASSERT(g4backup_hook_nread_multi(ids, bufs, sizes) == -1);
+    valid_slot = 1u;
+    oob_slot = expect_oob;
+
+    uint32_t mr_id[2] = { 0x02cf4000u, 0u };
+    uint32_t mr_val = 0u;
+    void *mr_buf[1] = { &mr_val };
+    uint32_t mr_sz[1] = { 4u };
+    (void)g4backup_hook_nread_multi(mr_id, mr_buf, mr_sz);
+    TEST_ASSERT(valid_slot == 10u);
+    TEST_ASSERT(oob_slot == expect_oob);
+
+    g4backup_reset_all_state_for_test();
+    free(ids);
+    free(vals);
+    free(bufs);
+    free(sizes);
+    (void)unlink(kv_path);
 }
 
 static void test_avbbc_210_dump_and_adf_peak_tbl(void)
@@ -2417,7 +2492,8 @@ int main(void)
         save_ids[N_SAVE] = 0u;
         TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
 
-        /* 写入不同宽度设置与 setting_attr 并验证写透立即原子落盘 (无需等待 Backup_sync_subsystem) */
+        /* 写入不同宽度设置与 setting_attr 并验证写透模式 (debounce=0) 立即原子落盘 */
+        g4backup_set_debounce_ms(0u);
         uint8_t  v_b1 = 0x5au;
         uint16_t v_h2 = 0x1234u;
         uint32_t v_w4 = 0xdeadbeefu;
@@ -2635,7 +2711,11 @@ int main(void)
     test_usb_conflict_wait_and_key_cache();
     printf("[PASS 31] USB ConflictLock 轮询等待与 GetPhyKeyStatusCache 缓存命中校验通过\n");
 
+    /* 32. I3: Backup KV 500ms 异步合并防抖落盘与 pending_save 目标段范围校验 */
+    test_backup_async_debounce_and_pending_range();
+    printf("[PASS 32] Backup KV 异步防抖落盘与 pending_save 指针区间保护通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 31 项单元测试全部通过！===\n");
+    printf("=== 全部 32 项单元测试全部通过！===\n");
     return 0;
 }

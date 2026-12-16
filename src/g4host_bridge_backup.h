@@ -42,6 +42,7 @@
 #include <errno.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 
@@ -147,6 +148,18 @@ static size_t                   g4backup_schema_cap = 0u;
 static g4backup_pending_item_t *g4backup_pending_save = NULL;
 static size_t                   g4backup_pending_save_count = 0u;
 static int                      g4backup_pending_save_active = 0;
+static uintptr_t                g4backup_pending_range_lo = 0u;
+static uintptr_t                g4backup_pending_range_hi = 0u;
+
+static pthread_cond_t           g4backup_flush_cv = PTHREAD_COND_INITIALIZER;
+static uint32_t                 g4backup_debounce_ms = 500u;
+static uint32_t                 g4backup_max_defer_ms = 2000u;
+static uint64_t                 g4backup_first_dirty_mono_ms = 0u;
+static uint64_t                 g4backup_last_write_mono_ms = 0u;
+static int                      g4backup_flush_thread_started = 0;
+static int                      g4backup_flush_thread_stop = 0;
+static pthread_t                g4backup_flush_thread;
+static volatile uint32_t        g4backup_flush_count = 0u;
 
 static g4backup_got_hook_cb_t   g4backup_custom_got_hook_cb = NULL;
 static uint32_t                 g4backup_nread_multi_calls = 0u;
@@ -417,6 +430,31 @@ static inline void g4backup_ensure_parent_dir(const char *path)
 /* 4. 持久化存储加载与原子写回                                                */
 /* ========================================================================= */
 
+static inline uint64_t g4backup_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static inline void g4backup_set_debounce_ms(uint32_t ms)
+{
+    if (ms > 5000u) ms = 5000u;
+    pthread_mutex_lock(&g4backup_lock);
+    g4backup_debounce_ms = ms;
+    g4backup_max_defer_ms = (ms == 0u) ? 0u : ((ms * 4u > 2000u) ? (ms * 4u) : 2000u);
+    pthread_cond_signal(&g4backup_flush_cv);
+    pthread_mutex_unlock(&g4backup_lock);
+}
+
+static inline void g4backup_set_pending_save_range(uintptr_t lo, uintptr_t hi)
+{
+    pthread_mutex_lock(&g4backup_lock);
+    g4backup_pending_range_lo = lo;
+    g4backup_pending_range_hi = hi;
+    pthread_mutex_unlock(&g4backup_lock);
+}
+
 static inline void g4backup_set_store_path(const char *path)
 {
     pthread_mutex_lock(&g4backup_lock);
@@ -432,6 +470,16 @@ static inline void g4backup_set_store_path(const char *path)
 static inline void g4backup_reset_all_state_for_test(void)
 {
     pthread_mutex_lock(&g4backup_lock);
+    if (g4backup_flush_thread_started) {
+        pthread_t th = g4backup_flush_thread;
+        g4backup_flush_thread_stop = 1;
+        pthread_cond_broadcast(&g4backup_flush_cv);
+        pthread_mutex_unlock(&g4backup_lock);
+        (void)pthread_join(th, NULL);
+        pthread_mutex_lock(&g4backup_lock);
+        g4backup_flush_thread_started = 0;
+        g4backup_flush_thread_stop = 0;
+    }
     g4backup_clear_pending_save_locked();
     g4backup_kv_clear_locked();
     if (g4backup_kv != NULL) {
@@ -447,6 +495,13 @@ static inline void g4backup_reset_all_state_for_test(void)
     g4backup_schema_count = 0u;
     g4backup_loaded = 0;
     g4backup_dirty = 0;
+    g4backup_debounce_ms = 500u;
+    g4backup_max_defer_ms = 2000u;
+    g4backup_first_dirty_mono_ms = 0u;
+    g4backup_last_write_mono_ms = 0u;
+    g4backup_flush_count = 0u;
+    g4backup_pending_range_lo = 0u;
+    g4backup_pending_range_hi = 0u;
     g4backup_nread_multi_calls = 0u;
     g4backup_read_log_calls = 0u;
     g4backup_write_log_calls = 0u;
@@ -676,11 +731,84 @@ static inline int g4backup_flush_if_dirty(void)
     pthread_mutex_lock(&g4backup_lock);
     if (g4backup_dirty_gen == snap_gen) {
         g4backup_dirty = 0;
+        g4backup_first_dirty_mono_ms = 0u;
     }
     pthread_mutex_unlock(&g4backup_lock);
+    __sync_add_and_fetch(&g4backup_flush_count, 1u);
     pthread_mutex_unlock(&g4backup_io_lock);
     logf_("G4_BACKUP: 已原子落盘 %u 条设置 -> '%s' (%u B)",
           saved_cnt, store_path_copy, (unsigned)(sizeof(hdr) + body_sz));
+    return 0;
+}
+
+static void *g4backup_flusher_thread(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&g4backup_lock);
+    for (;;) {
+        while (!g4backup_dirty && !g4backup_flush_thread_stop) {
+            (void)pthread_cond_wait(&g4backup_flush_cv, &g4backup_lock);
+        }
+        if (g4backup_flush_thread_stop && !g4backup_dirty) {
+            break;
+        }
+        uint64_t now = g4backup_mono_ms();
+        uint64_t since_last = (now >= g4backup_last_write_mono_ms) ? (now - g4backup_last_write_mono_ms) : 0ULL;
+        uint64_t since_first = (g4backup_first_dirty_mono_ms != 0u && now >= g4backup_first_dirty_mono_ms)
+            ? (now - g4backup_first_dirty_mono_ms) : 0ULL;
+        uint32_t deb = g4backup_debounce_ms;
+        uint32_t max_def = g4backup_max_defer_ms;
+
+        if (!g4backup_flush_thread_stop && deb > 0u && since_last < deb &&
+            (max_def == 0u || since_first < max_def)) {
+            uint64_t rem = (uint64_t)deb - since_last;
+            if (max_def > 0u && ((uint64_t)max_def - since_first) < rem) {
+                rem = (uint64_t)max_def - since_first;
+            }
+            if (rem > 100ULL) rem = 100ULL;
+            if (rem < 10ULL)  rem = 10ULL;
+            struct timespec rt_ts;
+            clock_gettime(CLOCK_REALTIME, &rt_ts);
+            uint64_t add_ns = (uint64_t)rt_ts.tv_nsec + rem * 1000000ULL;
+            rt_ts.tv_sec += (time_t)(add_ns / 1000000000ULL);
+            rt_ts.tv_nsec = (long)(add_ns % 1000000000ULL);
+            (void)pthread_cond_timedwait(&g4backup_flush_cv, &g4backup_lock, &rt_ts);
+            continue;
+        }
+
+        int stop_after = g4backup_flush_thread_stop;
+        pthread_mutex_unlock(&g4backup_lock);
+        (void)g4backup_flush_if_dirty();
+        pthread_mutex_lock(&g4backup_lock);
+        if (stop_after && !g4backup_dirty) {
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g4backup_lock);
+    return NULL;
+}
+
+static inline int g4backup_schedule_flush_locked(void)
+{
+    uint64_t now = g4backup_mono_ms();
+    if (g4backup_first_dirty_mono_ms == 0u) {
+        g4backup_first_dirty_mono_ms = now;
+    }
+    g4backup_last_write_mono_ms = now;
+
+    if (!g4backup_flush_thread_started) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        (void)pthread_attr_setstacksize(&attr, 64u * 1024u);
+        int crc = pthread_create(&g4backup_flush_thread, &attr, g4backup_flusher_thread, NULL);
+        pthread_attr_destroy(&attr);
+        if (crc != 0) {
+            return -1;
+        }
+        g4backup_flush_thread_stop = 0;
+        g4backup_flush_thread_started = 1;
+    }
+    pthread_cond_signal(&g4backup_flush_cv);
     return 0;
 }
 
@@ -722,26 +850,40 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
 
     /* 若上一批 save 返回 -1 让 appFw.so 填完出厂默认，现在在 mr 批入口叠写持久化 save 键与虚拟默认键 */
     if (g4backup_pending_save_active && g4backup_pending_save != NULL) {
-        uint32_t applied = 0u;
-        for (size_t i = 0u; i < g4backup_pending_save_count; i++) {
-            const g4backup_pending_item_t *it = &g4backup_pending_save[i];
-            if (it->buf == NULL || it->size == 0u) {
-                continue;
+        if (n >= G4BACKUP_SAVE_OVERLAY_MIN_N && ids[0] == g4backup_pending_save[0].id) {
+            /* 同一 save 批重入/重试：旧表未等到 mr 批，清理防止提前叠写 */
+            g4backup_clear_pending_save_locked();
+        } else {
+            uint32_t applied = 0u;
+            uint32_t skipped_oob = 0u;
+            for (size_t i = 0u; i < g4backup_pending_save_count; i++) {
+                const g4backup_pending_item_t *it = &g4backup_pending_save[i];
+                if (it->buf == NULL || it->size == 0u || it->size > G4BACKUP_MAX_VAL_SIZE) {
+                    continue;
+                }
+                if (g4backup_pending_range_lo < g4backup_pending_range_hi) {
+                    uintptr_t ptr = (uintptr_t)it->buf;
+                    if (ptr < g4backup_pending_range_lo || ptr + it->size > g4backup_pending_range_hi) {
+                        skipped_oob++;
+                        continue;
+                    }
+                }
+                const g4backup_kv_entry_t *e = g4backup_kv_find_locked(0u, it->id);
+                if (e != NULL) {
+                    uint32_t cpy = (e->size < it->size) ? (uint32_t)e->size : it->size;
+                    memcpy(it->buf, g4backup_entry_data_const(e), cpy);
+                    applied++;
+                } else if (g4backup_is_default_zero_bkid_locked(it->id)) {
+                    memset(it->buf, 0, it->size);
+                    applied++;
+                    logf_("G4_BACKUP: 默认覆写 BKID 0x02cf02df (release_wo_lens) -> 0 (ENABLE, KV 无用户记录)");
+                }
             }
-            const g4backup_kv_entry_t *e = g4backup_kv_find_locked(0u, it->id);
-            if (e != NULL) {
-                uint32_t cpy = (e->size < it->size) ? (uint32_t)e->size : it->size;
-                memcpy(it->buf, g4backup_entry_data_const(e), cpy);
-                applied++;
-            } else if (g4backup_is_default_zero_bkid_locked(it->id)) {
-                memset(it->buf, 0, it->size);
-                applied++;
-                logf_("G4_BACKUP: 默认覆写 BKID 0x02cf02df (release_wo_lens) -> 0 (ENABLE, KV 无用户记录)");
-            }
+            uint32_t total_save = (uint32_t)g4backup_pending_save_count;
+            g4backup_clear_pending_save_locked();
+            logf_("G4_BACKUP: applied %u/%u persisted save keys over factory defaults (skipped_oob=%u)",
+                  applied, total_save, skipped_oob);
         }
-        uint32_t total_save = (uint32_t)g4backup_pending_save_count;
-        g4backup_clear_pending_save_locked();
-        logf_("G4_BACKUP: applied %u/%u persisted save keys over factory defaults", applied, total_save);
     }
 
     size_t hits = 0u;
@@ -1017,18 +1159,26 @@ static int g4backup_hook_write(uint32_t subsys, uint32_t id, const void *data)
     }
     uint16_t sz = g4backup_schema_lookup_locked(id);
     int rc = g4backup_kv_upsert_locked(0u, id, sz, data);
-    int need_flush = (rc == 0 && g4backup_dirty != 0);
+    int sync_flush = 0;
+    int deferred = 0;
+    if (rc == 0 && g4backup_dirty != 0) {
+        if (g4backup_debounce_ms > 0u && g4backup_schedule_flush_locked() == 0) {
+            deferred = 1;
+        } else {
+            sync_flush = 1;
+        }
+    }
     uint32_t wc = ++g4backup_write_log_calls;
     pthread_mutex_unlock(&g4backup_lock);
 
-    if (need_flush) {
+    if (sync_flush) {
         (void)g4backup_flush_if_dirty();
     }
-    if (wc <= 40u || need_flush || rc != 0) {
+    if (wc <= 40u || sync_flush || rc != 0) {
         uint8_t snap[4];
         g4backup_snapshot4(data, sz, snap);
-        logf_("G4_BACKUP: write #%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d flush=%d",
-              wc, subsys, id, (unsigned)sz, data, snap[0], snap[1], snap[2], snap[3], rc, need_flush);
+        logf_("G4_BACKUP: write #%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d sync=%d deb=%d",
+              wc, subsys, id, (unsigned)sz, data, snap[0], snap[1], snap[2], snap[3], rc, sync_flush, deferred);
     }
     return rc;
 }
@@ -1048,18 +1198,26 @@ static int g4backup_hook_write_vsize(uint32_t subsys, uint32_t id, const void *d
     }
     g4backup_schema_record_locked(id, size);
     int rc = g4backup_kv_upsert_locked(0u, id, (uint16_t)size, data);
-    int need_flush = (rc == 0 && g4backup_dirty != 0);
+    int sync_flush = 0;
+    int deferred = 0;
+    if (rc == 0 && g4backup_dirty != 0) {
+        if (g4backup_debounce_ms > 0u && g4backup_schedule_flush_locked() == 0) {
+            deferred = 1;
+        } else {
+            sync_flush = 1;
+        }
+    }
     uint32_t wc = ++g4backup_write_log_calls;
     pthread_mutex_unlock(&g4backup_lock);
 
-    if (need_flush) {
+    if (sync_flush) {
         (void)g4backup_flush_if_dirty();
     }
-    if (wc <= 40u || need_flush || rc != 0) {
+    if (wc <= 40u || sync_flush || rc != 0) {
         uint8_t snap[4];
         g4backup_snapshot4(data, (uint16_t)size, snap);
-        logf_("G4_BACKUP: write_vsize #%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d flush=%d",
-              wc, subsys, id, size, data, snap[0], snap[1], snap[2], snap[3], rc, need_flush);
+        logf_("G4_BACKUP: write_vsize #%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d sync=%d deb=%d",
+              wc, subsys, id, size, data, snap[0], snap[1], snap[2], snap[3], rc, sync_flush, deferred);
     }
     return rc;
 }
@@ -1079,18 +1237,26 @@ static int g4backup_hook_write_setting_attr(uint32_t attr, uint32_t subsys, uint
     }
     uint16_t sz = g4backup_schema_lookup_locked(id);
     int rc = g4backup_kv_upsert_locked(attr, id, sz, data);
-    int need_flush = (rc == 0 && g4backup_dirty != 0);
+    int sync_flush = 0;
+    int deferred = 0;
+    if (rc == 0 && g4backup_dirty != 0) {
+        if (g4backup_debounce_ms > 0u && g4backup_schedule_flush_locked() == 0) {
+            deferred = 1;
+        } else {
+            sync_flush = 1;
+        }
+    }
     uint32_t wc = ++g4backup_write_log_calls;
     pthread_mutex_unlock(&g4backup_lock);
 
-    if (need_flush) {
+    if (sync_flush) {
         (void)g4backup_flush_if_dirty();
     }
-    if (wc <= 40u || need_flush || rc != 0) {
+    if (wc <= 40u || sync_flush || rc != 0) {
         uint8_t snap[4];
         g4backup_snapshot4(data, sz, snap);
-        logf_("G4_BACKUP: write_setting_attr #%u attr=%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d flush=%d",
-              wc, attr, subsys, id, (unsigned)sz, data, snap[0], snap[1], snap[2], snap[3], rc, need_flush);
+        logf_("G4_BACKUP: write_setting_attr #%u attr=%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d sync=%d deb=%d",
+              wc, attr, subsys, id, (unsigned)sz, data, snap[0], snap[1], snap[2], snap[3], rc, sync_flush, deferred);
     }
     return rc;
 }
@@ -1117,11 +1283,15 @@ static int g4backup_hook_sync_all(void)
 static int g4backup_hook_reset_subsystem(uint32_t subsys, uint32_t arg1)
 {
     if (g4backup_is_g5_subsys(subsys)) {
+        pthread_mutex_lock(&g4backup_io_lock);
         pthread_mutex_lock(&g4backup_lock);
         g4backup_clear_pending_save_locked();
         g4backup_kv_clear_locked();
+        g4backup_first_dirty_mono_ms = 0u;
+        g4backup_last_write_mono_ms = 0u;
         (void)unlink(g4backup_store_path);
         pthread_mutex_unlock(&g4backup_lock);
+        pthread_mutex_unlock(&g4backup_io_lock);
         logf_("G4_BACKUP: reset_subsystem(0x%04x, %u) 已清空五代 KV (未触动四代 NVRAM)",
               subsys, arg1);
         return 0;
@@ -1132,11 +1302,15 @@ static int g4backup_hook_reset_subsystem(uint32_t subsys, uint32_t arg1)
 static int g4backup_hook_reset_all(uint32_t arg0)
 {
     (void)arg0;
+    pthread_mutex_lock(&g4backup_io_lock);
     pthread_mutex_lock(&g4backup_lock);
     g4backup_clear_pending_save_locked();
     g4backup_kv_clear_locked();
+    g4backup_first_dirty_mono_ms = 0u;
+    g4backup_last_write_mono_ms = 0u;
     (void)unlink(g4backup_store_path);
     pthread_mutex_unlock(&g4backup_lock);
+    pthread_mutex_unlock(&g4backup_io_lock);
     logf_("G4_BACKUP: reset_all 已仅清空五代 KV '%s' (严禁抹除四代原厂 BACKUP.BIN)",
           g4backup_store_path);
     return 0;
@@ -1190,6 +1364,9 @@ static inline void g4backup_install_hooks(uintptr_t app_base, uintptr_t mp5_base
         if (!g4backup_orig_reset_all)    g4backup_orig_reset_all    = (g4backup_reset_all_fn_t)dlsym(srch, "Backup_reset_all");
     }
 
+    if (app_base != 0u && g4backup_custom_got_hook_cb == NULL) {
+        g4backup_set_pending_save_range(app_base, app_base + 0x0A000000u);
+    }
     if (app_base != 0u) {
         g4backup_apply_got_slot(app_base, 0x0377acb8u, (void *)g4backup_hook_nread_multi,        "appFw.so GOT[Backup_nread_multi]");
         g4backup_apply_got_slot(app_base, 0x0377adb8u, (void *)g4backup_hook_nread_setting_attr, "appFw.so GOT[Backup_nread_setting_attr]");

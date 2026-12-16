@@ -6261,6 +6261,7 @@ static void *astra_thread(void *unused)
         uintptr_t v30_mp5_base = get_module_base_maps("libmp5.so");
         uintptr_t v30_ob5_base = get_module_base_maps("libOb5.so");
         g4media_install_c_fsys_got_hooks(app_base, v30_mp5_base, v30_ob5_base);
+        g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
         g4backup_install_hooks(app_base, v30_mp5_base);
         hook_got_slot(app_base, 0x0377ad38u, (void *)g5_hook_appfw_fopen, "appFw.so GOT[fopen]");
 
@@ -9101,6 +9102,7 @@ static void *real_heartbeat_thread(void *unused)
                         __atomic_store_n(&g4astra_sd_synced, 0, __ATOMIC_RELEASE);
                     } else {
                         g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
+                        g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
                     }
                 }
             }
