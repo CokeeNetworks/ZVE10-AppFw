@@ -356,6 +356,20 @@ static g4media_dev_cache_entry_t         g4media_dev_cache[G4MEDIA_DEV_CACHE_CAP
 static pthread_mutex_t                   g4media_cache_lock               = PTHREAD_MUTEX_INITIALIZER;
 typedef void (*g4media_unmount_cb_t)(uint8_t drv_letter);
 static g4media_unmount_cb_t              g4media_on_unmount_cb            = NULL;
+static volatile int                      g4media_enter_rec_synth_on_err   = 0;
+
+static inline void g4media_set_enter_rec_synth_on_err(int en)
+{
+    __atomic_store_n(&g4media_enter_rec_synth_on_err, en ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static inline int g4media_is_enter_rec_benign_rc(int rc)
+{
+    if (__atomic_load_n(&g4media_enter_rec_synth_on_err, __ATOMIC_ACQUIRE) != 0) {
+        return 1;
+    }
+    return (rc == -1 || (uint32_t)rc == 0x80010002u || rc == -38 || rc == -95);
+}
 
 static g4media_init_media_fn_t           g4media_orig_init_media          = NULL;
 static g4media_get_media_info_fn_t       g4media_orig_get_media_info      = NULL;
@@ -3031,11 +3045,23 @@ static int g4media_wrap_mpr_enter_rec(const void *in_param)
     if (g4media_orig_mpr_enter_rec != NULL) {
         logf_("G4_MEDIA_MPR: EnterRec ENTER(param=%p p0=0x%x p4=0x%x)", in_param, p0, p4);
         int rc = g4media_orig_mpr_enter_rec(in_param);
-        logf_("G4_MEDIA_MPR: EnterRec EXIT -> rc=%d", rc);
         if (rc == 0) {
+            logf_("G4_MEDIA_MPR: EnterRec EXIT -> rc=0");
             return 0;
         }
-        logf_("G4_MEDIA_MPR: EnterRec 返回非0 (%d)，回退合成 EVTID 0x1030", rc);
+        const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
+        int card_ok = (!api->available)
+            ? 1
+            : g4media_probe_phys_card_present_in_g4(g4media_get_slot1_media_id(), NULL, 0u, NULL);
+        int synth_cfg = __atomic_load_n(&g4media_enter_rec_synth_on_err, __ATOMIC_ACQUIRE);
+        logf_("G4_MEDIA_MPR: EnterRec EXIT -> rc=%d (0x%08x) card_ok=%d synth_cfg=%d",
+              rc, (unsigned)rc, card_ok, synth_cfg);
+        if (!card_ok || !g4media_is_enter_rec_benign_rc(rc)) {
+            logf_("G4_MEDIA_MPR_WARN: EnterRec 返回真实故障码 rc=%d (0x%08x)，原样透传绝不伪造 0x1030",
+                  rc, (unsigned)rc);
+            return rc;
+        }
+        logf_("G4_MEDIA_MPR: EnterRec 返回白名单跨代虚警 (%d)，回退合成 EVTID 0x1030", rc);
     } else {
         logf_("G4_MEDIA_MPR: EnterRec orig=NULL (p0=0x%x p4=0x%x) -> synth EVTID 0x1030", p0, p4);
     }
@@ -3054,11 +3080,18 @@ static int g4media_wrap_mpr_exit_rec(const void *in_param)
     if (g4media_orig_mpr_exit_rec != NULL) {
         logf_("G4_MEDIA_MPR: ExitRec ENTER(param=%p p0=0x%x)", in_param, p0);
         int rc = g4media_orig_mpr_exit_rec(in_param);
-        logf_("G4_MEDIA_MPR: ExitRec EXIT -> rc=%d", rc);
         if (rc == 0) {
+            logf_("G4_MEDIA_MPR: ExitRec EXIT -> rc=0");
             return 0;
         }
-        logf_("G4_MEDIA_MPR: ExitRec 返回非0 (%d)，回退合成 EVTID 0x1031", rc);
+        int synth_cfg = __atomic_load_n(&g4media_enter_rec_synth_on_err, __ATOMIC_ACQUIRE);
+        logf_("G4_MEDIA_MPR: ExitRec EXIT -> rc=%d (0x%08x) synth_cfg=%d", rc, (unsigned)rc, synth_cfg);
+        if (!g4media_is_enter_rec_benign_rc(rc)) {
+            logf_("G4_MEDIA_MPR_WARN: ExitRec 返回非白名单错误 rc=%d (0x%08x)，原样透传",
+                  rc, (unsigned)rc);
+            return rc;
+        }
+        logf_("G4_MEDIA_MPR: ExitRec 返回白名单非0 (%d)，回退合成 EVTID 0x1031", rc);
     } else {
         logf_("G4_MEDIA_MPR: ExitRec orig=NULL (p0=0x%x) -> synth EVTID 0x1031", p0);
     }

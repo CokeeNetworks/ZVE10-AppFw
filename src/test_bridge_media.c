@@ -2526,6 +2526,31 @@ int main(void)
     TEST_ASSERT(g4media_wrap_mpr_exit_rec(exit_in) == 0);
     TEST_ASSERT(g_mock_mpr_evt_calls == 4 && g_mock_mpr_last_evt == 0x1031u);
 
+    /* 19d. I7: 真实媒体/空间故障码 (-28/-5) 与空卡槽下的 -1 绝不伪造 0x1030，原样透传错误码 */
+    g4media_orig_mpr_enter_rec = mock_real_mpr_enter_rec;
+    g4media_set_enter_rec_synth_on_err(0);
+    g_mock_mpr_enter_rec_rc = -28;
+    TEST_ASSERT(g4media_wrap_mpr_enter_rec(enter_in) == -28);
+    TEST_ASSERT(g_mock_mpr_evt_calls == 4);
+    g_mock_mpr_enter_rec_rc = -5;
+    TEST_ASSERT(g4media_wrap_mpr_enter_rec(enter_in) == -5);
+    TEST_ASSERT(g_mock_mpr_evt_calls == 4);
+
+    g4media_fsys_api_t saved_fsys_19 = g4media_g4_fsys;
+    g4media_query_inout_fn_t saved_qio_19 = g4media_custom_query_inout;
+    g4media_g4_fsys.resolved = 1;
+    g4media_g4_fsys.available = 1;
+    g4media_g4_fsys.get_mount_drives = mock_g4_get_mount_drives;
+    g4media_g4_fsys.get_drive_letter = mock_g4_get_drive_letter;
+    g4media_custom_query_inout = mock_query_inout_g4;
+    g_mock_sd_inserted = 0;
+    g_mock_sd_mounted = 0;
+    g_mock_mpr_enter_rec_rc = -1;
+    TEST_ASSERT(g4media_wrap_mpr_enter_rec(enter_in) == -1);
+    TEST_ASSERT(g_mock_mpr_evt_calls == 4);
+    g4media_g4_fsys = saved_fsys_19;
+    g4media_custom_query_inout = saved_qio_19;
+
     uint32_t still_in[4] = { 1u, 2u, 3u, 4u };
     uint32_t still_out[2] = { 0u, 0u };
     TEST_ASSERT(g4media_wrap_mpr_record_still(still_in, still_out) == 7);

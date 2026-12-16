@@ -5817,6 +5817,25 @@ static int g5_hook_appfw_in_set_keylist(void *self, int cb_id, const void *list,
     return g_orig_g5_in_set_keylist ? g_orig_g5_in_set_keylist(self, cb_id, list, count) : 0;
 }
 
+static int spawn(void *(*fn)(void *), size_t stack, const char *name);
+static volatile int g_poweroff_pulse_inflight = 0;
+
+static void *g5_poweroff_pulse_thread(void *arg)
+{
+    (void)arg;
+    (void)g4backup_flush_if_dirty();
+    if (g5_inject_raw_infra_event(0x0002u, 1, 0u) == 0) {
+        usleep(30000);
+        g5_inject_raw_infra_event(0x0002u, 0, 1u);
+    } else {
+        g5_send_internal_event(0x020f0005u);
+        usleep(30000);
+        g5_send_internal_event(0x020f0004u);
+    }
+    __atomic_store_n(&g_poweroff_pulse_inflight, 0, __ATOMIC_RELEASE);
+    return NULL;
+}
+
 static void g5_real_diag_input_cb(int ch, void *ev_ptr)
 {
     if (!ev_ptr) return;
@@ -5840,19 +5859,20 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
         g5_inject_raw_infra_event(ev->event_code, ev->status, ev->prev_status);
     }
 
-    /* ZV-E10 二段电源拨片 OFF (0x01d2): 先刷盘五代 KV 设置，再注入五代原始 KEY_TACT_POWER (0x0002) st=1->0 触发正常关机 */
+    /* ZV-E10 二段电源拨片 OFF (0x01d2): 异步交由工作线程刷盘 KV 并发送 0x0002 st=1->0，避免在输入回调内阻塞休眠 */
     if (ev->event_code == 0x01d2u && ev->status == 1 && ev->prev_status != 1u &&
         g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
-        (void)g4backup_flush_if_dirty();
-        logf_("G5_IN_POWER_OFF_BRIDGE: 检测到电源拨片拨至 OFF (0x01d2 st=1 prev=%u)，注入五代 KEY_TACT_POWER (0x0002)!",
-              ev->prev_status);
-        if (g5_inject_raw_infra_event(0x0002u, 1, 0u) == 0) {
-            usleep(30000);
-            g5_inject_raw_infra_event(0x0002u, 0, 1u);
-        } else {
-            g5_send_internal_event(0x020f0005u);
-            usleep(30000);
-            g5_send_internal_event(0x020f0004u);
+        if (__atomic_exchange_n(&g_poweroff_pulse_inflight, 1, __ATOMIC_ACQ_REL) == 0) {
+            logf_("G5_IN_POWER_OFF_BRIDGE: 检测到电源拨片拨至 OFF (0x01d2 st=1 prev=%u)，异步唤醒 poweroff_pulse 注入 KEY_TACT_POWER (0x0002)",
+                  ev->prev_status);
+            if (spawn(g5_poweroff_pulse_thread, 64u * 1024u, "poweroff_pulse") != 0) {
+                __atomic_store_n(&g_poweroff_pulse_inflight, 0, __ATOMIC_RELEASE);
+                if (g5_inject_raw_infra_event(0x0002u, 1, 0u) == 0) {
+                    g5_inject_raw_infra_event(0x0002u, 0, 1u);
+                } else {
+                    g5_send_internal_event(0x020f0005u);
+                }
+            }
         }
     }
 }
@@ -6264,6 +6284,7 @@ static void *astra_thread(void *unused)
         /* DAG 2: 存储挂载与拍摄联锁层 (根除 No SD Card，获取 DCF 句柄，解锁 allowRecord: 1) */
         uintptr_t mpr_base = get_module_base_maps("libmpr.so");
         g4media_on_unmount_cb = g4astra_on_sd_unmounted_cb;
+        g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
         init_bridge_media(app_base, mpr_base);
         uintptr_t v30_mp5_base = get_module_base_maps("libmp5.so");
         uintptr_t v30_ob5_base = get_module_base_maps("libOb5.so");
@@ -7548,7 +7569,7 @@ static uint32_t g5_hook_caution_nolens_check(void)
     return g_orig_caution_nolens_check ? g_orig_caution_nolens_check() : 0u;
 }
 
-/* 硬件关机断电修复：跳过五代 mpr::PowerOff(0x1024) 无限等待，先 KV 落盘 + sync 再放行至 UPM 握手 -> /sys/power/state=mem */
+/* 硬件关机断电修复：跳过五代 mpr::PowerOff(0x1024) 无限等待，仅刷新 KV（全盘 sync() 留在 [4/4] write_power_state 执行一次） */
 static void g5_hook_mpr_power_off(const void *in, uint32_t *out_err)
 {
     (void)in;
@@ -7556,11 +7577,10 @@ static void g5_hook_mpr_power_off(const void *in, uint32_t *out_err)
     __atomic_store_n(&g_poweroff_seq_ts_ms, (now_ms == 0u) ? 1u : now_ms, __ATOMIC_RELEASE);
     __atomic_store_n(&g_in_poweroff_seq, 1, __ATOMIC_RELEASE);
     int fl = g4backup_flush_if_dirty();
-    sync();
     if (out_err) {
         *out_err = 0u;
     }
-    logf_("POWEROFF_STAGE: [1/4] 拦截 mpr::PowerOff (0x02b1bce4): kv_flush=%d + sync() 完成，跳过 0x1024 死等放行进入 UPM 断电链",
+    logf_("POWEROFF_STAGE: [1/4] 拦截 mpr::PowerOff (0x02b1bce4): kv_flush=%d 完成，跳过 0x1024 死等与冗余全盘 sync()，放行进入 UPM 断电链",
           fl);
 }
 
@@ -9110,6 +9130,7 @@ static void *real_heartbeat_thread(void *unused)
                     } else {
                         g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
                         g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
+                        g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
                     }
                 }
             }
