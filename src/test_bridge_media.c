@@ -865,6 +865,74 @@ static void test_backup_release_wo_lens_default_and_user_override(void)
     (void)unlink(kv_path);
 }
 
+static void test_backup_disp_histogram_default_and_user_override(void)
+{
+    const char *kv_path = "/tmp/test_g5_backup_hist_f3.kv";
+    (void)unlink(kv_path);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    /* Case 1: 首次开机无 KV 记录 -> 虚拟默认 0 (VALID)，save overlay 与 nread 均返回 0 且不写脏盘 */
+    enum { N_SAVE = 2050 };
+    uint32_t *save_ids = (uint32_t *)calloc(N_SAVE + 1u, sizeof(uint32_t));
+    uint8_t  *save_vals = (uint8_t *)calloc(N_SAVE, sizeof(uint8_t));
+    void    **save_bufs = (void **)calloc(N_SAVE, sizeof(void *));
+    uint32_t *save_sizes = (uint32_t *)calloc(N_SAVE, sizeof(uint32_t));
+    TEST_ASSERT(save_ids && save_vals && save_bufs && save_sizes);
+
+    save_ids[0] = G4BACKUP_BKID_VALID_DISP_HISTOGRAM;
+    save_bufs[0] = &save_vals[0];
+    save_sizes[0] = 1u;
+    for (size_t i = 1u; i < N_SAVE; i++) {
+        save_ids[i] = 0x02cf1400u + (uint32_t)i;
+        save_bufs[i] = &save_vals[i];
+        save_sizes[i] = 1u;
+    }
+    save_ids[N_SAVE] = 0u;
+
+    TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
+    save_vals[0] = 1u; /* 模拟 appFw 填充出厂 INVALID(1) */
+    uint32_t mr_ids[2] = { 0x02cf2400u, 0u };
+    uint8_t mr_v = 0u;
+    void *mr_bufs[1] = { &mr_v };
+    uint32_t mr_sz[1] = { 1u };
+    (void)g4backup_hook_nread_multi(mr_ids, mr_bufs, mr_sz);
+    TEST_ASSERT(save_vals[0] == 0u);
+
+    uint8_t b = 0xffu;
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_VALID_DISP_HISTOGRAM, &b, 1u) == 1 && b == 0u);
+    TEST_ASSERT(g4backup_dirty == 0 && g4backup_kv_count == 0u);
+
+    /* Case 2: disp_histogram=0 禁用默认覆写后 -> 无 KV 时不再拦截 nread，也不覆写 save_vals[0] */
+    g4backup_set_disp_histogram_default(0);
+    b = 0xffu;
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_VALID_DISP_HISTOGRAM, &b, 1u) == -1);
+    TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
+    save_vals[0] = 1u;
+    (void)g4backup_hook_nread_multi(mr_ids, mr_bufs, mr_sz);
+    TEST_ASSERT(save_vals[0] == 1u);
+
+    /* Case 3: 恢复默认使能并由用户写入 INVALID(1) -> 重启后 KV=1 胜过虚拟默认 0 */
+    g4backup_set_disp_histogram_default(1);
+    uint8_t one = 1u;
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_VALID_DISP_HISTOGRAM, &one) == 0);
+    TEST_ASSERT(g4backup_hook_sync_subsystem(0x02cfu) == 0);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    save_vals[0] = 0u;
+    TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
+    save_vals[0] = 0u;
+    (void)g4backup_hook_nread_multi(mr_ids, mr_bufs, mr_sz);
+    TEST_ASSERT(save_vals[0] == 1u);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_VALID_DISP_HISTOGRAM, &b, 1u) == 1 && b == 1u);
+
+    free(save_ids);
+    free(save_vals);
+    free(save_bufs);
+    free(save_sizes);
+    (void)unlink(kv_path);
+}
 
 /* =========================================================================
  * 新增测试 25~27：Backup KV 脏标记/边界、AVBBC/DMM 边界、WBI 电源符号与关机状态机
@@ -1259,7 +1327,7 @@ static void test_astra_ini_config_and_sd_sync(void)
     g4astra_cfg_set_defaults(&cfg);
     TEST_ASSERT(cfg.efcs == 1 && cfg.force_photo == 0 && cfg.kv_debounce_ms == 500 &&
                 cfg.usb_conflict_wait_ms == 3000 && cfg.auto_export_logs == 1 &&
-                cfg.boot_still_guard == 1);
+                cfg.boot_still_guard == 1 && cfg.disp_histogram == 1);
 
     static const char sample_ini[] =
         "\xef\xbb\xbf# comment line\r\n"
@@ -1272,6 +1340,7 @@ static void test_astra_ini_config_and_sd_sync(void)
         "enter_rec_synth_on_err = 1\r\n"
         "usb_conflict_wait_ms = 12 ; clamped to 80\r\n"
         "boot_still_guard = 0\r\n"
+        "disp_histogram = 0\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1283,6 +1352,7 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.enter_rec_synth_on_err == 1);
     TEST_ASSERT(cfg.usb_conflict_wait_ms == 80);
     TEST_ASSERT(cfg.boot_still_guard == 0);
+    TEST_ASSERT(cfg.disp_histogram == 0);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -2938,7 +3008,11 @@ int main(void)
     test_unified_g5_internal_event_bus();
     printf("[PASS 35] 五代内部事件总线 {ev,0,1,0} 包格式与 0x020f0004/0005 统一通过\n");
 
+    /* 36. F3: DISP 直方图门禁 BKID 0x02cf0cb0 默认 VALID(0) 与用户 KV 覆写校验 */
+    test_backup_disp_histogram_default_and_user_override();
+    printf("[PASS 36] DISP 实时直方图 BKID 0x02cf0cb0 默认 VALID(0) 与开关覆写通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 35 项单元测试全部通过！===\n");
+    printf("=== 全部 36 项单元测试全部通过！===\n");
     return 0;
 }

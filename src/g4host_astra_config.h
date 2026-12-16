@@ -48,6 +48,7 @@ typedef struct {
     int      enter_rec_synth_on_err;
     int      usb_conflict_wait_ms;
     int      boot_still_guard;
+    int      disp_histogram;
     int      verbose_diag;
     uint32_t loaded_from_internal;
     uint32_t synced_from_sd;
@@ -63,6 +64,7 @@ static g4astra_cfg_t   g4astra_cfg = {
     0,     /* enter_rec_synth_on_err */
     3000,  /* usb_conflict_wait_ms */
     1,     /* boot_still_guard */
+    1,     /* disp_histogram */
     0,     /* verbose_diag */
     0u,    /* loaded_from_internal */
     0u     /* synced_from_sd */
@@ -80,6 +82,7 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->enter_rec_synth_on_err = 0;
     cfg->usb_conflict_wait_ms   = 3000;
     cfg->boot_still_guard       = 1;
+    cfg->disp_histogram         = 1;
     cfg->verbose_diag           = 0;
     cfg->loaded_from_internal   = 0u;
     cfg->synced_from_sd         = 0u;
@@ -191,6 +194,8 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->usb_conflict_wait_ms = g4astra_parse_int_clamped(val, 80, 10000, cfg->usb_conflict_wait_ms);
     } else if (g4astra_ascii_strieq(key, "boot_still_guard")) {
         cfg->boot_still_guard = g4astra_parse_bool(val, cfg->boot_still_guard);
+    } else if (g4astra_ascii_strieq(key, "disp_histogram")) {
+        cfg->disp_histogram = g4astra_parse_bool(val, cfg->disp_histogram);
     } else if (g4astra_ascii_strieq(key, "verbose_diag")) {
         cfg->verbose_diag = g4astra_parse_bool(val, cfg->verbose_diag);
     }
@@ -325,13 +330,13 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.force_photo, snap.no_fallback,
           snap.auto_export_logs, snap.kv_debounce_ms,
           snap.enter_rec_synth_on_err, snap.usb_conflict_wait_ms,
-          snap.boot_still_guard, snap.verbose_diag);
+          snap.boot_still_guard, snap.disp_histogram, snap.verbose_diag);
 }
 
 static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg_t *cfg)
@@ -367,11 +372,13 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "usb_conflict_wait_ms=%d\n"
         "# 1=One-shot clamp Movie/S&Q -> STILL_P on boot, 0=Allow Movie/S&Q across clean boots\n"
         "boot_still_guard=%d\n"
+        "# 1=Enable DISP live histogram default (BKID 0x02cf0cb0=0 VALID), 0=Factory default\n"
+        "disp_histogram=%d\n"
         "# 1=Verbose diagnostics, 0=Normal\n"
         "verbose_diag=%d\n",
         c.efcs, c.force_photo, c.no_fallback, c.auto_export_logs,
         c.kv_debounce_ms, c.enter_rec_synth_on_err,
-        c.usb_conflict_wait_ms, c.boot_still_guard, c.verbose_diag);
+        c.usb_conflict_wait_ms, c.boot_still_guard, c.disp_histogram, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
 }
@@ -639,6 +646,14 @@ static inline int g4astra_cfg_get_boot_still_guard(void)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.boot_still_guard;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_disp_histogram(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.disp_histogram;
     pthread_mutex_unlock(&g4astra_cfg_lock);
     return v;
 }

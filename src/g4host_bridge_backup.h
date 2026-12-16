@@ -60,8 +60,9 @@ extern "C" {
 
 static void logf_(const char *fmt, ...);
 
-#define G4BACKUP_SUBSYS_G5            0x02cfu
-#define G4BACKUP_BKID_RELEASE_WO_LENS 0x02cf02dfu /* BKID_APP_setting_release_wo_lens: 0=ENABLE, 1=DISABLE (1 B) */
+#define G4BACKUP_SUBSYS_G5               0x02cfu
+#define G4BACKUP_BKID_RELEASE_WO_LENS    0x02cf02dfu /* BKID_APP_setting_release_wo_lens: 0=ENABLE, 1=DISABLE (1 B) */
+#define G4BACKUP_BKID_VALID_DISP_HISTOGRAM 0x02cf0cb0u /* BKID_VALID_DISP_FUNC_HISTOGRAM: 0=VALID, 1=INVALID (1 B) */
 #define G4BACKUP_FILE_MAGIC           0x354B4247u /* "GBK5" */
 #define G4BACKUP_FILE_VERSION       1u
 #define G4BACKUP_MAX_VAL_SIZE       4096u
@@ -271,10 +272,20 @@ static inline g4backup_kv_entry_t *g4backup_kv_find_locked(uint32_t attr, uint32
     return NULL;
 }
 
+static int g4backup_enable_hist_default = 1;
+
 static inline int g4backup_is_default_zero_bkid_locked(uint32_t id)
 {
-    return (id == G4BACKUP_BKID_RELEASE_WO_LENS &&
-            g4backup_kv_find_locked(0u, id) == NULL);
+    int match = (id == G4BACKUP_BKID_RELEASE_WO_LENS) ||
+                (g4backup_enable_hist_default != 0 && id == G4BACKUP_BKID_VALID_DISP_HISTOGRAM);
+    return (match && g4backup_kv_find_locked(0u, id) == NULL);
+}
+
+static inline void g4backup_set_disp_histogram_default(int enable)
+{
+    pthread_mutex_lock(&g4backup_lock);
+    g4backup_enable_hist_default = enable ? 1 : 0;
+    pthread_mutex_unlock(&g4backup_lock);
 }
 
 static inline int g4backup_kv_upsert_locked(uint32_t attr, uint32_t id, uint16_t size, const void *data)
@@ -495,6 +506,7 @@ static inline void g4backup_reset_all_state_for_test(void)
     g4backup_schema_count = 0u;
     g4backup_loaded = 0;
     g4backup_dirty = 0;
+    g4backup_enable_hist_default = 1;
     g4backup_debounce_ms = 500u;
     g4backup_max_defer_ms = 2000u;
     g4backup_first_dirty_mono_ms = 0u;
@@ -876,7 +888,9 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                 } else if (g4backup_is_default_zero_bkid_locked(it->id)) {
                     memset(it->buf, 0, it->size);
                     applied++;
-                    logf_("G4_BACKUP: 默认覆写 BKID 0x02cf02df (release_wo_lens) -> 0 (ENABLE, KV 无用户记录)");
+                    logf_("G4_BACKUP: 默认覆写 BKID 0x%08x (%s) -> 0 (ENABLE/VALID, KV 无用户记录)",
+                          it->id,
+                          (it->id == G4BACKUP_BKID_VALID_DISP_HISTOGRAM) ? "disp_histogram" : "release_wo_lens");
                 }
             }
             uint32_t total_save = (uint32_t)g4backup_pending_save_count;

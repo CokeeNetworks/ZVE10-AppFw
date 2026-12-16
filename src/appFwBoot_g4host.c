@@ -3546,6 +3546,24 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
         }
     }
 
+    static volatile uint32_t g_vdf_hist_live_cnt = 0u;
+    int is_vdf_hist = 0;
+    uint8_t hist_en = 0u, hist_rep = 0u, hist_sgl = 0u;
+    uint16_t hist_dmm_h = 0u;
+    uint32_t hist_addr = 0u;
+    if (msg != NULL && qid == 0x0059000eu) {
+        msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 20u;
+        const uint8_t *vp = (const uint8_t *)msg;
+        if (msz >= 20u && g5_probe_u16le(&vp[0]) == 0x2001u && g5_probe_u16le(&vp[2]) == 0x0204u) {
+            is_vdf_hist = 1;
+            hist_en = vp[8];
+            hist_rep = vp[9];
+            hist_sgl = vp[10];
+            hist_dmm_h = g5_probe_u16le(&vp[12]);
+            hist_addr = g5_probe_u32le(&vp[16]);
+        }
+    }
+
 #if ASTRA_ENABLE_IPC_PROBE
     uint32_t reply_qid = 0u;
     uint8_t hdr[24];
@@ -3564,6 +3582,15 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
 #endif
 
     int rc = g_probe_osal_snd_msg ? g_probe_osal_snd_msg(qid, msg) : -1;
+
+    if (is_vdf_hist) {
+        uint32_t hc = __sync_add_and_fetch(&g_vdf_hist_live_cnt, 1u);
+        if (hc <= 16u || rc != 0) {
+            logf_("G5_VDF_HIST_LIVE #%u: en=%u rep=%u sgl=%u dmm=0x%04x addr=0x%08x rc=%d",
+                  hc, (unsigned)hist_en, (unsigned)hist_rep, (unsigned)hist_sgl,
+                  (unsigned)hist_dmm_h, hist_addr, rc);
+        }
+    }
 
 #if ASTRA_ENABLE_IPC_PROBE
     if (!watch || msg == NULL) {
@@ -6182,6 +6209,7 @@ static void *astra_thread(void *unused)
         uintptr_t v30_ob5_base = get_module_base_maps("libOb5.so");
         g4media_install_c_fsys_got_hooks(app_base, v30_mp5_base, v30_ob5_base);
         g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
+        g4backup_set_disp_histogram_default(g4astra_cfg_get_disp_histogram());
         g4backup_install_hooks(app_base, v30_mp5_base);
         hook_got_slot(app_base, 0x0377ad38u, (void *)g5_hook_appfw_fopen, "appFw.so GOT[fopen]");
 
@@ -9007,6 +9035,7 @@ static void *real_heartbeat_thread(void *unused)
                     } else {
                         g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
                         g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
+                        g4backup_set_disp_histogram_default(g4astra_cfg_get_disp_histogram());
                         g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
                     }
                 }
