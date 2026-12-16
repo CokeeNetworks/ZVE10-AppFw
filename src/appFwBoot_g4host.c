@@ -6274,6 +6274,8 @@ static void *astra_thread(void *unused)
 
         /* DAG 5: USB 模式与供电状态桥接层 (放行 Jack 插入/拔出，对齐 Gadget 掩码，消除 line 190 断言) */
         uintptr_t usb_base = get_module_base_maps("libUsbControl.so");
+        g_g4usb_pre_msc_flush_cb = g4backup_flush_if_dirty;
+        g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
         init_bridge_usb(app_base, usb_base);
 
         /* OSAL IPC 跨代收发只读诊断探针 (观测 0x00030001 / 0x00020002 / 0x0059000e / 0x0061003c) */
@@ -9097,6 +9099,8 @@ static void *real_heartbeat_thread(void *unused)
                 if (__atomic_exchange_n(&g4astra_sd_synced, 1, __ATOMIC_ACQ_REL) == 0) {
                     if (g4astra_cfg_sync_with_sd_root("/mnt/sd", ASTRA_INI_PATH, LOG_DIR) != 0) {
                         __atomic_store_n(&g4astra_sd_synced, 0, __ATOMIC_RELEASE);
+                    } else {
+                        g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
                     }
                 }
             }

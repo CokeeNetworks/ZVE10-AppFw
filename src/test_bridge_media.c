@@ -1329,6 +1329,94 @@ static void test_astra_ini_config_and_sd_sync(void)
     g4astra_cfg_init(NULL);
 }
 
+static int s_mock_pre_msc_flush_calls = 0;
+static int mock_pre_msc_flush(void)
+{
+    s_mock_pre_msc_flush_calls++;
+    return 0;
+}
+
+static int s_mock_orig_wait_conflict_calls = 0;
+static int mock_orig_wait_conflict(void *seq_obj)
+{
+    (void)seq_obj;
+    s_mock_orig_wait_conflict_calls++;
+    return 123;
+}
+
+typedef struct {
+    uintptr_t seq_obj_addr;
+    uintptr_t empty_end;
+} mock_wait_clear_arg_t;
+
+static void *mock_wait_clear_worker(void *arg)
+{
+    mock_wait_clear_arg_t *a = (mock_wait_clear_arg_t *)arg;
+    usleep(30000);
+    *(volatile uintptr_t *)(a->seq_obj_addr + 0xf0u) = a->empty_end;
+    return NULL;
+}
+
+static void test_usb_conflict_wait_and_key_cache(void)
+{
+    g4usb_pre_msc_flush_cb_t saved_flush = g_g4usb_pre_msc_flush_cb;
+    int (*saved_orig_wait)(void *) = g4usb_orig_wait_conflict;
+    uint32_t saved_max_ms = g_g4usb_conflict_wait_max_ms;
+    int saved_host_ready = g_g4usb_real_host_ready;
+    int saved_seen = g_g4usb_jack_seen;
+    int saved_st1 = g_g4usb_jack_state[1];
+
+    s_mock_pre_msc_flush_calls = 0;
+    s_mock_orig_wait_conflict_calls = 0;
+    g_g4usb_pre_msc_flush_cb = mock_pre_msc_flush;
+    g4usb_orig_wait_conflict = mock_orig_wait_conflict;
+    g4usb_set_conflict_wait_ms(200u);
+
+    uint8_t fake_seq[0x100];
+    uint32_t wait_item[3] = { 0u, 0u, 0x0044u };
+    memset(fake_seq, 0, sizeof(fake_seq));
+    *(uint32_t *)(fake_seq + 4u) = 0x297u;
+    *(uintptr_t *)(fake_seq + 0xecu) = (uintptr_t)&wait_item[0];
+    *(uintptr_t *)(fake_seq + 0xf0u) = (uintptr_t)&wait_item[3];
+
+    /* 1. 冲突序列在 30ms 后自然释放 -> 等待循环退出并调用 orig_wait_conflict 返回 123 */
+    mock_wait_clear_arg_t warg = { (uintptr_t)fake_seq, (uintptr_t)&wait_item[0] };
+    pthread_t th;
+    TEST_ASSERT(pthread_create(&th, NULL, mock_wait_clear_worker, &warg) == 0);
+    int rc1 = g4usb_hook_wait_conflict(fake_seq);
+    (void)pthread_join(th, NULL);
+    TEST_ASSERT(rc1 == 123);
+    TEST_ASSERT(s_mock_pre_msc_flush_calls == 1);
+    TEST_ASSERT(s_mock_orig_wait_conflict_calls == 1);
+
+    /* 2. 冲突序列持续卡死超过 max_ms (80ms) -> 兜底返回 0 绕过且不重复调用 orig_wait_conflict */
+    g4usb_set_conflict_wait_ms(80u);
+    *(uintptr_t *)(fake_seq + 0xf0u) = (uintptr_t)&wait_item[3];
+    int rc2 = g4usb_hook_wait_conflict(fake_seq);
+    TEST_ASSERT(rc2 == 0);
+    TEST_ASSERT(s_mock_pre_msc_flush_calls == 2);
+    TEST_ASSERT(s_mock_orig_wait_conflict_calls == 1);
+
+    /* 3. GetPhyKeyStatusCache 在 g_g4usb_jack_seen == 1 时直接命中内存缓存而不跨库查询 */
+    g_g4usb_real_host_ready = 1;
+    __atomic_store_n(&g_g4usb_jack_state[1], 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
+    uint32_t q_before = g_g4usb_jack_query_calls;
+    uint32_t h_before = g_g4usb_jack_cache_hits;
+    uint32_t out_data[4] = { 0u, 0u, 0u, 0u };
+    int kst = g4usb_hook_ob5_GetPhyKeyStatusCache(NULL, G5_PHY_KEYCODE_USB_JACK, out_data);
+    TEST_ASSERT(kst == 1 && out_data[2] == 1u);
+    TEST_ASSERT(g_g4usb_jack_query_calls == q_before);
+    TEST_ASSERT(g_g4usb_jack_cache_hits == h_before + 1u);
+
+    g_g4usb_pre_msc_flush_cb = saved_flush;
+    g4usb_orig_wait_conflict = saved_orig_wait;
+    g4usb_set_conflict_wait_ms(saved_max_ms);
+    g_g4usb_real_host_ready = saved_host_ready;
+    __atomic_store_n(&g_g4usb_jack_seen, saved_seen, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_jack_state[1], saved_st1, __ATOMIC_RELEASE);
+}
+
 static void test_avbbc_210_dump_and_adf_peak_tbl(void)
 {
     g4media_send_msg_to_avbbc_fn_t saved_tx = g4media_orig_send_msg_to_avbbc;
@@ -2543,7 +2631,11 @@ int main(void)
     test_astra_ini_config_and_sd_sync();
     printf("[PASS 30] astra.ini 热配置解析、SD 卡双向同步与自动日志导出通过\n");
 
+    /* 31. I5: USB ConflictLock 轮询等待释放/超时兜底 与 GetPhyKeyStatusCache 内存缓存命中 */
+    test_usb_conflict_wait_and_key_cache();
+    printf("[PASS 31] USB ConflictLock 轮询等待与 GetPhyKeyStatusCache 缓存命中校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 30 项单元测试全部通过！===\n");
+    printf("=== 全部 31 项单元测试全部通过！===\n");
     return 0;
 }

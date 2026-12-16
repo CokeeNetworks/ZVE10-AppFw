@@ -85,6 +85,21 @@ static volatile uint32_t g_g4usb_seq297_run_cnt = 0u;
 static volatile uint32_t g_g4usb_seq294_run_cnt = 0u;
 static volatile uint32_t g_g4usb_qdisp_stall_ticks = 0u;
 
+/* I5: ConflictLock 等待保护与 USB 键态缓存命中计数器 */
+typedef int (*g4usb_pre_msc_flush_cb_t)(void);
+static g4usb_pre_msc_flush_cb_t g_g4usb_pre_msc_flush_cb = NULL;
+static volatile uint32_t        g_g4usb_conflict_wait_max_ms = 3000u;
+static volatile uint32_t        g_g4usb_conflict_step_ms = 50u;
+static volatile uint32_t        g_g4usb_jack_cache_hits = 0u;
+static volatile uint32_t        g_g4usb_jack_query_calls = 0u;
+
+static inline void g4usb_set_conflict_wait_ms(uint32_t max_ms)
+{
+    if (max_ms < 80u) max_ms = 80u;
+    if (max_ms > 10000u) max_ms = 10000u;
+    __atomic_store_n(&g_g4usb_conflict_wait_max_ms, max_ms, __ATOMIC_RELEASE);
+}
+
 /* ----------------------------------------------------------------------------
  * 2. 常量与协议命令字定义 (Constants & IPC Signatures)
  * ---------------------------------------------------------------------------- */
@@ -299,6 +314,7 @@ static inline void *g4usb_resolve_usb_ctrl_instance(void)
 /* 读取四代 libUsbControl::GetJackStatus(this, local_type) 实时状态 */
 static inline int g4usb_query_g4_jack_status(uint32_t local_type)
 {
+    __sync_add_and_fetch(&g_g4usb_jack_query_calls, 1u);
     void *ctrl = g4usb_resolve_usb_ctrl_instance();
     if (ctrl && g_g4usb_usb_base) {
         typedef int (*g4usb_get_jack_fn_t)(void *this_ptr, uint32_t jack_type);
@@ -322,13 +338,14 @@ static inline int g4usb_query_g4_jack_status(uint32_t local_type)
             int st = cached_fn(ctrl, local_type);
             int norm = (st != 0) ? 1 : 0;
             if (local_type >= 1u && local_type <= 4u) {
-                g_g4usb_jack_state[local_type] = norm;
+                __atomic_store_n(&g_g4usb_jack_state[local_type], norm, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
             }
             return norm;
         }
     }
     if (local_type >= 1u && local_type <= 4u) {
-        return g_g4usb_jack_state[local_type] ? 1 : 0;
+        return __atomic_load_n(&g_g4usb_jack_state[local_type], __ATOMIC_ACQUIRE) ? 1 : 0;
     }
     return 0;
 }
@@ -411,7 +428,15 @@ static int g4usb_hook_ob5_GetPhyKeyStatusCache(void *self, int phys_keycode, uin
 
     uint32_t local = 0u;
     if (g_g4usb_real_host_ready && g4usb_keycode_to_local_jack((uint32_t)phys_keycode, &local)) {
-        int real_st = g4usb_query_g4_jack_status(local);
+        int real_st;
+        if (__atomic_load_n(&g_g4usb_jack_seen, __ATOMIC_ACQUIRE) != 0 &&
+            local >= 1u && local <= 4u) {
+            __sync_add_and_fetch(&g_g4usb_jack_cache_hits, 1u);
+            real_st = (__atomic_load_n(&g_g4usb_jack_state[local], __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+        } else {
+            real_st = g4usb_query_g4_jack_status(local);
+            __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
+        }
         if (out_data) {
             out_data[0] = (uint32_t)phys_keycode;
             out_data[1] = 0u;
@@ -451,25 +476,25 @@ static inline int g4usb_filter_callback_event(uint32_t keycode, int32_t status)
     int norm = (status != 0) ? 1 : 0;
     uint32_t ev = keycode;
     if (keycode == G5_PHY_KEYCODE_USB_JACK || keycode == G5_RAW_PHY_KEYCODE_USB_JACK) {
-        g_g4usb_jack_state[1] = norm;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[1], norm, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
         ev = norm ? G5_EVENT_INPUT_KEY_USB_JACK_ON : G5_EVENT_INPUT_KEY_USB_JACK_OFF;
     } else if (keycode == G5_PHY_KEYCODE_USB_JACK_CHARGER || keycode == G5_RAW_PHY_KEYCODE_USB_JACK_CHARGER) {
-        g_g4usb_jack_state[3] = norm;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[3], norm, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
         ev = norm ? G5_EVENT_INPUT_KEY_USB_JACK_CHARGER_ON : G5_EVENT_INPUT_KEY_USB_JACK_CHARGER_OFF;
     } else if (keycode == G5_EVENT_INPUT_KEY_USB_JACK_ON) {
-        g_g4usb_jack_state[1] = 1;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[1], 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
     } else if (keycode == G5_EVENT_INPUT_KEY_USB_JACK_OFF) {
-        g_g4usb_jack_state[1] = 0;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[1], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
     } else if (keycode == G5_EVENT_INPUT_KEY_USB_JACK_CHARGER_ON) {
-        g_g4usb_jack_state[3] = 1;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[3], 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
     } else if (keycode == G5_EVENT_INPUT_KEY_USB_JACK_CHARGER_OFF) {
-        g_g4usb_jack_state[3] = 0;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[3], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
     }
     g4usb_log("hook_callback_direct 放行 USB 事件: keycode=0x%08x status=%d -> inject=0x%08x",
               keycode, (int)status, ev);
@@ -1224,12 +1249,16 @@ static int g4usb_hook_add_runq(void *mgr, void *seq_obj, uint32_t seq_id, uintpt
     return rc;
 }
 
-/* appFw.so @ 0x028747a8 -> wait_conflict(seq_obj)：拦截并解除 USB 序列的跨代冲突死等 */
+/* appFw.so @ 0x028747a8 -> wait_conflict(seq_obj)：优先等待真实写卡序列释放 (<=3s)，超时仅对僵死伪冲突兜底放行 */
 static int g4usb_hook_wait_conflict(void *seq_obj)
 {
     uint32_t sid = seq_obj ? *(const volatile uint32_t *)((uintptr_t)seq_obj + 4u) : 0u;
     if (!g4usb_is_usb_seq_id(sid)) {
         return g4usb_orig_wait_conflict ? g4usb_orig_wait_conflict(seq_obj) : 0;
+    }
+
+    if (g_g4usb_pre_msc_flush_cb != NULL) {
+        (void)g_g4usb_pre_msc_flush_cb();
     }
 
     uint32_t cids[4] = { 0u, 0u, 0u, 0u };
@@ -1239,9 +1268,29 @@ static int g4usb_hook_wait_conflict(void *seq_obj)
         return g4usb_orig_wait_conflict ? g4usb_orig_wait_conflict(seq_obj) : 0;
     }
 
-    g4usb_log("wait_conflict(0x028747a8): 检测到 seq_id=0x%x 被 %u 个冲突序列阻塞 [0x%x,0x%x,0x%x,0x%x]，让出 80ms 后绕过 0x02c2d0b0 死等",
-              sid, wcnt, cids[0], cids[1], cids[2], cids[3]);
-    usleep(80000);
+    uint32_t max_ms = __atomic_load_n(&g_g4usb_conflict_wait_max_ms, __ATOMIC_ACQUIRE);
+    uint32_t step_ms = __atomic_load_n(&g_g4usb_conflict_step_ms, __ATOMIC_ACQUIRE);
+    if (step_ms < 10u) step_ms = 10u;
+    if (max_ms < step_ms) max_ms = step_ms;
+
+    g4usb_log("wait_conflict(0x028747a8): seq_id=0x%x 被 %u 个冲突序列阻塞 [0x%x,0x%x,0x%x,0x%x]，开始轮询等待释放 (max=%u ms step=%u ms)",
+              sid, wcnt, cids[0], cids[1], cids[2], cids[3], max_ms, step_ms);
+
+    uint32_t waited_ms = 0u;
+    while (waited_ms < max_ms) {
+        usleep((useconds_t)step_ms * 1000u);
+        waited_ms += step_ms;
+        memset(cids, 0, sizeof(cids));
+        wcnt = g4usb_read_wait_list(seq_obj, cids, 4u);
+        if (wcnt == 0u) {
+            g4usb_log("wait_conflict(0x028747a8): seq_id=0x%x 冲突序列已在 %u ms 后自然清空，放行 run()",
+                      sid, waited_ms);
+            return g4usb_orig_wait_conflict ? g4usb_orig_wait_conflict(seq_obj) : 0;
+        }
+    }
+
+    g4usb_log("wait_conflict_WARN(0x028747a8): seq_id=0x%x 等待 %u ms 后仍余 %u 个冲突序列 [0x%x,0x%x,0x%x,0x%x]，判定跨代僵死冲突并兜底放行",
+              sid, waited_ms, wcnt, cids[0], cids[1], cids[2], cids[3]);
     return 0;
 }
 
