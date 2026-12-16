@@ -161,6 +161,7 @@ static pthread_mutex_t          g4backup_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t          g4backup_io_lock = PTHREAD_MUTEX_INITIALIZER;
 static char                     g4backup_store_path[256] = G4BACKUP_DEFAULT_STORE_PATH;
 static int                      g4backup_loaded = 0;
+static int                      g4backup_store_present_at_boot = 0;
 static int                      g4backup_dirty = 0;
 static uint64_t                 g4backup_dirty_gen = 0u;
 
@@ -624,6 +625,7 @@ static inline void g4backup_set_store_path(const char *path)
     g4backup_clear_pending_save_locked();
     g4backup_kv_clear_locked();
     g4backup_loaded = 0;
+    g4backup_store_present_at_boot = 0;
     pthread_mutex_unlock(&g4backup_lock);
 }
 
@@ -654,6 +656,7 @@ static inline void g4backup_reset_all_state_for_test(void)
     }
     g4backup_schema_count = 0u;
     g4backup_loaded = 0;
+    g4backup_store_present_at_boot = 0;
     g4backup_dirty = 0;
     g4backup_enable_hist_default = 1;
     g4backup_enable_hdmi_clean_default = 0;
@@ -679,6 +682,7 @@ static inline int g4backup_load_locked(void)
         return 0;
     }
     g4backup_loaded = 1;
+    g4backup_store_present_at_boot = 0;
 
     int open_flags = O_RDONLY;
 #ifdef O_BINARY
@@ -688,6 +692,7 @@ static inline int g4backup_load_locked(void)
     if (fd < 0) {
         return 0; /* 首次开机文件不存在属正常状态 */
     }
+    g4backup_store_present_at_boot = 1;
 
     g4backup_file_hdr_t hdr;
     if (g4backup_read_all_fd(fd, &hdr, sizeof(hdr)) != 0 ||
@@ -770,6 +775,115 @@ static inline int g4backup_load_locked(void)
     g4backup_dirty = 0; /* 刚从磁盘加载的条目不标记为脏 */
     logf_("G4_BACKUP: 已从 '%s' 加载 %u 条持久化设置", g4backup_store_path, (unsigned)g4backup_kv_count);
     return 0;
+}
+
+/* 线程安全只读查询：启动首次加载时 KV 文件 (g5_backup.kv) 是否已存在于磁盘 */
+static inline int g4backup_was_store_present_at_boot(void)
+{
+    pthread_mutex_lock(&g4backup_lock);
+    if (!g4backup_loaded) {
+        (void)g4backup_load_locked();
+    }
+    int present = g4backup_store_present_at_boot;
+    pthread_mutex_unlock(&g4backup_lock);
+    return present;
+}
+
+/* =========================================================================
+ * 五代首次无 g5_backup.kv 开机向导 (OOBE) 统一判定策略辅助函数
+ * 供 appFwBoot_g4host.c 与宿主机 C 单元测试共享同一决策真值源
+ * ========================================================================= */
+#define G4OOBE_SCR_INVALID   0x3f6u
+#define G4OOBE_SCR_BOOT_CTRL 0x2f0u
+#define G4OOBE_SCR_SHOOTING  0x2ecu
+#define G4OOBE_SCR_MENU_CTRL 0x2efu
+#define G4OOBE_SCR_MENU_UI   0x27fu
+
+typedef enum {
+    G4OOBE_SCR0039_PASSTHROUGH = 0,
+    G4OOBE_SCR0039_ALLOW_OOBE  = 1,
+    G4OOBE_SCR0039_BYPASS      = 2
+} g4oobe_scr0039_action_t;
+
+static inline int g4backup_is_oobe_wizard_screen(uint32_t scr_id)
+{
+    if (scr_id == 0x10du || scr_id == 0x194u || scr_id == 0x1aau || scr_id == 0x1adu) {
+        return 1;
+    }
+    return (scr_id > 0u && scr_id < 0x2b0u) ? 1 : 0;
+}
+
+static inline int g4backup_is_post_oobe_main_screen(uint32_t scr_id)
+{
+    return (scr_id == G4OOBE_SCR_BOOT_CTRL ||
+            scr_id == G4OOBE_SCR_SHOOTING  ||
+            scr_id == G4OOBE_SCR_MENU_CTRL ||
+            scr_id == G4OOBE_SCR_MENU_UI   ||
+            scr_id == 0x280u               ||
+            scr_id == 0x281u) ? 1 : 0;
+}
+
+static inline g4oobe_scr0039_action_t g4backup_oobe_eval_scr0039(
+    uint32_t next_scr,
+    int boot_mode_is_normal,
+    int boot_bypass_done,
+    int allow_oobe)
+{
+    if (next_scr != G4OOBE_SCR_INVALID &&
+        next_scr != G4OOBE_SCR_BOOT_CTRL &&
+        g4backup_is_oobe_wizard_screen(next_scr)) {
+        if (allow_oobe) {
+            return G4OOBE_SCR0039_ALLOW_OOBE;
+        }
+        if (!boot_mode_is_normal && !boot_bypass_done) {
+            return G4OOBE_SCR0039_BYPASS;
+        }
+    }
+    return G4OOBE_SCR0039_PASSTHROUGH;
+}
+
+static inline void g4backup_oobe_eval_pcm_open(
+    uint32_t cur_scr,
+    uint32_t next_scr,
+    uint32_t seq,
+    int boot_mode_is_normal,
+    int boot_mode_is_menu,
+    int menu_boot_completed,
+    int oobe_boot_phase_done,
+    int allow_oobe,
+    int *out_ui_ready,
+    int *out_queue_menu_fallback,
+    int *out_log_oobe)
+{
+    int is_wiz_next = g4backup_is_oobe_wizard_screen(next_scr);
+    int is_wiz_cur  = g4backup_is_oobe_wizard_screen(cur_scr);
+    int in_oobe_wiz = (allow_oobe && !oobe_boot_phase_done &&
+                       (is_wiz_next || (next_scr == 0u && is_wiz_cur))) ? 1 : 0;
+
+    if (out_log_oobe) {
+        *out_log_oobe = (allow_oobe && !oobe_boot_phase_done && is_wiz_next) ? 1 : 0;
+    }
+    if (out_queue_menu_fallback) {
+        int is_menu_target = (next_scr == G4OOBE_SCR_MENU_CTRL || next_scr == G4OOBE_SCR_MENU_UI);
+        *out_queue_menu_fallback = (!is_menu_target && !allow_oobe &&
+                                    boot_mode_is_menu && !menu_boot_completed &&
+                                    is_wiz_next) ? 1 : 0;
+    }
+    if (out_ui_ready) {
+        int ready = (next_scr == G4OOBE_SCR_MENU_UI || next_scr == 0x280u || next_scr == 0x281u ||
+                     next_scr == G4OOBE_SCR_SHOOTING || next_scr == 0x1b3u ||
+                     (boot_mode_is_normal && seq >= 2u) ||
+                     in_oobe_wiz) ? 1 : 0;
+        *out_ui_ready = ready;
+    }
+}
+
+static inline int g4backup_oobe_should_inject_wizard_menu_key(int boot_mode_is_menu, int allow_oobe)
+{
+    if (allow_oobe) {
+        return 0;
+    }
+    return boot_mode_is_menu ? 1 : 0;
 }
 
 /* 读取无镜头释放快门有效设置：KV 有用户值则尊重用户值，否则虚拟默认返回 0 (ENABLE) 且不写盘 */
@@ -1660,6 +1774,8 @@ static inline void g4backup_install_hooks(uintptr_t app_base, uintptr_t mp5_base
 {
     pthread_mutex_lock(&g4backup_lock);
     (void)g4backup_load_locked();
+    unsigned loaded_cnt = (unsigned)g4backup_kv_count;
+    int boot_present = g4backup_store_present_at_boot;
     pthread_mutex_unlock(&g4backup_lock);
 
     if (g4backup_custom_got_hook_cb == NULL) {
@@ -1708,8 +1824,8 @@ static inline void g4backup_install_hooks(uintptr_t app_base, uintptr_t mp5_base
         g4backup_apply_got_slot(mp5_base, 0x002864e8u, (void *)g4backup_hook_write,              "libmp5.so GOT[Backup_write]");
     }
 
-    logf_("G4_BACKUP: 五代 0x02cf/0x02f9 KV 持久化覆写层挂载完成 (app=%p mp5=%p store='%s' loaded=%u)",
-          (void *)app_base, (void *)mp5_base, g4backup_store_path, (unsigned)g4backup_kv_count);
+    logf_("G4_BACKUP: 五代 0x02cf/0x02f9 KV 持久化覆写层挂载完成 (app=%p mp5=%p store='%s' loaded=%u boot_present=%d)",
+          (void *)app_base, (void *)mp5_base, g4backup_store_path, loaded_cnt, boot_present);
 }
 
 #ifdef __cplusplus

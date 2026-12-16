@@ -1398,8 +1398,8 @@ static inline uint32_t g4usb_read_wait_list(const void *seq_obj, uint32_t *out_c
     if (!seq_obj) {
         return 0u;
     }
-    uintptr_t beg = *(const volatile uintptr_t *)((uintptr_t)seq_obj + 0xecu);
-    uintptr_t end = *(const volatile uintptr_t *)((uintptr_t)seq_obj + 0xf0u);
+    uintptr_t beg = (uintptr_t)(*(const volatile uint32_t *)((uintptr_t)seq_obj + 0xecu));
+    uintptr_t end = (uintptr_t)(*(const volatile uint32_t *)((uintptr_t)seq_obj + 0xf0u));
     if (beg <= 0x10000u || end <= beg || (end - beg) > 0x1000u || ((end - beg) % 12u) != 0u) {
         return 0u;
     }

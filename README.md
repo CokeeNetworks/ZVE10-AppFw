@@ -56,7 +56,7 @@
 | **连拍 `Hi` 崩溃修复与 `Hi+` (11fps)** | ✅ 代码修复 / 待实测 | 拦截 `PID 0x401b` 将五代堆栈专用 `cap_mode=0x21` 改写为四代 `0x01` 消除 2 张后硬复位；`cont_hi_plus=1` 可选将菜单 `Hi` 升级为 ZV-E10 `Hi+`（11fps） |
 | **静态照片回放预览** | ✅ 真机已验证 | `6000×4000` 正常打开；部分滑动缩略图 DMM 池将在独立分支逐项验证，避免破坏主回放 |
 | **五代 `0x02cf` 隔离设置持久化** | ✅ 已合入实测 | `/setting/astra/g5_backup.kv` 实现 `GBK5` + CRC32 + 500ms 异步合并防抖落盘（**绝不触碰原厂 `BACKUP.BIN`**） |
-| **SD 卡热配置（`astra.ini`）与自动导日志** | ✅ 已合入实测 | 支持 25 项运行配置同步至 `/ASTRA/astra.ini`（EFCS、静音电子后帘 `silent_shutter`、`cont_hi_plus`、防闪烁 `0x4116` 等）并自动导出 `/log/astra/*` 至 `/ASTRA/logs/` |
+| **SD 卡热配置（`astra.ini`）与自动导日志** | ✅ 已合入实测 | 支持 26 项运行配置同步至 `/ASTRA/astra.ini`（EFCS、静音电子后帘 `silent_shutter`、`cont_hi_plus`、防闪烁 `0x4116`、首次无 KV 向导 `oobe_on_fresh_kv` 等）并自动导出 `/log/astra/*` 至 `/ASTRA/logs/` |
 | **创意外观 PP 合成与硬件按键 / 翻转屏 / E 卡口** | ✅ 已合入实测 | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B 硬件 PP、顶部 Still/Movie/S&Q 与 W/T 变焦杆、180° 自拍 OSD XOR、E 卡口快门/镜头解锁及镜头补偿自动（`0x40a1..a3`） |
 | **全系统提示音 / 快门音 & 主题叠加工具** | ✅ 已合入实测 | `GOT[fopen]` 映射 `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`；`apply_theme_overlay.py` 支持音效/主题无损叠加与 `--revert` 回退 |
 | **机内格式化 & USB UVC / HDMI / IEM 弹窗** | ✅ 已合入实测 | 桥接 `Fsys_FormatV2`（A 盘安全护栏）、USB UVC/UAC 推流、Micro-HDMI 同步与 Clean HDMI（`hdmi_clean_output`）、抑制 IEM 弹窗（`hide_iem_nag`） |
@@ -107,7 +107,7 @@ flowchart TB
 | [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | 核心引导垫片（<5,500 行）：创建 **16 MB 专属栈线程**、安装 GOT/IPC 钩子并协调各桥接子模块与目标适配层 |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | 平台适配拆分：QEMU 软光栅 / UART 注入后端 与 真机 `g4_handoff_real_device` 显存/看门狗/WBI/日志采集后端 |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | 单页 W^X 跳板池、Thumb-2 指令边界与 PC 相对预检校验器、`dl_iterate_phdr` 模块基址缓存 |
-| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` 25 项热配置解析、`efcs`/`silent_shutter`/`cont_hi_plus` 等开关、SD 卡双向同步与自动导日志 |
+| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` 26 项热配置解析、`efcs`/`silent_shutter`/`cont_hi_plus`/`oobe_on_fresh_kv` 等开关、SD 卡双向同步与自动导日志 |
 | [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` 跨代消息改写器：`0x4074`、`0x4049`（无镜头锁）、`0x401b`/`0x400e`（连拍 `Hi` 修复与 `Hi+`）、`0x1006`、`0x2040`、`0x204e` |
 | [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP / 色彩模式映射、Creative Look（`FL`/`VV2`/`IN`/`SH`）→ `0x4066` 54B Picture Profile 合成与开机强制拍照补丁 |
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E 卡口物理快门/镜头卡口解锁（PRM `0x0bd`/`0x235`）与 MWF 影子继承桥接 |
@@ -116,7 +116,7 @@ flowchart TB
 | [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | 五代 `0x02cf` 隔离 KV 存储（`GBK5` + CRC32 + 500ms 异步合并防抖，以及直方图 / Clean HDMI / IEM 虚拟默认值） |
 | [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC 推流桥接、ConflictLock 等待、按键缓存与 Micro-HDMI 热插拔同步 |
 | [src/libObjShim.S](src/libObjShim.S) | 提供五代依赖的最小 ELF 符号兼容桩（仅导出必要入口） |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | 无专有依赖的宿主机 C 单元测试套件（47 项用例，全面覆盖 IPC、热配置、DMM、Backup KV、音效、连拍等逻辑） |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | 无专有依赖的宿主机 C 单元测试套件（51 项用例，全面覆盖 IPC、热配置、DMM、Backup KV、音效、连拍等逻辑） |
 
 ---
 

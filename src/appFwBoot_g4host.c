@@ -1060,6 +1060,28 @@ static uintptr_t get_module_base_maps(const char *name)
 #include "g4host_bridge_backup.h"
 #include "g4host_bridge_menu.h"
 
+static volatile int g_oobe_pcm_logged = 0;
+static volatile int g_oobe_scr0039_logged = 0;
+static volatile int g_oobe_boot_phase_done = 0;
+static volatile int g_oobe_allow_latched = -1;
+
+/* 锁定单次启动周期的 OOBE 决策，防止启动后 +10s SD 卡 astra.ini 热同步中途撕裂正在进行的向导流程 */
+static int g5_should_allow_fresh_kv_oobe(void)
+{
+    int cached = __atomic_load_n(&g_oobe_allow_latched, __ATOMIC_ACQUIRE);
+    if (cached >= 0) {
+        return cached;
+    }
+    int allow = (g4astra_cfg_get_oobe_on_fresh_kv() != 0 &&
+                 g4backup_was_store_present_at_boot() == 0) ? 1 : 0;
+    int expected = -1;
+    if (__atomic_compare_exchange_n(&g_oobe_allow_latched, &expected, allow,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return allow;
+    }
+    return expected;
+}
+
 #if defined(ZVE10_REAL_DEVICE) && !defined(ZVE10_USB_SANDBOX)
 static int stub_mpr_log_queue_read(void)
 {
@@ -3214,6 +3236,9 @@ static void *astra_thread(void *unused)
         g4backup_install_hooks(app_base, v30_mp5_base);
         g4backup_set_write_cb(g5_backup_write_cb);
         g4menu_install_hooks(app_base);
+        if (g5_should_allow_fresh_kv_oobe()) {
+            logf_("BOOT_OOBE: 启动时 g5_backup.kv 不存在且 oobe_on_fresh_kv=1，本次进入五代开机向导 (OOBE) 模式（放行向导屏，禁用 BOOT_BYPASS / BOOT_MENU_FALLBACK / WIZARD_BYPASS）");
+        }
         hook_got_slot(app_base, 0x0377ad38u, (void *)g5_hook_appfw_fopen, "appFw.so GOT[fopen]");
 
         /* DAG 3: 光学拓扑与镜头控制层 (消除 mwf_err[0x9004]，广播镜头 ROM，解除 F--，白名单解锁 E 卡口快门/卡口) */
@@ -4509,14 +4534,6 @@ static int g5_try_hook_remote_regist_board_info(void *dl_handle, const char *sta
     return rc;
 }
 
-static int g5_is_wizard_screen(uint32_t scr_id)
-{
-    if (scr_id == 0x10du || scr_id == 0x194u || scr_id == 0x1aau || scr_id == 0x1adu) {
-        return 1;
-    }
-    return (scr_id > 0u && scr_id < 0x2b0u);
-}
-
 static int g5_get_active_screen_id(uint32_t *out_scr)
 {
     if (out_scr) *out_scr = ASTRA_SCR_INVALID;
@@ -4652,11 +4669,34 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
     if (n == ASTRA_SCR_SHOOTING || c == ASTRA_SCR_SHOOTING || n == ASTRA_SCR_MENU_CTRL) {
         g5_sync_release_wo_lens_boot_once("rep_shooting");
     }
+    g5_boot_mode_t boot_mode = g5_get_boot_mode();
+    int allow_oobe = g5_should_allow_fresh_kv_oobe();
+    if (g4backup_is_post_oobe_main_screen(n)) {
+        __atomic_store_n(&g_oobe_boot_phase_done, 1, __ATOMIC_RELEASE);
+    }
+    int oobe_phase_done = __atomic_load_n(&g_oobe_boot_phase_done, __ATOMIC_ACQUIRE);
+    int menu_done = __atomic_load_n(&g_menu_boot_completed, __ATOMIC_ACQUIRE);
+    int ui_ready_now = 0;
+    int queue_menu_fb = 0;
+    int log_oobe_pcm = 0;
+    g4backup_oobe_eval_pcm_open(
+        c, n, seq,
+        boot_mode == ASTRA_BOOT_NORMAL,
+        boot_mode == ASTRA_BOOT_MENU,
+        menu_done,
+        oobe_phase_done,
+        allow_oobe,
+        &ui_ready_now,
+        &queue_menu_fb,
+        &log_oobe_pcm);
+
     if (n == ASTRA_SCR_MENU_CTRL || n == ASTRA_SCR_MENU_UI) {
         __atomic_store_n(&g_menu_boot_completed, 1, __ATOMIC_RELEASE);
-    } else if (g5_get_boot_mode() == ASTRA_BOOT_MENU &&
-               !__atomic_load_n(&g_menu_boot_completed, __ATOMIC_ACQUIRE) &&
-               g5_is_wizard_screen(n) &&
+    } else if (log_oobe_pcm) {
+        if (!__atomic_exchange_n(&g_oobe_pcm_logged, 1, __ATOMIC_ACQ_REL)) {
+            logf_("BOOT_OOBE: pcm_open_screen 放行向导屏 0x%x，不触发 BOOT_MENU_FALLBACK (reason: fresh_kv && oobe_on_fresh_kv=1)", n);
+        }
+    } else if (queue_menu_fb &&
                !__atomic_exchange_n(&g_menu_fallback_queued, 1, __ATOMIC_ACQ_REL)) {
         logf_("BOOT_MENU_FALLBACK: 检测到向导屏 0x%x，排队自动切入 MENU (0x%x)", n, ASTRA_SCR_MENU_CTRL);
         __atomic_store_n(&g_pending_switch_target, 1, __ATOMIC_RELEASE);
@@ -4675,9 +4715,7 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
     } else if (n == 0u && c > 0u && c < ASTRA_SCR_INVALID) {
         __atomic_store_n(&g_cached_top_scr, c, __ATOMIC_RELEASE);
     }
-    if (n == ASTRA_SCR_MENU_UI || n == 0x280u || n == 0x281u ||
-        n == ASTRA_SCR_SHOOTING || n == 0x1b3u ||
-        (g5_get_boot_mode() == ASTRA_BOOT_NORMAL && seq >= 2u)) {
+    if (ui_ready_now) {
         __atomic_store_n(&g_ui_ready_pcm_ok, 1u, __ATOMIC_RELEASE);
 #ifdef ZVE10_REAL_DEVICE
         if (__atomic_exchange_n(&g_g5tp_ui_ready_woken, 1u, __ATOMIC_ACQ_REL) == 0u) {
@@ -4699,9 +4737,17 @@ static void g5_hook_scr0039_open(void *scr_obj, const uint32_t *next_scr, const 
 {
     uint32_t n = next_scr ? *next_scr : ASTRA_SCR_INVALID;
     g5_boot_mode_t mode = g5_get_boot_mode();
-    if (mode != ASTRA_BOOT_NORMAL &&
-        !__atomic_load_n(&g_boot_bypass_done, __ATOMIC_ACQUIRE) &&
-        n != ASTRA_SCR_INVALID && n != ASTRA_SCR_BOOT_CTRL && g5_is_wizard_screen(n)) {
+    g4oobe_scr0039_action_t act = g4backup_oobe_eval_scr0039(
+        n,
+        mode == ASTRA_BOOT_NORMAL,
+        __atomic_load_n(&g_boot_bypass_done, __ATOMIC_ACQUIRE),
+        g5_should_allow_fresh_kv_oobe());
+    if (act == G4OOBE_SCR0039_ALLOW_OOBE) {
+        if (!__atomic_exchange_n(&g_oobe_scr0039_logged, 1, __ATOMIC_ACQ_REL)) {
+            logf_("BOOT_OOBE: scr0039_open 放行五代开机向导 scr=0x%x，不触发 BOOT_BYPASS (reason: fresh_kv && oobe_on_fresh_kv=1, boot_mode=%d)",
+                  n, (int)mode);
+        }
+    } else if (act == G4OOBE_SCR0039_BYPASS) {
         uint32_t boot_ctrl = ASTRA_SCR_BOOT_CTRL;
         uint32_t inv = ASTRA_SCR_INVALID;
         __atomic_store_n(&g_boot_bypass_done, 1, __ATOMIC_RELEASE);
@@ -5149,8 +5195,14 @@ static void *wizard_bypass_thread(void *unused)
         usleep(50000); /* 50ms */
     }
     g5_boot_mode_t mode = g5_get_boot_mode();
-    if (mode != ASTRA_BOOT_MENU) {
-        logf_("WIZARD_BYPASS: boot_mode=%d keep normal path", (int)mode);
+    int allow_oobe = g5_should_allow_fresh_kv_oobe();
+    if (!g4backup_oobe_should_inject_wizard_menu_key(mode == ASTRA_BOOT_MENU, allow_oobe)) {
+        if (allow_oobe) {
+            logf_("WIZARD_BYPASS: 进入 OOBE 向导模式，不注入 MENU 键跳过向导 (reason: fresh_kv && oobe_on_fresh_kv=1, boot_mode=%d)",
+                  (int)mode);
+        } else {
+            logf_("WIZARD_BYPASS: boot_mode=%d keep normal path", (int)mode);
+        }
 #ifndef ZVE10_REAL_DEVICE
         __atomic_store_n(&g_boost_render_flag, 1, __ATOMIC_RELEASE);
         g5_wake_render_driver();

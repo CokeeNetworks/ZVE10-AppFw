@@ -1363,7 +1363,7 @@ static void test_astra_ini_config_and_sd_sync(void)
                 cfg.model_wait_ms == 6000 && cfg.allow_in_camera_format == 1 &&
                 cfg.creative_look_pp == 1 && cfg.anti_flicker == 0 &&
                 cfg.uvc_streaming == 1 && cfg.hdmi_clean_output == 0 &&
-                cfg.hide_iem_nag == 1);
+                cfg.hide_iem_nag == 1 && cfg.oobe_on_fresh_kv == 1);
 
     static const char sample_ini[] =
         "\xef\xbb\xbf# comment line\r\n"
@@ -1390,6 +1390,7 @@ static void test_astra_ini_config_and_sd_sync(void)
         "uvc_streaming = 0\r\n"
         "hdmi_clean_output = 1\r\n"
         "hide_iem_nag = 0\r\n"
+        "oobe_on_fresh_kv = 0\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1415,6 +1416,7 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.uvc_streaming == 0);
     TEST_ASSERT(cfg.hdmi_clean_output == 1);
     TEST_ASSERT(cfg.hide_iem_nag == 0);
+    TEST_ASSERT(cfg.oobe_on_fresh_kv == 0);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -1491,14 +1493,14 @@ static int mock_orig_wait_conflict(void *seq_obj)
 
 typedef struct {
     uintptr_t seq_obj_addr;
-    uintptr_t empty_end;
+    uint32_t  empty_end;
 } mock_wait_clear_arg_t;
 
 static void *mock_wait_clear_worker(void *arg)
 {
     mock_wait_clear_arg_t *a = (mock_wait_clear_arg_t *)arg;
     usleep(30000);
-    *(volatile uintptr_t *)(a->seq_obj_addr + 0xf0u) = a->empty_end;
+    *(volatile uint32_t *)(a->seq_obj_addr + 0xf0u) = a->empty_end;
     return NULL;
 }
 
@@ -1518,14 +1520,24 @@ static void test_usb_conflict_wait_and_key_cache(void)
     g4usb_set_conflict_wait_ms(200u);
 
     uint8_t fake_seq[0x100];
-    uint32_t wait_item[3] = { 0u, 0u, 0x0044u };
+#if defined(__linux__) && defined(MAP_32BIT) && (UINTPTR_MAX > 0xffffffffu)
+    uint32_t *wait_item = (uint32_t *)mmap(NULL, 4096u, PROT_READ | PROT_WRITE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    TEST_ASSERT(wait_item != MAP_FAILED);
+#else
+    uint32_t wait_item_arr[3];
+    uint32_t *wait_item = wait_item_arr;
+#endif
+    wait_item[0] = 0u;
+    wait_item[1] = 0u;
+    wait_item[2] = 0x0044u;
     memset(fake_seq, 0, sizeof(fake_seq));
     *(uint32_t *)(fake_seq + 4u) = 0x297u;
-    *(uintptr_t *)(fake_seq + 0xecu) = (uintptr_t)&wait_item[0];
-    *(uintptr_t *)(fake_seq + 0xf0u) = (uintptr_t)&wait_item[3];
+    *(uint32_t *)(fake_seq + 0xecu) = (uint32_t)(uintptr_t)&wait_item[0];
+    *(uint32_t *)(fake_seq + 0xf0u) = (uint32_t)(uintptr_t)&wait_item[3];
 
     /* 1. 冲突序列在 30ms 后自然释放 -> 等待循环退出并调用 orig_wait_conflict 返回 123 */
-    mock_wait_clear_arg_t warg = { (uintptr_t)fake_seq, (uintptr_t)&wait_item[0] };
+    mock_wait_clear_arg_t warg = { (uintptr_t)fake_seq, (uint32_t)(uintptr_t)&wait_item[0] };
     pthread_t th;
     TEST_ASSERT(pthread_create(&th, NULL, mock_wait_clear_worker, &warg) == 0);
     int rc1 = g4usb_hook_wait_conflict(fake_seq);
@@ -1536,11 +1548,14 @@ static void test_usb_conflict_wait_and_key_cache(void)
 
     /* 2. 冲突序列持续卡死超过 max_ms (80ms) -> 兜底返回 0 绕过且不重复调用 orig_wait_conflict */
     g4usb_set_conflict_wait_ms(80u);
-    *(uintptr_t *)(fake_seq + 0xf0u) = (uintptr_t)&wait_item[3];
+    *(uint32_t *)(fake_seq + 0xf0u) = (uint32_t)(uintptr_t)&wait_item[3];
     int rc2 = g4usb_hook_wait_conflict(fake_seq);
     TEST_ASSERT(rc2 == 0);
     TEST_ASSERT(s_mock_pre_msc_flush_calls == 2);
     TEST_ASSERT(s_mock_orig_wait_conflict_calls == 1);
+#if defined(__linux__) && defined(MAP_32BIT) && (UINTPTR_MAX > 0xffffffffu)
+    munmap(wait_item, 4096u);
+#endif
 
     /* 3. GetPhyKeyStatusCache 在 g_g4usb_jack_seen == 1 时直接命中内存缓存而不跨库查询 */
     g_g4usb_real_host_ready = 1;
@@ -1817,8 +1832,16 @@ static void test_avbbc_210_dump_and_adf_peak_tbl(void)
     /* 1. 验证 msg=0x210 cmd=0 (0x5c=23*u32) 与 cmd=1 (0x80=32*u32) 安全 dump 且不越界 */
     uint8_t pm[0x24];
     uint8_t rep[0x10];
+#if defined(__linux__) && defined(MAP_32BIT) && (UINTPTR_MAX > 0xffffffffu)
+    uint32_t *buf_map = (uint32_t *)mmap(NULL, 4096u, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    TEST_ASSERT(buf_map != MAP_FAILED);
+    uint32_t *buf0 = buf_map;
+    uint32_t *buf1 = buf_map + 32u;
+#else
     uint32_t buf0[23];
     uint32_t buf1[32];
+#endif
     for (uint32_t i = 0u; i < 23u; i++) buf0[i] = 0xA0000000u + i;
     for (uint32_t i = 0u; i < 32u; i++) buf1[i] = 0xB0000000u + i;
 
@@ -1841,6 +1864,9 @@ static void test_avbbc_210_dump_and_adf_peak_tbl(void)
     g4media_wr32(pm + 0x1cu, 0x210u);
     g4media_wr32(pm + 0x20u, (uint32_t)(uintptr_t)buf1);
     TEST_ASSERT(g4media_wrap_codec_send_msg_to_avbbc(pm, rep) == 1);
+#if defined(__linux__) && defined(MAP_32BIT) && (UINTPTR_MAX > 0xffffffffu)
+    munmap(buf_map, 4096u);
+#endif
 
     /* 2. 验证峰值阈值表检查：真机实测前 15 档为 0 且第 16 档为 0xFFFF (未初始化哨兵)，
      *    此状态下应补全 16 档默认对数阈值；已有有效表时保持原样 */
@@ -2257,10 +2283,12 @@ static int mock_mpr_flush_db(uint32_t mask)
 
 static void test_fsys_format_v2_and_mpr_media_mgmt(void)
 {
+    g4media_query_inout_fn_t saved_qio = g4media_custom_query_inout;
     g4media_mpr_inflight_reset_for_test();
     g4media_g4_fsys.resolved = 1;
     g4media_g4_fsys.available = 1;
     g4media_g4_fsys.fsys_format = mock_g4_fsys_format_v2;
+    g4media_custom_query_inout = mock_query_inout_g4;
     g_mock_fsys_format_calls = 0;
 
     /* 1. 开关关闭时禁止格式化 */
@@ -2312,6 +2340,7 @@ static void test_fsys_format_v2_and_mpr_media_mgmt(void)
     g4media_orig_mpr_delete = NULL; g4media_orig_mpr_protect = NULL;
     g4media_orig_mpr_rotate = NULL; g4media_orig_mpr_rating = NULL;
     g4media_orig_mpr_repair = NULL; g4media_orig_mpr_flush_db = NULL;
+    g4media_custom_query_inout = saved_qio;
 }
 
 static void test_creative_look_pp_synthesis_and_sd_recipes(void)
@@ -3109,6 +3138,8 @@ static void test_audio_info_stride_adapter_and_fsys_combine(void)
 
     g4media_g4_fsys.resolved = 1;
     g4media_g4_fsys.available = 1;
+    g4media_g4_fsys.get_mount_drives         = mock_g4_get_mount_drives;
+    g4media_g4_fsys.get_drive_letter         = mock_g4_get_drive_letter;
     g4media_g4_fsys.get_drive_info_from_path = mock_pf2_get_drive_info_from_path;
     g4media_g4_fsys.get_device_mutex_id      = mock_pf2_get_device_mutex_id;
     g4media_g4_fsys.unlock_device            = mock_pf2_unlock_device;
@@ -3338,6 +3369,133 @@ static void test_audio_toctou_shotmark_lock_and_cokee_menu(void)
     g4menu_wrap_text_sprite_set_string_id(spr1, G4MENU_STRID_MYMENU_PAGE_FMT);
     TEST_ASSERT(g_mock_set_cstr_calls == 2 && g_mock_set_id_last == G4MENU_STRID_MYMENU_PAGE_FMT);
     g4menu_reset_state_for_test();
+}
+
+/* 51. 首次无 g5_backup.kv 开机放行五代向导 (OOBE) 策略、配置项序列化与启动态锁定校验 */
+static void test_oobe_on_fresh_kv_policy_and_boot_store_presence(void)
+{
+    const char *kv_path  = "/tmp/test_g5_oobe_fresh.kv";
+    const char *ini_path = "/tmp/test_g5_oobe_tpl.ini";
+    (void)unlink(kv_path);
+    (void)unlink(ini_path);
+
+    /* (a) 启动时 g5_backup.kv 不存在：g4backup_was_store_present_at_boot() 必须返回 0 */
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    TEST_ASSERT(g4backup_was_store_present_at_boot() == 0);
+
+    /* 运行期间写入并落盘创建 g5_backup.kv 后，本次启动的 boot-present 状态仍必须保持 0（不可翻转） */
+    uint8_t val = 0x5au;
+    TEST_ASSERT(g4backup_hook_write_vsize(0x02cfu, 0x02cf0123u, &val, 1u) == 0);
+    TEST_ASSERT(g4backup_flush_if_dirty() >= 0);
+    TEST_ASSERT(access(kv_path, F_OK) == 0);
+    TEST_ASSERT(g4backup_was_store_present_at_boot() == 0);
+
+    /* (b) 模拟下次重启：此时启动前 g5_backup.kv 已存在，查询必须返回 1 */
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    TEST_ASSERT(g4backup_was_store_present_at_boot() == 1);
+
+    /* 即使运行期间 reset_all 删除了磁盘文件，本次启动态快照仍保持 1 */
+    TEST_ASSERT(g4backup_hook_reset_all(0u) == 0);
+    TEST_ASSERT(access(kv_path, F_OK) != 0);
+    TEST_ASSERT(g4backup_was_store_present_at_boot() == 1);
+
+    /* (c) oobe_on_fresh_kv 默认值、getter/setter、astra.ini 解析与模板序列化往返校验 */
+    g4astra_cfg_init("/tmp/nonexistent_oobe_astra.ini");
+    TEST_ASSERT(g4astra_cfg_get_oobe_on_fresh_kv() == 1);
+
+    g4astra_cfg_set_oobe_on_fresh_kv(0);
+    TEST_ASSERT(g4astra_cfg_get_oobe_on_fresh_kv() == 0);
+    TEST_ASSERT(g4astra_cfg_write_template(ini_path, NULL) == 0);
+
+    char tpl_buf[4096];
+    size_t tpl_len = 0u;
+    TEST_ASSERT(g4astra_read_file_bounded(ini_path, tpl_buf, sizeof(tpl_buf) - 1u, &tpl_len) == 0);
+    tpl_buf[tpl_len] = '\0';
+    TEST_ASSERT(strstr(tpl_buf, "oobe_on_fresh_kv=0") != NULL);
+
+    g4astra_cfg_t parsed;
+    g4astra_cfg_set_defaults(&parsed);
+    TEST_ASSERT(parsed.oobe_on_fresh_kv == 1);
+    g4astra_cfg_parse_buf(&parsed, tpl_buf, tpl_len);
+    TEST_ASSERT(parsed.oobe_on_fresh_kv == 0);
+
+    g4astra_cfg_set_oobe_on_fresh_kv(1);
+    TEST_ASSERT(g4astra_cfg_get_oobe_on_fresh_kv() == 1);
+    TEST_ASSERT(g4astra_cfg_write_template(ini_path, NULL) == 0);
+    TEST_ASSERT(g4astra_read_file_bounded(ini_path, tpl_buf, sizeof(tpl_buf) - 1u, &tpl_len) == 0);
+    tpl_buf[tpl_len] = '\0';
+    TEST_ASSERT(strstr(tpl_buf, "oobe_on_fresh_kv=1") != NULL);
+
+    /* (d) 2x2 组合矩阵验证：覆盖 scr0039_open / pcm_open_screen / wizard_bypass / 看门狗 UI 就绪 */
+    g4backup_reset_all_state_for_test();
+    (void)unlink(kv_path);
+    g4backup_set_store_path(kv_path);
+    g4astra_cfg_set_oobe_on_fresh_kv(1);
+    int allow_fresh_on = (g4astra_cfg_get_oobe_on_fresh_kv() != 0 && g4backup_was_store_present_at_boot() == 0);
+    TEST_ASSERT(allow_fresh_on == 1);
+
+    /* 场景 1：fresh KV + oobe_on_fresh_kv=1 (真机 SHOOTING 与 QEMU MENU 模式均应放行向导并置位 ui_ready) */
+    TEST_ASSERT(g4backup_oobe_eval_scr0039(0x10du, 0, 0, allow_fresh_on) == G4OOBE_SCR0039_ALLOW_OOBE);
+    TEST_ASSERT(g4backup_oobe_eval_scr0039(0x1aau, 0, 0, allow_fresh_on) == G4OOBE_SCR0039_ALLOW_OOBE);
+    TEST_ASSERT(g4backup_oobe_eval_scr0039(G4OOBE_SCR_BOOT_CTRL, 0, 0, allow_fresh_on) == G4OOBE_SCR0039_PASSTHROUGH);
+    TEST_ASSERT(g4backup_oobe_should_inject_wizard_menu_key(1, allow_fresh_on) == 0);
+    TEST_ASSERT(g4backup_oobe_should_inject_wizard_menu_key(0, allow_fresh_on) == 0);
+    {
+        int ui_ok = 0, q_fb = 1, log_oobe = 0;
+        /* PCM_OPEN #1: 0x3f6 -> 0x2bb (scr0039_boot 容器屏尚未进入具体向导子屏，ui_ok 仍为 0) */
+        g4backup_oobe_eval_pcm_open(G4OOBE_SCR_INVALID, 0x2bbu, 1u, 0, 1, 0, 0, allow_fresh_on, &ui_ok, &q_fb, &log_oobe);
+        TEST_ASSERT(ui_ok == 0 && q_fb == 0 && log_oobe == 0);
+
+        /* PCM_OPEN #2: 0x2bb -> 0x10d (进入语言/区域/时钟向导屏：不触发 MENU fallback，且立即置位 ui_ok=1 防 15s 看门狗误回退) */
+        g4backup_oobe_eval_pcm_open(0x2bbu, 0x10du, 2u, 0, 1, 0, 0, allow_fresh_on, &ui_ok, &q_fb, &log_oobe);
+        TEST_ASSERT(ui_ok == 1 && q_fb == 0 && log_oobe == 1);
+
+        /* 向导屏子层刷新 cur=0x10d -> next=0x0 时同样保持 ui_ok=1 */
+        g4backup_oobe_eval_pcm_open(0x10du, 0u, 3u, 0, 0, 0, 0, allow_fresh_on, &ui_ok, &q_fb, &log_oobe);
+        TEST_ASSERT(ui_ok == 1 && q_fb == 0 && log_oobe == 0);
+
+        /* 进入 rep_boot/rep_shooting (oobe_boot_phase_done=1) 后再打开回放 0x22 或 Fn 0xad：不误打 BOOT_OOBE 日志，也不触发 fallback */
+        TEST_ASSERT(g4backup_is_post_oobe_main_screen(G4OOBE_SCR_BOOT_CTRL) == 1);
+        TEST_ASSERT(g4backup_is_post_oobe_main_screen(G4OOBE_SCR_SHOOTING) == 1);
+        g4backup_oobe_eval_pcm_open(0x2eeu, 0x22u, 17u, 0, 1, 0, 1, allow_fresh_on, &ui_ok, &q_fb, &log_oobe);
+        TEST_ASSERT(q_fb == 0 && log_oobe == 0);
+    }
+
+    /* 场景 2：fresh KV + oobe_on_fresh_kv=0 (完全保持原跳过逻辑) */
+    g4astra_cfg_set_oobe_on_fresh_kv(0);
+    int allow_fresh_off = (g4astra_cfg_get_oobe_on_fresh_kv() != 0 && g4backup_was_store_present_at_boot() == 0);
+    TEST_ASSERT(allow_fresh_off == 0);
+    TEST_ASSERT(g4backup_oobe_eval_scr0039(0x10du, 0, 0, allow_fresh_off) == G4OOBE_SCR0039_BYPASS);
+    TEST_ASSERT(g4backup_oobe_eval_scr0039(0x10du, 1, 0, allow_fresh_off) == G4OOBE_SCR0039_PASSTHROUGH);
+    TEST_ASSERT(g4backup_oobe_should_inject_wizard_menu_key(1, allow_fresh_off) == 1);
+    TEST_ASSERT(g4backup_oobe_should_inject_wizard_menu_key(0, allow_fresh_off) == 0);
+    {
+        int ui_ok = 1, q_fb = 0, log_oobe = 1;
+        g4backup_oobe_eval_pcm_open(0x2bbu, 0x10du, 2u, 0, 1, 0, 0, allow_fresh_off, &ui_ok, &q_fb, &log_oobe);
+        TEST_ASSERT(ui_ok == 0 && q_fb == 1 && log_oobe == 0);
+    }
+
+    /* 场景 3：写入 KV 并重新加载（模拟已有 KV 启动 + oobe_on_fresh_kv=1，完全保持原跳过逻辑） */
+    TEST_ASSERT(g4backup_hook_write_vsize(0x02cfu, 0x02cf0123u, &val, 1u) == 0);
+    TEST_ASSERT(g4backup_flush_if_dirty() >= 0);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    g4astra_cfg_set_oobe_on_fresh_kv(1);
+    int allow_existing_on = (g4astra_cfg_get_oobe_on_fresh_kv() != 0 && g4backup_was_store_present_at_boot() == 0);
+    TEST_ASSERT(allow_existing_on == 0);
+    TEST_ASSERT(g4backup_oobe_eval_scr0039(0x10du, 0, 0, allow_existing_on) == G4OOBE_SCR0039_BYPASS);
+    TEST_ASSERT(g4backup_oobe_should_inject_wizard_menu_key(1, allow_existing_on) == 1);
+    {
+        int ui_ok = 1, q_fb = 0, log_oobe = 1;
+        g4backup_oobe_eval_pcm_open(0x2bbu, 0x10du, 2u, 0, 1, 0, 0, allow_existing_on, &ui_ok, &q_fb, &log_oobe);
+        TEST_ASSERT(ui_ok == 0 && q_fb == 1 && log_oobe == 0);
+    }
+
+    g4backup_reset_all_state_for_test();
+    (void)unlink(kv_path);
+    (void)unlink(ini_path);
 }
 
 int main(void)
@@ -3880,8 +4038,8 @@ int main(void)
     g4media_orig_mpr_set_issue_event = mock_real_mpr_set_issue_event;
     g4media_install_c_fsys_got_hooks(0x10000000u, 0x20000000u, 0x30000000u);
     g4media_custom_got_hook_cb = NULL;
-    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam + 1 SendMsgToAvbbc + 3 movie-rec diag + 1 AudioInfo adapt) + libOb5 (11) + appFw (11 + 19 mpr) = 69 GOT/vtable slots */
-    TEST_ASSERT(g_mock_got_rec_cnt == 69u);
+    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam + 1 SendMsgToAvbbc + 3 movie-rec diag + 1 AudioInfo adapt) + libOb5 (11) + appFw (12 + 19 mpr + 6 media mgmt) = 76 GOT/vtable slots */
+    TEST_ASSERT(g_mock_got_rec_cnt == 76u);
     {
         static const uintptr_t new_mpr_slots[7] = {
             0x0377b4f8u, 0x0377b598u, 0x0377b0a0u, 0x0377b3ccu, 0x0377b1e8u,
@@ -4564,7 +4722,11 @@ int main(void)
     test_audio_toctou_shotmark_lock_and_cokee_menu();
     printf("[PASS 50] AudioInfo WP 快照免疫、Fsys_Lock(fd) 与 Cokee MyMenu 阶段 1 校验通过\n");
 
+    /* 51. 首次无 g5_backup.kv 开机放行五代向导 (OOBE) 策略与启动态锁定校验 */
+    test_oobe_on_fresh_kv_policy_and_boot_store_presence();
+    printf("[PASS 51] 无 g5_backup.kv 首次开机放行 OOBE 向导策略与 oobe_on_fresh_kv 配置校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 50 项单元测试全部通过！===\n");
+    printf("=== 全部 51 项单元测试全部通过！===\n");
     return 0;
 }

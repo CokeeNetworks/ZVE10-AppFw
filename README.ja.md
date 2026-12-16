@@ -56,7 +56,7 @@
 | **連写 `Hi` クラッシュ修正 & `Hi+` (11fps)** | ✅ 修正済み / 検証待ち | `PID 0x401b` の積層 CMOS 用 `cap_mode=0x21` を `0x01` へ書き換えて 2 枚後のハードリセットを解消。`cont_hi_plus=1` でメニュー `Hi` を ZV-E10 `Hi+` (11fps) 化可能 |
 | **静止画再生プレビュー** | ✅ 実機検証済み | 6000×4000 デコード動作。サムネイルスワイプ用 DMM プール再マップは再生安定性保護のため別ブランチへ分離 |
 | **Gen 5 `0x02cf` 隔離設定永続化** | ✅ 統合済み | `/setting/astra/g5_backup.kv` へ `GBK5` + CRC32 + 500ms 非同期デバウンス保存（**純正 `BACKUP.BIN` には一切触れない設計**） |
-| **SD カード熱設定（`astra.ini`）＆自動ログ出力** | ✅ 統合済み | `/ASTRA/astra.ini` で 25 個の実行時キー（EFCS・電子後幕静音 `silent_shutter`・`cont_hi_plus`・フリッカーレス `0x4116` 等）を同期し `/ASTRA/logs/` へ自動書き出し |
+| **SD カード熱設定（`astra.ini`）＆自動ログ出力** | ✅ 統合済み | `/ASTRA/astra.ini` で 26 個の実行時キー（EFCS・電子後幕静音 `silent_shutter`・`cont_hi_plus`・フリッカーレス `0x4116`・初回 KV なし OOBE `oobe_on_fresh_kv` 等）を同期し `/ASTRA/logs/` へ自動書き出し |
 | **Creative Look PP 合成 / 物理キー / 自撮り / E マウント** | ✅ 統合済み | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B PP 合成、天面 Still/Movie/S&Q ＆ W/T ズーム、180° 自撮り OSD XOR、E マウント/レンズ補正自動（`0x40a1..a3`） |
 | **システム電子音 / シャッター音 & テーマ重ね合わせ** | ✅ 統合済み | `GOT[fopen]` で `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin` にマップ。`apply_theme_overlay.py` で無損失適用・`--revert` 復元 |
 | **カメラ内フォーマット & USB UVC / HDMI / IEM 抑制** | ✅ 統合済み | `Fsys_FormatV2` 安全ブリッジ、USB UVC/UAC ストリーミング、Micro-HDMI 同期・Clean HDMI（`hdmi_clean_output`）、IEM ポップアップ抑制（`hide_iem_nag`） |
@@ -107,7 +107,7 @@ flowchart TB
 | [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | メインシムコーディネータ（<5,500 行）：**16 MB 専用スタックスレッド**生成、GOT/IPC フック統合、サブモジュール連携 |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | プラットフォームアダプタ：QEMU ソフトラスタライザ／UART 入力 と 実機 `g4_handoff_real_device` 表示・WDT・WBI・ログ回収 |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | 単一ページ W^X トランポリンプール、Thumb-2 命令/PC 相対検証器、`dl_iterate_phdr` ベースキャッシュ |
-| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` 25 キー設定パーサ（`efcs`/`silent_shutter`/`cont_hi_plus` 等）、SD 同期＆自動ログ出力 |
+| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` 26 キー設定パーサ（`efcs`/`silent_shutter`/`cont_hi_plus`/`oobe_on_fresh_kv` 等）、SD 同期＆自動ログ出力 |
 | [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` 書き換え：`0x4074`、`0x4049`（レンズなしロック解除）、`0x401b`/`0x400e`（連写 `Hi` 修正＆`Hi+`）、`0x1006`、`0x2040`、`0x204e` |
 | [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP・カラーモード変換、Creative Look（`FL`/`VV2`/`IN`/`SH`）→ `0x4066` 54B PP 合成、強制静止画起動パッチ |
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E マウントシャッター/レンズロック解除（PRM `0x0bd`/`0x235`）、`libMWF.so` シャドウ継承ブリッジ |
@@ -116,7 +116,7 @@ flowchart TB
 | [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Gen 5 `0x02cf` 隔離 KV ストア（`GBK5` + CRC32 + 500ms 非同期デバウンス保存、ヒストグラム/Clean HDMI/IEM 既定値） |
 | [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC ストリーミングブリッジ、ConflictLock 待機、キーキャッシュ＆Micro-HDMI 同期 |
 | [src/libObjShim.S](src/libObjShim.S) | Gen 5 依存の最小 ELF 互換スタブライブラリ |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | ソニー独自バイナリ不要のホスト C 単体テスト（47 項目：IPC・設定・DMM・KV・音声パス・連写修正等を検証） |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | ソニー独自バイナリ不要のホスト C 単体テスト（51 項目：IPC・設定・DMM・KV・音声パス・連写修正等を検証） |
 
 ---
 

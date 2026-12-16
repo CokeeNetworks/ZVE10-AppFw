@@ -56,7 +56,7 @@
 | **Cont. Shooting `Hi` Crash Fix & `Hi+` (11fps)** | ✅ Fixed / Testing | Sanitizes `PID 0x401b` stacked-CMOS `cap_mode=0x21` → `0x01` (prevents ZV-E10 hard reset after 2 frames); `cont_hi_plus=1` maps menu `Hi` to `Hi+` (11fps) |
 | **Still Photo Playback** | ✅ Verified | 6000×4000 decoding verified; extra swipe-thumbnail DMM pool remaps isolated to a separate branch to protect playback stability |
 | **Gen 5 `0x02cf` Isolated Settings KV** | ✅ Integrated | Atomic CRC32 KV store at `/setting/astra/g5_backup.kv` (`GBK5`) with 500ms async debounce coalesce (**never touches stock `BACKUP.BIN`**) |
-| **SD Hot-Config (`astra.ini`) & Auto Log Export** | ✅ Integrated | 25 runtime keys synced via `/ASTRA/astra.ini` (`efcs`, `silent_shutter`, `cont_hi_plus`, `anti_flicker`, etc.) + auto export `/log/astra/*` to `/ASTRA/logs/` |
+| **SD Hot-Config (`astra.ini`) & Auto Log Export** | ✅ Integrated | 26 runtime keys synced via `/ASTRA/astra.ini` (`efcs`, `silent_shutter`, `cont_hi_plus`, `anti_flicker`, `oobe_on_fresh_kv`, etc.) + auto export `/log/astra/*` to `/ASTRA/logs/` |
 | **Creative Look PP / Vlog Keys / Selfie / E-Mount** | ✅ Integrated | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B hardware PP, top Still/Movie/S&Q & W/T zoom, 180° selfie OSD XOR, E-mount shutter/lens unlock & lens comp auto (`0x40a1..a3`) |
 | **System Beep / Shutter Sound & Theme Overlay** | ✅ Integrated | `GOT[fopen]` remaps `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`; `apply_theme_overlay.py` handles lossless overlay & `--revert` |
 | **In-Camera Format, UVC/HDMI & IEM Suppression** | ✅ Integrated | Bridged `Fsys_FormatV2` (drive A safety guard), USB UVC/UAC streaming, Micro-HDMI jack sync, Clean HDMI (`hdmi_clean_output`), and IEM nag suppression |
@@ -107,7 +107,7 @@ flowchart TB
 | [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | Main shim coordinator (<5,500 lines): spawns a **16 MB dedicated stack thread**, installs GOT/IPC hooks, and dispatches to bridge submodules |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | Platform adapters: QEMU software rasterizer / UART input vs real-device `g4_handoff_real_device` display/WDT/WBI/log handling |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | Single-page W^X trampoline arena, Thumb-2 instruction/PC-rel validator, and `dl_iterate_phdr` module base cache |
-| [src/g4host_astra_config.h](src/g4host_astra_config.h) | 25-key `/ASTRA/astra.ini` hot-config parser (`efcs`, `silent_shutter`, `cont_hi_plus`, etc.), SD sync & auto log export |
+| [src/g4host_astra_config.h](src/g4host_astra_config.h) | 26-key `/ASTRA/astra.ini` hot-config parser (`efcs`, `silent_shutter`, `cont_hi_plus`, `oobe_on_fresh_kv`, etc.), SD sync & auto log export |
 | [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` IPC rewriters: `0x4074`, `0x4049` (no-lens lock), `0x401b`/`0x400e` (`Hi` burst fix & `Hi+`), `0x1006`, `0x2040`, `0x204e` |
 | [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP/color-mode mapping, Creative Look (`FL`/`VV2`/`IN`/`SH`) → `0x4066` 54B Picture Profile synthesis & boot-still patch |
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF, E-mount shutter/lens-mount unlock (PRM `0x0bd`/`0x235`), and `libMWF.so` shadow-inheritance bridge |
@@ -116,7 +116,7 @@ flowchart TB
 | [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Isolated Gen 5 `0x02cf` KV store (`GBK5` + CRC32 + 500ms async debounce coalesce, DISP histogram / Clean HDMI / IEM virtual defaults) |
 | [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC streaming bridge, ConflictLock wait, key cache & Micro-HDMI hotplug sync |
 | [src/libObjShim.S](src/libObjShim.S) | Minimal ELF compatibility stub library exporting essential missing Gen 5 entrypoints |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | Standalone host C unit test suite (47 test cases covering IPC, config, DMM, KV, sound remapping, burst fix, etc.) |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | Standalone host C unit test suite (51 test cases covering IPC, config, DMM, KV, sound remapping, burst fix, etc.) |
 
 ---
 

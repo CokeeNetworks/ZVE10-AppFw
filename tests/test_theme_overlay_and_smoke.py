@@ -191,6 +191,7 @@ def test_smoke_astra_config_keys_and_template_budget() -> None:
         "uvc_streaming",
         "hdmi_clean_output",
         "hide_iem_nag",
+        "oobe_on_fresh_kv",
         "verbose_diag",
     ]
     for key in expected_keys:
@@ -231,7 +232,14 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
         assert tok in isp_src
 
     backup_src = (SRC_DIR / "g4host_bridge_backup.h").read_text(encoding="utf-8")
-    for tok in ("0x02cf02dfu", "0x02cf0cb0u", "0x02cf049au", "0x02cf0b71u", "0x02cf0b8au"):
+    for tok in (
+        "0x02cf02dfu",
+        "0x02cf0cb0u",
+        "0x02cf049au",
+        "0x02cf0b71u",
+        "0x02cf0b8au",
+        "g4backup_was_store_present_at_boot",
+    ):
         assert tok in backup_src
 
     ipc_src = (SRC_DIR / "g4host_bridge_ipc.h").read_text(encoding="utf-8")
@@ -252,6 +260,13 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
     for target_hdr in ("g4host_target_qemu.h", "g4host_target_real.h"):
         assert (SRC_DIR / target_hdr).is_file(), f"Missing target adapter {target_hdr}"
         assert f'#include "{target_hdr}"' in host_src
+    for tok in (
+        "g5_should_allow_fresh_kv_oobe",
+        "g4astra_cfg_get_oobe_on_fresh_kv",
+        "g4backup_was_store_present_at_boot",
+        "BOOT_OOBE",
+    ):
+        assert tok in host_src
     assert len(host_lines) < 5500, f"appFwBoot_g4host.c too large: {len(host_lines)} lines"
 
     build_py = (ROOT / "tools" / "build" / "build_appfwboot.py").read_text(encoding="utf-8")

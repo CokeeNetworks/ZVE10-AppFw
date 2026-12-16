@@ -54,7 +54,7 @@ flowchart LR
 
 ## 3. 双目标触控交互与显示渲染数据流
 
-`src/appFwBoot_g4host.c` 通过目标适配层头文件（`src/g4host_target_qemu.h` 与 `src/g4host_target_real.h`）配合编译宏（默认 QEMU 软光栅模式，`-DZVE10_REAL_DEVICE` 真机生产模式，`-DZVE10_USB_SANDBOX` 真机 USB 沙盒模式）适配两种截然不同的图形与输入后端，并由 `src/g4host_core_hook.h`（单页 W^X 跳板池与 Thumb-2 校验）、`src/g4host_astra_config.h`（25 项 `/ASTRA/astra.ini` 热配置）及各协议桥接模块共同组成：
+`src/appFwBoot_g4host.c` 通过目标适配层头文件（`src/g4host_target_qemu.h` 与 `src/g4host_target_real.h`）配合编译宏（默认 QEMU 软光栅模式，`-DZVE10_REAL_DEVICE` 真机生产模式，`-DZVE10_USB_SANDBOX` 真机 USB 沙盒模式）适配两种截然不同的图形与输入后端，并由 `src/g4host_core_hook.h`（单页 W^X 跳板池与 Thumb-2 校验）、`src/g4host_astra_config.h`（26 项 `/ASTRA/astra.ini` 热配置）及各协议桥接模块共同组成：
 
 ```mermaid
 flowchart TB
@@ -100,7 +100,7 @@ flowchart LR
 | `src/appFwBoot_g4host.c` | 跨代引导器核心协调源码（<5,500 行）：16MB 栈线程调度、GOT/IPC 钩子路由与各子模块串联 |
 | `src/g4host_target_qemu.h` / `src/g4host_target_real.h` | 平台适配层：QEMU 软光栅与 UART 触控/按键注入后端 vs 真机 `g4_handoff_real_device` 显存/WDT/WBI/日志后端 |
 | `src/g4host_core_hook.h` | 单页 W^X 跳板池、Thumb-2 指令边界/PC 相对预检与 `dl_iterate_phdr` 模块基址缓存 |
-| `src/g4host_astra_config.h` | `/ASTRA/astra.ini` 25 项热配置解析（`efcs`/`silent_shutter`/`cont_hi_plus` 等）、SD 卡双向同步与自动日志导出 |
+| `src/g4host_astra_config.h` | `/ASTRA/astra.ini` 26 项热配置解析（`efcs`/`silent_shutter`/`cont_hi_plus`/`oobe_on_fresh_kv` 等）、SD 卡双向同步与自动日志导出 |
 | `src/g4host_bridge_ipc.h` | `CamUserIf` 跨代消息改写器（`0x4074`、`0x4049`、`0x401b`/`0x400e` 连拍 `Hi` 修复与 `Hi+`、`0x1006`、`0x2040`、`0x204e`） |
 | `src/g4host_bridge_isp.h` / `optics.h` / `input.h` | Creative Look→`0x4066` PP 合成、E 卡口解锁/镜头补偿、Vlog 顶部键/180° 自拍 OSD XOR 与输入/健康门控（已并入 `sched`） |
 | `src/g4host_bridge_media.h` + `fsys.h`/`dmm.h`/`avbbc.h` | DMM/AVBBC/机内格式化 `Fsys_FormatV2` 桥接、`avsystemsound` 音效映射与 `mpr` 持锁追踪 |
