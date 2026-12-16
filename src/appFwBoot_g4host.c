@@ -1351,16 +1351,18 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                     g5_apply_pid_4074_anti_flicker_inplace(msg_rw, msz, 1)) {
                     info.val_4116 = msg_rw[0x5e0u];
                 }
+                int hi_plus_4074 = g5_apply_pid_4074_cont_hi_plus_inplace(
+                    msg_rw, msz, g4astra_cfg_get_cont_hi_plus());
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
                 if (fc <= 20u || (fc % 50u) == 0u) {
-                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u shutter_4105=0x%04x:%u defocus_416f=0x%04x:%u lcomp=[%u,%u,%u] look=0x%02x pp_syn=%d flk=%u)",
+                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u shutter_4105=0x%04x:%u defocus_416f=0x%04x:%u lcomp=[%u,%u,%u] look=0x%02x pp_syn=%d flk=%u hi_plus=%d)",
                           fc, msz, info.nolens_filled,
                           (unsigned)info.pid_4099_before, (unsigned)info.val_4099_before, (unsigned)info.val_4099_after,
                           (unsigned)info.pid_40e3, (unsigned)info.val_40e3,
                           (unsigned)info.pid_4105, (unsigned)info.val_4105,
                           (unsigned)info.pid_416f, (unsigned)info.val_416f,
                           (unsigned)info.val_40a1, (unsigned)info.val_40a2, (unsigned)info.val_40a3,
-                          (unsigned)raw_look, pp_applied, (unsigned)info.val_4116);
+                          (unsigned)raw_look, pp_applied, (unsigned)info.val_4116, hi_plus_4074);
                 }
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u &&
@@ -1407,6 +1409,30 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             if (dc <= 20u || (dc % 50u) == 0u) {
                 logf_("G5_CAM_TX_DEFOCUS #%u: qid=0x%08x pid=0x416f sz=%u val=%u",
                       dc, qid, msz, (unsigned)msg_rw[8]);
+            }
+        } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x401bu && (msz == 0u || msz >= 10u)) {
+            static volatile uint32_t s_401b_fix_cnt = 0u;
+            uint8_t orig_cap = 0u, new_cap = 0u, orig_spd = 0u, new_spd = 0u;
+            int hi_plus = g4astra_cfg_get_cont_hi_plus();
+            if (g5_sanitize_pid_401b_cap_mode_inplace(msg_rw, msz, hi_plus,
+                                                      &orig_cap, &new_cap, &orig_spd, &new_spd)) {
+                uint32_t cc = __sync_add_and_fetch(&s_401b_fix_cnt, 1u);
+                if (cc <= 20u || (cc % 50u) == 0u) {
+                    logf_("G5_CAM_TX_FIX_401B #%u: sz=%u cap=0x%02x->0x%02x spd=%u->%u hi_plus=%d",
+                          cc, msz, (unsigned)orig_cap, (unsigned)new_cap,
+                          (unsigned)orig_spd, (unsigned)new_spd, hi_plus);
+                }
+            }
+        } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x400eu && (msz == 0u || msz >= 10u)) {
+            static volatile uint32_t s_400e_fix_cnt = 0u;
+            uint8_t orig_spd = 0u, new_spd = 0u;
+            if (g5_apply_pid_400e_cont_hi_plus_inplace(msg_rw, msz, g4astra_cfg_get_cont_hi_plus(),
+                                                       &orig_spd, &new_spd)) {
+                uint32_t dc = __sync_add_and_fetch(&s_400e_fix_cnt, 1u);
+                if (dc <= 20u || (dc % 50u) == 0u) {
+                    logf_("G5_CAM_TX_FIX_400E #%u: sz=%u drv=1 spd=%u->%u",
+                          dc, msz, (unsigned)orig_spd, (unsigned)new_spd);
+                }
             }
         } else if (msg_rw[0] == 5u && pid == 0x4049u && msz >= 13u &&
                    g5_probe_u32le(&msg_rw[8]) == 0x200000u && msg_rw[12] == 1u) {

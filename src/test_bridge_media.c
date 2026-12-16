@@ -2528,6 +2528,109 @@ static void test_a4_input_sched_and_touch_wake_lifecycle(void)
     init_bridge_sched(0u);
 }
 
+static void test_cont_shooting_401b_and_hi_plus_fix(void)
+{
+    uint8_t orig_cap = 0u, new_cap = 0u, orig_spd = 0u, new_spd = 0u;
+
+    /* 1. PID 0x401b: G5 Hi (cap=0x21, spd=0) with hi_plus=0 -> ZV-E10 Hi (cap=0x01, spd=0) */
+    uint8_t m401b[16];
+    memset(m401b, 0, sizeof(m401b));
+    m401b[0] = 5u; m401b[2] = 0x1bu; m401b[3] = 0x40u;
+    m401b[8] = 0x21u; m401b[9] = 0u;
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 0,
+                                                      &orig_cap, &new_cap, &orig_spd, &new_spd) == 1);
+    TEST_ASSERT(orig_cap == 0x21u && new_cap == 0x01u && orig_spd == 0u && new_spd == 0u);
+    TEST_ASSERT(m401b[8] == 0x01u && m401b[9] == 0u);
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 0, NULL, NULL, NULL, NULL) == 0);
+
+    /* 2. PID 0x401b: G5 Hi (cap=0x21, spd=0) with hi_plus=1 -> ZV-E10 Hi+ (cap=0x01, spd=3) */
+    m401b[8] = 0x21u; m401b[9] = 0u;
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 1,
+                                                      &orig_cap, &new_cap, &orig_spd, &new_spd) == 1);
+    TEST_ASSERT(orig_cap == 0x21u && new_cap == 0x01u && orig_spd == 0u && new_spd == 3u);
+    TEST_ASSERT(m401b[8] == 0x01u && m401b[9] == 3u);
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 1, NULL, NULL, NULL, NULL) == 0);
+
+    /* 3. PID 0x401b: cap=0x01, spd=0 with hi_plus=1 -> spd=3 */
+    m401b[8] = 0x01u; m401b[9] = 0u;
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 1,
+                                                      &orig_cap, &new_cap, &orig_spd, &new_spd) == 1);
+    TEST_ASSERT(orig_cap == 0x01u && new_cap == 0x01u && orig_spd == 0u && new_spd == 3u);
+    TEST_ASSERT(m401b[8] == 0x01u && m401b[9] == 3u);
+
+    /* 4. PID 0x401b: cap=0x21, spd=3 with hi_plus=0 -> cap=0x01, spd=3 */
+    m401b[8] = 0x21u; m401b[9] = 3u;
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 0,
+                                                      &orig_cap, &new_cap, &orig_spd, &new_spd) == 1);
+    TEST_ASSERT(orig_cap == 0x21u && new_cap == 0x01u && orig_spd == 3u && new_spd == 3u);
+    TEST_ASSERT(m401b[8] == 0x01u && m401b[9] == 3u);
+
+    /* 5. Mid (0x01/1), Lo (0x1a/2), Single (0x00/0) untouched for hi_plus=0 and hi_plus=1 */
+    m401b[8] = 0x01u; m401b[9] = 1u;
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 0, NULL, NULL, NULL, NULL) == 0);
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 1, NULL, NULL, NULL, NULL) == 0);
+    TEST_ASSERT(m401b[8] == 0x01u && m401b[9] == 1u);
+    m401b[8] = 0x1au; m401b[9] = 2u;
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 0, NULL, NULL, NULL, NULL) == 0);
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 1, NULL, NULL, NULL, NULL) == 0);
+    TEST_ASSERT(m401b[8] == 0x1au && m401b[9] == 2u);
+    m401b[8] = 0x00u; m401b[9] = 0u;
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 0, NULL, NULL, NULL, NULL) == 0);
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 1, NULL, NULL, NULL, NULL) == 0);
+    TEST_ASSERT(m401b[8] == 0x00u && m401b[9] == 0u);
+
+    /* 6. PID 0x400e: drv=1, spd=0 untouched when hi_plus=0, upgraded 0->3 when hi_plus=1; drv=0 or spd=1/2 untouched */
+    uint8_t m400e[16];
+    memset(m400e, 0, sizeof(m400e));
+    m400e[0] = 5u; m400e[2] = 0x0eu; m400e[3] = 0x40u;
+    m400e[8] = 1u; m400e[9] = 0u;
+    TEST_ASSERT(g5_apply_pid_400e_cont_hi_plus_inplace(m400e, 20u, 0, &orig_spd, &new_spd) == 0);
+    TEST_ASSERT(m400e[9] == 0u);
+    TEST_ASSERT(g5_apply_pid_400e_cont_hi_plus_inplace(m400e, 20u, 1, &orig_spd, &new_spd) == 1);
+    TEST_ASSERT(orig_spd == 0u && new_spd == 3u && m400e[9] == 3u);
+    TEST_ASSERT(g5_apply_pid_400e_cont_hi_plus_inplace(m400e, 20u, 1, NULL, NULL) == 0);
+    m400e[8] = 0u; m400e[9] = 0u;
+    TEST_ASSERT(g5_apply_pid_400e_cont_hi_plus_inplace(m400e, 20u, 1, NULL, NULL) == 0);
+    m400e[8] = 1u; m400e[9] = 1u;
+    TEST_ASSERT(g5_apply_pid_400e_cont_hi_plus_inplace(m400e, 20u, 1, NULL, NULL) == 0);
+    m400e[8] = 1u; m400e[9] = 2u;
+    TEST_ASSERT(g5_apply_pid_400e_cont_hi_plus_inplace(m400e, 20u, 1, NULL, NULL) == 0);
+
+    /* 7. PID 0x4074: embedded PID 0x400e @+0x4a */
+    uint8_t p4074[0x710u];
+    memset(p4074, 0, sizeof(p4074));
+    p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
+    p4074[0x4au] = 5u; p4074[0x4au + 2u] = 0x0eu; p4074[0x4au + 3u] = 0x40u;
+    p4074[0x4au + 8u] = 1u; p4074[0x4au + 9u] = 0u;
+    TEST_ASSERT(g5_apply_pid_4074_cont_hi_plus_inplace(p4074, 0x704u, 0) == 0);
+    TEST_ASSERT(p4074[0x53u] == 0u);
+    TEST_ASSERT(g5_apply_pid_4074_cont_hi_plus_inplace(p4074, 0x704u, 1) == 1);
+    TEST_ASSERT(p4074[0x53u] == 3u);
+    TEST_ASSERT(g5_apply_pid_4074_cont_hi_plus_inplace(p4074, 0x704u, 1) == 0);
+
+    /* 8. g4astra_cfg: default cont_hi_plus=0, parse 1/0, template includes cont_hi_plus= */
+    g4astra_cfg_t cfg;
+    g4astra_cfg_set_defaults(&cfg);
+    TEST_ASSERT(cfg.cont_hi_plus == 0);
+    static const char ini_on[] = "[astra]\ncont_hi_plus=1\n";
+    g4astra_cfg_parse_buf(&cfg, ini_on, sizeof(ini_on) - 1u);
+    TEST_ASSERT(cfg.cont_hi_plus == 1);
+    static const char ini_off[] = "[astra]\ncont_hi_plus=0\n";
+    g4astra_cfg_parse_buf(&cfg, ini_off, sizeof(ini_off) - 1u);
+    TEST_ASSERT(cfg.cont_hi_plus == 0);
+
+    const char *tmp_ini = "/tmp/test_astra_cont_hi_plus.ini";
+    (void)unlink(tmp_ini);
+    cfg.cont_hi_plus = 1;
+    TEST_ASSERT(g4astra_cfg_write_template(tmp_ini, &cfg) == 0);
+    char rbuf[4096];
+    size_t rlen = 0u;
+    TEST_ASSERT(g4astra_read_file_bounded(tmp_ini, rbuf, sizeof(rbuf) - 1u, &rlen) == 0);
+    rbuf[rlen] = '\0';
+    TEST_ASSERT(strstr(rbuf, "cont_hi_plus=1") != NULL);
+    (void)unlink(tmp_ini);
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -3735,7 +3838,11 @@ int main(void)
     test_a4_input_sched_and_touch_wake_lifecycle();
     printf("[PASS 46] A4 触控唤醒去重门控与 drawFramebuffer 100 帧健康复位门禁通过\n");
 
+    /* 47. 连拍 Hi 崩溃修复 (PID 0x401b 0x21->0x01) 与可选 Hi+ (11fps, cont_hi_plus) 升级校验 */
+    test_cont_shooting_401b_and_hi_plus_fix();
+    printf("[PASS 47] 连拍 PID 0x401b 0x21->0x01 修复与可选 Hi+ 11fps 升级校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 46 项单元测试全部通过！===\n");
+    printf("=== 全部 47 项单元测试全部通过！===\n");
     return 0;
 }

@@ -169,6 +169,7 @@ def test_smoke_astra_config_keys_and_template_budget() -> None:
     expected_keys = [
         "efcs",
         "silent_shutter",
+        "cont_hi_plus",
         "force_photo",
         "no_fallback",
         "auto_export_logs",
@@ -232,6 +233,14 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
     backup_src = (SRC_DIR / "g4host_bridge_backup.h").read_text(encoding="utf-8")
     for tok in ("0x02cf02dfu", "0x02cf0cb0u", "0x02cf049au", "0x02cf0b71u", "0x02cf0b8au"):
         assert tok in backup_src
+
+    ipc_src = (SRC_DIR / "g4host_bridge_ipc.h").read_text(encoding="utf-8")
+    for tok in (
+        "g5_sanitize_pid_401b_cap_mode_inplace",
+        "g5_apply_pid_400e_cont_hi_plus_inplace",
+        "g5_apply_pid_4074_cont_hi_plus_inplace",
+    ):
+        assert tok in ipc_src
 
     assert not (SRC_DIR / "g4host_bridge_sched.h").exists()
     input_src = (SRC_DIR / "g4host_bridge_input.h").read_text(encoding="utf-8")

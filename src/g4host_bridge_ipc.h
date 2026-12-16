@@ -9,6 +9,8 @@
  *   3. g5_rewrite_nid_204e_g4_to_g5_inplace - NID 0x204e 初始化全量同步包 (G4 -> G5)
  *   4. g5_rewrite_nid_1006_g4_to_g5         - NID 0x1006 静态拍摄信息通知 (G4 -> G5, +0x20 B)
  *   5. g5_normalize_nid_2040_gain_inplace   - NID 0x2040 ISO/Gain 索引越界钳位 (G4 -> G5)
+ *   6. g5_sanitize_pid_401b_cap_mode_inplace - PID 0x401b 连拍 cap_mode 0x21->0x01 及可选 Hi+ (G5 -> G4)
+ *   7. g5_apply_pid_400e_cont_hi_plus_inplace / g5_apply_pid_4074_cont_hi_plus_inplace - 连拍 Hi+ 升级
  */
 
 #ifndef G4HOST_BRIDGE_IPC_H
@@ -251,6 +253,81 @@ static inline int g5_apply_pid_4074_anti_flicker_inplace(uint8_t *buf, uint32_t 
     memcpy(&buf[0x5d8u + 4u], &buf[4], 4u);
     buf[0x5e0u] = 1u;
     return 1;
+}
+
+/* 规范化 PID 0x401b (PID_SET_CAP_MODE, G5 -> G4):
+ *   1) 五代 ZV-1M2 连拍 Hi 下发 cap_mode=0x21 (堆栈高速管线)，四代 ZV-E10 ExcConf[0x40]=0 不支持 0x21，
+ *      直接下发会导致实拍 2 张后底层硬复位；必须改写为四代合法的 0x01。
+ *   2) 当 map_hi_to_hi_plus!=0 且 cap_mode==0x01、cont_speed==0 (Hi) 时，升级为 3 (ZV-E10 Hi+ 11fps)。
+ */
+static inline int g5_sanitize_pid_401b_cap_mode_inplace(
+    uint8_t *buf, uint32_t sz, int map_hi_to_hi_plus,
+    uint8_t *out_orig_cap, uint8_t *out_new_cap,
+    uint8_t *out_orig_spd, uint8_t *out_new_spd)
+{
+    if (buf == NULL || (sz != 0u && sz < 10u)) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x401bu) {
+        return 0;
+    }
+    uint8_t orig_cap = buf[8];
+    uint8_t orig_spd = buf[9];
+    uint8_t new_cap  = orig_cap;
+    uint8_t new_spd  = orig_spd;
+    if (new_cap == 0x21u) {
+        new_cap = 0x01u;
+    }
+    if (map_hi_to_hi_plus != 0 && new_cap == 0x01u && new_spd == 0u) {
+        new_spd = 3u;
+    }
+    if (new_cap == orig_cap && new_spd == orig_spd) {
+        return 0;
+    }
+    buf[8] = new_cap;
+    buf[9] = new_spd;
+    if (out_orig_cap != NULL) *out_orig_cap = orig_cap;
+    if (out_new_cap != NULL)  *out_new_cap  = new_cap;
+    if (out_orig_spd != NULL) *out_orig_spd = orig_spd;
+    if (out_new_spd != NULL)  *out_new_spd  = new_spd;
+    return 1;
+}
+
+/* 可选：将独立 PID 0x400e (PID_SET_DRIVE_MODE) 中连拍 Hi (drive=1, spd=0) 升级为 ZV-E10 Hi+ (spd=3) */
+static inline int g5_apply_pid_400e_cont_hi_plus_inplace(
+    uint8_t *buf, uint32_t sz, int map_hi_to_hi_plus,
+    uint8_t *out_orig_spd, uint8_t *out_new_spd)
+{
+    if (!map_hi_to_hi_plus || buf == NULL || (sz != 0u && sz < 10u)) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x400eu) {
+        return 0;
+    }
+    if (buf[8] != 1u || buf[9] != 0u) {
+        return 0;
+    }
+    buf[9] = 3u;
+    if (out_orig_spd != NULL) *out_orig_spd = 0u;
+    if (out_new_spd != NULL)  *out_new_spd  = 3u;
+    return 1;
+}
+
+/* 可选：将全量同步包 PID 0x4074 @+0x4a 内嵌 PID 0x400e 中连拍 Hi (drive=1, spd=0) 升级为 Hi+ (spd=3) */
+static inline int g5_apply_pid_4074_cont_hi_plus_inplace(uint8_t *buf, uint32_t sz, int map_hi_to_hi_plus)
+{
+    if (!map_hi_to_hi_plus || buf == NULL || sz < 0x704u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4074u) {
+        return 0;
+    }
+    if (buf[0x4au] == 5u && g5_ipc_u16le(&buf[0x4au + 2u]) == 0x400eu &&
+        buf[0x4au + 8u] == 1u && buf[0x4au + 9u] == 0u) {
+        buf[0x4au + 9u] = 3u;
+        return 1;
+    }
+    return 0;
 }
 
 /* NID 0x1006 1s 滑动窗口高频连拍水位统计 */
