@@ -3366,14 +3366,21 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             uint8_t want_efcs = (g4astra_cfg_get_efcs() != 0 && access(EFCS_OFF_PATH, F_OK) != 0) ? 1u : 0u;
             g5_4074_fix_info_t info;
             if (g5_rewrite_pid_4074_g5_to_g4_inplace(msg_rw, msz, want_efcs, &info)) {
+                if (g4astra_cfg_get_lens_comp_auto() != 0 &&
+                    g5_apply_pid_4074_lens_comp_inplace(msg_rw, msz, 1)) {
+                    info.val_40a1 = msg_rw[0x369u];
+                    info.val_40a2 = msg_rw[0x372u];
+                    info.val_40a3 = msg_rw[0x37bu];
+                }
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
                 if (fc <= 20u || (fc % 50u) == 0u) {
-                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u shutter_4105=0x%04x:%u defocus_416f=0x%04x:%u)",
+                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u shutter_4105=0x%04x:%u defocus_416f=0x%04x:%u lcomp=[%u,%u,%u])",
                           fc, msz, info.nolens_filled,
                           (unsigned)info.pid_4099_before, (unsigned)info.val_4099_before, (unsigned)info.val_4099_after,
                           (unsigned)info.pid_40e3, (unsigned)info.val_40e3,
                           (unsigned)info.pid_4105, (unsigned)info.val_4105,
-                          (unsigned)info.pid_416f, (unsigned)info.val_416f);
+                          (unsigned)info.pid_416f, (unsigned)info.val_416f,
+                          (unsigned)info.val_40a1, (unsigned)info.val_40a2, (unsigned)info.val_40a3);
                 }
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u &&
@@ -3390,6 +3397,15 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             if (sc <= 20u || (sc % 50u) == 0u) {
                 logf_("G5_CAM_TX_SHUTTER #%u: qid=0x%08x pid=0x%04x sz=%u val=%u->%u",
                       sc, qid, (unsigned)pid, msz, (unsigned)orig_v, (unsigned)new_v);
+            }
+        } else if (qid == 0x00030001u && msg_rw[0] == 5u &&
+                   (pid == 0x40a1u || pid == 0x40a2u || pid == 0x40a3u) &&
+                   (msz == 0u || msz >= 9u)) {
+            static volatile uint32_t s_lcomp_tx_cnt = 0u;
+            uint32_t lc = __sync_add_and_fetch(&s_lcomp_tx_cnt, 1u);
+            if (lc <= 20u || (lc % 50u) == 0u) {
+                logf_("G5_CAM_TX_LENS_COMP #%u: qid=0x%08x pid=0x%04x sz=%u val=%u",
+                      lc, qid, (unsigned)pid, msz, (unsigned)msg_rw[8]);
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x416fu && (msz == 0u || msz >= 9u)) {
             static volatile uint32_t s_defocus_tx_cnt = 0u;
@@ -6142,8 +6158,9 @@ static void *astra_thread(void *unused)
         g4backup_install_hooks(app_base, v30_mp5_base);
         hook_got_slot(app_base, 0x0377ad38u, (void *)g5_hook_appfw_fopen, "appFw.so GOT[fopen]");
 
-        /* DAG 3: 光学拓扑与镜头控制层 (消除 mwf_err[0x9004]，广播镜头 ROM，解除 F--) */
+        /* DAG 3: 光学拓扑与镜头控制层 (消除 mwf_err[0x9004]，广播镜头 ROM，解除 F--，白名单解锁 E 卡口快门/卡口) */
         uintptr_t mwf_base = get_module_base_maps("libMWF.so");
+        g4optics_set_unlock_emount(g4astra_cfg_get_unlock_emount());
         init_bridge_optics(app_base, mwf_base);
 
         /* DAG 4: ISP 色彩与白平衡管线层 (消除 COND_WAIT_SLOW 挂死，透传创意外观与色温) */
@@ -8972,6 +8989,7 @@ static void *real_heartbeat_thread(void *unused)
                         g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
                         g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
                         g4backup_set_disp_histogram_default(g4astra_cfg_get_disp_histogram());
+                        g4optics_set_unlock_emount(g4astra_cfg_get_unlock_emount());
                         g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
                     }
                 }

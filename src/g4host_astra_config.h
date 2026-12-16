@@ -53,6 +53,8 @@ typedef struct {
     uint32_t mode_key_code;
     int      selfie_osd_xor;
     int      selfie_tp_xor;
+    int      unlock_emount;
+    int      lens_comp_auto;
     int      verbose_diag;
     uint32_t loaded_from_internal;
     uint32_t synced_from_sd;
@@ -73,6 +75,8 @@ static g4astra_cfg_t   g4astra_cfg = {
     0x01c0u, /* mode_key_code */
     1,       /* selfie_osd_xor */
     0,       /* selfie_tp_xor */
+    1,       /* unlock_emount */
+    0,       /* lens_comp_auto */
     0,       /* verbose_diag */
     0u,      /* loaded_from_internal */
     0u       /* synced_from_sd */
@@ -95,6 +99,8 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->mode_key_code          = 0x01c0u;
     cfg->selfie_osd_xor         = 1;
     cfg->selfie_tp_xor          = 0;
+    cfg->unlock_emount          = 1;
+    cfg->lens_comp_auto         = 0;
     cfg->verbose_diag           = 0;
     cfg->loaded_from_internal   = 0u;
     cfg->synced_from_sd         = 0u;
@@ -237,6 +243,10 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->selfie_osd_xor = g4astra_parse_bool(val, cfg->selfie_osd_xor);
     } else if (g4astra_ascii_strieq(key, "selfie_tp_xor")) {
         cfg->selfie_tp_xor = g4astra_parse_bool(val, cfg->selfie_tp_xor);
+    } else if (g4astra_ascii_strieq(key, "unlock_emount")) {
+        cfg->unlock_emount = g4astra_parse_bool(val, cfg->unlock_emount);
+    } else if (g4astra_ascii_strieq(key, "lens_comp_auto")) {
+        cfg->lens_comp_auto = g4astra_parse_bool(val, cfg->lens_comp_auto);
     } else if (g4astra_ascii_strieq(key, "verbose_diag")) {
         cfg->verbose_diag = g4astra_parse_bool(val, cfg->verbose_diag);
     }
@@ -371,7 +381,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.force_photo, snap.no_fallback,
@@ -379,7 +389,8 @@ static inline void g4astra_cfg_init(const char *internal_path)
           snap.enter_rec_synth_on_err, snap.usb_conflict_wait_ms,
           snap.boot_still_guard, snap.disp_histogram,
           snap.vlog_hw_keys, (unsigned)snap.mode_key_code,
-          snap.selfie_osd_xor, snap.selfie_tp_xor, snap.verbose_diag);
+          snap.selfie_osd_xor, snap.selfie_tp_xor,
+          snap.unlock_emount, snap.lens_comp_auto, snap.verbose_diag);
 }
 
 static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg_t *cfg)
@@ -425,13 +436,18 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "selfie_osd_xor=%d\n"
         "# 1=Also XOR InfraTp dir0/dir1 bits with computed OSD rotation, 0=Keep native libOb5 touch dir\n"
         "selfie_tp_xor=%d\n"
+        "# 1=Whitelist unlock E-mount shutter type (PRM 0x0bd) & lens mount (PRM 0x235), 0=Stock ZV-1M2\n"
+        "unlock_emount=%d\n"
+        "# 1=Force lens shading/CA/distortion comp AUTO (0x40a1..a3=1) in 0x4074, 0=Respect Gen5/KV\n"
+        "lens_comp_auto=%d\n"
         "# 1=Verbose diagnostics, 0=Normal\n"
         "verbose_diag=%d\n",
         c.efcs, c.force_photo, c.no_fallback, c.auto_export_logs,
         c.kv_debounce_ms, c.enter_rec_synth_on_err,
         c.usb_conflict_wait_ms, c.boot_still_guard, c.disp_histogram,
         c.vlog_hw_keys, (unsigned)c.mode_key_code,
-        c.selfie_osd_xor, c.selfie_tp_xor, c.verbose_diag);
+        c.selfie_osd_xor, c.selfie_tp_xor,
+        c.unlock_emount, c.lens_comp_auto, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
 }
@@ -739,6 +755,22 @@ static inline int g4astra_cfg_get_selfie_tp_xor(void)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.selfie_tp_xor;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_unlock_emount(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.unlock_emount;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_lens_comp_auto(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.lens_comp_auto;
     pthread_mutex_unlock(&g4astra_cfg_lock);
     return v;
 }

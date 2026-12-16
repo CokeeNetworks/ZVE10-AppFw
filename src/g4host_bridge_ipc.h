@@ -43,6 +43,9 @@ typedef struct {
     uint8_t  val_4105;
     uint16_t pid_416f;
     uint8_t  val_416f;
+    uint8_t  val_40a1;
+    uint8_t  val_40a2;
+    uint8_t  val_40a3;
 } g5_4074_fix_info_t;
 
 /* PID 0x4074 跨代包原地改写 (兼容 osal_msg_size 池桶尺寸 sz >= 0x704):
@@ -69,6 +72,9 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
     if (info != NULL) {
         info->pid_4099_before = g5_ipc_u16le(&buf[0x329u + 2u]);
         info->val_4099_before = buf[0x331u];
+        info->val_40a1 = buf[0x369u];
+        info->val_40a2 = buf[0x372u];
+        info->val_40a3 = buf[0x37bu];
         info->pid_40e3 = g5_ipc_u16le(&buf[0x4b0u + 2u]);
         info->val_40e3 = buf[0x4b8u];
         info->pid_4105 = g5_ipc_u16le(&buf[0x567u + 2u]);
@@ -100,6 +106,29 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
     if (info != NULL) {
         info->pid_416f = g5_ipc_u16le(&buf[0x696u + 2u]);
         info->val_416f = buf[0x69eu];
+    }
+    return 1;
+}
+
+/* 镜头光学补偿全自动注入 (0x40a1 阴影 / 0x40a2 色差 / 0x40a3 畸变 @+0x361/+0x36a/+0x373, 各 9B) */
+static inline int g5_apply_pid_4074_lens_comp_inplace(uint8_t *buf, uint32_t sz, int force_auto)
+{
+    if (!force_auto || buf == NULL || sz < 0x704u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4074u) {
+        return 0;
+    }
+    static const uint32_t k_offs[3] = { 0x361u, 0x36au, 0x373u };
+    static const uint16_t k_pids[3] = { 0x40a1u, 0x40a2u, 0x40a3u };
+    for (int i = 0; i < 3; i++) {
+        uint32_t off = k_offs[i];
+        buf[off + 0u] = 5u;
+        buf[off + 1u] = 0u;
+        buf[off + 2u] = (uint8_t)(k_pids[i] & 0xffu);
+        buf[off + 3u] = (uint8_t)(k_pids[i] >> 8);
+        memcpy(&buf[off + 4u], &buf[4], 4u);
+        buf[off + 8u] = 1u; /* AUTO */
     }
     return 1;
 }

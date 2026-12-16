@@ -50,6 +50,14 @@ static void patch_thumb_jump(void *target, void *replacement, const char *name)
     s_patch_jump_count++;
 }
 
+static int s_got_hook_count = 0;
+
+static void hook_got_slot(uintptr_t fbase, uintptr_t got_off, void *new_fn, const char *label)
+{
+    (void)fbase; (void)got_off; (void)new_fn; (void)label;
+    s_got_hook_count++;
+}
+
 #include "g4host_core_hook.h"
 #include "g4host_bridge_ipc.h"
 #include "g4host_bridge_media.h"
@@ -77,6 +85,7 @@ static int g5_inject_g4_key(uint32_t g4_code, int is_press)
 }
 
 #include "g4host_bridge_input.h"
+#include "g4host_bridge_optics.h"
 
 /* 测试可控硬件状态 */
 static int         g_mock_sd_inserted   = 0;
@@ -1348,7 +1357,8 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.efcs == 1 && cfg.force_photo == 0 && cfg.kv_debounce_ms == 500 &&
                 cfg.usb_conflict_wait_ms == 3000 && cfg.auto_export_logs == 1 &&
                 cfg.boot_still_guard == 1 && cfg.disp_histogram == 1 &&
-                cfg.vlog_hw_keys == 1 && cfg.mode_key_code == 0x01c0u);
+                cfg.vlog_hw_keys == 1 && cfg.mode_key_code == 0x01c0u &&
+                cfg.unlock_emount == 1 && cfg.lens_comp_auto == 0);
 
     static const char sample_ini[] =
         "\xef\xbb\xbf# comment line\r\n"
@@ -1366,6 +1376,8 @@ static void test_astra_ini_config_and_sd_sync(void)
         "mode_key_code = 0x01c5\r\n"
         "selfie_osd_xor = 0\r\n"
         "selfie_tp_xor = 1\r\n"
+        "unlock_emount = 0\r\n"
+        "lens_comp_auto = 1\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1382,6 +1394,8 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.mode_key_code == 0x01c5u);
     TEST_ASSERT(cfg.selfie_osd_xor == 0);
     TEST_ASSERT(cfg.selfie_tp_xor == 1);
+    TEST_ASSERT(cfg.unlock_emount == 0);
+    TEST_ASSERT(cfg.lens_comp_auto == 1);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -2049,6 +2063,54 @@ static void test_selfie_osd_xor_and_posture_sync(void)
     TEST_ASSERT(d0 == 1u && d1 == 0u);
     g4disp_compute_tp_dirs(1u, 0u, 3u, 1, &d0, &d1);
     TEST_ASSERT(d0 == 0u && d1 == 1u);
+}
+
+static void test_emount_unlock_and_lens_comp_4074(void)
+{
+    /* 1. PRM 0x0bd & PRM 0x235 白名单解锁与回退查表逻辑 */
+    const size_t fake_app_sz = 0x03800000u;
+    uint8_t *fake_app = (uint8_t *)mmap(NULL, fake_app_sz, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_ASSERT(fake_app != MAP_FAILED);
+    g4optics_saved_app_base = (uintptr_t)fake_app;
+
+    static const uint32_t k_tbl[11] = { 0u, 0u, 1u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 1u };
+    memcpy(fake_app + G4OPTICS_APPFW_FM_LENS_MOUNT_TBL_OFF, k_tbl, sizeof(k_tbl));
+    *(uint32_t *)(fake_app + G4OPTICS_APPFW_MODEL_INDEX_OFF) = 3u; /* ZV-1M2 idx=3 -> orig=0 */
+
+    g4optics_set_unlock_emount(1);
+    TEST_ASSERT(g4optics_hook_prm_still_shutter_type() == 1u);
+    TEST_ASSERT(g4optics_hook_fm_lens_mount() == 1u);
+
+    g4optics_set_unlock_emount(0);
+    TEST_ASSERT(g4optics_hook_prm_still_shutter_type() == 0u);
+    TEST_ASSERT(g4optics_hook_fm_lens_mount() == 0u); /* 读取原表 idx=3 -> 0 */
+    *(uint32_t *)(fake_app + G4OPTICS_APPFW_MODEL_INDEX_OFF) = 2u;
+    TEST_ASSERT(g4optics_hook_fm_lens_mount() == 1u); /* idx=2 -> 1 */
+    g4optics_set_unlock_emount(1);
+
+    /* 2. 序言签名校验：写入精确 8B 序言后应调用 patch_thumb_jump 恰好 2 次 */
+    static const uint8_t exp_shutter_type[8] = { 0x80u, 0xb5u, 0x00u, 0x20u, 0x00u, 0xafu, 0x80u, 0xbdu };
+    static const uint8_t exp_lens_mount[8]   = { 0x04u, 0x4bu, 0x05u, 0x4au, 0x7bu, 0x44u, 0x7au, 0x44u };
+    int before_jumps = s_patch_jump_count;
+    memcpy(fake_app + G4OPTICS_APPFW_PRM_STILL_SHUTTER_TYPE_OFF, exp_shutter_type, 8u);
+    memcpy(fake_app + G4OPTICS_APPFW_FM_LENS_MOUNT_OFF, exp_lens_mount, 8u);
+    g4optics_install_emount_unlock_hooks((uintptr_t)fake_app);
+    TEST_ASSERT(s_patch_jump_count == before_jumps + 2);
+    munmap(fake_app, fake_app_sz);
+    g4optics_saved_app_base = 0u;
+
+    /* 3. PID 0x4074 镜头光学补偿 (0x40a1/0x40a2/0x40a3) AUTO 注入与 seq 继承 */
+    uint8_t p4074[0x704u];
+    memset(p4074, 0, sizeof(p4074));
+    p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
+    p4074[4] = 0xaau; p4074[5] = 0xbbu; p4074[6] = 0xccu; p4074[7] = 0xddu;
+    TEST_ASSERT(g5_apply_pid_4074_lens_comp_inplace(p4074, 0x704u, 0) == 0);
+    TEST_ASSERT(g5_apply_pid_4074_lens_comp_inplace(p4074, 0x704u, 1) == 1);
+    TEST_ASSERT(g5_ipc_u16le(&p4074[0x361u + 2u]) == 0x40a1u && p4074[0x369u] == 1u);
+    TEST_ASSERT(g5_ipc_u16le(&p4074[0x36au + 2u]) == 0x40a2u && p4074[0x372u] == 1u);
+    TEST_ASSERT(g5_ipc_u16le(&p4074[0x373u + 2u]) == 0x40a3u && p4074[0x37bu] == 1u);
+    TEST_ASSERT(memcmp(&p4074[0x361u + 4u], &p4074[4], 4u) == 0);
 }
 
 int main(void)
@@ -3230,7 +3292,11 @@ int main(void)
     test_selfie_osd_xor_and_posture_sync();
     printf("[PASS 39] 侧翻屏 180° 自拍 OSD XOR 旋转与霍尔姿态联动校验通过\n");
 
+    /* 40. F1: E 卡口物理快门 (PRM 0x0bd) / 镜头卡口 (PRM 0x235) 解锁与镜头补偿 0x40a1..a3 */
+    test_emount_unlock_and_lens_comp_4074();
+    printf("[PASS 40] E 卡口实体快门/镜头卡口白名单解锁与光学补偿 0x40a1..a3 校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 39 项单元测试全部通过！===\n");
+    printf("=== 全部 40 项单元测试全部通过！===\n");
     return 0;
 }
