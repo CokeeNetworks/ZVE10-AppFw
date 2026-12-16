@@ -55,6 +55,7 @@ static void patch_thumb_jump(void *target, void *replacement, const char *name)
 #include "g4host_bridge_backup.h"
 #define G4HOST_TOOL_DECLS
 #include "g4host_bridge_isp.h"
+#include "g4host_astra_config.h"
 
 /* 测试可控硬件状态 */
 static int         g_mock_sd_inserted   = 0;
@@ -1230,6 +1231,102 @@ static int mock_avbbc_tx_send(void *payload_mpr, void *payload_codec)
         g4media_wr32((uint8_t *)payload_codec + 0x04u, 0u);
     }
     return 1;
+}
+
+static void test_avbbc_210_dump_and_adf_peak_tbl(void);
+
+static void test_astra_ini_config_and_sd_sync(void)
+{
+    const char *base_dir = "/tmp/test_astra_cfg_f8a";
+    const char *sd_dir   = "/tmp/test_astra_cfg_f8a/sd";
+    const char *log_dir  = "/tmp/test_astra_cfg_f8a/log";
+    const char *int_ini  = "/tmp/test_astra_cfg_f8a/internal_astra.ini";
+    const char *sd_astra = "/tmp/test_astra_cfg_f8a/sd/ASTRA";
+    const char *sd_ini   = "/tmp/test_astra_cfg_f8a/sd/ASTRA/astra.ini";
+    const char *sd_logs  = "/tmp/test_astra_cfg_f8a/sd/ASTRA/logs";
+
+    (void)unlink(int_ini);
+    (void)unlink(sd_ini);
+    (void)mkdir(base_dir, 0755);
+    (void)mkdir(sd_dir, 0755);
+    (void)mkdir(log_dir, 0755);
+
+    /* 1. 默认值与 INI 解析边界 (BOM/CRLF/注释/大小写/范围钳位/未知键) */
+    g4astra_cfg_t cfg;
+    g4astra_cfg_set_defaults(&cfg);
+    TEST_ASSERT(cfg.efcs == 1 && cfg.force_photo == 0 && cfg.kv_debounce_ms == 500 &&
+                cfg.usb_conflict_wait_ms == 3000 && cfg.auto_export_logs == 1);
+
+    static const char sample_ini[] =
+        "\xef\xbb\xbf# comment line\r\n"
+        "[astra]\r\n"
+        "EFCS = off # inline comment\r\n"
+        "force_photo = true\r\n"
+        "no_fallback = yes\r\n"
+        "auto_export_logs = 1\r\n"
+        "kv_debounce_ms = 99999 ; clamped to 5000\r\n"
+        "enter_rec_synth_on_err = 1\r\n"
+        "usb_conflict_wait_ms = 12 ; clamped to 80\r\n"
+        "verbose_diag = ON\r\n"
+        "unknown_key = 42\r\n";
+    g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
+    TEST_ASSERT(cfg.efcs == 0);
+    TEST_ASSERT(cfg.force_photo == 1);
+    TEST_ASSERT(cfg.no_fallback == 1);
+    TEST_ASSERT(cfg.auto_export_logs == 1);
+    TEST_ASSERT(cfg.kv_debounce_ms == 5000);
+    TEST_ASSERT(cfg.enter_rec_synth_on_err == 1);
+    TEST_ASSERT(cfg.usb_conflict_wait_ms == 80);
+    TEST_ASSERT(cfg.verbose_diag == 1);
+
+    /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
+    g4astra_cfg_init(int_ini);
+    TEST_ASSERT(g4astra_cfg_get_efcs() == 1 && g4astra_cfg_get_force_photo() == 0);
+
+    static const char v_txt[] = "git=testsha\nbuild=20261216\n";
+    static const char b_txt[] = "boot log line 1\n";
+    static const char c_txt[] = "crash sigsegv pc=0x1234\n";
+    TEST_ASSERT(g4astra_write_atomic_buf("/tmp/test_astra_cfg_f8a/log/version.txt", v_txt, sizeof(v_txt) - 1u) == 0);
+    TEST_ASSERT(g4astra_write_atomic_buf("/tmp/test_astra_cfg_f8a/log/boot.log", b_txt, sizeof(b_txt) - 1u) == 0);
+    TEST_ASSERT(g4astra_write_atomic_buf("/tmp/test_astra_cfg_f8a/log/crash_123.txt", c_txt, sizeof(c_txt) - 1u) == 0);
+
+    TEST_ASSERT(g4astra_cfg_sync_with_sd_root(sd_dir, int_ini, log_dir) == 0);
+    struct stat st;
+    TEST_ASSERT(stat(sd_astra, &st) == 0 && S_ISDIR(st.st_mode));
+    TEST_ASSERT(stat(sd_ini, &st) == 0 && st.st_size > 100);
+    TEST_ASSERT(stat(sd_logs, &st) == 0 && S_ISDIR(st.st_mode));
+    TEST_ASSERT(access("/tmp/test_astra_cfg_f8a/sd/ASTRA/logs/version.txt", F_OK) == 0);
+    TEST_ASSERT(access("/tmp/test_astra_cfg_f8a/sd/ASTRA/logs/boot.log", F_OK) == 0);
+    TEST_ASSERT(access("/tmp/test_astra_cfg_f8a/sd/ASTRA/logs/crash_123.txt", F_OK) == 0);
+
+    /* 3. 用户在电脑修改 SD 卡 ASTRA/astra.ini 后同步进机身并即时刷新运行时参数 */
+    static const char user_ini[] =
+        "[astra]\n"
+        "efcs=0\n"
+        "force_photo=1\n"
+        "kv_debounce_ms=250\n"
+        "usb_conflict_wait_ms=1500\n"
+        "enter_rec_synth_on_err=1\n";
+    TEST_ASSERT(g4astra_write_atomic_buf(sd_ini, user_ini, sizeof(user_ini) - 1u) == 0);
+    TEST_ASSERT(g4astra_cfg_sync_with_sd_root(sd_dir, int_ini, log_dir) == 0);
+    TEST_ASSERT(access(int_ini, F_OK) == 0);
+    TEST_ASSERT(g4astra_cfg_get_efcs() == 0);
+    TEST_ASSERT(g4astra_cfg_get_force_photo() == 1);
+    TEST_ASSERT(g4astra_cfg_get_kv_debounce_ms() == 250);
+    TEST_ASSERT(g4astra_cfg_get_usb_conflict_wait_ms() == 1500);
+    TEST_ASSERT(g4astra_cfg_get_enter_rec_synth_on_err() == 1);
+
+    /* 重置为干净默认值并清理临时文件 */
+    g4astra_cfg_reset_sd_sync_flag();
+    (void)unlink(int_ini);
+    (void)unlink(sd_ini);
+    (void)unlink("/tmp/test_astra_cfg_f8a/log/version.txt");
+    (void)unlink("/tmp/test_astra_cfg_f8a/log/boot.log");
+    (void)unlink("/tmp/test_astra_cfg_f8a/log/crash_123.txt");
+    (void)unlink("/tmp/test_astra_cfg_f8a/sd/ASTRA/logs/version.txt");
+    (void)unlink("/tmp/test_astra_cfg_f8a/sd/ASTRA/logs/boot.log");
+    (void)unlink("/tmp/test_astra_cfg_f8a/sd/ASTRA/logs/crash_123.txt");
+    g4astra_cfg_init(NULL);
 }
 
 static void test_avbbc_210_dump_and_adf_peak_tbl(void)
@@ -2442,7 +2539,11 @@ int main(void)
     test_avbbc_210_dump_and_adf_peak_tbl();
     printf("[PASS 29] AVBBC 0x210 全包 dump 与 ADF 0x0123 峰值阈值表校验通过\n");
 
+    /* 30. F8-A: astra.ini 热配置解析、SD 卡同步与自动日志导出校验 */
+    test_astra_ini_config_and_sd_sync();
+    printf("[PASS 30] astra.ini 热配置解析、SD 卡双向同步与自动日志导出通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 29 项单元测试全部通过！===\n");
+    printf("=== 全部 30 项单元测试全部通过！===\n");
     return 0;
 }

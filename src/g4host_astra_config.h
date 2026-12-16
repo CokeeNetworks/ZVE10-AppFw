@@ -1,0 +1,635 @@
+/**
+ * @file g4host_astra_config.h
+ * @brief ZV-E10 Gen4->Gen5 ASTRA 热配置 (/setting/astra/astra.ini)、SD 卡同步与自动日志导出 (F8-A)
+ *
+ * 设计要点：
+ * 1. 冷启动期零阻塞读取机身持久区 /setting/astra/astra.ini（约 <1ms，不等待 SD 卡挂载）；
+ * 2. 运行期检测到 SD 卡挂载（如 /mnt/sd）后后台同步：
+ *    - 若 <sd>/ASTRA/astra.ini 存在且与机身版本不同，原子写入机身并刷新运行时配置；
+ *    - 若 <sd>/ASTRA/astra.ini 尚不存在，自动生成带中文/英文说明的标准模板供用户用电脑或手机修改；
+ *    - 若 auto_export_logs=1，将 /log/astra/ 下 version.txt / boot*.log / failcnt / crash*
+ *      自动拷出至 <sd>/ASTRA/logs/（单文件有界复制，单原子 .tmp + rename，绝不阻塞主线程）。
+ * 3. 严格仅依赖 GLIBC_2.4 基础 POSIX 符号，所有函数加 static inline 以避免编译警告与符号污染。
+ */
+
+#ifndef G4HOST_ASTRA_CONFIG_H
+#define G4HOST_ASTRA_CONFIG_H
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <dirent.h>
+#include <pthread.h>
+#include <sys/stat.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+static void logf_(const char *fmt, ...);
+
+#define G4ASTRA_CFG_MAX_INI_BYTES    (16u * 1024u)
+#define G4ASTRA_CFG_MAX_LOG_BYTES    (4u * 1024u * 1024u)
+
+typedef struct {
+    int      efcs;
+    int      force_photo;
+    int      no_fallback;
+    int      auto_export_logs;
+    int      kv_debounce_ms;
+    int      enter_rec_synth_on_err;
+    int      usb_conflict_wait_ms;
+    int      verbose_diag;
+    uint32_t loaded_from_internal;
+    uint32_t synced_from_sd;
+} g4astra_cfg_t;
+
+static pthread_mutex_t g4astra_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
+static g4astra_cfg_t   g4astra_cfg = {
+    1,     /* efcs */
+    0,     /* force_photo */
+    0,     /* no_fallback */
+    1,     /* auto_export_logs */
+    500,   /* kv_debounce_ms */
+    0,     /* enter_rec_synth_on_err */
+    3000,  /* usb_conflict_wait_ms */
+    0,     /* verbose_diag */
+    0u,    /* loaded_from_internal */
+    0u     /* synced_from_sd */
+};
+static volatile int g4astra_sd_synced = 0;
+
+static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
+{
+    if (!cfg) return;
+    cfg->efcs                   = 1;
+    cfg->force_photo            = 0;
+    cfg->no_fallback            = 0;
+    cfg->auto_export_logs       = 1;
+    cfg->kv_debounce_ms         = 500;
+    cfg->enter_rec_synth_on_err = 0;
+    cfg->usb_conflict_wait_ms   = 3000;
+    cfg->verbose_diag           = 0;
+    cfg->loaded_from_internal   = 0u;
+    cfg->synced_from_sd         = 0u;
+}
+
+static inline char g4astra_ascii_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static inline int g4astra_ascii_strieq(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (g4astra_ascii_lower(*a) != g4astra_ascii_lower(*b)) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static inline int g4astra_is_space(char c)
+{
+    return (c == ' ' || c == '\t' || c == '\r' || c == '\n');
+}
+
+static inline char *g4astra_trim_inplace(char *s)
+{
+    if (!s) return s;
+    while (*s && g4astra_is_space(*s)) {
+        s++;
+    }
+    size_t n = strlen(s);
+    while (n > 0u && g4astra_is_space(s[n - 1u])) {
+        s[--n] = '\0';
+    }
+    return s;
+}
+
+static inline void g4astra_strip_inline_comment(char *s)
+{
+    if (!s) return;
+    for (size_t i = 0u; s[i] != '\0'; i++) {
+        if (s[i] == '#' || s[i] == ';') {
+            s[i] = '\0';
+            break;
+        }
+    }
+}
+
+static inline int g4astra_parse_bool(const char *val, int def_val)
+{
+    if (!val || *val == '\0') return def_val;
+    if (strcmp(val, "1") == 0 || g4astra_ascii_strieq(val, "true") ||
+        g4astra_ascii_strieq(val, "on") || g4astra_ascii_strieq(val, "yes")) {
+        return 1;
+    }
+    if (strcmp(val, "0") == 0 || g4astra_ascii_strieq(val, "false") ||
+        g4astra_ascii_strieq(val, "off") || g4astra_ascii_strieq(val, "no")) {
+        return 0;
+    }
+    return def_val;
+}
+
+static inline int g4astra_parse_int_clamped(const char *val, int min_v, int max_v, int def_val)
+{
+    if (!val || *val == '\0') return def_val;
+    int v = 0;
+    size_t digits = 0u;
+    for (size_t i = 0u; val[i] != '\0'; i++) {
+        if (val[i] < '0' || val[i] > '9') {
+            return def_val;
+        }
+        digits++;
+        if (v > (max_v - (val[i] - '0')) / 10) {
+            v = max_v;
+            /* 继续校验剩余字符是否全为数字 */
+            for (size_t j = i + 1u; val[j] != '\0'; j++) {
+                if (val[j] < '0' || val[j] > '9') return def_val;
+            }
+            return v;
+        }
+        v = v * 10 + (val[i] - '0');
+    }
+    if (digits == 0u) return def_val;
+    if (v < min_v) return min_v;
+    if (v > max_v) return max_v;
+    return v;
+}
+
+static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, const char *val)
+{
+    if (!cfg || !key || !val) return;
+    if (g4astra_ascii_strieq(key, "efcs")) {
+        cfg->efcs = g4astra_parse_bool(val, cfg->efcs);
+    } else if (g4astra_ascii_strieq(key, "force_photo")) {
+        cfg->force_photo = g4astra_parse_bool(val, cfg->force_photo);
+    } else if (g4astra_ascii_strieq(key, "no_fallback")) {
+        cfg->no_fallback = g4astra_parse_bool(val, cfg->no_fallback);
+    } else if (g4astra_ascii_strieq(key, "auto_export_logs")) {
+        cfg->auto_export_logs = g4astra_parse_bool(val, cfg->auto_export_logs);
+    } else if (g4astra_ascii_strieq(key, "kv_debounce_ms")) {
+        cfg->kv_debounce_ms = g4astra_parse_int_clamped(val, 0, 5000, cfg->kv_debounce_ms);
+    } else if (g4astra_ascii_strieq(key, "enter_rec_synth_on_err")) {
+        cfg->enter_rec_synth_on_err = g4astra_parse_bool(val, cfg->enter_rec_synth_on_err);
+    } else if (g4astra_ascii_strieq(key, "usb_conflict_wait_ms")) {
+        cfg->usb_conflict_wait_ms = g4astra_parse_int_clamped(val, 80, 10000, cfg->usb_conflict_wait_ms);
+    } else if (g4astra_ascii_strieq(key, "verbose_diag")) {
+        cfg->verbose_diag = g4astra_parse_bool(val, cfg->verbose_diag);
+    }
+}
+
+static inline void g4astra_cfg_parse_buf(g4astra_cfg_t *cfg, const char *buf, size_t len)
+{
+    if (!cfg || !buf || len == 0u) return;
+
+    size_t pos = 0u;
+    /* 跳过 UTF-8 BOM */
+    if (len >= 3u && (uint8_t)buf[0] == 0xEFu && (uint8_t)buf[1] == 0xBBu && (uint8_t)buf[2] == 0xBFu) {
+        pos = 3u;
+    }
+
+    char line[256];
+    while (pos < len) {
+        size_t lpos = 0u;
+        while (pos < len && buf[pos] != '\n' && buf[pos] != '\r') {
+            if (lpos + 1u < sizeof(line)) {
+                line[lpos++] = buf[pos];
+            }
+            pos++;
+        }
+        while (pos < len && (buf[pos] == '\n' || buf[pos] == '\r')) {
+            pos++;
+        }
+        line[lpos] = '\0';
+
+        g4astra_strip_inline_comment(line);
+        char *p = g4astra_trim_inplace(line);
+        if (*p == '\0' || *p == '[') {
+            continue;
+        }
+
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *key = g4astra_trim_inplace(p);
+        char *val = g4astra_trim_inplace(eq + 1);
+        if (*key != '\0') {
+            g4astra_cfg_apply_kv(cfg, key, val);
+        }
+    }
+}
+
+static inline int g4astra_read_file_bounded(const char *path, char *out_buf, size_t cap, size_t *out_len)
+{
+    if (!path || !out_buf || cap == 0u) return -1;
+    int flags = O_RDONLY;
+#ifdef O_BINARY
+    flags |= O_BINARY;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) return -1;
+
+    size_t total = 0u;
+    while (total < cap) {
+        ssize_t n = read(fd, out_buf + total, cap - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    if (out_len) *out_len = total;
+    return 0;
+}
+
+static inline int g4astra_write_atomic_buf(const char *path, const void *data, size_t len)
+{
+    if (!path || (!data && len > 0u)) return -1;
+    char tmp[320];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return -1;
+
+    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_BINARY
+    flags |= O_BINARY;
+#endif
+    int fd = open(tmp, flags, 0644);
+    if (fd < 0) return -1;
+
+    const uint8_t *p = (const uint8_t *)data;
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            close(fd);
+            (void)unlink(tmp);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+#ifndef _WIN32
+    (void)fsync(fd);
+#endif
+    close(fd);
+#ifdef _WIN32
+    (void)unlink(path);
+#endif
+    if (rename(tmp, path) != 0) {
+        (void)unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static inline int g4astra_cfg_load_file(g4astra_cfg_t *cfg, const char *path)
+{
+    if (!cfg || !path) return -1;
+    char buf[G4ASTRA_CFG_MAX_INI_BYTES];
+    size_t len = 0u;
+    if (g4astra_read_file_bounded(path, buf, sizeof(buf), &len) != 0) {
+        return -1;
+    }
+    g4astra_cfg_parse_buf(cfg, buf, len);
+    return 0;
+}
+
+static inline void g4astra_cfg_init(const char *internal_path)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg_set_defaults(&g4astra_cfg);
+    if (internal_path && g4astra_cfg_load_file(&g4astra_cfg, internal_path) == 0) {
+        g4astra_cfg.loaded_from_internal = 1u;
+    }
+    g4astra_cfg_t snap = g4astra_cfg;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms verbose=%d",
+          snap.loaded_from_internal,
+          internal_path ? internal_path : "(null)",
+          snap.efcs, snap.force_photo, snap.no_fallback,
+          snap.auto_export_logs, snap.kv_debounce_ms,
+          snap.enter_rec_synth_on_err, snap.usb_conflict_wait_ms,
+          snap.verbose_diag);
+}
+
+static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg_t *cfg)
+{
+    g4astra_cfg_t c;
+    if (cfg) {
+        c = *cfg;
+    } else {
+        pthread_mutex_lock(&g4astra_cfg_lock);
+        c = g4astra_cfg;
+        pthread_mutex_unlock(&g4astra_cfg_lock);
+    }
+
+    char txt[1536];
+    int n = snprintf(
+        txt, sizeof(txt),
+        "# Sony ZV-E10 ASTRA Hot-Config (SD: /ASTRA/astra.ini)\n"
+        "# Modify on PC/phone and boot with SD card inserted; synced automatically to /setting/astra/astra.ini\n\n"
+        "[astra]\n"
+        "# 1=Enable EFCS (0x4099=1), 0=Mechanical/Off\n"
+        "efcs=%d\n"
+        "# 1=Force static photo entry bypass (0x01d6eb5a), 0=Disabled\n"
+        "force_photo=%d\n"
+        "# 1=Keep booting Gen5 even if fail count reaches limit, 0=Safe auto-fallback to Gen4\n"
+        "no_fallback=%d\n"
+        "# 1=Auto copy /log/astra logs to /ASTRA/logs on SD sync, 0=Disabled\n"
+        "auto_export_logs=%d\n"
+        "# Backup KV async coalesce debounce window in ms (0=sync write-through, 0..5000)\n"
+        "kv_debounce_ms=%d\n"
+        "# 1=Synthesize 0x1030 on non-benign EnterRec error (debug only), 0=Propagate real card/codec errors\n"
+        "enter_rec_synth_on_err=%d\n"
+        "# Max wait ms for USB MSC ConflictLock release before stale bypass (80..10000)\n"
+        "usb_conflict_wait_ms=%d\n"
+        "# 1=Verbose diagnostics, 0=Normal\n"
+        "verbose_diag=%d\n",
+        c.efcs, c.force_photo, c.no_fallback, c.auto_export_logs,
+        c.kv_debounce_ms, c.enter_rec_synth_on_err,
+        c.usb_conflict_wait_ms, c.verbose_diag);
+    if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
+    return g4astra_write_atomic_buf(path, txt, (size_t)n);
+}
+
+static inline int g4astra_cfg_copy_file_bounded(const char *src, const char *dst, size_t max_bytes)
+{
+    if (!src || !dst || max_bytes == 0u) return -1;
+    if (max_bytes > G4ASTRA_CFG_MAX_LOG_BYTES) {
+        max_bytes = G4ASTRA_CFG_MAX_LOG_BYTES;
+    }
+
+    int rflags = O_RDONLY;
+#ifdef O_BINARY
+    rflags |= O_BINARY;
+#endif
+    int rfd = open(src, rflags);
+    if (rfd < 0) return -1;
+
+    char tmp[320];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+        close(rfd);
+        return -1;
+    }
+
+    int wflags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_BINARY
+    wflags |= O_BINARY;
+#endif
+    int wfd = open(tmp, wflags, 0644);
+    if (wfd < 0) {
+        close(rfd);
+        return -1;
+    }
+
+    char buf[4096];
+    size_t copied = 0u;
+    int err = 0;
+    while (copied < max_bytes) {
+        size_t want = max_bytes - copied;
+        if (want > sizeof(buf)) want = sizeof(buf);
+        ssize_t n = read(rfd, buf, want);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            err = -1;
+            break;
+        }
+        if (n == 0) break;
+        size_t off = 0u;
+        while (off < (size_t)n) {
+            ssize_t w = write(wfd, buf + off, (size_t)n - off);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                err = -1;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (err != 0) break;
+        copied += (size_t)n;
+    }
+    close(rfd);
+#ifndef _WIN32
+    if (err == 0) (void)fsync(wfd);
+#endif
+    close(wfd);
+
+    if (err != 0) {
+        (void)unlink(tmp);
+        return -1;
+    }
+#ifdef _WIN32
+    (void)unlink(dst);
+#endif
+    if (rename(tmp, dst) != 0) {
+        (void)unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static inline int g4astra_cfg_export_logs_to_sd(const char *log_dir, const char *sd_logs_dir)
+{
+    if (!log_dir || !sd_logs_dir) return 0;
+    struct stat st_src;
+    if (stat(log_dir, &st_src) != 0 || !S_ISDIR(st_src.st_mode)) {
+        return 0;
+    }
+    if (mkdir(sd_logs_dir, 0755) != 0 && errno != EEXIST) {
+        return -1;
+    }
+
+    static const char * const fixed_files[] = {
+        "version.txt",
+        "boot.log",
+        "boot.prev.log",
+        "boot.prev2.log",
+        "boot.prev3.log",
+        "failcnt"
+    };
+    int exported = 0;
+    for (size_t i = 0u; i < sizeof(fixed_files) / sizeof(fixed_files[0]); i++) {
+        char sp[320], dp[320];
+        int sn = snprintf(sp, sizeof(sp), "%s/%s", log_dir, fixed_files[i]);
+        int dn = snprintf(dp, sizeof(dp), "%s/%s", sd_logs_dir, fixed_files[i]);
+        if (sn > 0 && (size_t)sn < sizeof(sp) && dn > 0 && (size_t)dn < sizeof(dp)) {
+            if (g4astra_cfg_copy_file_bounded(sp, dp, G4ASTRA_CFG_MAX_LOG_BYTES) == 0) {
+                exported++;
+            }
+        }
+    }
+
+    DIR *d = opendir(log_dir);
+    if (d != NULL) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strncmp(ent->d_name, "crash", 5) == 0) {
+                size_t namelen = strlen(ent->d_name);
+                if (namelen >= 4u && strcmp(ent->d_name + namelen - 4u, ".tmp") == 0) {
+                    continue;
+                }
+                char sp[320], dp[320];
+                int sn = snprintf(sp, sizeof(sp), "%s/%s", log_dir, ent->d_name);
+                int dn = snprintf(dp, sizeof(dp), "%s/%s", sd_logs_dir, ent->d_name);
+                if (sn > 0 && (size_t)sn < sizeof(sp) && dn > 0 && (size_t)dn < sizeof(dp)) {
+                    if (g4astra_cfg_copy_file_bounded(sp, dp, G4ASTRA_CFG_MAX_LOG_BYTES) == 0) {
+                        exported++;
+                    }
+                }
+            }
+        }
+        closedir(d);
+    }
+    return exported;
+}
+
+static inline int g4astra_cfg_sync_with_sd_root(const char *sd_root,
+                                                const char *internal_ini,
+                                                const char *log_dir)
+{
+    if (!sd_root || !internal_ini) return -1;
+    struct stat st_sd;
+    if (stat(sd_root, &st_sd) != 0 || !S_ISDIR(st_sd.st_mode)) {
+        return -1;
+    }
+
+    char astra_dir[288];
+    char sd_ini[320];
+    char sd_logs[320];
+    if (snprintf(astra_dir, sizeof(astra_dir), "%s/ASTRA", sd_root) >= (int)sizeof(astra_dir) ||
+        snprintf(sd_ini, sizeof(sd_ini), "%s/ASTRA/astra.ini", sd_root) >= (int)sizeof(sd_ini) ||
+        snprintf(sd_logs, sizeof(sd_logs), "%s/ASTRA/logs", sd_root) >= (int)sizeof(sd_logs)) {
+        return -1;
+    }
+
+    if (mkdir(astra_dir, 0755) != 0 && errno != EEXIST) {
+        logf_("ASTRA_CFG_WARN: mkdir('%s') 失败 errno=%d", astra_dir, errno);
+        return -1;
+    }
+
+    char sd_buf[G4ASTRA_CFG_MAX_INI_BYTES];
+    size_t sd_len = 0u;
+    int did_sync = 0;
+    if (g4astra_read_file_bounded(sd_ini, sd_buf, sizeof(sd_buf), &sd_len) == 0) {
+        char int_buf[G4ASTRA_CFG_MAX_INI_BYTES];
+        size_t int_len = 0u;
+        int has_int = (g4astra_read_file_bounded(internal_ini, int_buf, sizeof(int_buf), &int_len) == 0);
+        if (!has_int || int_len != sd_len || memcmp(int_buf, sd_buf, sd_len) != 0) {
+            int wrc = g4astra_write_atomic_buf(internal_ini, sd_buf, sd_len);
+            if (wrc == 0) {
+                did_sync = 1;
+                logf_("ASTRA_CFG: synced SD %s -> %s (%u B)", sd_ini, internal_ini, (unsigned)sd_len);
+            } else {
+                logf_("ASTRA_CFG_WARN: failed syncing SD %s -> %s errno=%d", sd_ini, internal_ini, errno);
+            }
+        }
+        pthread_mutex_lock(&g4astra_cfg_lock);
+        g4astra_cfg_set_defaults(&g4astra_cfg);
+        g4astra_cfg_parse_buf(&g4astra_cfg, sd_buf, sd_len);
+        g4astra_cfg.loaded_from_internal = has_int || did_sync ? 1u : 0u;
+        g4astra_cfg.synced_from_sd = 1u;
+        pthread_mutex_unlock(&g4astra_cfg_lock);
+    } else {
+        if (g4astra_cfg_write_template(sd_ini, NULL) == 0) {
+            logf_("ASTRA_CFG: generated default template -> %s", sd_ini);
+        }
+    }
+
+    int auto_logs = 1;
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    auto_logs = g4astra_cfg.auto_export_logs;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+
+    if (auto_logs && log_dir) {
+        int exp_cnt = g4astra_cfg_export_logs_to_sd(log_dir, sd_logs);
+        if (exp_cnt > 0) {
+            logf_("ASTRA_CFG: exported %d diagnostic log files -> %s", exp_cnt, sd_logs);
+        }
+    }
+    return 0;
+}
+
+static inline void g4astra_cfg_reset_sd_sync_flag(void)
+{
+    __atomic_store_n(&g4astra_sd_synced, 0, __ATOMIC_RELEASE);
+}
+
+static inline void g4astra_cfg_get_snapshot(g4astra_cfg_t *out)
+{
+    if (!out) return;
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    *out = g4astra_cfg;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+static inline int g4astra_cfg_get_efcs(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.efcs;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_force_photo(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.force_photo;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_no_fallback(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.no_fallback;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_kv_debounce_ms(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.kv_debounce_ms;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_enter_rec_synth_on_err(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.enter_rec_synth_on_err;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_usb_conflict_wait_ms(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.usb_conflict_wait_ms;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* G4HOST_ASTRA_CONFIG_H */

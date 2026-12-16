@@ -47,6 +47,7 @@
 #define MAKE_WBI_PATH    LOG_DIR "/make_wbi"
 #define EFCS_OFF_PATH    LOG_DIR "/efcs_off"
 #define VERSION_PATH     LOG_DIR "/version.txt"
+#define ASTRA_INI_PATH   STATE_DIR "/astra.ini"
 
 #define ASTRA_STR_IMPL_(x) #x
 #define ASTRA_STR_(x) ASTRA_STR_IMPL_(x)
@@ -104,6 +105,7 @@ __attribute__((constructor)) void astra_canary_ctor(void)
 }
 
 static void logf_(const char *fmt, ...);
+#include "g4host_astra_config.h"
 
 static void astra_assert_ignore(const char *assertion, const char *file, unsigned int line, const char *function)
 {
@@ -139,6 +141,7 @@ static void patch_function_noop(void *func_ptr, const char *name)
 /* ========================================================================= */
 
 static void logf_(const char *fmt, ...);
+#include "g4host_astra_config.h"
 
 #ifndef ZVE10_REAL_DEVICE
 
@@ -2202,6 +2205,7 @@ void abort(void)
 }
 
 static void logf_(const char *fmt, ...);
+#include "g4host_astra_config.h"
 
 static char     g_runid[48];
 static int      g_logfd = -1;
@@ -3077,7 +3081,10 @@ static void patch_boot_still_exposure_mode(uintptr_t app_base) {
     }
 
     /* 强制开机拍照模式直通补丁：将 0x01d6eb5a 的 bl #0x1d6d8b4 (录像) 改为 bl #0x1d6e87e (拍照) */
-    if (access("/log/astra/force_photo", F_OK) != 0) { logf_("PATCH: 未启用 force_photo，跳过强制拍照"); return; }
+    if (g4astra_cfg_get_force_photo() == 0 && access("/log/astra/force_photo", F_OK) != 0) {
+        logf_("PATCH: 未启用 force_photo，跳过强制拍照");
+        return;
+    }
     uintptr_t bl_site = app_base + 0x01d6eb5au;
     static const uint8_t exp_bl[4] = { 0xfeu, 0xf7u, 0xabu, 0xfeu };
     static const uint8_t new_bl[4] = { 0xffu, 0xf7u, 0x90u, 0xfeu };
@@ -3605,7 +3612,7 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
         if (qid == 0x00030001u && msg_rw[0] == 5u && pid == G4ISP_PID_SET_COLOR_MODE && (msz == 0u || msz >= 9u)) {
             (void)g4isp_normalize_color_mode_wire(&msg_rw[8]);
         } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x4074u && msz >= 0x704u) {
-            uint8_t want_efcs = (access(EFCS_OFF_PATH, F_OK) == 0) ? 0u : 1u;
+            uint8_t want_efcs = (g4astra_cfg_get_efcs() != 0 && access(EFCS_OFF_PATH, F_OK) != 0) ? 1u : 0u;
             g5_4074_fix_info_t info;
             if (g5_rewrite_pid_4074_g5_to_g4_inplace(msg_rw, msz, want_efcs, &info)) {
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
@@ -3624,7 +3631,7 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             uint8_t orig_v = msg_rw[8];
             uint8_t new_v = orig_v;
             if (pid == 0x4099u) {
-                new_v = (access(EFCS_OFF_PATH, F_OK) == 0) ? 0u : 1u;
+                new_v = (g4astra_cfg_get_efcs() != 0 && access(EFCS_OFF_PATH, F_OK) != 0) ? 1u : 0u;
                 msg_rw[8] = new_v;
             }
             uint32_t sc = __sync_add_and_fetch(&s_shutter_tx_cnt, 1u);
@@ -9080,6 +9087,20 @@ static void *real_heartbeat_thread(void *unused)
     for (unsigned i = 0; i < 3; i++) {
         sleep(points[i].wait_s);
         if (!g_astra_running) break;
+        if (__atomic_load_n(&g4astra_sd_synced, __ATOMIC_ACQUIRE) == 0 &&
+            access("/mnt/sd", R_OK | X_OK) == 0) {
+            struct stat st_sd, st_mnt;
+            if (stat("/mnt/sd", &st_sd) == 0 && stat("/mnt", &st_mnt) == 0 &&
+                (st_sd.st_dev != st_mnt.st_dev ||
+                 access("/mnt/sd/DCIM", F_OK) == 0 ||
+                 access("/mnt/sd/ASTRA", F_OK) == 0)) {
+                if (__atomic_exchange_n(&g4astra_sd_synced, 1, __ATOMIC_ACQ_REL) == 0) {
+                    if (g4astra_cfg_sync_with_sd_root("/mnt/sd", ASTRA_INI_PATH, LOG_DIR) != 0) {
+                        __atomic_store_n(&g4astra_sd_synced, 0, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
         if (__atomic_load_n(&g_remote_regist_hooked_cnt, __ATOMIC_ACQUIRE) == 0u) {
             (void)g5_try_hook_remote_regist_board_info(NULL, "REAL_HB");
         }
@@ -9264,13 +9285,14 @@ int Application_System_Init(void *arg)
             close(vfd);
         }
     }
+    g4astra_cfg_init(ASTRA_INI_PATH);
 
     if (access(DISABLE_PATH, F_OK) == 0)
         return fallback_g4("disable 标志存在");
 
     int fails = read_int(FAILCNT_PATH, 0);
     if (fails >= ASTRA_MAX_FAIL) {
-        if (access(NO_FALLBACK_PATH, F_OK) == 0) {
+        if (g4astra_cfg_get_no_fallback() != 0 || access(NO_FALLBACK_PATH, F_OK) == 0) {
             logf_("ASTRA_WARN: 历史失败计数=%d 达到上限，检测到 %s 调试标志，复位计数继续拉起五代",
                   fails, NO_FALLBACK_PATH);
             write_int(FAILCNT_PATH, 0);
