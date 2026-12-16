@@ -1527,319 +1527,7 @@ static void g4media_hook_cmd_11008(g4media_cmd11008_in_t *in, uint32_t *status_o
     }
 }
 
-/** 9. Fsys_Mount (0x02b7392c) — 输入 { const char *dev_name, uint8_t rw_flag } */
-static void g4media_hook_fsys_mount(g4media_fsys_mount_in_t *in, g4media_fsys_mount_out_t *out)
-{
-    const char *dev_name = (in && g4media_is_plausible_cstr(in->dev_name)) ? in->dev_name : "";
-    uint8_t rw_flag = in ? in->rw_flag : 0u;
-
-    if (g4media_orig_fsys_mount) {
-        g4media_orig_fsys_mount(in, out);
-    } else if (out) {
-        memset(out, 0, sizeof(*out));
-    }
-    if (!out) {
-        return;
-    }
-    logf_("G4_MEDIA: Fsys_Mount(dev='%s', rw=%u) 原返回: status=%u drv_letter=0x%02x('%c')",
-          dev_name, (unsigned)rw_flag, out->status, (unsigned)out->drv_letter,
-          (out->drv_letter >= 0x20u && out->drv_letter < 0x7fu) ? (int)out->drv_letter : '.');
-
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->available) {
-        return;
-    }
-
-    uint32_t slot1_id = g4media_get_slot1_media_id();
-
-    /* 情况 A: 四代已挂载 (0x80000021 -> 0x2d) 或原函数未写回 drv_letter，用 Fsys_GetDriveLetter(dev_name) 补全 */
-    if (out->drv_letter == 0u && dev_name[0] != '\0' && api->get_drive_letter) {
-        uint8_t drv = api->get_drive_letter(dev_name);
-        if (drv != 0u) {
-            out->status = 0u;
-            out->drv_letter = drv;
-            if (g4media_is_slot1_dev_name_eligible(dev_name)) {
-                g4media_cache_store(slot1_id, dev_name, drv);
-            }
-            logf_("G4_MEDIA: Fsys_Mount('%s') 已挂载，补全 drv=0x%02x('%c') status=0",
-                  dev_name, (unsigned)drv, (drv >= 0x20u && drv < 0x7fu) ? (int)drv : '.');
-            return;
-        }
-    }
-
-    /* 情况 B: 仅当输入设备名属于 Slot1 域（严禁劫持 /nondev/ 或 Slot2 /dev/mmcb*）且物理卡在线时，自适应试探 Slot1 节点 */
-    if ((out->status != 0u || out->drv_letter == 0u) &&
-        g4media_is_slot1_dev_name_eligible(dev_name) &&
-        g4media_probe_phys_card_present_in_g4(slot1_id, NULL, 0u, NULL)) {
-        uint32_t mode = rw_flag ? 0x300u : 0x100u;
-        for (size_t i = 0u; i < G4MEDIA_SD_CAND_COUNT; i++) {
-            const char *cand = g4media_sd_cand_devs[i];
-            uint8_t drv = api->get_drive_letter ? api->get_drive_letter(cand) : 0u;
-            if (drv != 0u) {
-                out->status = 0u;
-                out->drv_letter = drv;
-                g4media_cache_store(slot1_id, cand, drv);
-                logf_("G4_MEDIA: Fsys_Mount 自适应命中已挂载 '%s' -> drv=0x%02x('%c')",
-                      cand, (unsigned)drv, (drv >= 0x20u && drv < 0x7fu) ? (int)drv : '.');
-                return;
-            }
-            if (api->fsys_mount) {
-                uint8_t m_drv = 0u;
-                int m_rc = api->fsys_mount(cand, mode, &m_drv);
-                if ((m_rc == 0 || (uint32_t)m_rc == G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G4) &&
-                    (m_drv != 0u || (api->get_drive_letter && (m_drv = api->get_drive_letter(cand)) != 0u))) {
-                    out->status = 0u;
-                    out->drv_letter = m_drv;
-                    g4media_cache_store(slot1_id, cand, m_drv);
-                    logf_("G4_MEDIA: Fsys_Mount 自适应挂载 '%s' (rc=0x%x) -> drv=0x%02x('%c')",
-                          cand, (unsigned)m_rc, (unsigned)m_drv,
-                          (m_drv >= 0x20u && m_drv < 0x7fu) ? (int)m_drv : '.');
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/** 9b. Fsys_GetDriveLetter (0x02b73a2c) — 输入 { const char *dev_name } */
-static void g4media_hook_fsys_get_drive_letter(g4media_fsys_devname_in_t *in, uint8_t *out_drv)
-{
-    if (g4media_orig_fsys_get_drv_letter) {
-        g4media_orig_fsys_get_drv_letter(in, out_drv);
-    } else if (out_drv) {
-        *out_drv = 0u;
-    }
-
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->available || !out_drv || *out_drv != 0u) {
-        return;
-    }
-    const char *dev_name = (in && g4media_is_plausible_cstr(in->dev_name)) ? in->dev_name : NULL;
-    if (dev_name && api->get_drive_letter) {
-        *out_drv = api->get_drive_letter(dev_name);
-    }
-    if (*out_drv == 0u && g4media_is_slot1_dev_name_eligible(dev_name)) {
-        g4media_dev_cache_entry_t c;
-        if (g4media_cache_lookup_copy(g4media_get_slot1_media_id(), &c) &&
-            c.dev_name[0] != '\0' && api->get_drive_letter) {
-            *out_drv = api->get_drive_letter(c.dev_name);
-        }
-    }
-}
-
-/** 10 & 11. 公共四代->五代 Fsys_GetDriveInfo / Fsys_GetDeviceInfo 结构体翻译器 */
-static inline void g4media_translate_g4_fsys_buf(int is_device_info,
-                                                 const char *label_tag,
-                                                 int g4_rc,
-                                                 const uint8_t *g4_buf,
-                                                 g4media_fsys_info_out_t *out)
-{
-    out->status = g4media_conv_fsys_err(g4_rc);
-    if (g4_rc == 0) {
-        uint16_t raw_flags  = (uint16_t)g4_buf[0] | ((uint16_t)g4_buf[1] << 8);
-        uint16_t raw_fstype = (uint16_t)g4_buf[2] | ((uint16_t)g4_buf[3] << 8);
-        uint32_t raw_vol_id = (uint32_t)g4_buf[0x24] |
-                              ((uint32_t)g4_buf[0x25] << 8) |
-                              ((uint32_t)g4_buf[0x26] << 16) |
-                              ((uint32_t)g4_buf[0x27] << 24);
-
-        /* 依据 appFw.so @ 0x02b73a58..0x02b73a74 及 0x02b73b1c..0x02b73b38 */
-        out->b4 = (uint8_t)(raw_flags & 1u);
-        out->b5 = (uint8_t)((raw_flags >> 1) & 1u);
-        out->b6 = (uint8_t)((raw_flags >> 2) & 1u);
-        out->b7 = (uint8_t)((raw_flags >> 5) & 1u);
-        out->media_type = 1u; /* SD */
-        out->volume_id  = raw_vol_id;
-        memcpy(out->volume_label, g4_buf + 0x0au, 0x18u);
-        out->volume_label[0x18] = '\0';
-        out->fs_type_g5 = g4media_translate_fs_type(raw_fstype);
-        logf_("G4_MEDIA: %s(%s) -> g4_rc=0 flags=0x%04x g4_fs=0x%04x->0x%02x label='%s' vol=0x%x",
-              is_device_info ? "Fsys_GetDeviceInfo" : "Fsys_GetDriveInfo",
-              label_tag, (unsigned)raw_flags, (unsigned)raw_fstype,
-              (unsigned)out->fs_type_g5, out->volume_label, out->volume_id);
-    } else {
-        logf_("G4_MEDIA: %s(%s) -> g4_rc=0x%x (status=%u)",
-              is_device_info ? "Fsys_GetDeviceInfo" : "Fsys_GetDriveInfo",
-              label_tag, (unsigned)g4_rc, out->status);
-    }
-}
-
-static void g4media_hook_fsys_get_drive_info(uint8_t *drv_letter_ptr, g4media_fsys_info_out_t *out)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->available || !api->get_drive_info) {
-        if (g4media_orig_fsys_get_drive_info) {
-            g4media_orig_fsys_get_drive_info(drv_letter_ptr, out);
-        } else if (out) {
-            memset(out, 0, sizeof(*out));
-        }
-        return;
-    }
-    if (!out) {
-        return;
-    }
-    memset(out, 0, sizeof(*out));
-
-    uint8_t drv = drv_letter_ptr ? *drv_letter_ptr : 0u;
-    uint8_t g4_buf[256];
-    memset(g4_buf, 0, sizeof(g4_buf));
-    int g4_rc = api->get_drive_info(drv, g4_buf);
-
-    char tag[16];
-    snprintf(tag, sizeof(tag), "drv=0x%02x", (unsigned)drv);
-    g4media_translate_g4_fsys_buf(0, tag, g4_rc, g4_buf, out);
-}
-
-static void g4media_hook_fsys_get_device_info(g4media_fsys_devname_in_t *in, g4media_fsys_info_out_t *out)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->available || !api->get_device_info) {
-        if (g4media_orig_fsys_get_device_info) {
-            g4media_orig_fsys_get_device_info(in, out);
-        } else if (out) {
-            memset(out, 0, sizeof(*out));
-        }
-        return;
-    }
-    if (!out) {
-        return;
-    }
-    memset(out, 0, sizeof(*out));
-
-    const char *dev_name = (in && g4media_is_plausible_cstr(in->dev_name)) ? in->dev_name : NULL;
-    uint8_t g4_buf[256];
-    memset(g4_buf, 0, sizeof(g4_buf));
-    int g4_rc = -1;
-
-    if (dev_name) {
-        g4_rc = api->get_device_info(dev_name, g4_buf);
-    }
-    if (g4_rc != 0 && g4media_is_slot1_dev_name_eligible(dev_name)) {
-        g4media_dev_cache_entry_t c;
-        if (g4media_cache_lookup_copy(g4media_get_slot1_media_id(), &c) &&
-            c.dev_name[0] != '\0' && (!dev_name || strcmp(c.dev_name, dev_name) != 0)) {
-            memset(g4_buf, 0, sizeof(g4_buf));
-            int rc2 = api->get_device_info(c.dev_name, g4_buf);
-            if (rc2 == 0) {
-                g4_rc = 0;
-                g4media_translate_g4_fsys_buf(1, c.dev_name, g4_rc, g4_buf, out);
-                return;
-            }
-        }
-    }
-
-    g4media_translate_g4_fsys_buf(1, dev_name ? dev_name : "<null>", g4_rc, g4_buf, out);
-}
-
-/** 12. Fsys_GetFreeSpace 公共四代->五代字节数查询翻译器 */
-static inline void g4media_query_g4_free_space(uint8_t drv_letter,
-                                               uint32_t *out_status,
-                                               uint64_t *out_total_bytes,
-                                               uint64_t *out_avail_bytes,
-                                               uint64_t *out_free_blk_bytes)
-{
-    *out_status = 0x29u;
-    *out_total_bytes = 0u;
-    *out_avail_bytes = 0u;
-    *out_free_blk_bytes = 0u;
-
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->get_free_space) {
-        return;
-    }
-
-    /* 四代 libInfraFsys.so:Fsys_GetFreeSpace (0x1b6a9) 输出布局:
-     * +0x00 totalCluster, +0x04 freeCluster, +0x08 freeBlockCluster,
-     * +0x0c bytePerSector, +0x10 sectorPerCluster, +0x14 flags */
-    uint8_t g4_buf[64];
-    memset(g4_buf, 0, sizeof(g4_buf));
-    int g4_rc = api->get_free_space(drv_letter, g4_buf);
-    *out_status = g4media_conv_fsys_err(g4_rc);
-
-    if (g4_rc == 0) {
-        uint32_t total_clst    = (uint32_t)g4_buf[0x00] | ((uint32_t)g4_buf[0x01] << 8) | ((uint32_t)g4_buf[0x02] << 16) | ((uint32_t)g4_buf[0x03] << 24);
-        uint32_t free_clst     = (uint32_t)g4_buf[0x04] | ((uint32_t)g4_buf[0x05] << 8) | ((uint32_t)g4_buf[0x06] << 16) | ((uint32_t)g4_buf[0x07] << 24);
-        uint32_t free_blk_clst = (uint32_t)g4_buf[0x08] | ((uint32_t)g4_buf[0x09] << 8) | ((uint32_t)g4_buf[0x0a] << 16) | ((uint32_t)g4_buf[0x0b] << 24);
-        uint32_t bytes_per_sec = (uint32_t)g4_buf[0x0c] | ((uint32_t)g4_buf[0x0d] << 8) | ((uint32_t)g4_buf[0x0e] << 16) | ((uint32_t)g4_buf[0x0f] << 24);
-        uint32_t sec_per_clst  = (uint32_t)g4_buf[0x10] | ((uint32_t)g4_buf[0x11] << 8) | ((uint32_t)g4_buf[0x12] << 16) | ((uint32_t)g4_buf[0x13] << 24);
-        uint64_t bytes_per_clst = (uint64_t)bytes_per_sec * (uint64_t)sec_per_clst;
-
-        *out_total_bytes    = (uint64_t)total_clst * bytes_per_clst;
-        *out_avail_bytes    = (uint64_t)free_clst * bytes_per_clst;
-        *out_free_blk_bytes = (uint64_t)free_blk_clst * bytes_per_clst;
-    }
-}
-
-/** 12a. Fsys_GetFreeSpace #1 (0x02b73ce8, 0x38B 输出) */
-static void g4media_hook_fsys_get_free_space(uint8_t *drv_letter_ptr, g4media_fsys_freespace_out_t *out)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->available || !api->get_free_space) {
-        if (g4media_orig_fsys_get_free_space) {
-            g4media_orig_fsys_get_free_space(drv_letter_ptr, out);
-        } else if (out) {
-            memset(out, 0, sizeof(*out));
-        }
-        return;
-    }
-
-    uint8_t drv = drv_letter_ptr ? *drv_letter_ptr : 0u;
-    if (!out) {
-        return;
-    }
-    memset(out, 0, sizeof(*out));
-    g4media_query_g4_free_space(drv, &out->status, &out->bytes_08, &out->bytes_10, &out->bytes_18);
-
-    static uint32_t log_cnt = 0u;
-    if (log_cnt < 12u || out->status != 0u) {
-        log_cnt++;
-        logf_("G4_MEDIA: Fsys_GetFreeSpace#1(drv=0x%02x) -> status=%u total=%llu avail=%llu blk=%llu",
-              (unsigned)drv, out->status,
-              (unsigned long long)out->bytes_08,
-              (unsigned long long)out->bytes_10,
-              (unsigned long long)out->bytes_18);
-    }
-}
-
-/** 12b. Fsys_GetFreeSpace #2 (0x02b73e80, 0x14B avail/total/status 输出) */
-static void g4media_hook_fsys_get_free_space2(uint8_t *drv_letter_ptr, g4media_fsys_freespace2_out_t *out)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->available || !api->get_free_space) {
-        if (g4media_orig_fsys_get_free_space2) {
-            g4media_orig_fsys_get_free_space2(drv_letter_ptr, out);
-        } else if (out) {
-            memset(out, 0, sizeof(*out));
-        }
-        return;
-    }
-
-    uint8_t drv = drv_letter_ptr ? *drv_letter_ptr : 0u;
-    if (!out) {
-        return;
-    }
-    uint64_t total_bytes = 0u;
-    uint64_t avail_bytes = 0u;
-    uint64_t dummy_blk = 0u;
-    uint32_t st = 0x29u;
-    memset(out, 0, sizeof(*out));
-    g4media_query_g4_free_space(drv, &st, &total_bytes, &avail_bytes, &dummy_blk);
-
-    out->avail_lo = (uint32_t)(avail_bytes & 0xffffffffu);
-    out->avail_hi = (uint32_t)((avail_bytes >> 32) & 0xffffffffu);
-    out->total_lo = (uint32_t)(total_bytes & 0xffffffffu);
-    out->total_hi = (uint32_t)((total_bytes >> 32) & 0xffffffffu);
-    out->status   = st;
-
-    static uint32_t log_cnt2 = 0u;
-    if (log_cnt2 < 12u || st != 0u) {
-        log_cnt2++;
-        logf_("G4_MEDIA: Fsys_GetFreeSpace#2(drv=0x%02x) -> status=%u total=%llu avail=%llu",
-              (unsigned)drv, st,
-              (unsigned long long)total_bytes,
-              (unsigned long long)avail_bytes);
-    }
-}
+/** 9..12. PrFILE2 / Fsys_* 跨代翻译钩子已拆分至 g4host_bridge_fsys.h (A5) */
 
 /** 13. notify_initial_media_status (0x02af9e04) — 仅依据四代真实探测，绝不假冒空槽 */
 static void g4media_hook_notify_media_status(void *self, uint32_t slot1, uint32_t slot2)
@@ -1909,135 +1597,14 @@ static int g4media_hook_check_media_status(void *p_self)
     return orig_res;
 }
 
-/* ========================================================================= */
-/* 7. 主初始化入口                                                            */
-/* ========================================================================= */
-
-static inline void init_bridge_media(uintptr_t app_base, uintptr_t mpr_base)
-{
-    if (!app_base) {
-        logf_("G4_MEDIA_WARN: app_base 为空，取消初始化");
-        return;
-    }
-
-    if (__sync_lock_test_and_set(&g4media_bridge_initialized, 1u)) {
-        logf_("G4_MEDIA: 媒体桥接层已初始化，跳过重复装载");
-        return;
-    }
-
-    g4media_app_base = app_base;
-    g4media_mpr_base = mpr_base;
-    (void)g4media_mpr_base;
-
-    logf_("G4_MEDIA: 初始化存储与联锁桥接层 (v33 MovieRemain 与 Playback 全链路诊断版, app_base=%p, mpr_base=%p)...",
-          (void *)app_base, (void *)mpr_base);
-
-    g4media_diagnose_storage_state("init");
-
-    static const uint8_t sig_init_media[8] = {0x2du, 0xe9u, 0xf0u, 0x43u, 0xdfu, 0xb0u, 0x02u, 0xafu};
-    static const uint8_t sig_get_info[8]   = {0xf0u, 0xb5u, 0xbfu, 0xb0u, 0x06u, 0x46u, 0x02u, 0xafu};
-    static const uint8_t sig_rpc_11000[8]  = {0x2du, 0xe9u, 0xf0u, 0x43u, 0x8du, 0xb0u, 0x05u, 0x46u};
-    static const uint8_t sig_rpc_12001[8]  = {0x2du, 0xe9u, 0xf0u, 0x43u, 0x8du, 0xb0u, 0x05u, 0x46u};
-    static const uint8_t sig_rpc_12002[8]  = {0x2du, 0xe9u, 0xf0u, 0x43u, 0x8du, 0xb0u, 0x05u, 0x46u};
-    static const uint8_t sig_mount[8]      = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x8cu, 0xb0u, 0x05u, 0x46u};
-    static const uint8_t sig_status[8]     = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x92u, 0xb0u, 0x0cu, 0x46u};
-    static const uint8_t sig_11009[8]      = {0xf0u, 0xb5u, 0x91u, 0xb0u, 0x05u, 0x46u, 0x02u, 0xafu};
-    static const uint8_t sig_11008[8]      = {0xf0u, 0xb5u, 0x97u, 0xb0u, 0x40u, 0x26u, 0x02u, 0xafu};
-    static const uint8_t sig_fs_mount[8]   = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x84u, 0xb0u, 0x02u, 0xafu};
-    static const uint8_t sig_fs_letter[8]  = {0x98u, 0xb5u, 0x00u, 0xafu, 0x00u, 0x68u, 0x0cu, 0x46u};
-    static const uint8_t sig_fs_drv[8]     = {0xb0u, 0xb5u, 0xa2u, 0xb0u, 0x02u, 0xafu, 0x0cu, 0x46u};
-    static const uint8_t sig_fs_dev[8]     = {0xf0u, 0xb5u, 0xa3u, 0xb0u, 0x02u, 0xafu, 0x0cu, 0x46u};
-    static const uint8_t sig_fs_free[8]    = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x90u, 0xb0u, 0x80u, 0x46u};
-    static const uint8_t sig_fs_free2[8]   = {0x2du, 0xe9u, 0xf0u, 0x43u, 0x91u, 0xb0u, 0x02u, 0xafu};
-    static const uint8_t sig_notify[8]     = {0xf0u, 0xb5u, 0x85u, 0xb0u, 0x04u, 0x46u, 0x02u, 0xafu};
-
-    g4media_orig_init_media = (g4media_init_media_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_INIT_MEDIA, sig_init_media, (void *)g4media_hook_init_media, "appFw:InitMedia");
-
-    g4media_orig_get_media_info = (g4media_get_media_info_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_GET_MEDIA_INFO, sig_get_info, (void *)g4media_hook_get_media_info, "appFw:GetMediaInfo");
-
-    g4media_orig_rpc_11000 = (g4media_rpc_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_RPC_11000, sig_rpc_11000, (void *)g4media_hook_rpc_11000, "appFw:StartInOut_0x11000");
-
-    g4media_orig_rpc_12001 = (g4media_rpc_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_RPC_12001, sig_rpc_12001, (void *)g4media_hook_rpc_12001, "appFw:StartTemp_0x12001");
-
-    g4media_orig_rpc_12002 = (g4media_rpc_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_RPC_12002, sig_rpc_12002, (void *)g4media_hook_rpc_12002, "appFw:StopTemp_0x12002");
-
-    g4media_orig_mount = (g4media_mount_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_MOUNT, sig_mount, (void *)g4media_hook_mount, "appFw:Mount_0x21000");
-
-    /* 修补 GetStatus 命令字: 五代 0x11002 -> 四代 GetStatus 0x11003 */
-    uintptr_t status_lit_va = app_base + G4MEDIA_OFF_GET_STATUS_CMD_LIT;
-    if (*(const volatile uint32_t *)status_lit_va == G4MEDIA_CMD_GET_STATUS_G5) {
-        g4media_patch_u32(status_lit_va, G4MEDIA_CMD_GET_STATUS_G4, "appFw:GetStatus_cmd_0x11003");
-    } else {
-        logf_("G4_MEDIA_WARN: GetStatus lit @ %p = 0x%08x (非 0x11002)，跳过改写",
-              (void *)status_lit_va, *(const volatile uint32_t *)status_lit_va);
-    }
-    g4media_orig_get_status = (g4media_get_status_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_GET_STATUS, sig_status, (void *)g4media_hook_get_status, "appFw:GetStatus_0x11003");
-
-    g4media_orig_cmd_11009 = (g4media_cmd11009_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_CMD_11009, sig_11009, (void *)g4media_hook_cmd_11009, "appFw:Cmd_11009");
-
-    g4media_orig_cmd_11008 = (g4media_cmd11008_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_CMD_11008, sig_11008, (void *)g4media_hook_cmd_11008, "appFw:Cmd_11008");
-
-    g4media_orig_fsys_mount = (g4media_fsys_mount_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_FSYS_MOUNT, sig_fs_mount, (void *)g4media_hook_fsys_mount, "appFw:Fsys_Mount");
-
-    g4media_orig_fsys_get_drv_letter = (g4media_fsys_get_drv_letter_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_FSYS_GET_DRIVE_LETTER, sig_fs_letter, (void *)g4media_hook_fsys_get_drive_letter, "appFw:Fsys_GetDriveLetter");
-
-    g4media_orig_fsys_get_drive_info = (g4media_fsys_drive_info_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_FSYS_GET_DRIVE_INFO, sig_fs_drv, (void *)g4media_hook_fsys_get_drive_info, "appFw:Fsys_GetDriveInfo");
-
-    g4media_orig_fsys_get_device_info = (g4media_fsys_device_info_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_FSYS_GET_DEVICE_INFO, sig_fs_dev, (void *)g4media_hook_fsys_get_device_info, "appFw:Fsys_GetDeviceInfo");
-
-    g4media_orig_fsys_get_free_space = (g4media_fsys_freespace_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_FSYS_GET_FREE_SPACE, sig_fs_free, (void *)g4media_hook_fsys_get_free_space, "appFw:Fsys_GetFreeSpace");
-
-    g4media_orig_fsys_get_free_space2 = (g4media_fsys_freespace2_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_FSYS_GET_FREE_SPACE2, sig_fs_free2, (void *)g4media_hook_fsys_get_free_space2, "appFw:Fsys_GetFreeSpace2");
-
-    g4media_orig_notify_media_status = (g4media_notify_media_status_fn_t)g4media_install_tramp8(
-        app_base + G4MEDIA_OFF_NOTIFY_MEDIA_STATUS, sig_notify, (void *)g4media_hook_notify_media_status, "appFw:notify_initial_media_status");
-
-    /* 媒体联锁条件钩子 */
-    uintptr_t check_media_va = app_base + G4MEDIA_OFF_CHECK_MEDIA_STATUS;
-    static const uint8_t sig_check_media_status[8] = {0x03u, 0x68u, 0x80u, 0xb5u, 0x00u, 0xafu, 0x93u, 0xf8u};
-    if (memcmp((const void *)check_media_va, sig_check_media_status, sizeof(sig_check_media_status)) == 0) {
-        patch_thumb_jump((void *)check_media_va, (void *)g4media_hook_check_media_status, "appFw:check_media_status");
-        logf_("G4_MEDIA: sequence_still_record 媒体联锁条件钩子 @ %p 安装成功", (void *)check_media_va);
-    } else {
-        logf_("G4_MEDIA_WARN: check_media_status @ %p 签名不匹配，安全跳过", (void *)check_media_va);
-    }
-
-    /* v36 撤回 0x02b8af5e 强行改 NOP 补丁，避免误走双卡分支污染 simulRec/isolate/w28，交由 mpr::SetMovieRecParam 精确置位单卡参数 */
-    logf_("G4_MEDIA: 存储与联锁桥接层全部 Hook 装载完成 (已撤回 0x02b8af5e 双卡分支补丁)");
-}
+/* (init_bridge_media 移至 fsys/dmm/avbbc 子模块引入之后，确保单遍可见性) */
 
 /* ========================================================================= */
-/* 8. v32 C-API Fsys_* 跨代结构体/错误码翻译与 GOT/DMM 全链路桥接层            */
+/* 8. v32 C-API Fsys_* 跨代结构体/错误码翻译与 GOT/DMM/AVBBC 桥接公共基础     */
 /* ========================================================================= */
 
-#define G4MEDIA_FSYS_G5_DRIVE_INFO_SIZE   0x7cu
-#define G4MEDIA_FSYS_G5_FREE_SPACE_SIZE   0x34u
-#define G4MEDIA_DMM_DCF_UNIT_TYPE         0x660u
-#define G4MEDIA_DMM_DCF_SIZE              0x00113898u
-#define G4MEDIA_DMM_DCF_MMAP_SIZE         0x00114000u
-#define G4MEDIA_DMM_HANDLE_BASE           0x7f00u
-#define G4MEDIA_DMM_MAX_SLOTS             16u
 #define G4MEDIA_DCF_SLOT_COUNT            4u
 #define G4MEDIA_DCF_SLOT_STRIDE           0x54e0u
-#define G4MEDIA_MOVIE_REC_PARAM_SIZE      0x188u
-#define G4MEDIA_MOVIE_REMAIN_IN_SIZE      0x3cu
-#define G4MEDIA_DEF_MAIN_VQUALITY         0x0eu /* 50000 kbps */
-#define G4MEDIA_DEF_SUB_VQUALITY          0x1au /* 9000 kbps proxy */
 
 typedef int      (*g4media_mpr_init_fn_t)(const void *init_in_param);
 typedef int      (*g4media_mpr_load_fn_t)(const void *load_in_param);
@@ -2056,25 +1623,11 @@ typedef struct { uint32_t w[15]; } g4media_mov_remain_in_val_t;
 typedef struct __attribute__((aligned(8))) { uint64_t q[49]; } g4media_movie_rec_val_t;
 typedef int      (*g4media_calc_recordable_time_fn_t)(g4media_mov_remain_in_val_t in_val, uint32_t *out_rem);
 typedef int      (*g4media_rate_check_fn_t)(uint32_t drv_char, g4media_movie_rec_val_t rec_val, uint8_t *out_flag, uint32_t *out_inh);
-typedef void *   (*g4media_dmm_alloc_core_fn_t)(uint32_t unit_type, uint32_t a1, uint32_t cmd, uint32_t a3, void *out_unit, uint32_t flag, void *p_munmap);
-typedef int      (*g4media_dmm_close_and_free_fn_t)(uint32_t unit_handle);
 typedef int      (*g4media_dcf_load_fn_t)(uint32_t slot_idx, uint32_t enable, const void *dir_str, uint32_t r3, uint32_t sp0);
 typedef uint32_t (*g4media_dcf_remain_folders_fn_t)(const void *slot_mask_arr, uint32_t mode, void *out_arr);
-#define G4MEDIA_AVBBC_REPLY_QID 0x00c70047u
 
-typedef int      (*g4media_send_msg_to_avbbc_fn_t)(void *payload_mpr, void *payload_codec);
 typedef int      (*g4media_mpr_in_only_fn_t)(const void *in_param);
 typedef void     (*g4media_got_hook_cb_t)(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label);
-typedef int      (*g4media_osal_reg_msg_queue_cb_fn_t)(uint32_t qid, void *a1, void *cb_fn, void *user_arg);
-typedef void     (*g4media_avbbc_cb_fn_t)(void *msg, void *user_arg);
-
-typedef struct {
-    void     *addr;
-    size_t    size;
-    uint16_t  handle;
-    uint32_t  unit_type;
-    uint8_t   in_use;
-} g4media_dmm_slot_t;
 
 static g4media_mpr_init_fn_t                         g4media_orig_mpr_init                        = NULL;
 static g4media_mpr_load_fn_t                         g4media_orig_mpr_load                        = NULL;
@@ -2091,18 +1644,8 @@ static g4media_calc_movie_remain_fn_t                g4media_orig_calc_movie_rem
 static g4media_sidb_get_remain_fn_t                  g4media_orig_sidb_get_remain                 = NULL;
 static g4media_calc_recordable_time_fn_t             g4media_orig_calc_recordable_time            = NULL;
 static g4media_rate_check_fn_t                       g4media_orig_rate_check                      = NULL;
-static g4media_dmm_alloc_core_fn_t                   g4media_orig_dmm_alloc_core                  = NULL;
-static g4media_dmm_close_and_free_fn_t               g4media_orig_dmm_close_and_free              = NULL;
 static g4media_dcf_load_fn_t                         g4media_orig_dcf_load                        = NULL;
 static g4media_dcf_remain_folders_fn_t               g4media_orig_dcf_remain_folders              = NULL;
-static g4media_send_msg_to_avbbc_fn_t                g4media_orig_send_msg_to_avbbc               = NULL;
-static g4media_osal_reg_msg_queue_cb_fn_t            g4media_orig_osal_reg_msg_queue_cb           = NULL;
-static g4media_avbbc_cb_fn_t                         g4media_orig_g4mpr_avbbc_cb                  = NULL;
-static void *volatile                                g4media_mp5_avbbc_cb                         = NULL;
-static void *volatile                                g4media_mp5_avbbc_cb_arg                     = NULL;
-static volatile int                                  g4media_mp5_avbbc_reg_rc                     = -1;
-static volatile uint32_t                             g4media_uipc_reg_log_cnt                     = 0u;
-static volatile uint32_t                             g4media_avbbc_cb_fwd_cnt                     = 0u;
 static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_pb_start                    = NULL;
 static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_pb_stop                     = NULL;
 static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_audio_dec_start             = NULL;
@@ -2122,13 +1665,10 @@ static g4media_mpr_mgmt5_fn_t                        g4media_orig_mpr_rating    
 static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_repair                      = NULL;
 static g4media_mpr_flush_db_fn_t                     g4media_orig_mpr_flush_db                    = NULL;
 static g4media_got_hook_cb_t                         g4media_custom_got_hook_cb                   = NULL;
-static volatile uint32_t                             g4media_avbbc_log_budget                     = 256u;
 static uintptr_t                                     g4media_mp5_base                             = 0u;
 static volatile uint32_t                             g4media_cfys_log_budget                      = 256u;
 static volatile uint32_t                             g4media_movie_diag_budget                    = 96u;
 static volatile uint32_t                             g4media_drive_raw_logged                   = 0u;
-static g4media_dmm_slot_t                            g4media_dmm_slots[G4MEDIA_DMM_MAX_SLOTS];
-static pthread_mutex_t                               g4media_dmm_lock                             = PTHREAD_MUTEX_INITIALIZER;
 
 static inline uint16_t g4media_rd16(const uint8_t *p)
 {
@@ -2154,183 +1694,6 @@ static inline void g4media_wr32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)((v >> 24) & 0xffu);
 }
 
-/**
- * @brief 将 appFw.so 五代回放滑屏缓存 DMM unit_type=0x64d 映射为四代物理槽位 0x00050b3f
- *
- * 注意：f8f48b2 曾把 appFw:dmm_alloc_core / dmm_get_unit_size 挂钩并改写成 4 槽池
- * 0x00000389 + 单槽兜底 0x00050b3f；挂钩本身会把 appFw 回放路径的 0x64d 替换成四代
- * 物理槽位再交给 appFw 自己的分配器，导致进入回放 create_yc_single_playback 后分配 5 次
- * 0x64d→0x50b3f 即卡死重启（回放黑屏）。挂钩已整个拆除，保持 0557fa1 的透传行为；
- * 本函数仅保留作映射表校验，不再被运行时调用。
- */
-static inline uint32_t g4media_remap_appfw_dmm_unit_type(uint32_t unit_type)
-{
-    if (unit_type == 0x0000064du) {
-        return 0x00050b3fu;
-    }
-    return unit_type;
-}
-
-/**
- * @brief 将 libmp5.so 仅存在于五代的 18 个 DmmMemInfo unit_type 映射为四代 av-cam.bin 真实物理池与备选链
- */
-static inline int g4media_remap_mp5_dmm_unit_type(uint32_t unit_type,
-                                                  uint32_t *out_primary,
-                                                  uint32_t *out_fallback1,
-                                                  uint32_t *out_fallback2)
-{
-    uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
-    switch (unit_type) {
-    case 0x0008122bu:
-    case 0x00081227u:
-        p0 = 0x000003ceu;
-        break;
-    case 0x0008120cu:
-        p0 = 0x000003cfu;
-        break;
-    case 0x00080f1au:
-    case 0x00080f1bu:
-    case 0x00080f1cu:
-        p0 = 0x000002bcu;
-        p1 = 0x00000321u;
-        break;
-    case 0x0008101au:
-    case 0x0008101cu:
-        p0 = 0x000002bdu;
-        break;
-    case 0x0008111eu:
-    case 0x00081120u:
-    case 0x00081123u:
-    case 0x00081159u:
-    case 0x000002c1u:
-        p0 = 0x000002beu;
-        p1 = 0x00000311u;
-        p2 = 0x00000337u;
-        break;
-    case 0x00080f1du:
-    case 0x0008105cu:
-    case 0x000003c3u:
-        p0 = 0x000003c6u;
-        break;
-    case 0x0008101du:
-        p0 = 0x000002c6u;
-        p1 = 0x000002bdu;
-        break;
-    case 0x0000039bu:
-        p0 = 0x0000039au;
-        p1 = 0x000002c6u;
-        break;
-    case 0x0000064du:
-        p0 = 0x00050b3fu;
-        break;
-    default:
-        return 0;
-    }
-    if (out_primary)   *out_primary   = p0;
-    if (out_fallback1) *out_fallback1 = p1;
-    if (out_fallback2) *out_fallback2 = p2;
-    return 1;
-}
-
-/**
- * @brief 跨代翻译 mpr::Codec::SendMsgToAvbbc PayloadMpr 与共享内存载荷 (五代 BgmOpen 0x40->0x34 / BgmStart 0x1c->0x18)
- *
- * 返回 1 表示 BgmOpen 已翻译，2 表示 BgmStart 已翻译，0 表示无需改动 (如视频 DecOpen 0x60 / DecStart 0x40)。
- */
-static inline int g4media_translate_avbbc_send(uint8_t *payload_mpr, uint8_t *virt_buf)
-{
-    if (payload_mpr == NULL) {
-        return 0;
-    }
-    uint16_t cmd_id     = g4media_rd16(payload_mpr + 0x02u);
-    uint32_t payload_sz = g4media_rd32(payload_mpr + 0x08u);
-    uint32_t msg_id     = g4media_rd32(payload_mpr + 0x1cu);
-
-    if (msg_id == 0x0230u && cmd_id == 0u && payload_sz == 0x40u) {
-        if (virt_buf != NULL) {
-            uint32_t ptr_a = g4media_rd32(virt_buf + 0x28u);
-            uint32_t ptr_b = g4media_rd32(virt_buf + 0x2cu);
-            g4media_wr32(virt_buf + 0x28u, 0u);
-            g4media_wr32(virt_buf + 0x2cu, ptr_a);
-            g4media_wr32(virt_buf + 0x30u, ptr_b);
-            __sync_synchronize();
-        }
-        g4media_wr32(payload_mpr + 0x08u, 0x34u);
-        return 1;
-    }
-
-    if (msg_id == 0x0230u && cmd_id == 1u && payload_sz == 0x1cu) {
-        g4media_wr32(payload_mpr + 0x08u, 0x18u);
-        return 2;
-    }
-
-    return 0;
-}
-
-/**
- * @brief 将五代 appFw.so 请求的 /usr/share/avsystemsound/<name>.bin 映射为四代 Dslr_Emnt_<name>.bin 候选路径
- *
- * 根因：appFw.so regist_beep_signals 打开 Shutter_Ka.bin / FocusLock.bin 等 12 个无前缀路径，
- * 四代 rootfs 除 20fps_KaSha.bin 外均为 Dslr_Emnt_<name>.bin 前缀，fopen 失败返回 errno=2 导致
- * sequence_boot.cpp:2564 (0xa04) 断言退出、全系统无声。
- *
- * 返回 1 表示已生成至少 1 条候选路径，0 表示非目标前缀或已含 Dslr_Emnt_ 前缀。
- */
-static inline int g4media_resolve_beep_sound_path(const char *orig_path,
-                                                  char *cand1, size_t cand1_cap,
-                                                  char *cand2, size_t cand2_cap)
-{
-    static const char prefix[] = "/usr/share/avsystemsound/";
-    static const size_t prefix_len = sizeof(prefix) - 1u;
-
-    if (cand1 != NULL && cand1_cap > 0u) cand1[0] = '\0';
-    if (cand2 != NULL && cand2_cap > 0u) cand2[0] = '\0';
-    if (orig_path == NULL || cand1 == NULL || cand1_cap == 0u) {
-        return 0;
-    }
-    if (strncmp(orig_path, prefix, prefix_len) != 0) {
-        return 0;
-    }
-    const char *base = orig_path + prefix_len;
-    if (base[0] == '\0' || strchr(base, '/') != NULL || strncmp(base, "Dslr_Emnt_", 10u) == 0) {
-        return 0;
-    }
-
-    int n1 = snprintf(cand1, cand1_cap, "%sDslr_Emnt_%s", prefix, base);
-    if (n1 < 0 || (size_t)n1 >= cand1_cap) {
-        cand1[0] = '\0';
-        return 0;
-    }
-
-    if (cand2 != NULL && cand2_cap > 0u) {
-        const char *fb_name = NULL;
-        if (strcmp(base, "Shutter_BOF_KaSha.bin") == 0) {
-            fb_name = "Dslr_Emnt_Shutter_Ka.bin";
-        } else if (strcmp(base, "SelfTimer.bin") == 0) {
-            fb_name = "Dslr_Emnt_SelfTimer_RemoteRelease.bin";
-        } else if (strcmp(base, "Dsc_Startup.bin") == 0) {
-            fb_name = "Dslr_Emnt_T_On.bin";
-        } else if (strcmp(base, "Dsc_Shutdown.bin") == 0) {
-            fb_name = "Dslr_Emnt_T_Off.bin";
-        }
-        if (fb_name != NULL) {
-            int n2 = snprintf(cand2, cand2_cap, "%s%s", prefix, fb_name);
-            if (n2 < 0 || (size_t)n2 >= cand2_cap) {
-                cand2[0] = '\0';
-            }
-        }
-    }
-    return 1;
-}
-
-static inline uint8_t g4media_upper_drv(uint8_t drv)
-{
-    if (drv >= 'a' && drv <= 'z') {
-        return (uint8_t)(drv - ('a' - 'A'));
-    }
-    return drv;
-}
-
 static inline int g4media_cfys_take_log_slot(int force)
 {
     if (force) {
@@ -2346,401 +1709,6 @@ static inline int g4media_cfys_take_log_slot(int force)
         }
     }
 }
-
-static inline int g4media_is_drive_mounted_in_g4(uint8_t drv_letter)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->available || !api->get_mount_drives) {
-        return 0;
-    }
-    uint8_t up = g4media_upper_drv(drv_letter);
-    if (up < 'A' || up > 'Z') {
-        return 0;
-    }
-    uint32_t mask = api->get_mount_drives();
-    return ((mask & (1u << (unsigned)(up - 'A'))) != 0u) ? 1 : 0;
-}
-
-/**
- * @brief 将四代 Fsys_GetDriveInfo / Fsys_GetDeviceInfo (0x38 B) 精准翻译为五代 ABI (0x7c B)
- *
- * 已通过 Gen4 libInfraFsys.so (0x17250/0x18ac0/0x18c44) 与
- * Gen5 libInfraFsys_g5.so (0x1fe70/0x1fd40) + libmpr_g5.so::_Load (0x000c942c..0x000c9492) 交叉实证。
- */
-static inline void g4media_translate_drive_info_g4_to_g5(uint8_t drv_letter, const uint8_t *g4_buf, void *g5_out_void)
-{
-    if (!g5_out_void) {
-        return;
-    }
-    uint8_t *g5 = (uint8_t *)g5_out_void;
-    memset(g5, 0, G4MEDIA_FSYS_G5_DRIVE_INFO_SIZE);
-    if (!g4_buf) {
-        return;
-    }
-
-    uint16_t flags    = g4media_rd16(g4_buf + 0x00u);
-    uint16_t g5_flags = (uint16_t)(flags & 0x07u); /* 仅保留 bit0..2 只读/WP/Err；屏蔽 G4 内部卷属性 0x10..0x80 (避免 0xf0 触发 mpr::_Load 假只读锁) */
-    uint16_t dev_type = g4media_rd16(g4_buf + 0x02u);
-    uint32_t unit_sz  = g4media_rd32(g4_buf + 0x04u);
-    uint16_t mclass   = g4media_rd16(g4_buf + 0x08u);
-    uint32_t vol_id   = g4media_rd32(g4_buf + 0x24u);
-    uint16_t fs_type  = g4media_rd16(g4_buf + 0x28u);
-
-    g4media_wr16(g5 + 0x00u, g5_flags);
-    g4media_wr16(g5 + 0x02u, dev_type);
-    g4media_wr32(g5 + 0x04u, unit_sz);
-    g4media_wr16(g5 + 0x14u, mclass);
-    memcpy(g5 + 0x16u, g4_buf + 0x0au, 24u);
-    g4media_wr32(g5 + 0x58u, vol_id);
-    g4media_wr16(g5 + 0x5cu, fs_type);
-    g5[0x6cu] = (g5_flags != 0u) ? 1u : 0u;
-    g5[0x6du] = g4media_upper_drv(drv_letter);
-}
-
-/**
- * @brief 将四代 Fsys_GetFreeSpace (0x24 B) 精准翻译为五代 ABI (0x34 B)
- *
- * 四代 (PrFILE_getdev @ 0x000237e1): +0x00 total, +0x04 free, +0x08 blk, +0x0c bps, +0x10 spc, +0x14 flags
- * 五代 (PrFILE_getdev @ 0x0002e70d / _Load @ 0x000c9502):
- *   +0x00 total, +0x04 free, +0x08 blk, +0x0c free_lo, +0x10 free_hi(0), +0x14 mode(0),
- *   +0x18 spc, +0x1c bps, +0x20 flags
- */
-static inline void g4media_translate_free_space_g4_to_g5(const uint8_t *g4_buf, void *g5_out_void)
-{
-    if (!g5_out_void) {
-        return;
-    }
-    uint8_t *g5 = (uint8_t *)g5_out_void;
-    memset(g5, 0, G4MEDIA_FSYS_G5_FREE_SPACE_SIZE);
-    if (!g4_buf) {
-        return;
-    }
-
-    uint32_t total_clst = g4media_rd32(g4_buf + 0x00u);
-    uint32_t free_clst  = g4media_rd32(g4_buf + 0x04u);
-    uint32_t blk_clst   = g4media_rd32(g4_buf + 0x08u);
-    uint32_t bps        = g4media_rd32(g4_buf + 0x0cu);
-    uint32_t spc        = g4media_rd32(g4_buf + 0x10u);
-    uint32_t flags      = g4media_rd32(g4_buf + 0x14u);
-
-    g4media_wr32(g5 + 0x00u, total_clst);
-    g4media_wr32(g5 + 0x04u, free_clst);
-    g4media_wr32(g5 + 0x08u, blk_clst);
-    g4media_wr32(g5 + 0x0cu, free_clst);
-    g4media_wr32(g5 + 0x18u, spc);
-    g4media_wr32(g5 + 0x1cu, bps);
-    g4media_wr32(g5 + 0x20u, flags);
-}
-
-static int g4media_c_fsys_get_drive_info(uint8_t drv_letter, void *out_g5)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->get_drive_info) {
-        if (out_g5) memset(out_g5, 0, G4MEDIA_FSYS_G5_DRIVE_INFO_SIZE);
-        return (int)0x80010002u;
-    }
-
-    uint8_t g4_buf[64];
-    memset(g4_buf, 0, sizeof(g4_buf));
-    int rc = api->get_drive_info(drv_letter, g4_buf);
-    if (rc == 0) {
-        g4media_translate_drive_info_g4_to_g5(drv_letter, g4_buf, out_g5);
-    } else if (out_g5) {
-        memset(out_g5, 0, G4MEDIA_FSYS_G5_DRIVE_INFO_SIZE);
-    }
-
-    if (g4media_cfys_take_log_slot(rc != 0)) {
-        const uint8_t *g5 = (const uint8_t *)out_g5;
-        uint16_t raw_flags = (rc == 0) ? g4media_rd16(g4_buf + 0x00u) : 0u;
-        uint32_t unit_sz   = (rc == 0) ? g4media_rd32(g4_buf + 0x04u) : 0u;
-        uint16_t mclass    = (rc == 0) ? g4media_rd16(g4_buf + 0x08u) : 0u;
-        logf_("G4_MEDIA_CFYS: GetDriveInfo(drv='%c'/0x%02x) -> rc=0x%x raw_flags=0x%04x g5_flags=0x%04x dev=0x%04x fs=0x%04x unit=0x%x mclass=0x%04x vol=0x%08x ro=%u",
-              (drv_letter >= 0x20u && drv_letter < 0x7fu) ? (int)drv_letter : '.',
-              (unsigned)drv_letter, (unsigned)rc,
-              (unsigned)raw_flags,
-              g5 ? (unsigned)g4media_rd16(g5 + 0x00u) : 0u,
-              g5 ? (unsigned)g4media_rd16(g5 + 0x02u) : 0u,
-              g5 ? (unsigned)g4media_rd16(g5 + 0x5cu) : 0u,
-              (unsigned)unit_sz, (unsigned)mclass,
-              g5 ? (unsigned)g4media_rd32(g5 + 0x58u) : 0u,
-              g5 ? (unsigned)g5[0x6cu] : 0u);
-    }
-    if (rc == 0 && g4media_upper_drv(drv_letter) == 'A' &&
-        !__sync_lock_test_and_set(&g4media_drive_raw_logged, 1u)) {
-        logf_("G4_MEDIA_DRV_RAW: w0..7=[%08x %08x %08x %08x %08x %08x %08x %08x] w8..13=[%08x %08x %08x %08x %08x %08x]",
-              g4media_rd32(g4_buf + 0x00u), g4media_rd32(g4_buf + 0x04u), g4media_rd32(g4_buf + 0x08u), g4media_rd32(g4_buf + 0x0cu),
-              g4media_rd32(g4_buf + 0x10u), g4media_rd32(g4_buf + 0x14u), g4media_rd32(g4_buf + 0x18u), g4media_rd32(g4_buf + 0x1cu),
-              g4media_rd32(g4_buf + 0x20u), g4media_rd32(g4_buf + 0x24u), g4media_rd32(g4_buf + 0x28u), g4media_rd32(g4_buf + 0x2cu),
-              g4media_rd32(g4_buf + 0x30u), g4media_rd32(g4_buf + 0x34u));
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_get_device_info(const char *dev_name, void *out_g5)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->get_device_info) {
-        if (out_g5) memset(out_g5, 0, G4MEDIA_FSYS_G5_DRIVE_INFO_SIZE);
-        return (int)0x80010002u;
-    }
-
-    uint8_t g4_buf[64];
-    memset(g4_buf, 0, sizeof(g4_buf));
-    int rc = api->get_device_info(dev_name, g4_buf);
-    if (rc == 0) {
-        uint8_t drv = (g4media_is_plausible_cstr(dev_name) && api->get_drive_letter)
-                          ? api->get_drive_letter(dev_name) : 0u;
-        g4media_translate_drive_info_g4_to_g5(drv, g4_buf, out_g5);
-    } else if (out_g5) {
-        memset(out_g5, 0, G4MEDIA_FSYS_G5_DRIVE_INFO_SIZE);
-    }
-
-    if (g4media_cfys_take_log_slot(rc != 0)) {
-        logf_("G4_MEDIA_CFYS: GetDeviceInfo('%s') -> rc=0x%x",
-              g4media_is_plausible_cstr(dev_name) ? dev_name : "", (unsigned)rc);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_get_free_space(uint8_t drv_letter, void *out_g5)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->get_free_space) {
-        if (out_g5) memset(out_g5, 0, G4MEDIA_FSYS_G5_FREE_SPACE_SIZE);
-        return (int)0x80010002u;
-    }
-
-    uint8_t g4_buf[64];
-    memset(g4_buf, 0, sizeof(g4_buf));
-    int rc = api->get_free_space(drv_letter, g4_buf);
-    if (rc == 0) {
-        g4media_translate_free_space_g4_to_g5(g4_buf, out_g5);
-    } else if (out_g5) {
-        memset(out_g5, 0, G4MEDIA_FSYS_G5_FREE_SPACE_SIZE);
-    }
-
-    if (g4media_cfys_take_log_slot(rc != 0)) {
-        const uint8_t *g5 = (const uint8_t *)out_g5;
-        logf_("G4_MEDIA_CFYS: GetFreeSpace(drv='%c'/0x%02x) -> rc=0x%x total=%u free=%u spc=%u bps=%u",
-              (drv_letter >= 0x20u && drv_letter < 0x7fu) ? (int)drv_letter : '.',
-              (unsigned)drv_letter, (unsigned)rc,
-              g5 ? g4media_rd32(g5 + 0x00u) : 0u,
-              g5 ? g4media_rd32(g5 + 0x04u) : 0u,
-              g5 ? g4media_rd32(g5 + 0x18u) : 0u,
-              g5 ? g4media_rd32(g5 + 0x1cu) : 0u);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_mount(const char *dev_name, uint32_t mode, uint8_t *out_drv, void *opt)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = (int)0x80010002u;
-    if (api->fsys_mount4) {
-        rc = api->fsys_mount4(dev_name, mode, out_drv, opt);
-    } else if (api->fsys_mount) {
-        rc = api->fsys_mount(dev_name, mode, out_drv);
-    }
-    if ((rc == 0 || (uint32_t)rc == G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G4) &&
-        out_drv && *out_drv == 0u && g4media_is_plausible_cstr(dev_name) && api->get_drive_letter) {
-        *out_drv = api->get_drive_letter(dev_name);
-    }
-    if (g4media_cfys_take_log_slot(rc != 0 && (uint32_t)rc != G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G4)) {
-        logf_("G4_MEDIA_CFYS: Mount('%s', mode=0x%x) -> rc=0x%x drv=0x%02x",
-              g4media_is_plausible_cstr(dev_name) ? dev_name : "", mode, (unsigned)rc,
-              out_drv ? (unsigned)*out_drv : 0u);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_unmount(uint8_t drv_letter, uint32_t opt)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->fsys_unmount ? api->fsys_unmount(drv_letter, opt) : (int)0x80010002u;
-    if (rc == 0) {
-        if (drv_letter != 0u) {
-            g4media_cache_clear_by_drv(drv_letter);
-        }
-        uint32_t s1_id = g4media_get_slot1_media_id();
-        g4media_dev_cache_entry_t slot1_c;
-        if (drv_letter == 0u ||
-            (g4media_cache_lookup_copy(s1_id, &slot1_c) &&
-             (slot1_c.drv_letter == drv_letter || slot1_c.drv_letter == 0u))) {
-            g4media_cache_clear(s1_id);
-        }
-        if (g4media_on_unmount_cb != NULL) {
-            g4media_on_unmount_cb(drv_letter);
-        }
-    }
-    logf_("G4_MEDIA_CFYS: Unmount(drv='%c'/0x%02x, opt=0x%x) -> rc=0x%x",
-          (drv_letter >= 0x20u && drv_letter < 0x7fu) ? (int)drv_letter : '.',
-          (unsigned)drv_letter, opt, (unsigned)rc);
-    return rc;
-}
-
-static int g4media_c_fsys_find_first(const char *pattern, uint32_t attr, void *out_find_info)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->find_first ? api->find_first(pattern, attr, out_find_info) : (int)0x80010002u;
-    if (g4media_cfys_take_log_slot(rc != 0 && rc != 2)) {
-        logf_("G4_MEDIA_CFYS: FindFirst('%s', attr=0x%x) -> rc=0x%x",
-              g4media_is_plausible_cstr(pattern) ? pattern : "", attr, (unsigned)rc);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_find_next(void *find_info)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->find_next ? api->find_next(find_info) : (int)0x80010002u;
-    if (rc != 0 && rc != 2 && g4media_cfys_take_log_slot(1)) {
-        logf_("G4_MEDIA_CFYS: FindNext(%p) -> rc=0x%x", find_info, (unsigned)rc);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_stat(const char *path, void *out_stat)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->f_stat ? api->f_stat(path, out_stat) : (int)0x80010002u;
-    if (g4media_cfys_take_log_slot(rc != 0 && rc != 2)) {
-        logf_("G4_MEDIA_CFYS: Stat('%s') -> rc=0x%x",
-              g4media_is_plausible_cstr(path) ? path : "", (unsigned)rc);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_open(const char *path, uint32_t *out_fd, uint32_t mode)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->f_open ? api->f_open(path, out_fd, mode) : (int)0x80010002u;
-    int mapped_rc = rc;
-    /* 四代缺父目录创建/打开失败返回 0x80000030，而五代 sidb/mpr 判定对应五代错误码 0x80000051 */
-    if ((uint32_t)rc == 0x80000030u && path != NULL && out_fd != NULL) {
-        mapped_rc = (int)0x80000051u;
-    }
-    if (g4media_cfys_take_log_slot((mapped_rc != 0 && mapped_rc != 2) ||
-                                   (g4media_is_plausible_cstr(path) && strstr(path, "DATABASE") != NULL))) {
-        logf_("G4_MEDIA_CFYS: Open('%s', mode=0x%x) -> rc=0x%x%s fd=0x%x",
-              g4media_is_plausible_cstr(path) ? path : "", mode, (unsigned)mapped_rc,
-              (mapped_rc != rc) ? " (mapped from 0x80000030)" : "",
-              out_fd ? *out_fd : 0u);
-    }
-    return mapped_rc;
-}
-
-static int g4media_c_fsys_close(uint32_t fd)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    return api->f_close ? api->f_close(fd) : (int)0x80010002u;
-}
-
-static int g4media_c_fsys_mkdir(const char *path)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->f_mkdir ? api->f_mkdir(path) : (int)0x80010002u;
-    if (g4media_cfys_take_log_slot(rc != 0)) {
-        logf_("G4_MEDIA_CFYS: Mkdir('%s') -> rc=0x%x",
-              g4media_is_plausible_cstr(path) ? path : "", (unsigned)rc);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_remove(const char *path)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->f_remove ? api->f_remove(path) : (int)0x80010002u;
-    if (g4media_cfys_take_log_slot(rc != 0)) {
-        logf_("G4_MEDIA_CFYS: Remove('%s') -> rc=0x%x",
-              g4media_is_plausible_cstr(path) ? path : "", (unsigned)rc);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_chmod(const char *path, uint32_t mode)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->f_chmod ? api->f_chmod(path, mode) : (int)0x80010002u;
-    if (g4media_cfys_take_log_slot(rc != 0)) {
-        logf_("G4_MEDIA_CFYS: Chmod('%s', mode=0x%x) -> rc=0x%x",
-              g4media_is_plausible_cstr(path) ? path : "", mode, (unsigned)rc);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_read(uint32_t fd, void *buf, uint32_t len)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->f_read ? api->f_read(fd, buf, len) : (int)0x80010002u;
-    if (rc < 0 && g4media_cfys_take_log_slot(1)) {
-        logf_("G4_MEDIA_CFYS: Read(fd=0x%x, len=%u) -> rc=0x%x", fd, len, (unsigned)rc);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_write(uint32_t fd, const void *buf, uint32_t len)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->f_write ? api->f_write(fd, buf, len) : (int)0x80010002u;
-    if (rc < 0 && g4media_cfys_take_log_slot(1)) {
-        logf_("G4_MEDIA_CFYS: Write(fd=0x%x, len=%u) -> rc=0x%x", fd, len, (unsigned)rc);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_write_and_flush(uint32_t fd, const void *buf, uint32_t len)
-{
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    int rc = api->f_write_and_flush ? api->f_write_and_flush(fd, buf, len) : (int)0x80010002u;
-    if (rc < 0 && g4media_cfys_take_log_slot(1)) {
-        logf_("G4_MEDIA_CFYS: WriteAndFlush(fd=0x%x, len=%u) -> rc=0x%x", fd, len, (unsigned)rc);
-    }
-    return rc;
-}
-
-/* 四代 libInfraFsys.so 缺失的 6 个五代 Fsys_* 符号适配器 */
-static int g4media_c_fsys_lock(const char *path, uint32_t mode)
-{
-    if (!g4media_is_plausible_cstr(path)) {
-        return (int)0x80000030u;
-    }
-    if (path[1] == ':' && !g4media_is_drive_mounted_in_g4((uint8_t)path[0])) {
-        return (int)0x80010002u;
-    }
-    if (g4media_cfys_take_log_slot(0)) {
-        logf_("G4_MEDIA_CFYS: Fsys_Lock('%s', mode=0x%x) -> 0", path, mode);
-    }
-    return 0;
-}
-
-static int g4media_c_fsys_combine(const char *dst_path, const char *src_path)
-{
-    if (!g4media_is_plausible_cstr(dst_path) || !g4media_is_plausible_cstr(src_path)) {
-        return (int)0x80000030u;
-    }
-    if (dst_path[1] == ':' && !g4media_is_drive_mounted_in_g4((uint8_t)dst_path[0])) {
-        return (int)0x80010002u;
-    }
-    logf_("G4_MEDIA_CFYS: Fsys_Combine('%s', '%s') -> 0 (compat)", dst_path, src_path);
-    return 0;
-}
-
-static int g4media_c_fsys_pg_op(uint8_t drv_letter, const char *op_name)
-{
-    int mounted = g4media_is_drive_mounted_in_g4(drv_letter);
-    int rc = mounted ? 0 : (int)0x80010002u;
-    if (g4media_cfys_take_log_slot(rc != 0)) {
-        logf_("G4_MEDIA_CFYS: %s(drv='%c'/0x%02x) -> rc=0x%x",
-              op_name, (drv_letter >= 0x20u && drv_letter < 0x7fu) ? (int)drv_letter : '.',
-              (unsigned)drv_letter, (unsigned)rc);
-    }
-    return rc;
-}
-
-static int g4media_c_fsys_pg_enter(uint8_t drv_letter)          { return g4media_c_fsys_pg_op(drv_letter, "Fsys_PGEnter"); }
-static int g4media_c_fsys_pg_exit(uint8_t drv_letter)           { return g4media_c_fsys_pg_op(drv_letter, "Fsys_PGExit"); }
-static int g4media_c_fsys_pg_start_wt(uint8_t drv_letter)       { return g4media_c_fsys_pg_op(drv_letter, "Fsys_PGStartWriteThru"); }
-static int g4media_c_fsys_pg_stop_wt(uint8_t drv_letter)        { return g4media_c_fsys_pg_op(drv_letter, "Fsys_PGStopWriteThru"); }
 
 static int g4media_wrap_mpr_init(const void *init_in_param)
 {
@@ -2872,38 +1840,119 @@ static inline void g4media_mpr_inflight_snapshot(uint32_t *out_op, long *out_tid
     if (out_since_ms) *out_since_ms = best_since;
 }
 
-static int g4media_c_fsys_format_v2(uint8_t drv_letter, uint32_t opt)
+#include "g4host_bridge_fsys.h"
+#include "g4host_bridge_dmm.h"
+#include "g4host_bridge_avbbc.h"
+
+/* ========================================================================= */
+/* 7. 主初始化入口                                                            */
+/* ========================================================================= */
+
+static inline void init_bridge_media(uintptr_t app_base, uintptr_t mpr_base)
 {
-    if (!__atomic_load_n(&g4media_allow_in_camera_format, __ATOMIC_ACQUIRE)) {
-        logf_("G4_MEDIA_CFYS: FormatV2 blocked by allow_in_camera_format=0 (drv='%c')",
-              (drv_letter >= 0x20u && drv_letter < 0x7fu) ? (int)drv_letter : '.');
-        return (int)0x80010002u;
+    if (!app_base) {
+        logf_("G4_MEDIA_WARN: app_base 为空，取消初始化");
+        return;
     }
-    if (drv_letter != 'A' && drv_letter != 'a') {
-        logf_("G4_MEDIA_CFYS: FormatV2 refused non-SD drive '%c' (0x%02x)",
-              (drv_letter >= 0x20u && drv_letter < 0x7fu) ? (int)drv_letter : '.',
-              (unsigned)drv_letter);
-        return (int)0x80010002u;
+
+    if (__sync_lock_test_and_set(&g4media_bridge_initialized, 1u)) {
+        logf_("G4_MEDIA: 媒体桥接层已初始化，跳过重复装载");
+        return;
     }
-    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->fsys_format) {
-        logf_("G4_MEDIA_CFYS: FormatV2 unavailable (libInfraFsys symbol missing)");
-        return (int)0x80010002u;
+
+    g4media_app_base = app_base;
+    g4media_mpr_base = mpr_base;
+    (void)g4media_mpr_base;
+
+    logf_("G4_MEDIA: 初始化存储与联锁桥接层 (v33 MovieRemain 与 Playback 全链路诊断版, app_base=%p, mpr_base=%p)...",
+          (void *)app_base, (void *)mpr_base);
+
+    g4media_diagnose_storage_state("init");
+
+    static const uint8_t sig_init_media[8] = {0x2du, 0xe9u, 0xf0u, 0x43u, 0xdfu, 0xb0u, 0x02u, 0xafu};
+    static const uint8_t sig_get_info[8]   = {0xf0u, 0xb5u, 0xbfu, 0xb0u, 0x06u, 0x46u, 0x02u, 0xafu};
+    static const uint8_t sig_rpc_11000[8]  = {0x2du, 0xe9u, 0xf0u, 0x43u, 0x8du, 0xb0u, 0x05u, 0x46u};
+    static const uint8_t sig_rpc_12001[8]  = {0x2du, 0xe9u, 0xf0u, 0x43u, 0x8du, 0xb0u, 0x05u, 0x46u};
+    static const uint8_t sig_rpc_12002[8]  = {0x2du, 0xe9u, 0xf0u, 0x43u, 0x8du, 0xb0u, 0x05u, 0x46u};
+    static const uint8_t sig_mount[8]      = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x8cu, 0xb0u, 0x05u, 0x46u};
+    static const uint8_t sig_status[8]     = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x92u, 0xb0u, 0x0cu, 0x46u};
+    static const uint8_t sig_11009[8]      = {0xf0u, 0xb5u, 0x91u, 0xb0u, 0x05u, 0x46u, 0x02u, 0xafu};
+    static const uint8_t sig_11008[8]      = {0xf0u, 0xb5u, 0x97u, 0xb0u, 0x40u, 0x26u, 0x02u, 0xafu};
+    static const uint8_t sig_fs_mount[8]   = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x84u, 0xb0u, 0x02u, 0xafu};
+    static const uint8_t sig_fs_letter[8]  = {0x98u, 0xb5u, 0x00u, 0xafu, 0x00u, 0x68u, 0x0cu, 0x46u};
+    static const uint8_t sig_fs_drv[8]     = {0xb0u, 0xb5u, 0xa2u, 0xb0u, 0x02u, 0xafu, 0x0cu, 0x46u};
+    static const uint8_t sig_fs_dev[8]     = {0xf0u, 0xb5u, 0xa3u, 0xb0u, 0x02u, 0xafu, 0x0cu, 0x46u};
+    static const uint8_t sig_fs_free[8]    = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x90u, 0xb0u, 0x80u, 0x46u};
+    static const uint8_t sig_fs_free2[8]   = {0x2du, 0xe9u, 0xf0u, 0x43u, 0x91u, 0xb0u, 0x02u, 0xafu};
+    static const uint8_t sig_notify[8]     = {0xf0u, 0xb5u, 0x85u, 0xb0u, 0x04u, 0x46u, 0x02u, 0xafu};
+
+    g4media_orig_init_media = (g4media_init_media_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_INIT_MEDIA, sig_init_media, (void *)g4media_hook_init_media, "appFw:InitMedia");
+
+    g4media_orig_get_media_info = (g4media_get_media_info_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_GET_MEDIA_INFO, sig_get_info, (void *)g4media_hook_get_media_info, "appFw:GetMediaInfo");
+
+    g4media_orig_rpc_11000 = (g4media_rpc_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_RPC_11000, sig_rpc_11000, (void *)g4media_hook_rpc_11000, "appFw:StartInOut_0x11000");
+
+    g4media_orig_rpc_12001 = (g4media_rpc_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_RPC_12001, sig_rpc_12001, (void *)g4media_hook_rpc_12001, "appFw:StartTemp_0x12001");
+
+    g4media_orig_rpc_12002 = (g4media_rpc_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_RPC_12002, sig_rpc_12002, (void *)g4media_hook_rpc_12002, "appFw:StopTemp_0x12002");
+
+    g4media_orig_mount = (g4media_mount_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_MOUNT, sig_mount, (void *)g4media_hook_mount, "appFw:Mount_0x21000");
+
+    /* 修补 GetStatus 命令字: 五代 0x11002 -> 四代 GetStatus 0x11003 */
+    uintptr_t status_lit_va = app_base + G4MEDIA_OFF_GET_STATUS_CMD_LIT;
+    if (*(const volatile uint32_t *)status_lit_va == G4MEDIA_CMD_GET_STATUS_G5) {
+        g4media_patch_u32(status_lit_va, G4MEDIA_CMD_GET_STATUS_G4, "appFw:GetStatus_cmd_0x11003");
+    } else {
+        logf_("G4_MEDIA_WARN: GetStatus lit @ %p = 0x%08x (非 0x11002)，跳过改写",
+              (void *)status_lit_va, *(const volatile uint32_t *)status_lit_va);
     }
-    if (api->available &&
-        !g4media_probe_phys_card_present_in_g4(g4media_get_slot1_media_id(), NULL, 0u, NULL)) {
-        logf_("G4_MEDIA_CFYS: FormatV2 refused (no physical SD card detected)");
-        return (int)0x80010002u;
+    g4media_orig_get_status = (g4media_get_status_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_GET_STATUS, sig_status, (void *)g4media_hook_get_status, "appFw:GetStatus_0x11003");
+
+    g4media_orig_cmd_11009 = (g4media_cmd11009_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_CMD_11009, sig_11009, (void *)g4media_hook_cmd_11009, "appFw:Cmd_11009");
+
+    g4media_orig_cmd_11008 = (g4media_cmd11008_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_CMD_11008, sig_11008, (void *)g4media_hook_cmd_11008, "appFw:Cmd_11008");
+
+    g4media_orig_fsys_mount = (g4media_fsys_mount_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_FSYS_MOUNT, sig_fs_mount, (void *)g4media_hook_fsys_mount, "appFw:Fsys_Mount");
+
+    g4media_orig_fsys_get_drv_letter = (g4media_fsys_get_drv_letter_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_FSYS_GET_DRIVE_LETTER, sig_fs_letter, (void *)g4media_hook_fsys_get_drive_letter, "appFw:Fsys_GetDriveLetter");
+
+    g4media_orig_fsys_get_drive_info = (g4media_fsys_drive_info_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_FSYS_GET_DRIVE_INFO, sig_fs_drv, (void *)g4media_hook_fsys_get_drive_info, "appFw:Fsys_GetDriveInfo");
+
+    g4media_orig_fsys_get_device_info = (g4media_fsys_device_info_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_FSYS_GET_DEVICE_INFO, sig_fs_dev, (void *)g4media_hook_fsys_get_device_info, "appFw:Fsys_GetDeviceInfo");
+
+    g4media_orig_fsys_get_free_space = (g4media_fsys_freespace_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_FSYS_GET_FREE_SPACE, sig_fs_free, (void *)g4media_hook_fsys_get_free_space, "appFw:Fsys_GetFreeSpace");
+
+    g4media_orig_fsys_get_free_space2 = (g4media_fsys_freespace2_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_FSYS_GET_FREE_SPACE2, sig_fs_free2, (void *)g4media_hook_fsys_get_free_space2, "appFw:Fsys_GetFreeSpace2");
+
+    g4media_orig_notify_media_status = (g4media_notify_media_status_fn_t)g4media_install_tramp8(
+        app_base + G4MEDIA_OFF_NOTIFY_MEDIA_STATUS, sig_notify, (void *)g4media_hook_notify_media_status, "appFw:notify_initial_media_status");
+
+    /* 媒体联锁条件钩子 */
+    uintptr_t check_media_va = app_base + G4MEDIA_OFF_CHECK_MEDIA_STATUS;
+    static const uint8_t sig_check_media_status[8] = {0x03u, 0x68u, 0x80u, 0xb5u, 0x00u, 0xafu, 0x93u, 0xf8u};
+    if (memcmp((const void *)check_media_va, sig_check_media_status, sizeof(sig_check_media_status)) == 0) {
+        patch_thumb_jump((void *)check_media_va, (void *)g4media_hook_check_media_status, "appFw:check_media_status");
+        logf_("G4_MEDIA: sequence_still_record 媒体联锁条件钩子 @ %p 安装成功", (void *)check_media_va);
+    } else {
+        logf_("G4_MEDIA_WARN: check_media_status @ %p 签名不匹配，安全跳过", (void *)check_media_va);
     }
-    g4media_mpr_inflight_enter(13u, g4media_mpr_cur_tid(), g4media_mpr_mono_ms());
-    int rc = api->fsys_format(drv_letter, opt);
-    g4media_mpr_inflight_exit(13u);
-    if (rc == 0) {
-        g4media_cache_clear_all();
-    }
-    logf_("G4_MEDIA_CFYS: FormatV2(drv='%c', opt=%u) -> rc=0x%x",
-          (int)drv_letter, opt, (unsigned)rc);
-    return rc;
+
+    logf_("G4_MEDIA: 存储与联锁桥接层全部 Hook 装载完成 (已撤回 0x02b8af5e 双卡分支补丁)");
 }
 
 static int g4media_wrap_mpr_load(const void *load_in_param)
@@ -3000,123 +2049,7 @@ static int g4media_wrap_mpr_set_issue_event(uint32_t evt_id, const void *param, 
     return g4media_orig_mpr_set_issue_event ? g4media_orig_mpr_set_issue_event(evt_id, param, size) : -1;
 }
 
-/* libmp5.so @ 0x25408c mpr::pconv::GetVideoBitrate 查表 (kbps; 0=无效) */
-static inline uint32_t g4media_video_bitrate_kbps(uint32_t vq)
-{
-    static const uint32_t k_vbitrate_kbps[54] = {
-             0u,      0u,  12000u,      0u,      0u,      0u,  16000u,  21000u,
-         25000u,      0u,  60000u,  90000u, 100000u, 150000u,  50000u, 240000u,
-        300000u, 600000u,  35000u, 500000u, 250000u,  80000u, 200000u, 220000u,
-        440000u,  25000u,   9000u,   3000u,   6000u,   2000u,   1000u,  40000u,
-         20000u,  38000u,  70000u,  75000u, 125000u, 140000u, 260000u, 400000u,
-        520000u,  30000u,  13000u,  42000u,  45000u,  84000u, 280000u,  89000u,
-         93000u, 111000u, 185000u, 222000u, 384000u, 480000u
-    };
-    return (vq < (sizeof(k_vbitrate_kbps) / sizeof(k_vbitrate_kbps[0]))) ? k_vbitrate_kbps[vq] : 0u;
-}
-
-/* libmp5.so @ 0x110f54 MovieRemain::GetAudioBitrate 有效区间校验 */
-static inline int g4media_is_valid_audio_param(uint32_t comb, uint32_t ch)
-{
-    return (comb <= 4u && ch >= 1u && ch <= 4u) ? 1 : 0;
-}
-
-static inline uint32_t g4media_sanitize_stream_fields(uint8_t *p_st, uint8_t *p_vq, uint8_t *p_fps,
-                                                      uint8_t *p_ac, uint8_t *p_ach,
-                                                      uint32_t def_vq, uint32_t def_fps,
-                                                      uint32_t def_ac, uint32_t def_ach,
-                                                      uint32_t bit_shift)
-{
-    uint32_t mask = 0u;
-    if (p_st && g4media_rd32(p_st) >= 0xcu) {
-        g4media_wr32(p_st, 1u);
-        mask |= (1u << bit_shift);
-    }
-    if (p_vq && g4media_video_bitrate_kbps(g4media_rd32(p_vq)) == 0u) {
-        g4media_wr32(p_vq, def_vq);
-        mask |= (2u << bit_shift);
-    }
-    if (p_fps && g4media_rd32(p_fps) >= 0xcu) {
-        g4media_wr32(p_fps, def_fps);
-        mask |= (4u << bit_shift);
-    }
-    if (p_ac && p_ach) {
-        uint32_t ac = g4media_rd32(p_ac);
-        uint32_t ach = g4media_rd32(p_ach);
-        if (!g4media_is_valid_audio_param(ac, ach)) {
-            if (ac > 4u) {
-                g4media_wr32(p_ac, def_ac);
-                mask |= (8u << bit_shift);
-            }
-            if (ach < 1u || ach > 4u) {
-                g4media_wr32(p_ach, def_ach);
-                mask |= (16u << bit_shift);
-            }
-        }
-    }
-    return mask;
-}
-
-static inline void g4media_sanitize_movie_rec_param(uint8_t *p, size_t len, uint32_t *out_fixed_mask)
-{
-    uint32_t mask = 0u;
-    if (p != NULL && len >= G4MEDIA_MOVIE_REC_PARAM_SIZE) {
-        /* 严格按原厂字段位宽修正单卡槽属性: +0x00=relay(1B), +0x0c=simul(1B), +0x24=allow(1B), +0x28=mode(4B), +0x38=isolate(1B), +0x156=sub_en(1B) */
-        if (p[0x00u] != 0u) {
-            p[0x00u] = 0u;
-            mask |= (1u << 16);
-        }
-        if (p[0x0cu] != 0u) {
-            p[0x0cu] = 0u;
-            mask |= (1u << 17);
-        }
-        if (p[0x24u] != 1u) {
-            p[0x24u] = 1u;
-            mask |= (1u << 18);
-        }
-        if (g4media_rd32(p + 0x28u) != 0u) {
-            g4media_wr32(p + 0x28u, 0u);
-            mask |= (1u << 19);
-        }
-        if (p[0x38u] != 0u) {
-            p[0x38u] = 0u;
-            mask |= (1u << 20);
-        }
-        mask |= g4media_sanitize_stream_fields(
-            p + 0x128u, p + 0x12cu, p + 0x130u, p + 0x13cu, p + 0x140u,
-            G4MEDIA_DEF_MAIN_VQUALITY, 0u, 0u, 2u, 0u);
-        if (p[0x156u] != 0u) {
-            mask |= g4media_sanitize_stream_fields(
-                p + 0x158u, p + 0x15cu, p + 0x160u, p + 0x16cu, p + 0x170u,
-                G4MEDIA_DEF_SUB_VQUALITY, 6u, 3u, 1u, 5u);
-            p[0x156u] = 0u; /* 严格 1 字节写清，绝不踩踏 +0x158 */
-            mask |= (1u << 21);
-        }
-    }
-    if (out_fixed_mask) {
-        *out_fixed_mask = mask;
-    }
-}
-
-static inline void g4media_sanitize_movie_remain_in(uint8_t *p, size_t len, uint32_t *out_fixed_mask)
-{
-    uint32_t mask = 0u;
-    if (p != NULL && len >= G4MEDIA_MOVIE_REMAIN_IN_SIZE) {
-        mask |= g4media_sanitize_stream_fields(
-            p + 0x0cu, p + 0x14u, p + 0x10u, p + 0x18u, p + 0x1cu,
-            G4MEDIA_DEF_MAIN_VQUALITY, 0u, 0u, 2u, 0u);
-        if (p[0x20u] != 0u) {
-            mask |= g4media_sanitize_stream_fields(
-                p + 0x28u, p + 0x30u, p + 0x2cu, p + 0x34u, p + 0x38u,
-                G4MEDIA_DEF_SUB_VQUALITY, 6u, 3u, 1u, 5u);
-            p[0x20u] = 0u; /* 单卡机关闭双路同时录子流，避免 CalcRecordableTime 因 sub 返回 3 */
-            mask |= (1u << 21);
-        }
-    }
-    if (out_fixed_mask) {
-        *out_fixed_mask = mask;
-    }
-}
+/* g4media_video_bitrate_kbps .. g4media_sanitize_movie_remain_in 已拆分至 g4host_bridge_avbbc.h (A5) */
 
 static int g4media_wrap_mpr_get_movie_remain(const void *in_param, void *out_param)
 {
@@ -3410,97 +2343,7 @@ static inline uint8_t *g4media_get_dcf_slots_base(void)
     return (uint8_t *)table_ptr;
 }
 
-static void *g4media_hook_dmm_alloc_core(uint32_t unit_type, uint32_t a1, uint32_t cmd, uint32_t a3,
-                                         void *out_unit, uint32_t flag, void *p_munmap)
-{
-    /* 保持原样透传四代 DMM，不再抢先重映射 codec unit_type（避免回归导致相册回放 munmap EINVAL） */
-    void *orig_rc = g4media_orig_dmm_alloc_core
-        ? g4media_orig_dmm_alloc_core(unit_type, a1, cmd, a3, out_unit, flag, p_munmap)
-        : NULL;
-    if (orig_rc != NULL) {
-        return orig_rc;
-    }
-
-    if (cmd == 1u && unit_type == G4MEDIA_DMM_DCF_UNIT_TYPE && out_unit != NULL) {
-        void *buf = mmap(NULL, G4MEDIA_DMM_DCF_MMAP_SIZE, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (buf == MAP_FAILED) {
-            logf_("G4_MEDIA_DMM_ERR: fallback mmap(0x%x) 失败 errno=%d",
-                  (unsigned)G4MEDIA_DMM_DCF_MMAP_SIZE, errno);
-            return NULL;
-        }
-
-        uint16_t handle = 0u;
-        pthread_mutex_lock(&g4media_dmm_lock);
-        for (size_t i = 0u; i < G4MEDIA_DMM_MAX_SLOTS; i++) {
-            if (!g4media_dmm_slots[i].in_use) {
-                handle = (uint16_t)(G4MEDIA_DMM_HANDLE_BASE + i);
-                g4media_dmm_slots[i].addr      = buf;
-                g4media_dmm_slots[i].size      = G4MEDIA_DMM_DCF_MMAP_SIZE;
-                g4media_dmm_slots[i].handle    = handle;
-                g4media_dmm_slots[i].unit_type = unit_type;
-                g4media_dmm_slots[i].in_use    = 1u;
-                break;
-            }
-        }
-        pthread_mutex_unlock(&g4media_dmm_lock);
-
-        if (handle == 0u) {
-            munmap(buf, G4MEDIA_DMM_DCF_MMAP_SIZE);
-            logf_("G4_MEDIA_DMM_ERR: 合成句柄表已满 (max=%u)，回退分配失败", (unsigned)G4MEDIA_DMM_MAX_SLOTS);
-            return NULL;
-        }
-
-        uint8_t *uo = (uint8_t *)out_unit;
-        memset(uo, 0, 0x60u);
-        g4media_wr16(uo + 0x04u, handle);
-        g4media_wr32(uo + 0x0cu, unit_type);
-        g4media_wr32(uo + 0x10u, G4MEDIA_DMM_DCF_SIZE);
-        g4media_wr32(uo + 0x14u, (uint32_t)(uintptr_t)buf);
-        g4media_wr32(uo + 0x50u, (uint32_t)(uintptr_t)buf);
-
-        logf_("G4_MEDIA_DMM: fallback mmap for unit_type=0x%x -> handle=0x%04x buf=%p size=0x%x",
-              unit_type, (unsigned)handle, buf, (unsigned)G4MEDIA_DMM_DCF_MMAP_SIZE);
-        return buf;
-    }
-
-    if (cmd == 1u && g4media_cfys_take_log_slot(0)) {
-        logf_("G4_MEDIA_DMM_WARN: dmm_alloc_core(unit_type=0x%x, cmd=%u, out=%p) -> NULL",
-              unit_type, cmd, out_unit);
-    }
-    return NULL;
-}
-
-static int g4media_hook_dmm_close_and_free(uint32_t unit_handle)
-{
-    uint16_t h = (uint16_t)(unit_handle & 0xffffu);
-    if (h >= G4MEDIA_DMM_HANDLE_BASE && h < G4MEDIA_DMM_HANDLE_BASE + G4MEDIA_DMM_MAX_SLOTS) {
-        size_t idx = (size_t)(h - G4MEDIA_DMM_HANDLE_BASE);
-        void *addr = NULL;
-        size_t sz  = 0u;
-        uint32_t utype = 0u;
-        pthread_mutex_lock(&g4media_dmm_lock);
-        if (g4media_dmm_slots[idx].in_use && g4media_dmm_slots[idx].handle == h) {
-            addr  = g4media_dmm_slots[idx].addr;
-            sz    = g4media_dmm_slots[idx].size;
-            utype = g4media_dmm_slots[idx].unit_type;
-            g4media_dmm_slots[idx].in_use    = 0u;
-            g4media_dmm_slots[idx].addr      = NULL;
-            g4media_dmm_slots[idx].size      = 0u;
-            g4media_dmm_slots[idx].handle    = 0u;
-            g4media_dmm_slots[idx].unit_type = 0u;
-        }
-        pthread_mutex_unlock(&g4media_dmm_lock);
-
-        if (addr != NULL && sz > 0u) {
-            munmap(addr, sz);
-            logf_("G4_MEDIA_DMM: close_and_free handle=0x%04x unit_type=0x%x -> munmap(%p, 0x%x)",
-                  (unsigned)h, utype, addr, (unsigned)sz);
-            return 0;
-        }
-    }
-    return g4media_orig_dmm_close_and_free ? g4media_orig_dmm_close_and_free(unit_handle) : 0;
-}
+/* (g4media_hook_dmm_* 已拆分至 g4host_bridge_dmm.h) */
 
 static int g4media_hook_dcf_load(uint32_t slot_idx, uint32_t enable, const void *dir_str, uint32_t r3, uint32_t sp0)
 {
@@ -3517,139 +2360,7 @@ static int g4media_hook_dcf_load(uint32_t slot_idx, uint32_t enable, const void 
     return rc;
 }
 
-static int g4media_hook_osal_reg_msg_queue_cb(uint32_t qid, void *a1, void *cb_fn, void *user_arg)
-{
-    int rc = g4media_orig_osal_reg_msg_queue_cb
-        ? g4media_orig_osal_reg_msg_queue_cb(qid, a1, cb_fn, user_arg)
-        : -1;
-    uint32_t ucnt = __atomic_add_fetch(&g4media_uipc_reg_log_cnt, 1u, __ATOMIC_RELAXED);
-    if (ucnt <= 16u || qid == G4MEDIA_AVBBC_REPLY_QID) {
-        logf_("G4_MEDIA_UIPC: osal_reg_msg_queue_cb(qid=0x%08x, a1=%p, cb=%p, arg=%p) -> rc=0x%x (%d)",
-              qid, a1, cb_fn, user_arg, (unsigned)rc, rc);
-    }
-    if (qid == G4MEDIA_AVBBC_REPLY_QID && cb_fn != NULL) {
-        int is_g4_cb = (g4media_mpr_base != 0u &&
-                        (((uintptr_t)cb_fn & ~(uintptr_t)1u) == (g4media_mpr_base + 0x00372d9cu)));
-        if (!is_g4_cb) {
-            __atomic_store_n(&g4media_mp5_avbbc_cb_arg, user_arg, __ATOMIC_RELEASE);
-            __atomic_store_n(&g4media_mp5_avbbc_reg_rc, rc, __ATOMIC_RELEASE);
-            __atomic_store_n(&g4media_mp5_avbbc_cb, cb_fn, __ATOMIC_RELEASE);
-            if (rc != 0) {
-                logf_("G4_MEDIA_AVBBC: 0x00c70047 已被四代占位 (orig_rc=%d)，启用 libmpr:0x00372d9c -> 五代 cb=%p 转发并返回 0",
-                      rc, cb_fn);
-                return 0;
-            }
-        }
-    }
-    return rc;
-}
-
-static void g4media_hook_g4mpr_avbbc_cb(void *msg, void *user_arg)
-{
-    g4media_avbbc_cb_fn_t mp5_cb = (g4media_avbbc_cb_fn_t)__atomic_load_n(&g4media_mp5_avbbc_cb, __ATOMIC_ACQUIRE);
-    int reg_rc = __atomic_load_n(&g4media_mp5_avbbc_reg_rc, __ATOMIC_ACQUIRE);
-    uint32_t cnt = __atomic_add_fetch(&g4media_avbbc_cb_fwd_cnt, 1u, __ATOMIC_RELAXED);
-    uint32_t mid = msg ? g4media_rd32((const uint8_t *)msg + 0x1cu) : 0u;
-    uint16_t cid = msg ? g4media_rd16((const uint8_t *)msg + 0x02u) : 0u;
-
-    if (mp5_cb != NULL) {
-        void *mp5_arg = __atomic_load_n(&g4media_mp5_avbbc_cb_arg, __ATOMIC_ACQUIRE);
-        if (cnt <= 64u || (cnt % 50u) == 0u) {
-            logf_("G4_MEDIA_AVBBC_CB #%u: 转发四代 0x00c70047 回执 (msg=%p mid=0x%x cid=0x%x reg_rc=%d) -> 五代 cb=%p arg=%p",
-                  cnt, msg, mid, (unsigned)cid, reg_rc, (void *)mp5_cb, mp5_arg);
-        }
-        mp5_cb(msg, mp5_arg);
-        return;
-    }
-
-    if (cnt <= 16u) {
-        logf_("G4_MEDIA_AVBBC_CB #%u: 五代 cb 尚未捕获，透传四代 (msg=%p mid=0x%x cid=0x%x)",
-              cnt, msg, mid, (unsigned)cid);
-    }
-    if (g4media_orig_g4mpr_avbbc_cb != NULL) {
-        g4media_orig_g4mpr_avbbc_cb(msg, user_arg);
-    }
-}
-
-static int g4media_wrap_codec_send_msg_to_avbbc(void *payload_mpr, void *payload_codec)
-{
-    uint8_t *pm = (uint8_t *)payload_mpr;
-    uint16_t cmd_id   = pm ? g4media_rd16(pm + 0x02u) : 0u;
-    uint32_t phys_buf = pm ? g4media_rd32(pm + 0x04u) : 0u;
-    uint32_t orig_sz  = pm ? g4media_rd32(pm + 0x08u) : 0u;
-    uint8_t  codec_t  = pm ? pm[0x10u] : 0u;
-    uint8_t  file_fmt = pm ? pm[0x14u] : 0u;
-    uint32_t msg_id   = pm ? g4media_rd32(pm + 0x1cu) : 0u;
-    uint32_t virt_u32 = pm ? g4media_rd32(pm + 0x20u) : 0u;
-    /* 安全地址范围与对齐检查（不限制 msg_id，保持全量 AVBBC 录播消息可观测） */
-    int virt_safe = (virt_u32 >= 0x10000u && virt_u32 < 0xf0000000u && (virt_u32 & 3u) == 0u);
-    uint8_t *virt_buf = virt_safe ? (uint8_t *)(uintptr_t)virt_u32 : NULL;
-
-    int tr = g4media_translate_avbbc_send(pm, virt_buf);
-    uint32_t new_sz = pm ? g4media_rd32(pm + 0x08u) : 0u;
-
-    int do_log = 0;
-    uint32_t b = __atomic_load_n(&g4media_avbbc_log_budget, __ATOMIC_RELAXED);
-    while (b > 0u) {
-        if (__sync_bool_compare_and_swap(&g4media_avbbc_log_budget, b, b - 1u)) {
-            do_log = 1;
-            break;
-        }
-        b = __atomic_load_n(&g4media_avbbc_log_budget, __ATOMIC_RELAXED);
-    }
-
-    if (do_log) {
-        if (virt_buf != NULL && new_sz >= 4u && new_sz <= 0x100000u) {
-            uint32_t dump_sz = (new_sz < 32u) ? new_sz : 32u;
-            uint32_t v[8] = { 0u };
-            uint32_t n_dw = dump_sz / 4u;
-            for (uint32_t i = 0u; i < n_dw && i < 8u; i++) {
-                v[i] = g4media_rd32(virt_buf + i * 4u);
-            }
-            logf_("G4_MEDIA_AVBBC_TX: msg=0x%x cmd=0x%x codec=0x%x fmt=0x%x sz=0x%x->0x%x phys=0x%x virt=%p tr=%d v0..7=[0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x]",
-                  msg_id, (unsigned)cmd_id, (unsigned)codec_t, (unsigned)file_fmt,
-                  orig_sz, new_sz, phys_buf, (void *)virt_buf, tr,
-                  v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
-            if (msg_id == 0x210u && new_sz > 32u) {
-                uint32_t max_sz = (new_sz < 0x80u) ? new_sz : 0x80u;
-                uint32_t total_dw = max_sz / 4u;
-                for (uint32_t off_dw = 8u; off_dw < total_dw; off_dw += 8u) {
-                    uint32_t n_left = total_dw - off_dw;
-                    if (n_left > 8u) n_left = 8u;
-                    char hex_buf[144];
-                    size_t pos = 0u;
-                    hex_buf[0] = '\0';
-                    for (uint32_t i = 0u; i < n_left; i++) {
-                        uint32_t word = g4media_rd32(virt_buf + (off_dw + i) * 4u);
-                        int w = snprintf(hex_buf + pos, sizeof(hex_buf) - pos,
-                                         "%s0x%x", (i > 0u) ? " " : "", word);
-                        if (w <= 0 || (size_t)w >= sizeof(hex_buf) - pos) {
-                            break;
-                        }
-                        pos += (size_t)w;
-                    }
-                    logf_("G4_MEDIA_AVBBC_TX[0x210 cmd=0x%x +0x%02x n=%u]: [%s]",
-                          (unsigned)cmd_id, (unsigned)(off_dw * 4u), (unsigned)n_left, hex_buf);
-                }
-            }
-        } else {
-            logf_("G4_MEDIA_AVBBC_TX: msg=0x%x cmd=0x%x codec=0x%x fmt=0x%x sz=0x%x->0x%x phys=0x%x virt=%p tr=%d",
-                  msg_id, (unsigned)cmd_id, (unsigned)codec_t, (unsigned)file_fmt,
-                  orig_sz, new_sz, phys_buf, (void *)virt_buf, tr);
-        }
-    }
-
-    int rc = g4media_orig_send_msg_to_avbbc ? g4media_orig_send_msg_to_avbbc(payload_mpr, payload_codec) : -1;
-
-    if (do_log) {
-        const uint8_t *pc = (const uint8_t *)payload_codec;
-        uint32_t rep0 = pc ? g4media_rd32(pc + 0x00u) : 0u;
-        uint32_t rep1 = pc ? g4media_rd32(pc + 0x04u) : 0u;
-        logf_("G4_MEDIA_AVBBC_RX: msg=0x%x cmd=0x%x -> rc=%d rep=[0x%x 0x%x]",
-              msg_id, (unsigned)cmd_id, rc, rep0, rep1);
-    }
-    return rc;
-}
+/* (AVBBC 队列转发与 Codec::SendMsgToAvbbc 已拆分至 g4host_bridge_avbbc.h) */
 
 /* 仅安全读取首个 4 字节字段，避免短参数结构体（如 4B 句柄/标志位）日志越界读取 */
 static inline void g4media_log_in_param_4(const char *tag, const char *fn_name, const void *in_param)
