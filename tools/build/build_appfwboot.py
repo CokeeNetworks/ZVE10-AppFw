@@ -54,7 +54,7 @@ def compile_and_verify(out_name: str, stack_mb: int, extra_defs: list[str], git_
     cmd = [
         sys.executable, "-m", "ziglang", "cc", "-target", "arm-linux-gnueabi.2.4",
         "-mcpu=cortex_a9", "-mthumb", "-shared", "-fPIC", "-O2", "-s",
-        "-Wall", "-Wextra", "-Wno-unused-function",
+        "-Wall", "-Wextra",
         "-fvisibility=hidden", f"-DASTRA_STACK_SIZE=({stack_mb}u*1024u*1024u)",
         f"-DASTRA_GIT_SHA={git_sha}", f"-DASTRA_BUILD_TIME={build_time}",
         *extra_defs,

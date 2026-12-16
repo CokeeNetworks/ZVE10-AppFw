@@ -168,6 +168,7 @@ def test_smoke_astra_config_keys_and_template_budget() -> None:
 
     expected_keys = [
         "efcs",
+        "silent_shutter",
         "force_photo",
         "no_fallback",
         "auto_export_logs",
@@ -236,6 +237,16 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
     input_src = (SRC_DIR / "g4host_bridge_input.h").read_text(encoding="utf-8")
     for tok in ("g4sched_on_frame_drawn", "g4input_touch_wake_should_fire"):
         assert tok in input_src
+
+    host_lines = (SRC_DIR / "appFwBoot_g4host.c").read_text(encoding="utf-8").splitlines()
+    host_src = "\n".join(host_lines)
+    for target_hdr in ("g4host_target_qemu.h", "g4host_target_real.h"):
+        assert (SRC_DIR / target_hdr).is_file(), f"Missing target adapter {target_hdr}"
+        assert f'#include "{target_hdr}"' in host_src
+    assert len(host_lines) < 5500, f"appFwBoot_g4host.c too large: {len(host_lines)} lines"
+
+    build_py = (ROOT / "tools" / "build" / "build_appfwboot.py").read_text(encoding="utf-8")
+    assert "-Wno-unused-function" not in build_py
 
 
 def test_smoke_zero_flash_or_backup_bin_writes_in_c_sources() -> None:
