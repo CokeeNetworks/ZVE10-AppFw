@@ -54,7 +54,7 @@ flowchart LR
 
 ## 3. 双目标触控交互与显示渲染数据流
 
-`src/appFwBoot_g4host.c` 通过编译宏（默认 QEMU 软光栅模式，`-DZVE10_REAL_DEVICE` 真机生产模式，`-DZVE10_USB_SANDBOX` 真机 USB 沙盒模式）适配两种截然不同的图形与输入后端：
+`src/appFwBoot_g4host.c` 通过目标适配层头文件（`src/g4host_target_qemu.h` 与 `src/g4host_target_real.h`）配合编译宏（默认 QEMU 软光栅模式，`-DZVE10_REAL_DEVICE` 真机生产模式，`-DZVE10_USB_SANDBOX` 真机 USB 沙盒模式）适配两种截然不同的图形与输入后端，并由 `src/g4host_core_hook.h`（单页 W^X 跳板池与 Thumb-2 校验）、`src/g4host_astra_config.h`（25 项 `/ASTRA/astra.ini` 热配置）及各协议桥接模块共同组成：
 
 ```mermaid
 flowchart TB
@@ -97,13 +97,22 @@ flowchart LR
 
 | 路径 | 职责说明 |
 | :--- | :--- |
-| `src/appFwBoot_g4host.c` | 跨代引导器核心源码：16MB 栈线程、Hook 装甲、QEMU 软光栅与 UART 触控/按键注入、真机 RM 交接 |
+| `src/appFwBoot_g4host.c` | 跨代引导器核心协调源码（<5,500 行）：16MB 栈线程调度、GOT/IPC 钩子路由与各子模块串联 |
+| `src/g4host_target_qemu.h` / `src/g4host_target_real.h` | 平台适配层：QEMU 软光栅与 UART 触控/按键注入后端 vs 真机 `g4_handoff_real_device` 显存/WDT/WBI/日志后端 |
+| `src/g4host_core_hook.h` | 单页 W^X 跳板池、Thumb-2 指令边界/PC 相对预检与 `dl_iterate_phdr` 模块基址缓存 |
+| `src/g4host_astra_config.h` | `/ASTRA/astra.ini` 25 项热配置解析（`efcs`/`silent_shutter`/`cont_hi_plus` 等）、SD 卡双向同步与自动日志导出 |
+| `src/g4host_bridge_ipc.h` | `CamUserIf` 跨代消息改写器（`0x4074`、`0x4049`、`0x401b`/`0x400e` 连拍 `Hi` 修复与 `Hi+`、`0x1006`、`0x2040`、`0x204e`） |
+| `src/g4host_bridge_isp.h` / `optics.h` / `input.h` | Creative Look→`0x4066` PP 合成、E 卡口解锁/镜头补偿、Vlog 顶部键/180° 自拍 OSD XOR 与输入/健康门控（已并入 `sched`） |
+| `src/g4host_bridge_media.h` + `fsys.h`/`dmm.h`/`avbbc.h` | DMM/AVBBC/机内格式化 `Fsys_FormatV2` 桥接、`avsystemsound` 音效映射与 `mpr` 持锁追踪 |
+| `src/g4host_bridge_backup.h` / `usb.h` | 五代 `0x02cf` 隔离 `GBK5`+500ms 异步防抖 KV（含直方图/Clean HDMI/IEM 门禁）与 USB UVC/HDMI 热插拔同步 |
 | `src/libObjShim.S` | 五代新增符号空桩汇编源码（93 个函数桩 + 2 个 `sidb` 数据符号） |
 | `manifests/rename_plan.json` | 经闭包分析验证的 557 个跨代冲突符号等长同 Hash 改名映射表 |
 | `manifests/prod_image_manifest.json` | 生产镜像删减旧 Gen4 UI 库、注入新 Gen5 库与软链接的清单 |
 | `tools/build/prepare_inputs.py` | 从用户自备 `nflasha15.bin` 与 ZV-1M2 解包目录一键提取输入基线 |
 | `tools/build/elf_samehash_rename.py` | `.dynstr` 原地修改且保持 `.gnu.hash` 不变的符号隔离引擎 |
+| `tools/build/apply_theme_overlay.py` | 无损主题资源/提示音/配置叠加工具（支持 `--dry-run` 与 `--revert` 完整回退） |
 | `tools/build/build_prod_image.py` | 基于 WSL `resize2fs`/`debugfs`/`e2fsck` 生成 314,572,800 B 生产镜像 |
 | `tools/build/verify_prod_image.py` | 离线校验镜像大小、9 个核心 `.so` ABI/GOT/Hook、全库 `DT_NEEDED` 闭包与资源属主 |
+| `tools/diag/analyze_boot_log.py` | 真机 `boot.log` 自动诊断工具（提取崩溃/看门狗/IPC 错误/连拍水印等关键事件） |
 | `tools/qemu/astra_web_qemu.py` | QEMU `-M zve10` 守护进程、QMP 显存抓取、RGBA4444 C 解码与 Web 触控后端 |
 | `tools/flash/flash_robust.py` | 带 `0x2C000` 扇区保护、掉线断点续传与 `--diff-from` 差量刷写器 |
