@@ -1358,7 +1358,8 @@ static void test_astra_ini_config_and_sd_sync(void)
                 cfg.usb_conflict_wait_ms == 3000 && cfg.auto_export_logs == 1 &&
                 cfg.boot_still_guard == 1 && cfg.disp_histogram == 1 &&
                 cfg.vlog_hw_keys == 1 && cfg.mode_key_code == 0x01c0u &&
-                cfg.unlock_emount == 1 && cfg.lens_comp_auto == 0);
+                cfg.unlock_emount == 1 && cfg.lens_comp_auto == 0 &&
+                cfg.model_wait_ms == 6000);
 
     static const char sample_ini[] =
         "\xef\xbb\xbf# comment line\r\n"
@@ -1378,6 +1379,7 @@ static void test_astra_ini_config_and_sd_sync(void)
         "selfie_tp_xor = 1\r\n"
         "unlock_emount = 0\r\n"
         "lens_comp_auto = 1\r\n"
+        "model_wait_ms = 99999 ; clamped to 30000\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1396,6 +1398,7 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.selfie_tp_xor == 1);
     TEST_ASSERT(cfg.unlock_emount == 0);
     TEST_ASSERT(cfg.lens_comp_auto == 1);
+    TEST_ASSERT(cfg.model_wait_ms == 30000);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -2111,6 +2114,68 @@ static void test_emount_unlock_and_lens_comp_4074(void)
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x36au + 2u]) == 0x40a2u && p4074[0x372u] == 1u);
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x373u + 2u]) == 0x40a3u && p4074[0x37bu] == 1u);
     TEST_ASSERT(memcmp(&p4074[0x361u + 4u], &p4074[4], 4u) == 0);
+}
+
+static int mock_orig_mpr_set_playback_err(const void *p)
+{
+    (void)p;
+    uint32_t op = 0u;
+    long tid = 0L;
+    uint64_t since = 0ULL;
+    g4media_mpr_inflight_snapshot(&op, &tid, &since);
+    TEST_ASSERT(op == 1u && strcmp(g4media_mpr_op_name(op), "SetPlaybackParam") == 0);
+    return -5;
+}
+
+static int mock_orig_mpr_enter_rec_real_err(const void *p)
+{
+    (void)p;
+    uint32_t op = 0u;
+    long tid = 0L;
+    uint64_t since = 0ULL;
+    g4media_mpr_inflight_snapshot(&op, &tid, &since);
+    TEST_ASSERT(op == 2u && strcmp(g4media_mpr_op_name(op), "EnterRec") == 0);
+    return -22;
+}
+
+static void test_mpr_inflight_lock_tracker(void)
+{
+    g4media_mpr_inflight_reset_for_test();
+    uint32_t op = 99u;
+    long tid = 99L;
+    uint64_t since = 99ULL;
+    g4media_mpr_inflight_snapshot(&op, &tid, &since);
+    TEST_ASSERT(op == 0u && tid == 0L && since == 0ULL);
+
+    /* 1. 多并发占用时 snapshot 优先返回最早进入的持有者（最可能是 g_integApiMutex 阻塞源） */
+    g4media_mpr_inflight_enter(1u, 401L, 2000ULL);
+    g4media_mpr_inflight_enter(2u, 400L, 1000ULL);
+    g4media_mpr_inflight_snapshot(&op, &tid, &since);
+    TEST_ASSERT(op == 2u && tid == 400L && since == 1000ULL);
+    g4media_mpr_inflight_exit(2u);
+    g4media_mpr_inflight_snapshot(&op, &tid, &since);
+    TEST_ASSERT(op == 1u && tid == 401L && since == 2000ULL);
+    g4media_mpr_inflight_exit(1u);
+    g4media_mpr_inflight_snapshot(&op, &tid, &since);
+    TEST_ASSERT(op == 0u);
+
+    /* 2. wrapper 在失败与透传路径均必须清空 inflight 槽位，不泄漏状态 */
+    int (*saved_pb)(const void *) = g4media_orig_mpr_set_playback_param;
+    int (*saved_er)(const void *) = g4media_orig_mpr_enter_rec;
+    g4media_orig_mpr_set_playback_param = mock_orig_mpr_set_playback_err;
+    g4media_orig_mpr_enter_rec = mock_orig_mpr_enter_rec_real_err;
+
+    uint8_t dummy[16] = {0};
+    TEST_ASSERT(g4media_wrap_mpr_set_playback_param(dummy) == -5);
+    g4media_mpr_inflight_snapshot(&op, &tid, &since);
+    TEST_ASSERT(op == 0u);
+
+    TEST_ASSERT(g4media_wrap_mpr_enter_rec(dummy) == -22);
+    g4media_mpr_inflight_snapshot(&op, &tid, &since);
+    TEST_ASSERT(op == 0u);
+
+    g4media_orig_mpr_set_playback_param = saved_pb;
+    g4media_orig_mpr_enter_rec = saved_er;
 }
 
 int main(void)
@@ -3296,7 +3361,11 @@ int main(void)
     test_emount_unlock_and_lens_comp_4074();
     printf("[PASS 40] E 卡口实体快门/镜头卡口白名单解锁与光学补偿 0x40a1..a3 校验通过\n");
 
+    /* 41. I8: model_future 超时预算可配与 mpr::* 锁持有者关联追踪 */
+    test_mpr_inflight_lock_tracker();
+    printf("[PASS 41] model_future 超时可配与 mpr::* 在途持锁者追踪校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 40 项单元测试全部通过！===\n");
+    printf("=== 全部 41 项单元测试全部通过！===\n");
     return 0;
 }

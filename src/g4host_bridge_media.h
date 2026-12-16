@@ -42,9 +42,11 @@
 #include <errno.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -2722,6 +2724,119 @@ static int g4media_wrap_mpr_init(const void *init_in_param)
     return rc;
 }
 
+#define G4MEDIA_MPR_TRACK_SLOTS 4u
+
+typedef struct {
+    uint32_t op_id;
+    long     tid;
+    uint64_t since_ms;
+} g4media_mpr_inflight_slot_t;
+
+static pthread_mutex_t g4media_mpr_inflight_mu = PTHREAD_MUTEX_INITIALIZER;
+static g4media_mpr_inflight_slot_t g4media_mpr_inflight_slots[G4MEDIA_MPR_TRACK_SLOTS];
+
+static inline uint64_t g4media_mpr_mono_ms(void)
+{
+    struct timespec ts = {0, 0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    return 0ULL;
+}
+
+static inline long g4media_mpr_cur_tid(void)
+{
+    return (long)syscall(SYS_gettid);
+}
+
+static inline const char *g4media_mpr_op_name(uint32_t op_id)
+{
+    switch (op_id) {
+        case 1u: return "SetPlaybackParam";
+        case 2u: return "EnterRec";
+        case 3u: return "ExitRec";
+        case 4u: return "Load";
+        case 5u: return "RecordStill";
+        case 6u: return "SetMovieRecParam";
+        default: return "none";
+    }
+}
+
+static inline void g4media_mpr_inflight_reset_for_test(void)
+{
+    pthread_mutex_lock(&g4media_mpr_inflight_mu);
+    memset(g4media_mpr_inflight_slots, 0, sizeof(g4media_mpr_inflight_slots));
+    pthread_mutex_unlock(&g4media_mpr_inflight_mu);
+}
+
+static inline void g4media_mpr_inflight_enter(uint32_t op_id, long tid, uint64_t now_ms)
+{
+    if (op_id == 0u) return;
+    if (now_ms == 0ULL) now_ms = g4media_mpr_mono_ms();
+    pthread_mutex_lock(&g4media_mpr_inflight_mu);
+    int dst = -1;
+    for (unsigned i = 0u; i < G4MEDIA_MPR_TRACK_SLOTS; i++) {
+        if (g4media_mpr_inflight_slots[i].op_id == 0u) {
+            dst = (int)i;
+            break;
+        }
+    }
+    if (dst < 0) dst = 0;
+    g4media_mpr_inflight_slots[dst].op_id = op_id;
+    g4media_mpr_inflight_slots[dst].tid = tid;
+    g4media_mpr_inflight_slots[dst].since_ms = now_ms;
+    pthread_mutex_unlock(&g4media_mpr_inflight_mu);
+}
+
+static inline void g4media_mpr_inflight_exit(uint32_t op_id)
+{
+    long tid = g4media_mpr_cur_tid();
+    pthread_mutex_lock(&g4media_mpr_inflight_mu);
+    int found = -1;
+    for (unsigned i = 0u; i < G4MEDIA_MPR_TRACK_SLOTS; i++) {
+        if (g4media_mpr_inflight_slots[i].op_id == op_id &&
+            g4media_mpr_inflight_slots[i].tid == tid) {
+            found = (int)i;
+            break;
+        }
+    }
+    if (found < 0) {
+        for (unsigned i = 0u; i < G4MEDIA_MPR_TRACK_SLOTS; i++) {
+            if (g4media_mpr_inflight_slots[i].op_id == op_id) {
+                found = (int)i;
+                break;
+            }
+        }
+    }
+    if (found >= 0) {
+        memset(&g4media_mpr_inflight_slots[found], 0, sizeof(g4media_mpr_inflight_slots[found]));
+    }
+    pthread_mutex_unlock(&g4media_mpr_inflight_mu);
+}
+
+static inline void g4media_mpr_inflight_snapshot(uint32_t *out_op, long *out_tid, uint64_t *out_since_ms)
+{
+    uint32_t best_op = 0u;
+    long best_tid = 0L;
+    uint64_t best_since = 0ULL;
+
+    pthread_mutex_lock(&g4media_mpr_inflight_mu);
+    for (unsigned i = 0u; i < G4MEDIA_MPR_TRACK_SLOTS; i++) {
+        uint32_t op = g4media_mpr_inflight_slots[i].op_id;
+        uint64_t sc = g4media_mpr_inflight_slots[i].since_ms;
+        if (op != 0u && (best_op == 0u || sc < best_since)) {
+            best_op = op;
+            best_tid = g4media_mpr_inflight_slots[i].tid;
+            best_since = sc;
+        }
+    }
+    pthread_mutex_unlock(&g4media_mpr_inflight_mu);
+
+    if (out_op) *out_op = best_op;
+    if (out_tid) *out_tid = best_tid;
+    if (out_since_ms) *out_since_ms = best_since;
+}
+
 static int g4media_wrap_mpr_load(const void *load_in_param)
 {
     const uint8_t *p = (const uint8_t *)load_in_param;
@@ -2731,10 +2846,12 @@ static int g4media_wrap_mpr_load(const void *load_in_param)
     logf_("G4_MEDIA_MPR: mpr::Load ENTER(slot=%u drv='%c'/0x%02x dev='%s')",
           slot, (drv >= 0x20u && drv < 0x7fu) ? (int)drv : '.', (unsigned)drv,
           (dev[0] >= 0x20 && dev[0] < 0x7f) ? dev : "");
+    g4media_mpr_inflight_enter(4u, g4media_mpr_cur_tid(), g4media_mpr_mono_ms());
     int rc = -1;
     if (g4media_orig_mpr_load) {
         rc = g4media_orig_mpr_load(load_in_param);
     }
+    g4media_mpr_inflight_exit(4u);
     logf_("G4_MEDIA_MPR: mpr::Load EXIT(slot=%u) -> rc=%d", slot, rc);
     return rc;
 }
@@ -2989,7 +3106,9 @@ static int g4media_wrap_mpr_set_movie_rec_param(const void *param)
             call_param = fixed;
         }
     }
+    g4media_mpr_inflight_enter(6u, g4media_mpr_cur_tid(), g4media_mpr_mono_ms());
     int rc = g4media_orig_mpr_set_movie_rec_param ? g4media_orig_mpr_set_movie_rec_param(call_param) : -1;
+    g4media_mpr_inflight_exit(6u);
     if (g4media_take_movie_diag_slot() || fixed_mask != 0u) {
         const uint8_t *p = (const uint8_t *)call_param;
         logf_("G4_MEDIA_MOV: SetMovieRecParam(slot=0x%x raw=[relay=%u iso=%u allow=%u sim=%u sub156=%u vq=0x%x ac=%u ach=%u svq=0x%x] fix=[relay=%u iso=%u allow=%u sim=%u w28=%u sub156=%u st=%u vq=0x%x fps=%u ac=%u ach=%u] mask=0x%x) -> rc=%d",
@@ -3030,7 +3149,9 @@ static int g4media_wrap_mpr_set_playback_param(const void *param)
     logf_("G4_MEDIA_PB: SetPlaybackParam ENTER(p0..3=[0x%x 0x%x 0x%x 0x%x])",
           p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
           p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u);
+    g4media_mpr_inflight_enter(1u, g4media_mpr_cur_tid(), g4media_mpr_mono_ms());
     int rc = g4media_orig_mpr_set_playback_param ? g4media_orig_mpr_set_playback_param(param) : -1;
+    g4media_mpr_inflight_exit(1u);
     logf_("G4_MEDIA_PB: SetPlaybackParam(p0..3=[0x%x 0x%x 0x%x 0x%x]) -> rc=%d",
           p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
           p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u, rc);
@@ -3042,11 +3163,13 @@ static int g4media_wrap_mpr_enter_rec(const void *in_param)
     const uint8_t *p = (const uint8_t *)in_param;
     uint32_t p0 = p ? g4media_rd32(p + 0x00u) : 0u;
     uint32_t p4 = p ? g4media_rd32(p + 0x04u) : 0u;
+    g4media_mpr_inflight_enter(2u, g4media_mpr_cur_tid(), g4media_mpr_mono_ms());
     if (g4media_orig_mpr_enter_rec != NULL) {
         logf_("G4_MEDIA_MPR: EnterRec ENTER(param=%p p0=0x%x p4=0x%x)", in_param, p0, p4);
         int rc = g4media_orig_mpr_enter_rec(in_param);
         if (rc == 0) {
             logf_("G4_MEDIA_MPR: EnterRec EXIT -> rc=0");
+            g4media_mpr_inflight_exit(2u);
             return 0;
         }
         const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
@@ -3059,6 +3182,7 @@ static int g4media_wrap_mpr_enter_rec(const void *in_param)
         if (!card_ok || !g4media_is_enter_rec_benign_rc(rc)) {
             logf_("G4_MEDIA_MPR_WARN: EnterRec 返回真实故障码 rc=%d (0x%08x)，原样透传绝不伪造 0x1030",
                   rc, (unsigned)rc);
+            g4media_mpr_inflight_exit(2u);
             return rc;
         }
         logf_("G4_MEDIA_MPR: EnterRec 返回白名单跨代虚警 (%d)，回退合成 EVTID 0x1030", rc);
@@ -3070,6 +3194,7 @@ static int g4media_wrap_mpr_enter_rec(const void *in_param)
         int ev_rc = g4media_orig_mpr_set_issue_event(0x1030u, ev, 0x0cu);
         logf_("G4_MEDIA_MPR: EnterRec synth SetIssueEvent(0x1030) -> rc=%d", ev_rc);
     }
+    g4media_mpr_inflight_exit(2u);
     return 0;
 }
 
@@ -3077,11 +3202,13 @@ static int g4media_wrap_mpr_exit_rec(const void *in_param)
 {
     const uint8_t *p = (const uint8_t *)in_param;
     uint32_t p0 = p ? g4media_rd32(p + 0x00u) : 0u;
+    g4media_mpr_inflight_enter(3u, g4media_mpr_cur_tid(), g4media_mpr_mono_ms());
     if (g4media_orig_mpr_exit_rec != NULL) {
         logf_("G4_MEDIA_MPR: ExitRec ENTER(param=%p p0=0x%x)", in_param, p0);
         int rc = g4media_orig_mpr_exit_rec(in_param);
         if (rc == 0) {
             logf_("G4_MEDIA_MPR: ExitRec EXIT -> rc=0");
+            g4media_mpr_inflight_exit(3u);
             return 0;
         }
         int synth_cfg = __atomic_load_n(&g4media_enter_rec_synth_on_err, __ATOMIC_ACQUIRE);
@@ -3089,6 +3216,7 @@ static int g4media_wrap_mpr_exit_rec(const void *in_param)
         if (!g4media_is_enter_rec_benign_rc(rc)) {
             logf_("G4_MEDIA_MPR_WARN: ExitRec 返回非白名单错误 rc=%d (0x%08x)，原样透传",
                   rc, (unsigned)rc);
+            g4media_mpr_inflight_exit(3u);
             return rc;
         }
         logf_("G4_MEDIA_MPR: ExitRec 返回白名单非0 (%d)，回退合成 EVTID 0x1031", rc);
@@ -3100,6 +3228,7 @@ static int g4media_wrap_mpr_exit_rec(const void *in_param)
         int ev_rc = g4media_orig_mpr_set_issue_event(0x1031u, ev, 0x0cu);
         logf_("G4_MEDIA_MPR: ExitRec synth SetIssueEvent(0x1031) -> rc=%d", ev_rc);
     }
+    g4media_mpr_inflight_exit(3u);
     return 0;
 }
 
@@ -3109,7 +3238,9 @@ static int g4media_wrap_mpr_record_still(const void *in_param, void *out_param)
     logf_("G4_MEDIA_STILL: RecordStill ENTER(p0..3=[0x%x 0x%x 0x%x 0x%x])",
           p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
           p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u);
+    g4media_mpr_inflight_enter(5u, g4media_mpr_cur_tid(), g4media_mpr_mono_ms());
     int rc = g4media_orig_mpr_record_still ? g4media_orig_mpr_record_still(in_param, out_param) : -1;
+    g4media_mpr_inflight_exit(5u);
     const uint8_t *op = (const uint8_t *)out_param;
     logf_("G4_MEDIA_STILL: RecordStill EXIT -> rc=%d out0=0x%x",
           rc, op ? g4media_rd32(op + 0x00u) : 0u);

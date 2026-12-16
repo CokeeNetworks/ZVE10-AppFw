@@ -2309,6 +2309,9 @@ static int astra_cond_timedwait_slice(pthread_cond_t *cond, pthread_mutex_t *mtx
     return pthread_cond_timedwait(cond, mtx, &ts);
 }
 
+static inline void g4media_mpr_inflight_snapshot(uint32_t *out_op, long *out_tid, uint64_t *out_since_ms);
+static inline const char *g4media_mpr_op_name(uint32_t op_id);
+
 static void astra_cond_wait_hook(void *cv, void *lk) {
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     uintptr_t off = (g_appfw_base != 0 && lr >= g_appfw_base) ? (lr - g_appfw_base) : 0;
@@ -2333,9 +2336,15 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                         if (elapsed >= next_log_ms) {
                             slice++;
                             if (slice <= 5u || (slice % 5u) == 0u) {
-                                logf_("PATCH: MODEL_LOCK_WAIT_SLOW tid=%ld off=0x%lx waited=%llus cv=%p mtx=%p",
+                                uint32_t mpr_op = 0u;
+                                long mpr_tid = 0L;
+                                uint64_t mpr_since = 0ULL;
+                                g4media_mpr_inflight_snapshot(&mpr_op, &mpr_tid, &mpr_since);
+                                uint64_t mpr_held = (mpr_op != 0u && now_ms >= mpr_since) ? (now_ms - mpr_since) : 0ULL;
+                                logf_("PATCH: MODEL_LOCK_WAIT_SLOW tid=%ld off=0x%lx waited=%llus cv=%p mtx=%p mpr_inflight=%s(tid=%ld,held=%llums)",
                                       (long)syscall(SYS_gettid), (unsigned long)off,
-                                      (unsigned long long)(elapsed / 1000ULL), cv, (void *)mtx);
+                                      (unsigned long long)(elapsed / 1000ULL), cv, (void *)mtx,
+                                      g4media_mpr_op_name(mpr_op), mpr_tid, (unsigned long long)mpr_held);
                             }
                             next_log_ms = elapsed + 3000ULL;
                         }
@@ -2356,12 +2365,13 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                           tag, hit, (unsigned long)off, cv, (void *)mtx);
                 }
                 /* 以单调时钟 CLOCK_MONOTONIC + 250ms 切片累计超时，彻底免疫菜单调表/RTC 跳变引发的假超时拆栈 */
-                uint64_t budget_ms = is_commit_wait ? 3000ULL : 6000ULL;
+                uint64_t budget_ms = is_commit_wait ? 3000ULL : (uint64_t)g4astra_cfg_get_model_wait_ms();
                 uint64_t t_start = astra_monotonic_ms();
+                uint64_t elapsed = 0ULL;
                 int rc = 0;
                 for (;;) {
                     uint64_t now_ms = astra_monotonic_ms();
-                    uint64_t elapsed = (now_ms >= t_start) ? (now_ms - t_start) : 0ULL;
+                    elapsed = (now_ms >= t_start) ? (now_ms - t_start) : 0ULL;
                     if (elapsed >= budget_ms) {
                         rc = ETIMEDOUT;
                         break;
@@ -2374,14 +2384,22 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                     }
                 }
                 if (rc == ETIMEDOUT) {
-                    if (is_commit_wait) {
+                    if (is_commit_wait && g_appfw_base != 0u) {
                         /* 仍在锁内时清零 wait_flag (+0x07a41e4e)，使 while(wait_flag) 循环退出 */
                         *(volatile uint8_t *)(g_appfw_base + 0x07a41e4eu) = 0;
                     }
+                    uint32_t mpr_op = 0u;
+                    long mpr_tid = 0L;
+                    uint64_t mpr_since = 0ULL;
+                    g4media_mpr_inflight_snapshot(&mpr_op, &mpr_tid, &mpr_since);
+                    uint64_t now_after = astra_monotonic_ms();
+                    uint64_t mpr_held = (mpr_op != 0u && now_after >= mpr_since) ? (now_after - mpr_since) : 0ULL;
                     uint32_t to = __sync_add_and_fetch(&g_model_wait_timeout, 1);
                     if (to <= 30 || (to % 50) == 0) {
-                        logf_("PATCH: %s cond_wait 超时放行! #%u (offset=0x%lx rc=%d cv=%p mtx=%p)",
-                              tag, to, (unsigned long)off, rc, cv, (void *)mtx);
+                        logf_("PATCH: %s cond_wait 超时放行! #%u (tid=%ld elapsed=%llums offset=0x%lx rc=%d cv=%p mtx=%p mpr_inflight=%s(tid=%ld,held=%llums))",
+                              tag, to, (long)syscall(SYS_gettid), (unsigned long long)elapsed,
+                              (unsigned long)off, rc, cv, (void *)mtx,
+                              g4media_mpr_op_name(mpr_op), mpr_tid, (unsigned long long)mpr_held);
                     }
                 } else if (rc != 0) {
                     logf_("PATCH: %s cond_wait 异常返回 rc=%d (offset=0x%lx)",
