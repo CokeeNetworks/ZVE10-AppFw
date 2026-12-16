@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import re
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "build"))
 
+import build_prod_image as bpi  # noqa: E402
 import elf_samehash_rename as esr  # noqa: E402
 import verify_prod_image as vpi  # noqa: E402
 
@@ -154,3 +156,40 @@ def test_vaddr_read_and_got_reloc_map_on_real_elf(tmp_path: Path):
 
     with pytest.raises(AssertionError):
         vpi._vaddr_read(elf, raw, 0xFFFFF000, 16)
+
+
+# ---------------------------------------------------------------------------
+# 3. prod_image_manifest.json single source of truth & patch_libobj deprecation
+# ---------------------------------------------------------------------------
+
+def test_prod_image_manifest_single_source_of_truth():
+    manifest_path = ROOT / "manifests" / "prod_image_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entries = manifest["injections"]["binaries"]
+    assert len(entries) == 11
+    by_img = {e["image_path"]: e["host_path"] for e in entries}
+    assert by_img["/lib/appFwBoot.so"] == "build_out/appFwBoot_real.so"
+    assert by_img["/tool/LeakTracer.so"] == "build_out/appFwBoot_real.so"
+    assert by_img["/bin/im.elf"] == "build_out/im_patched.elf"
+    assert "/lib/libObj.so" not in by_img
+    expected_sha = manifest["injections"]["expected_sha256"]
+    assert "/bin/im.elf" in expected_sha and "/lib/libObj.so" in expected_sha
+
+
+def test_build_and_verify_share_manifest_binaries():
+    assert bpi.load_manifest_binaries() == vpi.load_manifest_binaries()
+    assert len(bpi.load_manifest_binaries()) == 11
+
+
+def test_patch_libobj_is_deprecated():
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "build" / "patch_libobj.py")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert res.returncode == 1
+    combined = res.stdout + res.stderr
+    assert "DEPRECATED" in combined
+    assert "elf_samehash_rename.py" in combined

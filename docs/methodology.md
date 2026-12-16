@@ -16,9 +16,9 @@
 ### 公理二：消除四代 `libObj.so` 强符号劫持
 
 - **现象与根因**：四代 `libObj.so`（21.3 MB）导出了强符号 `Application_System_Init`（用于拉起四代 `viewUnified2.so`），而五代 `appFw.so` 只导出 `Application_Start`。如果直接让 `im.elf` 对 `appFw.so` 调用 `dlsym(..., "Application_System_Init")`，动态链接器会在全局符号表中回退命中四代 `libObj.so` 的旧入口，导致启动旧 UI 或因旧库已删而崩溃。
-- **标准解法（双保险）**：
-  1. 在 `libIMDB.so` 中将 `Application_System_Init` 条目指向定制的 `appFwBoot.so`，且将 `me_psid` 设为 `0x00000083`（不再是 `0x07fb`）。
-  2. 通过 `patch_libobj.py` 在四代 `libObj.so` 的 `.dynstr` 中将 `"Application_System_Init"`（22 字符 + NUL = 23 字节）原地等长替换为 `"Application_G4Old_Init"`，彻底断绝全局符号劫持。
+- **标准解法（`libIMDB.so` 精准路由 + 保持出厂 `libObj.so`）**：
+  1. 在 `libIMDB.so` 中将 `Application_System_Init` 条目指向定制的 `appFwBoot.so`，且将 `me_psid` 设为 `0x00000083`（不再是 `0x07fb`），由 `im.elf` 通过独立句柄直连引导入口。
+  2. 生产构建严格保留原厂 `/lib/libObj.so` 哈希不变（早期的 `.dynstr` 原地改名脚本 `patch_libobj.py` 因破坏 `.gnu.hash` 已废弃）；若在特殊实验场景确实需要重命名导出符号，必须使用同长同 GNU Hash 引擎 `tools/build/elf_samehash_rename.py`。
 
 ### 公理三：`libIMDB.so` 中 `psid = 0x07fb` 语义与双版本精准裁剪
 

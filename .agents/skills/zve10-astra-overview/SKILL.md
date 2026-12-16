@@ -36,7 +36,7 @@ description: >-
 ## 2. 四大核心工程公理（严禁回退）
 
 1. **16MB 专属栈隔离**：`appFw.so` 含 2,730 个 `.init_array` 构造函数（最大单帧 3.28MB）。只能在 `Application_System_Init` 中为 `AstraAppFw` **单一线程**分配 16MB 栈并立即返回 `0`；严禁全局调大 `RLIMIT_STACK`（`im.elf` 有 188 个线程，会撑爆 32-bit VMA）。
-2. **双保险消除强符号劫持**：`libIMDB.so` 将 `Application_System_Init` 重定向至 `appFwBoot.so`（`me_psid=0x00000083`），且四代 `libObj.so` 必须经 `patch_libobj.py` 原地改名为 `Application_G4Old_Init`。
+2. **`libIMDB.so` 精准路由与出厂 `libObj.so` 保护**：`libIMDB.so` 将 `Application_System_Init` 重定向至 `appFwBoot.so`（`me_psid=0x00000083`），生产构建严格保持四代原厂 `libObj.so` 未修改（破坏 `.gnu.hash` 的 `patch_libobj.py` 已废弃；若需符号改名一律使用 `elf_samehash_rename.py`）。
 3. **`libIMDB.so` `psid=0x07fb` 语义**：`0x07fb` 表示“内聚于四代 `libObj.so`”。禁用模块必须清零 `+0x08` 处 `mode`，不得乱改 `psid`；注意区分 37,044 B（`dump`）与 37,204 B（`fw`）两版偏移。
 4. **GNU Hash 等长同哈希符号隔离**：通过 `elf_samehash_rename.py` 与 `manifests/rename_plan.json` 对 557 个冲突符号原地改名（保持长度与 `.gnu.hash` 严格不变），根治 `fault=0x234` 跨代虚表崩溃。
 

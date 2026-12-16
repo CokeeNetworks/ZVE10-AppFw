@@ -88,7 +88,6 @@ uv run python tools/build/prepare_inputs.py `
 
 uv run --with capstone python tools/build/patch_im_elf.py
 uv run --with pyelftools python tools/build/patch_mwf_shadow.py
-uv run --with pyelftools python tools/build/patch_libobj.py
 uv run --with pyelftools python tools/build/generate_hybrid_imdb.py --variant dump
 uv run --with pyelftools python tools/build/p2_patch_soname.py
 uv run --with pyelftools python tools/build/batch_rename_g5.py

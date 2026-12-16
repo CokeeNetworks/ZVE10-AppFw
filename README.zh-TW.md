@@ -157,10 +157,9 @@ uv run python tools/build/prepare_inputs.py `
 ### Step 2：預處理宿主函式庫與交叉編譯墊片
 
 ```powershell
-# 1. 四代宿主預處理（im.elf 背景接力 + libMWF 影子繼承 + libIMDB 裁剪）
+# 1. 四代宿主預處理（im.elf 背景接力 + libMWF 影子繼承 + libIMDB 裁剪；libObj.so 維持出廠原件）
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
-uv run python tools/build/patch_libobj.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
 
 # 2. 五代函式庫 SONAME 改寫與等長同 Hash 符號隔離

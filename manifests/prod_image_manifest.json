@@ -24,6 +24,14 @@
   "injections": {
     "binaries": [
       {
+        "host_path": "build_out/im_patched.elf",
+        "image_path": "/bin/im.elf",
+        "mode": "0755",
+        "uid": 0,
+        "gid": 0,
+        "description": "打好后台自愈 2 字节接力补丁的宿主核心程序 im.elf"
+      },
+      {
         "host_path": "build_out/libMWF.so",
         "image_path": "/lib/libMWF.so",
         "mode": "0755",
@@ -40,12 +48,12 @@
         "description": "精准裁剪版 libIMDB.so (37,044 B)"
       },
       {
-        "host_path": "build_out/appFwBoot.so",
+        "host_path": "build_out/appFwBoot_real.so",
         "image_path": "/lib/appFwBoot.so",
         "mode": "0755",
         "uid": 0,
         "gid": 0,
-        "description": "独立16MB专属栈版引导器 appFwBoot.so"
+        "description": "真机专用独立16MB专属栈版引导器 appFwBoot_real.so"
       },
       {
         "host_path": "build_out/libappFwBoot_g5.so",
@@ -94,8 +102,20 @@
         "uid": 0,
         "gid": 0,
         "description": "五代核心 UI appFw.so (64,273,528 B)"
+      },
+      {
+        "host_path": "build_out/appFwBoot_real.so",
+        "image_path": "/tool/LeakTracer.so",
+        "mode": "0755",
+        "uid": 0,
+        "gid": 0,
+        "description": "真机专用预加载安全出口跳板 LeakTracer.so (与 appFwBoot_real.so 一致)"
       }
     ],
+    "expected_sha256": {
+      "/bin/im.elf": "2bc18de4ef8c9e651b81072b08080a0b0b10f09b5575b184e1d52cec3f5085cd",
+      "/lib/libObj.so": "bc0deb2f0e94218752e42ce6f5a3576d7456971eb63fbde705ffbd9b3a7fdeea"
+    },
     "share_app_root": "firmware/gen5/share/app",
     "share_app_target": "/share/app",
     "symlinks": [

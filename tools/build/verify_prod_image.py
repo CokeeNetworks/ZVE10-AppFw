@@ -285,6 +285,14 @@ def run_wsl_e2fsck(img: Path) -> None:
     print(f"[PASS] {tag} e2fsck -fn 只读检查通过: {summary_line[-1] if summary_line else out.strip()}")
 
 
+def load_manifest_binaries(manifest_path: Path = MANIFEST_JSON) -> list[tuple[Path, str]]:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return [
+        (ROOT / entry["host_path"], entry["image_path"])
+        for entry in manifest["injections"]["binaries"]
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="严格校验 ZV-E10 真机 ASTRA ext2 生产镜像")
     parser.add_argument(
@@ -377,19 +385,7 @@ def main() -> int:
         )
 
         # 4. 校验 11 个核心注入二进制（内容抽取、权限、SHA-256、ELF ABI、特定符号）
-        binaries: list[tuple[Path, str]] = [
-            (OUT / "im_patched.elf", "/bin/im.elf"),
-            (OUT / "libMWF.so", "/lib/libMWF.so"),
-            (OUT / "libIMDB_g5.so", "/lib/libIMDB.so"),
-            (OUT / "appFwBoot_real.so", "/lib/appFwBoot.so"),
-            (OUT / "libappFwBoot_g5.so", "/lib/libappFwBoot_g5.so"),
-            (OUT / "libOb5.so", "/lib/libOb5.so"),
-            (OUT / "libmp5.so", "/lib/libmp5.so"),
-            (OUT / "libObjShim.so", "/lib/libObjShim.so"),
-            (OUT / "AdjChkConfig.so", "/lib/AdjChkConfig.so"),
-            (OUT / "appFw.so", "/lib/appFw.so"),
-            (OUT / "appFwBoot_real.so", "/tool/LeakTracer.so"),
-        ]
+        binaries = load_manifest_binaries(MANIFEST_JSON)
         for src_p, img_p in binaries:
             assert src_p.is_file(), f"宿主机源文件缺失: {src_p}"
             ino = r_new.lookup(img_p)

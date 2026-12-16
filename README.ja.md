@@ -157,10 +157,9 @@ uv run python tools/build/prepare_inputs.py `
 ### Step 2：ライブラリ前処理とシムのクロスコンパイル
 
 ```powershell
-# 1. Gen 4 ホスト前処理 (im.elf リレー起動 + libMWF シャドウ継承 + libIMDB トリム)
+# 1. Gen 4 ホスト前処理 (im.elf リレー起動 + libMWF シャドウ継承 + libIMDB トリム; libObj.so は純正維持)
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
-uv run python tools/build/patch_libobj.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
 
 # 2. Gen 5 SONAME 書き換え＆等長同一 Hash シンボル分離

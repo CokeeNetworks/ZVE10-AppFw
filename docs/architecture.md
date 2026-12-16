@@ -82,7 +82,7 @@ flowchart TB
 ```mermaid
 flowchart LR
     Inputs["自备固件\nGen4 nflasha15.bin + Gen5 解包"] --> Prep["tools/build/prepare_inputs.py\n提取基线至 firmware/"]
-    Prep --> Build["补丁与交叉编译\npatch_im_elf / patch_mwf_shadow / patch_libobj\ngenerate_hybrid_imdb / batch_rename_g5\nbuild_libobjshim / build_appfwboot"]
+    Prep --> Build["补丁与交叉编译\npatch_im_elf / patch_mwf_shadow\ngenerate_hybrid_imdb / batch_rename_g5\nbuild_libobjshim / build_appfwboot"]
     Build --> Choice{目标环境}
     Choice -->|"QEMU 仿真"| QemuPack["patch_imdb_qemu_fw.py\nprepare_astra_qemu.sh -> astra.cpio"]
     QemuPack --> WebStart["start-astra-web.ps1\n浏览器触控与菜单直达验收"]

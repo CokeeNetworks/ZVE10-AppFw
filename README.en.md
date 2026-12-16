@@ -157,10 +157,9 @@ uv run python tools/build/prepare_inputs.py `
 ### Step 2: Patch Libraries & Cross-Compile Shims
 
 ```powershell
-# 1. Gen 4 host preprocessing (im.elf relay + libMWF shadow + libIMDB trim)
+# 1. Gen 4 host preprocessing (im.elf relay + libMWF shadow + libIMDB trim; libObj.so stays factory-intact)
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
-uv run python tools/build/patch_libobj.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
 
 # 2. Gen 5 SONAME rewrite & same-hash symbol isolation
