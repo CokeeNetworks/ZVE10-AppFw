@@ -2947,26 +2947,50 @@ static void patch_get_model_name(uintptr_t app_base) {
     }
 }
 
-/* 开机强制落入拍照模式 STILL_P (0 -> system_mode=2)，优先读取五代 KV Overlay（已保存有效 STILL 档位时保留），不回写四代 NVRAM */
+/* 开机强制落入拍照模式 STILL_P 改成一次性/崩溃恢复门控 (I2)：运行期放行 Movie/S&Q 切换 */
 static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size);
+static volatile int g_boot_prev_fails = 0;
+
+static inline uint32_t g5_eval_bkid_02cf1111(int rc, uint8_t raw, uint32_t call_idx,
+                                             int prev_fails, int boot_still_guard,
+                                             int *out_clamped)
+{
+    int clamped = 0;
+    uint32_t val;
+    if (rc < 0 || raw == 0xffu || raw >= 32u) {
+        val = 0u; /* EXPOSURE_MODE_STILL_P -> system_mode = 2 (STILL) */
+        clamped = 1;
+    } else if (raw >= 12u) {
+        if (call_idx == 1u && (prev_fails > 0 || boot_still_guard != 0)) {
+            val = 0u;
+            clamped = 1;
+        } else {
+            val = (uint32_t)raw;
+        }
+    } else {
+        val = (uint32_t)raw;
+    }
+    if (out_clamped) {
+        *out_clamped = clamped;
+    }
+    return val;
+}
 
 static void g5_hook_read_bkid_02cf1111(uint32_t *out) {
     if (!out) return;
-    uint8_t raw = 0u;
-    int rc = g4backup_hook_nread(0x02cf1111u, &raw, 1u);
-    uint32_t val = (uint32_t)raw;
-    int clamped = 0;
-    if (rc < 0 || val >= 12u) {
-        val = 0u; /* EXPOSURE_MODE_STILL_P -> system_mode = 2 (STILL); never write Gen4 NVRAM */
-        clamped = 1;
-    }
-    *out = val;
-
     static volatile uint32_t s_cnt = 0;
     uint32_t c = __sync_add_and_fetch(&s_cnt, 1u);
-    if (c <= 8u) {
-        logf_("PATCH: boot_still BKID 0x02cf1111 #%u: rc=%d raw=%u -> out=%u (clamped=%d, no NVRAM write)",
-              c, rc, (unsigned)raw, val, clamped);
+    uint8_t raw = 0u;
+    int rc = g4backup_hook_nread(0x02cf1111u, &raw, 1u);
+    int prev_fails = __atomic_load_n(&g_boot_prev_fails, __ATOMIC_ACQUIRE);
+    int guard = g4astra_cfg_get_boot_still_guard();
+    int clamped = 0;
+    uint32_t val = g5_eval_bkid_02cf1111(rc, raw, c, prev_fails, guard, &clamped);
+    *out = val;
+
+    if (c <= 8u || clamped) {
+        logf_("PATCH: boot_still BKID 0x02cf1111 #%u: rc=%d raw=%u -> out=%u (clamped=%d prev_fails=%d guard=%d, no NVRAM write)",
+              c, rc, (unsigned)raw, val, clamped, prev_fails, guard);
     }
 }
 
@@ -9178,6 +9202,7 @@ int Application_System_Init(void *arg)
         return fallback_g4("disable 标志存在");
 
     int fails = read_int(FAILCNT_PATH, 0);
+    __atomic_store_n(&g_boot_prev_fails, fails, __ATOMIC_RELEASE);
     if (fails >= ASTRA_MAX_FAIL) {
         if (g4astra_cfg_get_no_fallback() != 0 || access(NO_FALLBACK_PATH, F_OK) == 0) {
             logf_("ASTRA_WARN: 历史失败计数=%d 达到上限，检测到 %s 调试标志，复位计数继续拉起五代",

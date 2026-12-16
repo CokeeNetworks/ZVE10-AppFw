@@ -1258,7 +1258,8 @@ static void test_astra_ini_config_and_sd_sync(void)
     g4astra_cfg_t cfg;
     g4astra_cfg_set_defaults(&cfg);
     TEST_ASSERT(cfg.efcs == 1 && cfg.force_photo == 0 && cfg.kv_debounce_ms == 500 &&
-                cfg.usb_conflict_wait_ms == 3000 && cfg.auto_export_logs == 1);
+                cfg.usb_conflict_wait_ms == 3000 && cfg.auto_export_logs == 1 &&
+                cfg.boot_still_guard == 1);
 
     static const char sample_ini[] =
         "\xef\xbb\xbf# comment line\r\n"
@@ -1270,6 +1271,7 @@ static void test_astra_ini_config_and_sd_sync(void)
         "kv_debounce_ms = 99999 ; clamped to 5000\r\n"
         "enter_rec_synth_on_err = 1\r\n"
         "usb_conflict_wait_ms = 12 ; clamped to 80\r\n"
+        "boot_still_guard = 0\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1280,6 +1282,7 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.kv_debounce_ms == 5000);
     TEST_ASSERT(cfg.enter_rec_synth_on_err == 1);
     TEST_ASSERT(cfg.usb_conflict_wait_ms == 80);
+    TEST_ASSERT(cfg.boot_still_guard == 0);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -1309,7 +1312,8 @@ static void test_astra_ini_config_and_sd_sync(void)
         "force_photo=1\n"
         "kv_debounce_ms=250\n"
         "usb_conflict_wait_ms=1500\n"
-        "enter_rec_synth_on_err=1\n";
+        "enter_rec_synth_on_err=1\n"
+        "boot_still_guard=0\n";
     TEST_ASSERT(g4astra_write_atomic_buf(sd_ini, user_ini, sizeof(user_ini) - 1u) == 0);
     TEST_ASSERT(g4astra_cfg_sync_with_sd_root(sd_dir, int_ini, log_dir) == 0);
     TEST_ASSERT(access(int_ini, F_OK) == 0);
@@ -1318,6 +1322,12 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(g4astra_cfg_get_kv_debounce_ms() == 250);
     TEST_ASSERT(g4astra_cfg_get_usb_conflict_wait_ms() == 1500);
     TEST_ASSERT(g4astra_cfg_get_enter_rec_synth_on_err() == 1);
+    TEST_ASSERT(g4astra_cfg_get_boot_still_guard() == 0);
+
+    static const char user_ini2[] = "[astra]\nboot_still_guard=1\n";
+    TEST_ASSERT(g4astra_write_atomic_buf(sd_ini, user_ini2, sizeof(user_ini2) - 1u) == 0);
+    TEST_ASSERT(g4astra_cfg_sync_with_sd_root(sd_dir, int_ini, log_dir) == 0);
+    TEST_ASSERT(g4astra_cfg_get_boot_still_guard() == 1);
 
     /* 重置为干净默认值并清理临时文件 */
     g4astra_cfg_reset_sd_sync_flag();
