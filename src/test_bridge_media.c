@@ -2508,6 +2508,26 @@ static void test_f6_uvc_streaming_hdmi_and_iem_suppression(void)
     g_g4usb_pre_msc_flush_cb = NULL;
 }
 
+static void test_a4_input_sched_and_touch_wake_lifecycle(void)
+{
+    g4input_touch_wake_state_t wst = { 0u, 0u, 0ULL };
+    /* 首次 UI_READY 唤醒放行，100ms 内重复 UI_READY 去重拦截 */
+    TEST_ASSERT(g4input_touch_wake_should_fire(&wst, 1u, 1000ULL, 500ULL) == 1);
+    TEST_ASSERT(g4input_touch_wake_should_fire(&wst, 1u, 1100ULL, 500ULL) == 0);
+    /* WBI_WAKE (reason=2) 立即切换唤醒放行 */
+    TEST_ASSERT(g4input_touch_wake_should_fire(&wst, 2u, 1200ULL, 500ULL) == 1);
+    /* 超过最小间隔后再允许同源唤醒 */
+    TEST_ASSERT(g4input_touch_wake_should_fire(&wst, 2u, 1800ULL, 500ULL) == 1);
+    TEST_ASSERT(wst.wake_count == 3u);
+
+    /* drawFramebuffer 小于 100 帧门限时不得提前清零 FAILCNT */
+    g4sched_fail_cleared = 0u;
+    g4sched_on_frame_drawn(1u);
+    g4sched_on_frame_drawn(99u);
+    TEST_ASSERT(g4sched_fail_cleared == 0u);
+    init_bridge_sched(0u);
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -3711,7 +3731,11 @@ int main(void)
     test_f6_uvc_streaming_hdmi_and_iem_suppression();
     printf("[PASS 45] F6 UVC Streaming / HDMI 热插拔 / Clean HDMI 与 IEM 抑制校验通过\n");
 
+    /* 46. A4: 触控冷/热唤醒去重门控与合入 bridge_input 的 100 帧健康复位门禁 */
+    test_a4_input_sched_and_touch_wake_lifecycle();
+    printf("[PASS 46] A4 触控唤醒去重门控与 drawFramebuffer 100 帧健康复位门禁通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 45 项单元测试全部通过！===\n");
+    printf("=== 全部 46 项单元测试全部通过！===\n");
     return 0;
 }

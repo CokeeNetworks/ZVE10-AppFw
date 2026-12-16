@@ -24,6 +24,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <time.h>
 #include <sys/time.h>
 #include <string.h>
@@ -375,6 +376,92 @@ static inline void init_bridge_input(uintptr_t libobj_base, uintptr_t app_base)
     }
 
     logf_("[G4INPUT] 输入子系统与触屏/按键/电源桥接层初始化完毕！");
+}
+
+/* =========================================================================
+ * A4: 帧渲染健康复位与冷/热启动触控激活去重生命周期 (合并原 g4host_bridge_sched.h)
+ * ========================================================================= */
+
+static volatile uint32_t g4sched_fail_cleared = 0u;
+
+/**
+ * @brief 冷启动安全计数保护：稳定渲染满 100 帧后，单次覆写容灾标记清除故障累积
+ */
+static inline void g4sched_clear_fail_v2_if_healthy(uint32_t frame_idx)
+{
+    if (frame_idx < 100u) {
+        return;
+    }
+    if (!__sync_bool_compare_and_swap(&g4sched_fail_cleared, 0u, 1u)) {
+        return;
+    }
+
+#ifdef FAILCNT_PATH
+    const char *fail_path = FAILCNT_PATH;
+#else
+    const char *fail_path = "/setting/astra/fail_v2";
+#endif
+
+    int success_cnt = 0;
+    int fd = open(fail_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        ssize_t nw = write(fd, "0\n", 2);
+        if (nw == 2) {
+            (void)fsync(fd);
+            success_cnt++;
+        }
+        close(fd);
+    }
+
+    logf_("[G4SCHED] 稳定渲染满 100 帧，单次复位启动故障标记 (%s -> 0, ok=%d)",
+          fail_path, success_cnt);
+}
+
+/**
+ * @brief 真实 drawFramebuffer 完成回调：驱动冷启动健康计数清零
+ */
+static inline void g4sched_on_frame_drawn(uint32_t frame_idx)
+{
+    g4sched_clear_fail_v2_if_healthy(frame_idx);
+}
+
+/**
+ * @brief 原生硬件 GPU 调度模式就绪日志入口
+ */
+static inline void init_bridge_sched(uintptr_t ob5_base)
+{
+    if (!ob5_base) {
+        logf_("[G4SCHED_WARN] init_bridge_sched: 传入 ob5_base 为空，跳过初始化");
+        return;
+    }
+    logf_("[G4SCHED] 原生硬件 GPU 调度模式就绪 (已解除 rm_wait 阻塞，由真实 drawFramebuffer 计数触发健康复位)");
+}
+
+typedef struct {
+    uint32_t wake_count;
+    uint32_t last_reason; /* 1=UI_READY, 2=WBI_WAKE */
+    uint64_t last_wake_ms;
+} g4input_touch_wake_state_t;
+
+/**
+ * @brief 冷/热启动触控激活去重门控，避免 SetTpEventSw 被同源事件短时风暴重复触发
+ */
+static inline int g4input_touch_wake_should_fire(g4input_touch_wake_state_t *st,
+                                                 uint32_t reason,
+                                                 uint64_t now_ms,
+                                                 uint64_t min_gap_ms)
+{
+    if (!st || reason == 0u) {
+        return 0;
+    }
+    if (st->wake_count == 0u || st->last_reason != reason ||
+        (now_ms >= st->last_wake_ms && (now_ms - st->last_wake_ms) >= min_gap_ms)) {
+        st->wake_count++;
+        st->last_reason = reason;
+        st->last_wake_ms = now_ms;
+        return 1;
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

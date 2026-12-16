@@ -3116,9 +3116,8 @@ static uintptr_t get_module_base_maps(const char *name)
 }
 
 /* =========================================================================
- * 引入 5 个独立的跨代硬件与协议桥接层模块头文件 (Phase 2)
+ * 引入 6 个独立的跨代硬件与协议桥接层模块头文件 (A4 已合并 sched 至 input)
  * ========================================================================= */
-#include "g4host_bridge_sched.h"
 #include "g4host_bridge_media.h"
 #include "g4host_bridge_optics.h"
 #include "g4host_bridge_usb.h"

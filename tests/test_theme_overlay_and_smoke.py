@@ -164,7 +164,7 @@ def _strip_c_comments(text: str) -> str:
 def test_smoke_astra_config_keys_and_template_budget() -> None:
     cfg_src = (SRC_DIR / "g4host_astra_config.h").read_text(encoding="utf-8")
     m = re.search(r"char\s+txt\[(\d+)\]\s*;", cfg_src)
-    assert m is not None and int(m.group(1)) >= 3072
+    assert m is not None and int(m.group(1)) >= 3584
 
     expected_keys = [
         "efcs",
@@ -186,6 +186,9 @@ def test_smoke_astra_config_keys_and_template_budget() -> None:
         "allow_in_camera_format",
         "creative_look_pp",
         "anti_flicker",
+        "uvc_streaming",
+        "hdmi_clean_output",
+        "hide_iem_nag",
         "verbose_diag",
     ]
     for key in expected_keys:
@@ -194,6 +197,12 @@ def test_smoke_astra_config_keys_and_template_budget() -> None:
 
 def test_smoke_critical_bridge_offsets_and_guards() -> None:
     media_src = (SRC_DIR / "g4host_bridge_media.h").read_text(encoding="utf-8")
+    fsys_src = (SRC_DIR / "g4host_bridge_fsys.h").read_text(encoding="utf-8")
+    for sub_hdr in ("g4host_bridge_fsys.h", "g4host_bridge_dmm.h", "g4host_bridge_avbbc.h"):
+        assert (SRC_DIR / sub_hdr).is_file(), f"Missing split submodule {sub_hdr}"
+        assert f'#include "{sub_hdr}"' in media_src
+
+    media_fsys = media_src + "\n" + fsys_src
     for tok in (
         "0x0377b038u",
         "0x0377ac44u",
@@ -204,7 +213,11 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
         "0x0377ac7cu",
         "g4media_allow_in_camera_format",
     ):
-        assert tok in media_src
+        assert tok in media_fsys
+
+    usb_src = (SRC_DIR / "g4host_bridge_usb.h").read_text(encoding="utf-8")
+    for tok in ("0x02b1f430u", "0x02b1f4c0u", "0x02b1f508u", "0x020f0008u", "0x08010001u"):
+        assert tok in usb_src
 
     optics_src = (SRC_DIR / "g4host_bridge_optics.h").read_text(encoding="utf-8")
     for tok in ("0x00b5ded4u", "0x0054e204u", "0x037e39ecu", "0x02ceb2e0u"):
@@ -216,8 +229,13 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
         assert tok in isp_src
 
     backup_src = (SRC_DIR / "g4host_bridge_backup.h").read_text(encoding="utf-8")
-    for tok in ("0x02cf02dfu", "0x02cf0cb0u"):
+    for tok in ("0x02cf02dfu", "0x02cf0cb0u", "0x02cf049au", "0x02cf0b71u", "0x02cf0b8au"):
         assert tok in backup_src
+
+    assert not (SRC_DIR / "g4host_bridge_sched.h").exists()
+    input_src = (SRC_DIR / "g4host_bridge_input.h").read_text(encoding="utf-8")
+    for tok in ("g4sched_on_frame_drawn", "g4input_touch_wake_should_fire"):
+        assert tok in input_src
 
 
 def test_smoke_zero_flash_or_backup_bin_writes_in_c_sources() -> None:
