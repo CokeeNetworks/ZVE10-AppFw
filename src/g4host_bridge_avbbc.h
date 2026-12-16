@@ -257,6 +257,9 @@ static int g4media_wrap_codec_send_msg_to_avbbc(void *payload_mpr, void *payload
 
     int tr = g4media_translate_avbbc_send(pm, virt_buf);
     uint32_t new_sz = pm ? g4media_rd32(pm + 0x08u) : 0u;
+    if (msg_id == 0x210u && (cmd_id == 0u || cmd_id == 1u)) {
+        g4media_codec_audio_shadow_invalidate();
+    }
 
     int do_log = 0;
     uint32_t b = __atomic_load_n(&g4media_avbbc_log_budget, __ATOMIC_RELAXED);

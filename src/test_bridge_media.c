@@ -2638,6 +2638,9 @@ static int      g_mock_writer_cb_calls = 0;
 static uint32_t g_mock_writer_cb_evt  = 0u;
 static int      g_mock_xdmac_calls    = 0;
 static int      g_mock_xdmac_rc       = 0;
+static int      g_mock_blog_calls     = 0;
+static uint32_t g_mock_blog_last_sz   = 0u;
+static uint16_t g_mock_blog_last_sub  = 0u;
 
 static void mock_orig_notify_movie_rec_err(uint32_t id, uint32_t err)
 {
@@ -2658,6 +2661,16 @@ static int mock_orig_xdmac_transfer(void *self)
     (void)self;
     g_mock_xdmac_calls++;
     return g_mock_xdmac_rc;
+}
+
+static int mock_orig_xavcs_blog(const void *pkt, uint32_t size)
+{
+    g_mock_blog_calls++;
+    g_mock_blog_last_sz = size;
+    if (pkt && size >= 4u) {
+        g_mock_blog_last_sub = g4media_rd16((const uint8_t *)pkt + 2u);
+    }
+    return 0;
 }
 
 static void test_backup_mpr_subsys_02f9_and_rec_diag_hooks(void)
@@ -2740,8 +2753,8 @@ static void test_backup_mpr_subsys_02f9_and_rec_diag_hooks(void)
     g4media_install_c_fsys_got_hooks(0x10000000u, 0x20000000u, 0x30000000u);
     g4media_custom_got_hook_cb = NULL;
 
-    static const uintptr_t diag_slots[3] = { 0x00287894u, 0x00287830u, 0x00282888u };
-    for (size_t k = 0u; k < 3u; k++) {
+    static const uintptr_t diag_slots[4] = { 0x00287894u, 0x00287830u, 0x00282888u, G4MEDIA_MP5_GOT_GET_AUDIO_INFO_READ_LIST };
+    for (size_t k = 0u; k < 4u; k++) {
         int found = 0;
         for (size_t j = 0u; j < g_mock_got_rec_cnt; j++) {
             if (g_mock_got_recs[j].mod_base == 0x20000000u &&
@@ -2757,6 +2770,7 @@ static void test_backup_mpr_subsys_02f9_and_rec_diag_hooks(void)
     g_mock_writer_cb_calls = 0;
     g_mock_xdmac_calls = 0;
     g_mock_xdmac_rc = -7;
+    g4media_mp5_base = 0u;
     g4media_wrap_mpr_notify_movie_rec_err(0x1000u, 2u);
     g4media_wrap_mpr_movie_writer_cb(0u, 0x40000001u, 0, NULL, 0u, NULL);
     TEST_ASSERT(g4media_wrap_xdmac_transfer((void *)0x1234u) == -7);
@@ -2764,7 +2778,265 @@ static void test_backup_mpr_subsys_02f9_and_rec_diag_hooks(void)
     TEST_ASSERT(g_mock_writer_cb_calls == 1 && g_mock_writer_cb_evt == 0x40000001u);
     TEST_ASSERT(g_mock_xdmac_calls == 1);
 
+    /* 7. XavcsMovieWriter::blog 探针透传与边界校验 */
+    g4media_orig_xavcs_blog = mock_orig_xavcs_blog;
+    g4media_xavcs_blog_ee_logs = 0u;
+    g4media_xavcs_blog_misc_logs = 0u;
+    g_mock_blog_calls = 0;
+    uint8_t blog_eb[16] = {0};
+    g4media_wr16(blog_eb + 0x00u, 0x2310u);
+    g4media_wr16(blog_eb + 0x02u, 0xeb04u);
+    g4media_wr32(blog_eb + 0x08u, 0x1234u);
+    g4media_wr32(blog_eb + 0x0cu, 0x5678u);
+    TEST_ASSERT(g4media_hook_xavcs_blog(blog_eb, sizeof(blog_eb)) == 0);
+    TEST_ASSERT(g_mock_blog_calls == 1 && g_mock_blog_last_sub == 0xeb04u && g_mock_blog_last_sz == 16u);
+    uint8_t blog_ee[24] = {0};
+    g4media_wr16(blog_ee + 0x00u, 0x2310u);
+    g4media_wr16(blog_ee + 0x02u, 0xee0eu);
+    g4media_wr32(blog_ee + 0x08u, 0u);
+    g4media_wr32(blog_ee + 0x0cu, 1u);
+    TEST_ASSERT(g4media_hook_xavcs_blog(blog_ee, sizeof(blog_ee)) == 0);
+    TEST_ASSERT(g_mock_blog_calls == 2 && g_mock_blog_last_sub == 0xee0eu && g_mock_blog_last_sz == 24u);
+    TEST_ASSERT(g4media_hook_xavcs_blog(NULL, 0u) == 0 && g_mock_blog_calls == 3);
+    uint8_t blog_tiny[2] = { 0x10u, 0x23u };
+    TEST_ASSERT(g4media_hook_xavcs_blog(blog_tiny, 2u) == 0 && g_mock_blog_calls == 4);
+
     (void)unlink(kv_path);
+}
+
+static uint32_t g_mock_ai_seen_ptr = 0u;
+static uint32_t g_mock_ai_seen_entry1[4] = {0};
+static int      g_mock_ai_orig_calls = 0;
+
+static uint32_t mock_orig_get_audio_info_read_list(uint32_t stream_id, uint32_t user_id,
+                                                   void *out_vec, uint32_t add_end_info)
+{
+    (void)user_id; (void)out_vec; (void)add_end_info;
+    g_mock_ai_orig_calls++;
+    if (g4media_mp5_base != 0u && stream_id == 0u) {
+        g_mock_ai_seen_ptr = *(const volatile uint32_t *)(g4media_mp5_base + G4MEDIA_MP5_OFF_AI_PTR0);
+        if (g_mock_ai_seen_ptr >= 0x10000u) {
+            const uint8_t *e1 = (const uint8_t *)(uintptr_t)g_mock_ai_seen_ptr + G4MEDIA_GEN5_AUDIO_INFO_STRIDE;
+            g_mock_ai_seen_entry1[0] = g4media_rd32(e1 + 0x00u);
+            g_mock_ai_seen_entry1[1] = g4media_rd32(e1 + 0x08u);
+            g_mock_ai_seen_entry1[2] = g4media_rd32(e1 + 0x10u);
+            g_mock_ai_seen_entry1[3] = g4media_rd32(e1 + 0x14u);
+        }
+    }
+    return 0u;
+}
+
+static uint8_t  g_mock_pf2_drv_obj[0x1000];
+static void    *g_mock_pf2_expected_ctx = (void *)(uintptr_t)0x12345670u;
+static char     g_mock_pf2_seq[16];
+static size_t   g_mock_pf2_seq_len = 0u;
+static char     g_mock_pf2_last_dst[260];
+static char     g_mock_pf2_last_src[260];
+static int      g_mock_pf2_ret = 0;
+static int      g_mock_pf2_err = 0;
+
+static void mock_pf2_push_step(char ch)
+{
+    if (g_mock_pf2_seq_len + 1u < sizeof(g_mock_pf2_seq)) {
+        g_mock_pf2_seq[g_mock_pf2_seq_len++] = ch;
+        g_mock_pf2_seq[g_mock_pf2_seq_len] = '\0';
+    }
+}
+
+static int mock_pf2_get_drive_info_from_path(const char *path, void **out_drv)
+{
+    (void)path;
+    mock_pf2_push_step('D');
+    if (out_drv) {
+        *out_drv = g_mock_pf2_drv_obj;
+    }
+    return 0;
+}
+
+static int mock_pf2_get_device_mutex_id(void *mutex_slot)
+{
+    TEST_ASSERT(mutex_slot == (void *)(g_mock_pf2_drv_obj + 0xe1cu));
+    mock_pf2_push_step('M');
+    return 7;
+}
+
+static void mock_pf2_set_context(void *ctx)
+{
+    TEST_ASSERT(ctx == g_mock_pf2_expected_ctx);
+    mock_pf2_push_step('C');
+}
+
+static int mock_pf2_combine(const char *dst_pf2, const char *src_pf2)
+{
+    mock_pf2_push_step('P');
+    snprintf(g_mock_pf2_last_dst, sizeof(g_mock_pf2_last_dst), "%s", dst_pf2);
+    snprintf(g_mock_pf2_last_src, sizeof(g_mock_pf2_last_src), "%s", src_pf2);
+    return g_mock_pf2_ret;
+}
+
+static int mock_pf2_errnum(void)
+{
+    mock_pf2_push_step('E');
+    return g_mock_pf2_err;
+}
+
+static void mock_pf2_unlock_device(int mutex_id)
+{
+    TEST_ASSERT(mutex_id == 7);
+    mock_pf2_push_step('U');
+}
+
+static void test_audio_info_stride_adapter_and_fsys_combine(void)
+{
+    /* 1. g4media_expand_gen4_audio_info_ring 全量/增量/回绕/零尾填充校验 */
+    uint8_t src_g4[4u * G4MEDIA_GEN4_AUDIO_INFO_STRIDE];
+    uint8_t dst_g5[4u * G4MEDIA_GEN5_AUDIO_INFO_STRIDE];
+    memset(src_g4, 0, sizeof(src_g4));
+    memset(dst_g5, 0xaa, sizeof(dst_g5));
+    for (uint32_t i = 0u; i < 4u; i++) {
+        uint8_t *s = src_g4 + i * G4MEDIA_GEN4_AUDIO_INFO_STRIDE;
+        s[0] = 0x05u;
+        s[2] = (uint8_t)(i + 1u);
+        g4media_wr32(s + 0x08u, 0x1000u + i * 1920u);
+        g4media_wr32(s + 0x10u, 0x1d152000u + i * 0x1680u);
+        g4media_wr32(s + 0x14u, 0x1680u);
+    }
+
+    uint32_t last_wp = 0xffffffffu;
+    TEST_ASSERT(g4media_expand_gen4_audio_info_ring(dst_g5, src_g4, 4u, 1u, &last_wp, 0) == 4u);
+    TEST_ASSERT(last_wp == 1u);
+    for (uint32_t i = 0u; i < 4u; i++) {
+        const uint8_t *d = dst_g5 + i * G4MEDIA_GEN5_AUDIO_INFO_STRIDE;
+        TEST_ASSERT(d[0] == 0x05u && d[2] == (uint8_t)(i + 1u));
+        TEST_ASSERT(g4media_rd32(d + 0x10u) == 0x1d152000u + i * 0x1680u);
+        TEST_ASSERT(g4media_rd32(d + 0x14u) == 0x1680u);
+        for (size_t z = G4MEDIA_GEN4_AUDIO_INFO_STRIDE; z < G4MEDIA_GEN5_AUDIO_INFO_STRIDE; z++) {
+            TEST_ASSERT(d[z] == 0u);
+        }
+    }
+
+    /* wp == last_wp -> 无需拷贝 */
+    TEST_ASSERT(g4media_expand_gen4_audio_info_ring(dst_g5, src_g4, 4u, 1u, &last_wp, 0) == 0u);
+
+    /* 增量写入索引 2、3 */
+    g4media_wr32(src_g4 + 2u * G4MEDIA_GEN4_AUDIO_INFO_STRIDE + 0x14u, 0x1700u);
+    g4media_wr32(src_g4 + 3u * G4MEDIA_GEN4_AUDIO_INFO_STRIDE + 0x14u, 0x1800u);
+    TEST_ASSERT(g4media_expand_gen4_audio_info_ring(dst_g5, src_g4, 4u, 3u, &last_wp, 0) == 2u);
+    TEST_ASSERT(last_wp == 3u);
+    TEST_ASSERT(g4media_rd32(dst_g5 + 2u * G4MEDIA_GEN5_AUDIO_INFO_STRIDE + 0x14u) == 0x1700u);
+    TEST_ASSERT(g4media_rd32(dst_g5 + 3u * G4MEDIA_GEN5_AUDIO_INFO_STRIDE + 0x14u) == 0x1800u);
+
+    /* 环形回绕: last_wp=3 -> wp=1 拷贝 0、1 两项 */
+    g4media_wr32(src_g4 + 0u * G4MEDIA_GEN4_AUDIO_INFO_STRIDE + 0x14u, 0x1900u);
+    g4media_wr32(src_g4 + 1u * G4MEDIA_GEN4_AUDIO_INFO_STRIDE + 0x14u, 0x1a00u);
+    TEST_ASSERT(g4media_expand_gen4_audio_info_ring(dst_g5, src_g4, 4u, 1u, &last_wp, 0) == 2u);
+    TEST_ASSERT(last_wp == 1u);
+    TEST_ASSERT(g4media_rd32(dst_g5 + 0u * G4MEDIA_GEN5_AUDIO_INFO_STRIDE + 0x14u) == 0x1900u);
+    TEST_ASSERT(g4media_rd32(dst_g5 + 1u * G4MEDIA_GEN5_AUDIO_INFO_STRIDE + 0x14u) == 0x1a00u);
+
+    /* 2. g4media_wrap_codec_get_audio_info_read_list 指针临时切换、恢复、失效与 Gen5 直通 */
+#ifdef MAP_32BIT
+    int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT;
+#else
+    int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#endif
+    size_t mp5_sz = 0x00c00000u;
+    uint8_t *fake_mp5 = (uint8_t *)mmap(NULL, mp5_sz, PROT_READ | PROT_WRITE, mmap_flags | MAP_NORESERVE, -1, 0);
+    uint8_t *fake_wp  = (uint8_t *)mmap(NULL, 4096u, PROT_READ | PROT_WRITE, mmap_flags, -1, 0);
+    uint8_t *fake_ai  = (uint8_t *)mmap(NULL, 4096u, PROT_READ | PROT_WRITE, mmap_flags, -1, 0);
+    TEST_ASSERT(fake_mp5 != MAP_FAILED && fake_wp != MAP_FAILED && fake_ai != MAP_FAILED);
+
+    uint32_t wp_u32 = (uint32_t)(uintptr_t)fake_wp;
+    uint32_t ai_u32 = (uint32_t)(uintptr_t)fake_ai;
+    g4media_wr32(fake_mp5 + G4MEDIA_MP5_OFF_WP_AREA + 0x00u, wp_u32);
+    g4media_wr32(fake_mp5 + G4MEDIA_MP5_OFF_AI_AREA0 + 0x00u, ai_u32);
+    g4media_wr32(fake_mp5 + G4MEDIA_MP5_OFF_AI_AREA0 + 0x04u, 4u);
+    g4media_wr32(fake_mp5 + G4MEDIA_MP5_OFF_AI_PTR0, ai_u32);
+
+    g4media_wr32(fake_wp + 0x08u, 2u);
+    g4media_wr32(fake_wp + 0x2a4u, G4MEDIA_GEN4_AUDIO_INFO_STRIDE);
+    memcpy(fake_ai, src_g4, sizeof(src_g4));
+
+    g4media_mp5_base = (uintptr_t)fake_mp5;
+    g4media_orig_codec_get_audio_info_read_list = mock_orig_get_audio_info_read_list;
+    g4media_codec_audio_shadow_invalidate();
+    g4media_ai_adapt_log_cnt = 0u;
+    g_mock_ai_orig_calls = 0;
+    g_mock_ai_seen_ptr = 0u;
+    memset(g_mock_ai_seen_entry1, 0, sizeof(g_mock_ai_seen_entry1));
+
+    TEST_ASSERT(g4media_wrap_codec_get_audio_info_read_list(0u, 0u, (void *)0x1u, 1u) == 0u);
+    TEST_ASSERT(g_mock_ai_orig_calls == 1);
+    TEST_ASSERT(g_mock_ai_seen_ptr != 0u && g_mock_ai_seen_ptr != ai_u32);
+    TEST_ASSERT(g_mock_ai_seen_entry1[2] == 0x1d153680u && g_mock_ai_seen_entry1[3] == 0x1a00u);
+    /* 返回后原 s_encAudioInfoPtr0 必须被恢复为四代物理/虚拟基址 */
+    TEST_ASSERT(g4media_rd32(fake_mp5 + G4MEDIA_MP5_OFF_AI_PTR0) == ai_u32);
+
+    /* EncOpen/EncStart 失效计数后再次全量同步，且保留最新数据 */
+    g4media_wr32(fake_ai + G4MEDIA_GEN4_AUDIO_INFO_STRIDE + 0x14u, 0x1680u);
+    g4media_codec_audio_shadow_invalidate();
+    TEST_ASSERT(g4media_wrap_codec_get_audio_info_read_list(0u, 0u, (void *)0x1u, 1u) == 0u);
+    TEST_ASSERT(g_mock_ai_seen_entry1[3] == 0x1680u);
+
+    /* 若 WP+0x2a4 已为五代原生 0x40 步长，必须直接透传不替换指针 */
+    g4media_wr32(fake_wp + 0x2a4u, G4MEDIA_GEN5_AUDIO_INFO_STRIDE);
+    g_mock_ai_seen_ptr = 0u;
+    TEST_ASSERT(g4media_wrap_codec_get_audio_info_read_list(0u, 0u, (void *)0x1u, 1u) == 0u);
+    TEST_ASSERT(g_mock_ai_seen_ptr == ai_u32);
+
+    g4media_mp5_base = 0u;
+    g4media_orig_codec_get_audio_info_read_list = NULL;
+    munmap(fake_ai, 4096u);
+    munmap(fake_wp, 4096u);
+    munmap(fake_mp5, mp5_sz);
+
+    /* 3. g4media_normalize_pf2_path 与 Fsys_Combine -> pf2_combine 跨代桥接校验 */
+    char norm[64];
+    TEST_ASSERT(g4media_normalize_pf2_path(norm, sizeof(norm), "a:/PRIVATE/M4ROOT/CLIP/C0091.MP4") == 0);
+    TEST_ASSERT(strcmp(norm, "A:\\PRIVATE\\M4ROOT\\CLIP\\C0091.MP4") == 0);
+    TEST_ASSERT(g4media_normalize_pf2_path(norm, 4u, "A:/TOOLONG") == -1);
+    TEST_ASSERT(g4media_normalize_pf2_path(norm, sizeof(norm), "") == -1);
+    TEST_ASSERT(g4media_normalize_pf2_path(norm, sizeof(norm), NULL) == -1);
+
+    g4media_fsys_api_t saved_fsys = g4media_g4_fsys;
+    int saved_ins = g_mock_sd_inserted;
+    int saved_mnt = g_mock_sd_mounted;
+
+    g_mock_sd_inserted = 1;
+    g_mock_sd_mounted = 1;
+    memset(g_mock_pf2_drv_obj, 0, sizeof(g_mock_pf2_drv_obj));
+    *(void **)(g_mock_pf2_drv_obj + 0x250u) = g_mock_pf2_expected_ctx;
+
+    g4media_g4_fsys.resolved = 1;
+    g4media_g4_fsys.available = 1;
+    g4media_g4_fsys.get_drive_info_from_path = mock_pf2_get_drive_info_from_path;
+    g4media_g4_fsys.get_device_mutex_id      = mock_pf2_get_device_mutex_id;
+    g4media_g4_fsys.unlock_device            = mock_pf2_unlock_device;
+    g4media_g4_fsys.set_context              = mock_pf2_set_context;
+    g4media_g4_fsys.pf2_combine              = mock_pf2_combine;
+    g4media_g4_fsys.pf2_errnum               = mock_pf2_errnum;
+
+    g_mock_pf2_seq_len = 0u;
+    g_mock_pf2_ret = 0;
+    g_mock_pf2_err = 0;
+    TEST_ASSERT(g4media_c_fsys_combine("A:/PRIVATE/M4ROOT/CLIP/C0091.MP4",
+                                       "a:/PRIVATE/M4ROOT/CLIP/C0091.RSV") == 0);
+    TEST_ASSERT(strcmp(g_mock_pf2_seq, "DMCPU") == 0);
+    TEST_ASSERT(strcmp(g_mock_pf2_last_dst, "A:\\PRIVATE\\M4ROOT\\CLIP\\C0091.MP4") == 0);
+    TEST_ASSERT(strcmp(g_mock_pf2_last_src, "A:\\PRIVATE\\M4ROOT\\CLIP\\C0091.RSV") == 0);
+
+    /* pf2_combine 失败时仍必须调用 pf2_errnum 并释放设备锁，返回四代映射错误码 */
+    g_mock_pf2_seq_len = 0u;
+    g_mock_pf2_ret = -1;
+    g_mock_pf2_err = 19;
+    TEST_ASSERT((uint32_t)g4media_c_fsys_combine("A:/PRIVATE/M4ROOT/CLIP/C0091.MP4",
+                                                 "A:/PRIVATE/M4ROOT/CLIP/C0091.RSV") == 0x80000030u);
+    /* 严格顺序：D -> M -> C -> P -> E -> U */
+    TEST_ASSERT(strcmp(g_mock_pf2_seq, "DMCPEU") == 0);
+
+    g4media_g4_fsys = saved_fsys;
+    g_mock_sd_inserted = saved_ins;
+    g_mock_sd_mounted = saved_mnt;
 }
 
 int main(void)
@@ -3307,8 +3579,8 @@ int main(void)
     g4media_orig_mpr_set_issue_event = mock_real_mpr_set_issue_event;
     g4media_install_c_fsys_got_hooks(0x10000000u, 0x20000000u, 0x30000000u);
     g4media_custom_got_hook_cb = NULL;
-    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam + 1 SendMsgToAvbbc + 3 movie-rec diag) + libOb5 (11) + appFw (11 + 17 mpr) = 66 GOT/vtable slots */
-    TEST_ASSERT(g_mock_got_rec_cnt == 66u);
+    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam + 1 SendMsgToAvbbc + 3 movie-rec diag + 1 AudioInfo adapt) + libOb5 (11) + appFw (11 + 17 mpr) = 67 GOT/vtable slots */
+    TEST_ASSERT(g_mock_got_rec_cnt == 67u);
     {
         static const uintptr_t new_mpr_slots[5] = {
             0x0377b4f8u, 0x0377b598u, 0x0377b0a0u, 0x0377b3ccu, 0x0377b1e8u
@@ -3982,7 +4254,11 @@ int main(void)
     test_backup_mpr_subsys_02f9_and_rec_diag_hooks();
     printf("[PASS 48] 五代 MPR Backup 子系统 0x02f9 隔离与录像诊断钩子校验通过\n");
 
+    /* 49. 音频编码信息环形表 0x18B->0x40B 步长适配与 Fsys_Combine -> pf2_combine 桥接校验 */
+    test_audio_info_stride_adapter_and_fsys_combine();
+    printf("[PASS 49] AudioInfo 0x18->0x40 步长适配与 Fsys_Combine -> pf2_combine 校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 48 项单元测试全部通过！===\n");
+    printf("=== 全部 49 项单元测试全部通过！===\n");
     return 0;
 }

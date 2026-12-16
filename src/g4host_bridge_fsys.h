@@ -748,6 +748,28 @@ static int g4media_c_fsys_lock(const char *path, uint32_t mode)
     return 0;
 }
 
+static inline int g4media_normalize_pf2_path(char *out, size_t cap, const char *in)
+{
+    if (!out || cap < 2u || !in || in[0] == '\0') {
+        return -1;
+    }
+    size_t i = 0u;
+    while (in[i] != '\0') {
+        if (i + 1u >= cap) {
+            out[0] = '\0';
+            return -1;
+        }
+        char ch = in[i];
+        out[i] = (ch == '/') ? '\\' : ch;
+        i++;
+    }
+    out[i] = '\0';
+    if (out[0] >= 'a' && out[0] <= 'z' && out[1] == ':') {
+        out[0] = (char)(out[0] - ('a' - 'A'));
+    }
+    return 0;
+}
+
 static int g4media_c_fsys_combine(const char *dst_path, const char *src_path)
 {
     if (!g4media_is_plausible_cstr(dst_path) || !g4media_is_plausible_cstr(src_path)) {
@@ -756,6 +778,39 @@ static int g4media_c_fsys_combine(const char *dst_path, const char *src_path)
     if (dst_path[1] == ':' && !g4media_is_drive_mounted_in_g4((uint8_t)dst_path[0])) {
         return (int)0x80010002u;
     }
+    char dst_pf2[260];
+    char src_pf2[260];
+    if (g4media_normalize_pf2_path(dst_pf2, sizeof(dst_pf2), dst_path) != 0 ||
+        g4media_normalize_pf2_path(src_pf2, sizeof(src_pf2), src_path) != 0) {
+        return (int)0x80000030u;
+    }
+
+    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
+    if (api->get_drive_info_from_path && api->get_device_mutex_id &&
+        api->unlock_device && api->set_context && api->pf2_combine) {
+        void *drv_obj = NULL;
+        int rc = api->get_drive_info_from_path(dst_path, &drv_obj);
+        if (rc < 0 || !drv_obj) {
+            logf_("G4_MEDIA_CFYS: Fsys_Combine('%s', '%s') get_drive_info_from_path failed rc=0x%x",
+                  dst_path, src_path, (unsigned)rc);
+            return (rc < 0) ? rc : (int)0x80000030u;
+        }
+        int mutex_id = api->get_device_mutex_id((uint8_t *)drv_obj + 0xe1cu);
+        if (mutex_id < 0) {
+            logf_("G4_MEDIA_CFYS: Fsys_Combine('%s', '%s') get_device_mutex_id failed rc=0x%x",
+                  dst_path, src_path, (unsigned)mutex_id);
+            return mutex_id;
+        }
+        void *ctx = *(void *const *)((const uint8_t *)drv_obj + 0x250u);
+        api->set_context(ctx);
+        int pf_rc = api->pf2_combine(dst_pf2, src_pf2);
+        int errnum = (pf_rc != 0 && api->pf2_errnum) ? api->pf2_errnum() : 0;
+        api->unlock_device(mutex_id);
+        logf_("G4_MEDIA_CFYS: Fsys_Combine('%s', '%s') -> pf_rc=%d errnum=%d",
+              dst_path, src_path, pf_rc, errnum);
+        return (pf_rc == 0) ? 0 : (int)0x80000030u;
+    }
+
     logf_("G4_MEDIA_CFYS: Fsys_Combine('%s', '%s') -> 0 (compat)", dst_path, src_path);
     return 0;
 }
