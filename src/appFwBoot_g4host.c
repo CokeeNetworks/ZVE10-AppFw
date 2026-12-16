@@ -2292,11 +2292,40 @@ static int g5_is_noisy_seqlog(const char *s)
             strstr(s, "sequence_power_save") != NULL);
 }
 
+static pthread_key_t  g_g5log_reent_key;
+static pthread_once_t g_g5log_reent_once = PTHREAD_ONCE_INIT;
+static volatile int   g_g5log_reent_ready = 0;
+
+static void g5_log_reent_init(void)
+{
+    if (pthread_key_create(&g_g5log_reent_key, NULL) == 0) {
+        __atomic_store_n(&g_g5log_reent_ready, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static int g5_log_reent_enter(void)
+{
+    pthread_once(&g_g5log_reent_once, g5_log_reent_init);
+    if (!__atomic_load_n(&g_g5log_reent_ready, __ATOMIC_ACQUIRE)) return 1;
+    if (pthread_getspecific(g_g5log_reent_key) != NULL) return 0;
+    (void)pthread_setspecific(g_g5log_reent_key, (void *)(uintptr_t)1u);
+    return 1;
+}
+
+static void g5_log_reent_leave(void)
+{
+    if (__atomic_load_n(&g_g5log_reent_ready, __ATOMIC_ACQUIRE)) {
+        (void)pthread_setspecific(g_g5log_reent_key, NULL);
+    }
+}
+
 static void g5_hook_appfw_dbglog(const char *fmt, void *const *va_ap_ptr)
 {
-    static int in_hook = 0;
-    if (in_hook || !fmt || !va_ap_ptr || !g5_consume_dbglog_budget()) return;
-    in_hook = 1;
+    if (!fmt || !va_ap_ptr || !g5_log_reent_enter()) return;
+    if (!g5_consume_dbglog_budget()) {
+        g5_log_reent_leave();
+        return;
+    }
     _Static_assert(sizeof(va_list) == sizeof(void *), "ARM32 va_list layout mismatch");
     va_list ap;
     memcpy(&ap, va_ap_ptr, sizeof(ap));
@@ -2309,25 +2338,25 @@ static void g5_hook_appfw_dbglog(const char *fmt, void *const *va_ap_ptr)
             logf_("APPFW_DBG: %s", clean);
         }
     }
-    in_hook = 0;
+    g5_log_reent_leave();
 }
 
 static volatile int g_appfw_seqlog_saw_suppression_none = 0;
 
 static int g5_hook_appfw_seqlog(int level, const char *msg, size_t len)
 {
-    static int in_hook = 0;
-    if (!in_hook && level == 2 && msg != NULL && len > 0) {
-        in_hook = 1;
+    if (level == 2 && msg != NULL && len > 0) {
         char clean[208];
         g5_sanitize_log_text(clean, sizeof(clean), msg, len);
-        if (clean[0] != '\0' && !g5_is_noisy_seqlog(clean) && g5_consume_dbglog_budget()) {
-            logf_("APPFW_SEQ: %s", clean);
-        }
-        if (strstr(clean, "event suppression none")) {
+        if (strstr(clean, "event suppression none") != NULL) {
             __atomic_store_n(&g_appfw_seqlog_saw_suppression_none, 1, __ATOMIC_RELEASE);
         }
-        in_hook = 0;
+        if (clean[0] != '\0' && !g5_is_noisy_seqlog(clean) && g5_log_reent_enter()) {
+            if (g5_consume_dbglog_budget()) {
+                logf_("APPFW_SEQ: %s", clean);
+            }
+            g5_log_reent_leave();
+        }
     }
     if (g_orig_seqlog_send) {
         return g_orig_seqlog_send(level, msg, len);
@@ -2342,6 +2371,30 @@ static cond_wait_fn_t g_orig_cond_wait = NULL;
 static volatile uint32_t g_model_wait_hit = 0;
 static volatile uint32_t g_model_wait_timeout = 0;
 
+static uint64_t astra_monotonic_ms(void)
+{
+    struct timespec mt;
+    if (clock_gettime(CLOCK_MONOTONIC, &mt) == 0) {
+        return (uint64_t)mt.tv_sec * 1000ULL + (uint64_t)(mt.tv_nsec / 1000000L);
+    }
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
+}
+
+static int astra_cond_timedwait_slice(pthread_cond_t *cond, pthread_mutex_t *mtx, uint64_t slice_ms)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        ts.tv_sec = time(NULL);
+        ts.tv_nsec = 0;
+    }
+    uint64_t add_ns = (uint64_t)ts.tv_nsec + slice_ms * 1000000ULL;
+    ts.tv_sec += (time_t)(add_ns / 1000000000ULL);
+    ts.tv_nsec = (long)(add_ns % 1000000000ULL);
+    return pthread_cond_timedwait(cond, mtx, &ts);
+}
+
 static void astra_cond_wait_hook(void *cv, void *lk) {
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     uintptr_t off = (g_appfw_base != 0 && lr >= g_appfw_base) ? (lr - g_appfw_base) : 0;
@@ -2355,19 +2408,22 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
             pthread_cond_t *cond = (pthread_cond_t *)cv;
             pthread_mutex_t *mtx = *(pthread_mutex_t **)lk;
             if (mtx != NULL) {
-                uint32_t waited = 0u;
+                uint64_t t_start = astra_monotonic_ms();
+                uint64_t next_log_ms = 3000ULL;
                 uint32_t slice = 0u;
                 for (;;) {
-                    struct timespec ts;
-                    ts.tv_sec = time(NULL) + 3;
-                    ts.tv_nsec = 0;
-                    int rc = pthread_cond_timedwait(cond, mtx, &ts);
+                    int rc = astra_cond_timedwait_slice(cond, mtx, 250ULL);
                     if (rc == ETIMEDOUT) {
-                        waited += 3u;
-                        slice++;
-                        if (slice <= 5u || (slice % 5u) == 0u) {
-                            logf_("PATCH: MODEL_LOCK_WAIT_SLOW tid=%ld off=0x%lx waited=%us cv=%p mtx=%p",
-                                  (long)syscall(SYS_gettid), (unsigned long)off, waited, cv, (void *)mtx);
+                        uint64_t now_ms = astra_monotonic_ms();
+                        uint64_t elapsed = (now_ms >= t_start) ? (now_ms - t_start) : 0ULL;
+                        if (elapsed >= next_log_ms) {
+                            slice++;
+                            if (slice <= 5u || (slice % 5u) == 0u) {
+                                logf_("PATCH: MODEL_LOCK_WAIT_SLOW tid=%ld off=0x%lx waited=%llus cv=%p mtx=%p",
+                                      (long)syscall(SYS_gettid), (unsigned long)off,
+                                      (unsigned long long)(elapsed / 1000ULL), cv, (void *)mtx);
+                            }
+                            next_log_ms = elapsed + 3000ULL;
                         }
                         continue;
                     }
@@ -2381,20 +2437,28 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
             if (mtx != NULL) {
                 const char *tag = is_commit_wait ? "model_setting_value::commit" : "model_future::get";
                 uint32_t hit = __sync_add_and_fetch(&g_model_wait_hit, 1);
-                struct timespec ts;
-                /* libstdc++.so.6 std::condition_variable::wait 实测即对 cv+0/lk+0 调用默认 CLOCK_REALTIME pthread_cond_wait */
-                if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
-                    ts.tv_sec = time(NULL);
-                    ts.tv_nsec = 0;
-                }
-                /* model_future::get 放宽至精确 6s（避免 time(NULL)+2 秒对齐仅 1.2s 就提前拆毁栈上 cv/model_lock）；
-                 * model_setting_value::commit 保持 3s。 */
-                ts.tv_sec += is_commit_wait ? 3 : 6;
                 if (hit <= 20 || (hit % 50) == 0) {
                     logf_("PATCH: %s cond_wait 超时保护 #%u (offset=0x%lx cv=%p mtx=%p)",
                           tag, hit, (unsigned long)off, cv, (void *)mtx);
                 }
-                int rc = pthread_cond_timedwait(cond, mtx, &ts);
+                /* 以单调时钟 CLOCK_MONOTONIC + 250ms 切片累计超时，彻底免疫菜单调表/RTC 跳变引发的假超时拆栈 */
+                uint64_t budget_ms = is_commit_wait ? 3000ULL : 6000ULL;
+                uint64_t t_start = astra_monotonic_ms();
+                int rc = 0;
+                for (;;) {
+                    uint64_t now_ms = astra_monotonic_ms();
+                    uint64_t elapsed = (now_ms >= t_start) ? (now_ms - t_start) : 0ULL;
+                    if (elapsed >= budget_ms) {
+                        rc = ETIMEDOUT;
+                        break;
+                    }
+                    uint64_t rem = budget_ms - elapsed;
+                    uint64_t slice_ms = (rem < 250ULL) ? rem : 250ULL;
+                    rc = astra_cond_timedwait_slice(cond, mtx, slice_ms);
+                    if (rc != ETIMEDOUT) {
+                        break;
+                    }
+                }
                 if (rc == ETIMEDOUT) {
                     if (is_commit_wait) {
                         /* 仍在锁内时清零 wait_flag (+0x07a41e4e)，使 while(wait_flag) 循环退出 */
@@ -4173,7 +4237,11 @@ static void logf_(const char *fmt, ...)
     buf[n++] = '\n';
     int fd = __atomic_load_n(&g_logfd, __ATOMIC_ACQUIRE);
     pthread_mutex_lock(&g_logmu);
+#if !defined(ZVE10_REAL_DEVICE) || defined(ZVE10_USB_SANDBOX) || ASTRA_ENABLE_IPC_PROBE
     (void)write(2, buf, n); /* 实时输出至控制台/QEMU串口 */
+#else
+    if (fd < 0) { (void)write(2, buf, n); }
+#endif
     if (fd >= 0) { (void)write(fd, buf, n); /* 生产优化：去除 fsync，由内核 page cache 异步刷入 Flash，彻底消除 Flash I/O 阻塞 */ }
     pthread_mutex_unlock(&g_logmu);
 }
