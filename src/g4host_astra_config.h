@@ -51,6 +51,8 @@ typedef struct {
     int      disp_histogram;
     int      vlog_hw_keys;
     uint32_t mode_key_code;
+    int      selfie_osd_xor;
+    int      selfie_tp_xor;
     int      verbose_diag;
     uint32_t loaded_from_internal;
     uint32_t synced_from_sd;
@@ -69,6 +71,8 @@ static g4astra_cfg_t   g4astra_cfg = {
     1,       /* disp_histogram */
     1,       /* vlog_hw_keys */
     0x01c0u, /* mode_key_code */
+    1,       /* selfie_osd_xor */
+    0,       /* selfie_tp_xor */
     0,       /* verbose_diag */
     0u,      /* loaded_from_internal */
     0u       /* synced_from_sd */
@@ -89,6 +93,8 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->disp_histogram         = 1;
     cfg->vlog_hw_keys           = 1;
     cfg->mode_key_code          = 0x01c0u;
+    cfg->selfie_osd_xor         = 1;
+    cfg->selfie_tp_xor          = 0;
     cfg->verbose_diag           = 0;
     cfg->loaded_from_internal   = 0u;
     cfg->synced_from_sd         = 0u;
@@ -227,6 +233,10 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->vlog_hw_keys = g4astra_parse_bool(val, cfg->vlog_hw_keys);
     } else if (g4astra_ascii_strieq(key, "mode_key_code")) {
         cfg->mode_key_code = g4astra_parse_u32_clamped(val, 0u, 0xffffu, cfg->mode_key_code);
+    } else if (g4astra_ascii_strieq(key, "selfie_osd_xor")) {
+        cfg->selfie_osd_xor = g4astra_parse_bool(val, cfg->selfie_osd_xor);
+    } else if (g4astra_ascii_strieq(key, "selfie_tp_xor")) {
+        cfg->selfie_tp_xor = g4astra_parse_bool(val, cfg->selfie_tp_xor);
     } else if (g4astra_ascii_strieq(key, "verbose_diag")) {
         cfg->verbose_diag = g4astra_parse_bool(val, cfg->verbose_diag);
     }
@@ -361,14 +371,15 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.force_photo, snap.no_fallback,
           snap.auto_export_logs, snap.kv_debounce_ms,
           snap.enter_rec_synth_on_err, snap.usb_conflict_wait_ms,
           snap.boot_still_guard, snap.disp_histogram,
-          snap.vlog_hw_keys, (unsigned)snap.mode_key_code, snap.verbose_diag);
+          snap.vlog_hw_keys, (unsigned)snap.mode_key_code,
+          snap.selfie_osd_xor, snap.selfie_tp_xor, snap.verbose_diag);
 }
 
 static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg_t *cfg)
@@ -410,12 +421,17 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "vlog_hw_keys=%d\n"
         "# Raw InfraInput code for top Still/Movie/S&Q key (0=Disabled, default 0x01c0)\n"
         "mode_key_code=0x%04x\n"
+        "# 1=Adaptive 180-deg selfie OSD XOR rotation relative to baseline, 0=Force clear OSD rot bits\n"
+        "selfie_osd_xor=%d\n"
+        "# 1=Also XOR InfraTp dir0/dir1 bits with computed OSD rotation, 0=Keep native libOb5 touch dir\n"
+        "selfie_tp_xor=%d\n"
         "# 1=Verbose diagnostics, 0=Normal\n"
         "verbose_diag=%d\n",
         c.efcs, c.force_photo, c.no_fallback, c.auto_export_logs,
         c.kv_debounce_ms, c.enter_rec_synth_on_err,
         c.usb_conflict_wait_ms, c.boot_still_guard, c.disp_histogram,
-        c.vlog_hw_keys, (unsigned)c.mode_key_code, c.verbose_diag);
+        c.vlog_hw_keys, (unsigned)c.mode_key_code,
+        c.selfie_osd_xor, c.selfie_tp_xor, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
 }
@@ -707,6 +723,22 @@ static inline uint32_t g4astra_cfg_get_mode_key_code(void)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
     uint32_t v = g4astra_cfg.mode_key_code;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_selfie_osd_xor(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.selfie_osd_xor;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_selfie_tp_xor(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.selfie_tp_xor;
     pthread_mutex_unlock(&g4astra_cfg_lock);
     return v;
 }

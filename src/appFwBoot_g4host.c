@@ -5329,12 +5329,38 @@ static void real_ob5_draw_framebuffer(void *ge)
     }
 }
 
+static g4disp_osd_rot_state_t g_real_osd_rot = {0};
+static void * volatile        g_real_g5_tp_obj = NULL;
+static uint8_t                g_g5_tp_base_dir0 = 0u;
+static uint8_t                g_g5_tp_base_dir1 = 0u;
+static int                    g_g5_tp_base_dir_valid = 0;
+
 static uintptr_t real_ob5_rm_present(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d)
 {
-    /* 修复合屏 UI 反向：严格限制仅在 b == 0x8 (UI/OSD 硬件图层) 时操作，严禁篡改 b != 0x8 (取景视频层) */
+    /* 自适应 180° 自拍 OSD XOR 旋转：以首帧基线为 0° 正向，翻转姿态时保留相对位并联动日志/可选触控 XOR */
     if (a && b == 0x8u) {
         uint32_t *desc = (uint32_t *)a;
-        desc[5] = (desc[5] & ~0x3u);
+        uint32_t raw_rot = desc[5] & 0x3u;
+        int changed = 0;
+        desc[5] = g4disp_compute_osd_desc5(
+            &g_real_osd_rot, desc[5], g4astra_cfg_get_selfie_osd_xor(), &changed);
+        if (changed) {
+            void *tp = g_real_g5_tp_obj;
+            uint32_t out_rot = g_real_osd_rot.last_out_rot;
+            uint8_t cur_d0 = 0u, cur_d1 = 0u;
+            if (tp && g4astra_cfg_get_selfie_tp_xor() != 0 && g_g5_tp_base_dir_valid) {
+                g4disp_compute_tp_dirs(g_g5_tp_base_dir0, g_g5_tp_base_dir1, out_rot, 1, &cur_d0, &cur_d1);
+                *(volatile uint8_t *)((uintptr_t)tp + 0x30u) = cur_d0;
+                *(volatile uint8_t *)((uintptr_t)tp + 0x31u) = cur_d1;
+            } else if (tp) {
+                cur_d0 = *(const volatile uint8_t *)((uintptr_t)tp + 0x30u);
+                cur_d1 = *(const volatile uint8_t *)((uintptr_t)tp + 0x31u);
+            }
+            logf_("REAL_RM_ROT_CHG: raw=%u base=%u out=%u xor=%d flip_flags=0x%x tp_dir=(%u,%u)",
+                  raw_rot, g_real_osd_rot.baseline_rot, out_rot,
+                  g4astra_cfg_get_selfie_osd_xor(), g_real_osd_rot.flip_flags,
+                  (unsigned)cur_d0, (unsigned)cur_d1);
+        }
     }
     uint32_t seq = __sync_add_and_fetch(&g_real_present_cnt, 1u);
     uintptr_t rc = g_real_orig_ob5_present(a, b, c, d);
@@ -5382,7 +5408,6 @@ static void install_real_ob5_observers(uintptr_t ob5_base, void *hMwf)
     init_bridge_sched(ob5_base);
 }
 
-static void * volatile     g_real_g5_tp_obj = NULL;
 static volatile uint32_t   g_g5tp_vt4_cnt = 0;
 static volatile uint32_t   g_g5_mouse_press_cnt = 0;
 static volatile uint32_t   g_g5_mouse_rel_cnt = 0;
@@ -5644,6 +5669,16 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
               (int)ev->tp_x, (int)ev->tp_y);
     }
 
+    if (g4disp_update_panel_flip_flags(&g_real_osd_rot, ev->event_code, ev->status)) {
+        void *tp = g_real_g5_tp_obj;
+        uint8_t d0 = tp ? *(const volatile uint8_t *)((uintptr_t)tp + 0x30u) : 0u;
+        uint8_t d1 = tp ? *(const volatile uint8_t *)((uintptr_t)tp + 0x31u) : 0u;
+        logf_("G5_PANEL_POSTURE: code=0x%04x st=%d flip_flags=0x%x base_rot=%u out_rot=%u tp_dir=(%u,%u)",
+              ev->event_code, ev->status, g_real_osd_rot.flip_flags,
+              g_real_osd_rot.baseline_rot, g_real_osd_rot.last_out_rot,
+              (unsigned)d0, (unsigned)d1);
+    }
+
     /* 若 appFw 原生 SetEventKeyList 未订阅 KURU_LEFT (0x10000000)，由诊断全键回调转发至 appFw */
     if (!g_g5_appfw_has_kuru_left && ev->event_code == 0x10000000u &&
         g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
@@ -5786,6 +5821,9 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
                 uint8_t  sus_b   = *(const volatile uint8_t  *)((uintptr_t)pG5Tp + 0x20u);
                 uint8_t  dir0    = *(const volatile uint8_t  *)((uintptr_t)pG5Tp + 0x30u);
                 uint8_t  dir1    = *(const volatile uint8_t  *)((uintptr_t)pG5Tp + 0x31u);
+                g_g5_tp_base_dir0 = dir0;
+                g_g5_tp_base_dir1 = dir1;
+                g_g5_tp_base_dir_valid = 1;
                 uint8_t  sw_b    = *(const volatile uint8_t  *)((uintptr_t)pG5Tp + 0x32u);
                 uint8_t  raw_b   = *(const volatile uint8_t  *)((uintptr_t)pG5Tp + 0x35u);
                 uint32_t s0      = *(const volatile uint32_t *)((uintptr_t)pG5Tp + 0x38u);

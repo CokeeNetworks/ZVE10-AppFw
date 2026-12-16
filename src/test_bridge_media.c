@@ -1364,6 +1364,8 @@ static void test_astra_ini_config_and_sd_sync(void)
         "disp_histogram = 0\r\n"
         "vlog_hw_keys = 0\r\n"
         "mode_key_code = 0x01c5\r\n"
+        "selfie_osd_xor = 0\r\n"
+        "selfie_tp_xor = 1\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1378,6 +1380,8 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.disp_histogram == 0);
     TEST_ASSERT(cfg.vlog_hw_keys == 0);
     TEST_ASSERT(cfg.mode_key_code == 0x01c5u);
+    TEST_ASSERT(cfg.selfie_osd_xor == 0);
+    TEST_ASSERT(cfg.selfie_tp_xor == 1);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -2006,6 +2010,45 @@ static void test_vlog_hw_key_mapping_and_defocus_416f(void)
     TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, &info) == 1);
     TEST_ASSERT(info.pid_416f == 0x416fu && info.val_416f == 1u);
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x696u + 2u]) == 0x416fu && p4074[0x69eu] == 1u);
+}
+
+static void test_selfie_osd_xor_and_posture_sync(void)
+{
+    g4disp_osd_rot_state_t st;
+    g4disp_osd_rot_reset(&st);
+    int chg = 0;
+
+    /* 1. 首帧基线捕获 (raw=3 -> out=0, chg=1), 同帧稳定不再报 changed */
+    uint32_t d = g4disp_compute_osd_desc5(&st, 0x12340003u, 1, &chg);
+    TEST_ASSERT(d == 0x12340000u && st.baseline_valid == 1 && st.baseline_rot == 3u && st.last_out_rot == 0u && chg == 1);
+    d = g4disp_compute_osd_desc5(&st, 0x12340003u, 1, &chg);
+    TEST_ASSERT(d == 0x12340000u && chg == 0);
+
+    /* 2. 侧翻 180° 自拍 (raw=0 -> 0^3 = 3) 与翻回常态 (raw=3 -> 3^3 = 0) */
+    d = g4disp_compute_osd_desc5(&st, 0x12340000u, 1, &chg);
+    TEST_ASSERT(d == 0x12340003u && st.last_out_rot == 3u && chg == 1);
+    d = g4disp_compute_osd_desc5(&st, 0x12340003u, 1, &chg);
+    TEST_ASSERT(d == 0x12340000u && st.last_out_rot == 0u && chg == 1);
+
+    /* 3. selfie_osd_xor=0 旧版兼容模式：强制清零低 2 位 */
+    d = g4disp_compute_osd_desc5(&st, 0x12340002u, 0, &chg);
+    TEST_ASSERT(d == 0x12340000u && st.last_out_rot == 0u && chg == 1);
+
+    /* 4. 侧翻屏霍尔姿态事件 0x01bb..0x01bf 位标志追踪 */
+    TEST_ASSERT(g4disp_update_panel_flip_flags(&st, G4INPUT_RAW_PANEL_POS_SIDEWAY, 1) == 1);
+    TEST_ASSERT(g4disp_update_panel_flip_flags(&st, G4INPUT_RAW_PANEL_FLIP_V, 1) == 1);
+    TEST_ASSERT(g4disp_update_panel_flip_flags(&st, G4INPUT_RAW_PANEL_FLIP_H, 1) == 1);
+    TEST_ASSERT(st.flip_flags == (G4DISP_PANEL_FLAG_SIDEWAY | G4DISP_PANEL_FLAG_FLIP_V | G4DISP_PANEL_FLAG_FLIP_H));
+    TEST_ASSERT(g4disp_update_panel_flip_flags(&st, G4INPUT_RAW_PANEL_FLIP_V, 0) == 1);
+    TEST_ASSERT(st.flip_flags == (G4DISP_PANEL_FLAG_SIDEWAY | G4DISP_PANEL_FLAG_FLIP_H));
+    TEST_ASSERT(g4disp_update_panel_flip_flags(&st, 0x0003u, 1) == 0);
+
+    /* 5. 触控方向同步：tp_xor=0 保原生；tp_xor=1 对 base_dir0/1 按 out_rot 位异或 */
+    uint8_t d0 = 0xffu, d1 = 0xffu;
+    g4disp_compute_tp_dirs(1u, 0u, 3u, 0, &d0, &d1);
+    TEST_ASSERT(d0 == 1u && d1 == 0u);
+    g4disp_compute_tp_dirs(1u, 0u, 3u, 1, &d0, &d1);
+    TEST_ASSERT(d0 == 0u && d1 == 1u);
 }
 
 int main(void)
@@ -3183,7 +3226,11 @@ int main(void)
     test_vlog_hw_key_mapping_and_defocus_416f();
     printf("[PASS 38] ZV-E10 Vlog 实体模式键/W-T变焦/0x416f 一键虚化校验通过\n");
 
+    /* 39. I1: 侧翻屏 180° 自拍 OSD XOR 自适应旋转、霍尔姿态与触控方向联动 */
+    test_selfie_osd_xor_and_posture_sync();
+    printf("[PASS 39] 侧翻屏 180° 自拍 OSD XOR 旋转与霍尔姿态联动校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 38 项单元测试全部通过！===\n");
+    printf("=== 全部 39 项单元测试全部通过！===\n");
     return 0;
 }

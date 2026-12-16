@@ -82,6 +82,102 @@ static inline int g4input_resolve_vlog_raw_key(
     return 0;
 }
 
+/* ZV-E10 侧翻屏霍尔姿态事件原码 (appFw.so 0x037db0ac 键码表确证) */
+#define G4INPUT_RAW_PANEL_POS_CLOSE   0x01bbu
+#define G4INPUT_RAW_PANEL_FLIP_V      0x01bcu
+#define G4INPUT_RAW_PANEL_FLIP_H      0x01bdu
+#define G4INPUT_RAW_PANEL_POS_SIDEWAY 0x01beu
+#define G4INPUT_RAW_PANEL_HINGE_DET   0x01bfu
+
+#define G4DISP_PANEL_FLAG_CLOSE   (1u << 0)
+#define G4DISP_PANEL_FLAG_FLIP_V  (1u << 1)
+#define G4DISP_PANEL_FLAG_FLIP_H  (1u << 2)
+#define G4DISP_PANEL_FLAG_SIDEWAY (1u << 3)
+#define G4DISP_PANEL_FLAG_HINGE   (1u << 4)
+
+typedef struct {
+    int      baseline_valid;
+    uint32_t baseline_rot;
+    int      last_raw_valid;
+    uint32_t last_raw_rot;
+    uint32_t last_out_rot;
+    uint32_t flip_flags;
+} g4disp_osd_rot_state_t;
+
+static inline void g4disp_osd_rot_reset(g4disp_osd_rot_state_t *st)
+{
+    if (st) memset(st, 0, sizeof(*st));
+}
+
+static inline int g4disp_update_panel_flip_flags(g4disp_osd_rot_state_t *st, uint32_t raw_code, int32_t status)
+{
+    if (!st) return 0;
+    uint32_t bit = 0u;
+    switch (raw_code) {
+        case G4INPUT_RAW_PANEL_POS_CLOSE:   bit = G4DISP_PANEL_FLAG_CLOSE;   break;
+        case G4INPUT_RAW_PANEL_FLIP_V:      bit = G4DISP_PANEL_FLAG_FLIP_V;  break;
+        case G4INPUT_RAW_PANEL_FLIP_H:      bit = G4DISP_PANEL_FLAG_FLIP_H;  break;
+        case G4INPUT_RAW_PANEL_POS_SIDEWAY: bit = G4DISP_PANEL_FLAG_SIDEWAY; break;
+        case G4INPUT_RAW_PANEL_HINGE_DET:   bit = G4DISP_PANEL_FLAG_HINGE;   break;
+        default: return 0;
+    }
+    if (status != 0) {
+        st->flip_flags |= bit;
+    } else {
+        st->flip_flags &= ~bit;
+    }
+    return 1;
+}
+
+static inline uint32_t g4disp_compute_osd_desc5(
+    g4disp_osd_rot_state_t *st, uint32_t desc5, int enable_xor, int *out_changed)
+{
+    if (out_changed) *out_changed = 0;
+    uint32_t raw_rot = desc5 & 0x3u;
+    uint32_t out_rot = 0u;
+
+    if (!st) {
+        return desc5 & ~0x3u;
+    }
+
+    if (!enable_xor) {
+        if (!st->last_raw_valid || st->last_raw_rot != raw_rot || st->last_out_rot != 0u) {
+            if (out_changed) *out_changed = 1;
+        }
+        st->last_raw_valid = 1;
+        st->last_raw_rot = raw_rot;
+        st->last_out_rot = 0u;
+        return desc5 & ~0x3u;
+    }
+
+    if (!st->baseline_valid) {
+        st->baseline_rot = raw_rot;
+        st->baseline_valid = 1;
+    }
+    out_rot = (raw_rot ^ st->baseline_rot) & 0x3u;
+    if (!st->last_raw_valid || st->last_raw_rot != raw_rot || st->last_out_rot != out_rot) {
+        if (out_changed) *out_changed = 1;
+    }
+    st->last_raw_valid = 1;
+    st->last_raw_rot = raw_rot;
+    st->last_out_rot = out_rot;
+    return (desc5 & ~0x3u) | out_rot;
+}
+
+static inline void g4disp_compute_tp_dirs(
+    uint8_t base_dir0, uint8_t base_dir1, uint32_t out_rot, int enable_tp_xor,
+    uint8_t *out_dir0, uint8_t *out_dir1)
+{
+    uint8_t d0 = base_dir0;
+    uint8_t d1 = base_dir1;
+    if (enable_tp_xor) {
+        d0 ^= (uint8_t)(out_rot & 1u);
+        d1 ^= (uint8_t)((out_rot >> 1) & 1u);
+    }
+    if (out_dir0) *out_dir0 = d0;
+    if (out_dir1) *out_dir1 = d1;
+}
+
 /* 前向声明宿主已有按键注入接口（与宿主 static 保持完全一致） */
 static int g5_send_internal_event(uint32_t ev_id);
 static int g5_inject_g4_key(uint32_t g4_code, int is_press);
