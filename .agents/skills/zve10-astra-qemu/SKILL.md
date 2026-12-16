@@ -56,9 +56,8 @@ description: >-
 若尚未生成五代改名闭包与四代去劫持/MWF 补丁，先执行构建前置步骤，再编译 `--target qemu`：
 
 ```powershell
-# 前置四代/五代处理（首次运行一次即可）
+# 前置四代/五代处理（首次运行一次即可；libObj.so 保持出厂原件）
 uv run --with pyelftools python tools/build/patch_mwf_shadow.py
-uv run --with pyelftools python tools/build/patch_libobj.py
 uv run --with pyelftools python tools/build/p2_patch_soname.py
 uv run --with pyelftools python tools/build/batch_rename_g5.py
 uv run --with ziglang --with pyelftools python tools/build/build_libobjshim.py

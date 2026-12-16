@@ -39,7 +39,11 @@ mkdir -p "$ASTRA_DIR"/usr/share/app
 
 # 3. 注入五代改名闭包与核心底盘库与配置环境
 echo "[3/6] Injecting Gen 5 ASTRA binaries & patched Gen 4 host..."
-cp -f "$BUILD_OUT/libObj.so" "$ASTRA_DIR/usr/lib/libObj.so"
+if [ -f "$BUILD_OUT/libObj.so" ]; then
+    cp -f "$BUILD_OUT/libObj.so" "$ASTRA_DIR/usr/lib/libObj.so"
+else
+    echo "    (preserving baseline factory libObj.so from initramfs-ui)"
+fi
 cp -f "$BUILD_OUT/libMWF.so" "$ASTRA_DIR/usr/lib/libMWF.so"
 cp -f "$BUILD_OUT/libIMDB_qemu_astra.so" "$ASTRA_DIR/usr/lib/libIMDB.so"
 cp -f "$BUILD_OUT/appFwBoot.so" "$ASTRA_DIR/usr/lib/appFwBoot.so"

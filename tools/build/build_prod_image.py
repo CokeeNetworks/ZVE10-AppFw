@@ -50,17 +50,38 @@ def verify_real_boot_elf(path: Path) -> None:
         raise RuntimeError(f"{path} 缺少 Application_System_Init 导出: {exports}")
 
 
+def sha256_file(path: Path, chunk_size: int = 4 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            buf = fp.read(chunk_size)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
 def run_wsl_root(script_text: str) -> str:
+    cmd = ["wsl", "-u", "root", "-e", "bash", "-s"] if sys.platform == "win32" else ["bash", "-s"]
     res = subprocess.run(
-        ["wsl", "-u", "root", "-e", "bash", "-s"],
+        cmd,
         input=script_text.encode("utf-8"),
         capture_output=True,
     )
     stdout = res.stdout.decode("utf-8", errors="replace")
     stderr = res.stderr.decode("utf-8", errors="replace")
     if res.returncode != 0:
-        raise RuntimeError(f"WSL 构建命令失败 (rc={res.returncode}):\n{stdout}\n{stderr}")
+        env_tag = "WSL" if sys.platform == "win32" else "Linux"
+        raise RuntimeError(f"{env_tag} 构建命令失败 (rc={res.returncode}):\n{stdout}\n{stderr}")
     return stdout
+
+
+def load_manifest_binaries(manifest_path: Path = MANIFEST_JSON) -> list[tuple[Path, str]]:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return [
+        (ROOT / entry["host_path"], entry["image_path"])
+        for entry in manifest["injections"]["binaries"]
+    ]
 
 
 def main() -> int:
@@ -87,19 +108,8 @@ def main() -> int:
     if not imdb_src.is_file() or imdb_src.stat().st_size != 37044:
         raise RuntimeError(f"真机 libIMDB_g5.so 异常或缺失: {imdb_src}，请先运行 tools/build/generate_hybrid_imdb.py")
 
-    binaries: list[tuple[Path, str]] = [
-        (im_patched, "/bin/im.elf"),
-        (OUT / "libMWF.so", "/lib/libMWF.so"),
-        (imdb_src, "/lib/libIMDB.so"),
-        (appfw_boot_real, "/lib/appFwBoot.so"),
-        (OUT / "libappFwBoot_g5.so", "/lib/libappFwBoot_g5.so"),
-        (OUT / "libOb5.so", "/lib/libOb5.so"),
-        (OUT / "libmp5.so", "/lib/libmp5.so"),
-        (OUT / "libObjShim.so", "/lib/libObjShim.so"),
-        (OUT / "AdjChkConfig.so", "/lib/AdjChkConfig.so"),
-        (OUT / "appFw.so", "/lib/appFw.so"),
-        (appfw_boot_real, "/tool/LeakTracer.so"),
-    ]
+    manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
+    binaries = load_manifest_binaries(MANIFEST_JSON)
     for src, img_p in binaries:
         if not src.is_file():
             raise FileNotFoundError(f"缺少生产二进制 {src} (目标 {img_p})")
@@ -107,7 +117,6 @@ def main() -> int:
     if not FACTORY_IMG.is_file():
         raise FileNotFoundError(f"缺少出厂基准镜像 {FACTORY_IMG}")
 
-    manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
     usr_tree = json.loads(USR_TREE_JSON.read_text(encoding="utf-8"))
     g5_share_files = sorted(p for p in G5_SHARE_APP.iterdir() if p.is_file())
     if not g5_share_files:
@@ -121,19 +130,19 @@ def main() -> int:
             cmds.append(f"rm {r['path']}")
 
     for src, img_p in binaries:
-        cmds.append(f"rm {img_p}")
-        cmds.append(f"write {win_to_wsl(src)} {img_p}")
-        cmds.append(f"sif {img_p} mode 0100755")
-        cmds.append(f"sif {img_p} uid 0")
-        cmds.append(f"sif {img_p} gid 0")
+        cmds.append(f'rm "{img_p}"')
+        cmds.append(f'write "{win_to_wsl(src)}" "{img_p}"')
+        cmds.append(f'sif "{img_p}" mode 0100755')
+        cmds.append(f'sif "{img_p}" uid 0')
+        cmds.append(f'sif "{img_p}" gid 0')
 
     for sf in g5_share_files:
         img_p = f"/share/app/{sf.name}"
-        cmds.append(f"rm {img_p}")
-        cmds.append(f"write {win_to_wsl(sf)} {img_p}")
-        cmds.append(f"sif {img_p} mode 0100755")
-        cmds.append(f"sif {img_p} uid 57285")
-        cmds.append(f"sif {img_p} gid 1000")
+        cmds.append(f'rm "{img_p}"')
+        cmds.append(f'write "{win_to_wsl(sf)}" "{img_p}"')
+        cmds.append(f'sif "{img_p}" mode 0100755')
+        cmds.append(f'sif "{img_p}" uid 57285')
+        cmds.append(f'sif "{img_p}" gid 1000')
 
     for sl in manifest["injections"]["symlinks"]:
         lp = sl["link_path"]
@@ -152,14 +161,23 @@ def main() -> int:
     cmds_wsl = win_to_wsl(cmds_win_tmp)
     out_wsl = win_to_wsl(out_img)
 
+    expected_hashes = manifest["injections"].get("expected_sha256", {})
+    exp_im_hash = expected_hashes.get(
+        "/bin/im.elf", "2bc18de4ef8c9e651b81072b08080a0b0b10f09b5575b184e1d52cec3f5085cd"
+    )
+    exp_libobj_hash = expected_hashes.get(
+        "/lib/libObj.so", "bc0deb2f0e94218752e42ce6f5a3576d7456971eb63fbde705ffbd9b3a7fdeea"
+    )
     print(f"[*] 注入组件: {len(binaries)} 个核心 .so + {len(g5_share_files)} 个 /share/app 资源")
     print(f"[*] 启动 WSL 镜像构建与 ext2 严格检查 -> {out_img}")
 
     wsl_script = f"""set -euo pipefail
 export PATH=/usr/sbin:/sbin:/usr/bin:/bin
-TMP_IMG=/tmp/zve10_prod_build.bin
-DBG_LOG=/tmp/zve10_prod_debugfs.log
-trap 'rm -f "$TMP_IMG" "$DBG_LOG"' EXIT
+WORK_DIR=$(mktemp -d /tmp/zve10_prod_build.XXXXXX)
+TMP_IMG="$WORK_DIR/zve10_prod_build.bin"
+DBG_LOG="$WORK_DIR/zve10_prod_debugfs.log"
+OUT_TMP='{out_wsl}.tmp.$$'
+trap 'rm -rf "$WORK_DIR" "$OUT_TMP"' EXIT
 cp -f '{factory_wsl}' "$TMP_IMG"
 set +e
 e2fsck -f -y "$TMP_IMG" >/dev/null
@@ -199,23 +217,23 @@ debugfs -R "stat /lib/appFw.so" "$TMP_IMG" 2>/dev/null | grep -E "Type:|Size:|In
 dumpe2fs -h "$TMP_IMG" 2>/dev/null | grep -E "Block count:|Free blocks:|Free inodes:"
 
 # 严格校验 /bin/im.elf 和 /lib/libObj.so 保持四代原厂哈希
-debugfs -R "dump /bin/im.elf /tmp/im_check.elf" "$TMP_IMG" 2>/dev/null
-debugfs -R "dump /lib/libObj.so /tmp/libobj_check.so" "$TMP_IMG" 2>/dev/null
-IM_HASH=$(sha256sum /tmp/im_check.elf | awk '{{print $1}}')
-LIBOBJ_HASH=$(sha256sum /tmp/libobj_check.so | awk '{{print $1}}')
-rm -f /tmp/im_check.elf /tmp/libobj_check.so
+debugfs -R "dump /bin/im.elf $WORK_DIR/im_check.elf" "$TMP_IMG" 2>/dev/null
+debugfs -R "dump /lib/libObj.so $WORK_DIR/libobj_check.so" "$TMP_IMG" 2>/dev/null
+IM_HASH=$(sha256sum "$WORK_DIR/im_check.elf" | awk '{{print $1}}')
+LIBOBJ_HASH=$(sha256sum "$WORK_DIR/libobj_check.so" | awk '{{print $1}}')
 echo "CHECK_IM_HASH=$IM_HASH"
 echo "CHECK_LIBOBJ_HASH=$LIBOBJ_HASH"
-if [ "$IM_HASH" != "2bc18de4ef8c9e651b81072b08080a0b0b10f09b5575b184e1d52cec3f5085cd" ]; then
+if [ "$IM_HASH" != "{exp_im_hash}" ]; then
     echo "ERROR: /bin/im.elf 哈希与预期补丁不匹配! ($IM_HASH)" >&2
     exit 1
 fi
-if [ "$LIBOBJ_HASH" != "bc0deb2f0e94218752e42ce6f5a3576d7456971eb63fbde705ffbd9b3a7fdeea" ]; then
+if [ "$LIBOBJ_HASH" != "{exp_libobj_hash}" ]; then
     echo "ERROR: /lib/libObj.so 哈希与出厂不匹配! ($LIBOBJ_HASH)" >&2
     exit 1
 fi
 echo "[+] 严格校验通过: 补丁版 im.elf (2字节自动接力) 与 原厂 libObj.so 100% 保持出厂基准"
-cp -f "$TMP_IMG" '{out_wsl}'
+cp -f "$TMP_IMG" "$OUT_TMP"
+mv -f "$OUT_TMP" '{out_wsl}'
 """
     try:
         out_txt = run_wsl_root(wsl_script)
@@ -226,7 +244,7 @@ cp -f "$TMP_IMG" '{out_wsl}'
     size_bytes = out_img.stat().st_size
     if size_bytes != 314572800:
         raise RuntimeError(f"产物镜像长度异常: {size_bytes} != 314572800")
-    sha = hashlib.sha256(out_img.read_bytes()).hexdigest()
+    sha = sha256_file(out_img)
     print(f"[+] 真机生产镜像就绪: {out_img} ({size_bytes:,} B)")
     print(f"[+] SHA-256: {sha}")
     return 0

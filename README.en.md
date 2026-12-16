@@ -24,7 +24,7 @@
 > 1. **Zero Proprietary Firmware Distribution**: This repository **does NOT contain** any Sony proprietary firmware, partition dumps, shared libraries, or UI assets (`appFw.so`, `libObj.so`, `nflasha15.bin`, etc.). Developers must extract baseline files from legally owned cameras or official updates into the local `firmware/` directory (ignored by `.gitignore`).
 > 2. **Bundled Non-Sony Flashing Helpers**: Only non-Sony low-level payloads (`tools/flash/stage2.bin`, `tools/flash/stage2_turbo_cmd25.bin`, `tools/flash/hardware/fastboot_zve10.bin`) and open-source `pmca` components are bundled (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 > 3. **Known Capability Boundaries (Creative Looks & User LUTs)**:
->    - **Creative Looks / Filters (`FL`, `VV`, etc.)**: Only menu selection is currently exposed in UI; underlying ISP lookup tables and rendering pipelines are not yet wired and must be adapted externally (see [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)).
+>    - **Creative Looks / Filters (`FL`, `VV2`, `IN`, `SH`, etc.)**: Now automatically synthesized onto Gen 4 hardware Picture Profile (`PID 0x4066` 54B) when `creative_look_pp=1` (enabled by default); native Gen 5 ISP lookup tables are not directly wired (for LUT-based bridging see [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)).
 >    - **Custom User LUTs**: Require external training/generation workflows via [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware).
 > 4. **Mandatory Pre-Flash Backup**: Always dump full factory backups of `nflasha15.bin` (`/usr`) and `nflasha5.bin` (`WBI1`) before any write operation, and obey the `0x2C000` lockout rules.
 
@@ -52,11 +52,16 @@
 | **Still-Mode Boot + New Touch UI** | ✅ Verified | `0x01d6eb5a` branch patch + `0x02cf1111` clamp forces Still mode on boot; touch & vertical menu stable |
 | **Still Capture to SD (`DSC*.JPG`)** | ✅ Verified | Fixed `osal_msg_size` pool-bucket `>=` check and `NID 0x1006` Gen4→Gen5 `+0x20 B` alignment (`mpr_err = 0`) |
 | **Manual Lens Shutter Release** | ✅ Verified | `CamUserIf` `0x4074` in-place protocol rewrite + `0x4085 = 1` manual lens shutter unlock |
-| **Exposure / ISO / VDF / DISP Sync** | ✅ Verified | VDF passthrough with zero timeouts; exposure controls, half-press & `DISP_MODE_OPTION` working (`FL`/`VV` rendering excluded) |
+| **Exposure / ISO / VDF / DISP & Histogram** | ✅ Verified | VDF passthrough with zero timeouts; exposure controls, half-press, `DISP_MODE_OPTION` mask & DISP live histogram (`0x02cf0cb0`) active |
+| **Cont. Shooting `Hi` Crash Fix & `Hi+` (11fps)** | ✅ Fixed / Testing | Sanitizes `PID 0x401b` stacked-CMOS `cap_mode=0x21` → `0x01` (prevents ZV-E10 hard reset after 2 frames); `cont_hi_plus=1` maps menu `Hi` to `Hi+` (11fps) |
 | **Still Photo Playback** | ✅ Verified | 6000×4000 decoding verified; extra swipe-thumbnail DMM pool remaps isolated to a separate branch to protect playback stability |
-| **Gen 5 `0x02cf` Isolated Settings KV** | 🧪 PR #4 Testing | Atomic CRC32 write-through KV store at `/setting/astra/g5_backup.kv` (`GBK5`, **never touches stock `BACKUP.BIN`**) |
-| **System Beep & Shutter Sound** | 🧪 PR #4 Testing | `appFw.so GOT[fopen]` (`0x0377ad38`) bridge remapping `/usr/share/avsystemsound/*.bin` to `Dslr_Emnt_*.bin` |
-| **Movie Rec Stop / Video Playback / PMIC Power-Off** | 🚧 In Progress | Bridging `MprIfMcmd::RecSubCmd` / `AVBBC Enc*`, `MprIfMcmd::Play` imperative player, and `sen.elf` ↔ PMIC power-cut path |
+| **Gen 5 `0x02cf` Isolated Settings KV** | ✅ Integrated | Atomic CRC32 KV store at `/setting/astra/g5_backup.kv` (`GBK5`) with 500ms async debounce coalesce (**never touches stock `BACKUP.BIN`**) |
+| **SD Hot-Config (`astra.ini`) & Auto Log Export** | ✅ Integrated | 25 runtime keys synced via `/ASTRA/astra.ini` (`efcs`, `silent_shutter`, `cont_hi_plus`, `anti_flicker`, etc.) + auto export `/log/astra/*` to `/ASTRA/logs/` |
+| **Creative Look PP / Vlog Keys / Selfie / E-Mount** | ✅ Integrated | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B hardware PP, top Still/Movie/S&Q & W/T zoom, 180° selfie OSD XOR, E-mount shutter/lens unlock & lens comp auto (`0x40a1..a3`) |
+| **System Beep / Shutter Sound & Theme Overlay** | ✅ Integrated | `GOT[fopen]` remaps `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`; `apply_theme_overlay.py` handles lossless overlay & `--revert` |
+| **In-Camera Format, UVC/HDMI & IEM Suppression** | ✅ Integrated | Bridged `Fsys_FormatV2` (drive A safety guard), USB UVC/UAC streaming, Micro-HDMI jack sync, Clean HDMI (`hdmi_clean_output`), and IEM nag suppression |
+| **Movie Recording & Clip Combine (`C*.MP4`)** | ✅ Verified | Isolated Gen 5 `0x02f9` Backup subsystem, adapted Gen 4 `0x18 B` `AudioInfo` stride (fixes `err=0xb`), and bridged `Fsys_Combine` via PrFILE2 `pf2_combine` (`f9b76a5`) |
+| **WBI Warm-Boot Image Write** | ⏸️ Deferred | Scheduled after core recording closure (`nflasha5` `WBI1` warm-boot validation on hold) |
 | **Custom Skins / Color Workflows / 5GHz Wi-Fi & FTP** | 🔭 Long-Term Vision | Planned milestones once core recording, playback, persistence, and power-off closures are completed |
 
 ---
@@ -71,8 +76,10 @@ flowchart TB
     end
 
     subgraph Shim["Cross-Gen Bootloader & Runtime Shim (src/)"]
-        Loader["appFwBoot_g4host.c\n16 MB Stack Loader · GOT/IPC Router"]
-        Bridges["Modular Protocol Bridges\nisp / optics / input / media / backup / usb / sched"]
+        Loader["appFwBoot_g4host.c\n16 MB Stack Coordinator · GOT/IPC Router"]
+        Targets["target_qemu / target_real\nQEMU & Real-Device Platform Adapters"]
+        CoreCfg["core_hook (W^X) / astra_config (astra.ini)"]
+        Bridges["Modular Protocol Bridges\nipc / isp / optics / input / media(fsys,dmm,avbbc) / backup / usb"]
         ObjShim["libObjShim.S\nMinimal Compatibility Stubs"]
     end
 
@@ -83,9 +90,12 @@ flowchart TB
 
     AppFw --> Loader
     LibMp5 --> Loader
+    Loader --> Targets
+    Loader --> CoreCfg
     Loader --> Bridges
     AppFw --> ObjShim
     Bridges --> Host
+    Targets --> Host
     ObjShim --> Host
     Host --> Drivers
 ```
@@ -94,16 +104,19 @@ flowchart TB
 
 | File | Responsibility |
 | :--- | :--- |
-| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | Main shim loader: spawns a **16 MB dedicated stack thread** (prevents overflow across 2,730 `.init_array` ctors), installs GOT/IPC hooks, performs `g4_handoff_real_device` |
-| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP/exposure translation, `NID 0x1006` capture payload alignment, `0x4074` in-place rewrite, and forced Still-mode boot patch |
-| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF, optics, and `libMWF.so` shadow-inheritance bridges for both electronic E-mount and manual lenses |
-| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | Hardware key mapping (shutter half-press/REC/MENU) and Gen 4 touch coordinate (`0x026c`) translation |
-| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | DMM/DCF probes, AVBBC diagnostics, `avsystemsound` `fopen` sound remapper, and `MprIfMcmd` inspection |
-| `src/g4host_bridge_backup.h` *(PR #4)* | Isolated Gen 5 `0x02cf` KV store (`GBK5` + CRC32 + `fsync` write-through; strictly isolated from Gen 4 `BACKUP.BIN`) |
-| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB connection and PTP/MTP cross-generation bridge |
-| [src/g4host_bridge_sched.h](src/g4host_bridge_sched.h) | Scheduling and `osal_msg_size` pool-bucket compatibility helpers |
+| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | Main shim coordinator (<5,500 lines): spawns a **16 MB dedicated stack thread**, installs GOT/IPC hooks, and dispatches to bridge submodules |
+| [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | Platform adapters: QEMU software rasterizer / UART input vs real-device `g4_handoff_real_device` display/WDT/WBI/log handling |
+| [src/g4host_core_hook.h](src/g4host_core_hook.h) | Single-page W^X trampoline arena, Thumb-2 instruction/PC-rel validator, and `dl_iterate_phdr` module base cache |
+| [src/g4host_astra_config.h](src/g4host_astra_config.h) | 25-key `/ASTRA/astra.ini` hot-config parser (`efcs`, `silent_shutter`, `cont_hi_plus`, etc.), SD sync & auto log export |
+| [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` IPC rewriters: `0x4074`, `0x4049` (no-lens lock), `0x401b`/`0x400e` (`Hi` burst fix & `Hi+`), `0x1006`, `0x2040`, `0x204e` |
+| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP/color-mode mapping, Creative Look (`FL`/`VV2`/`IN`/`SH`) → `0x4066` 54B Picture Profile synthesis & boot-still patch |
+| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF, E-mount shutter/lens-mount unlock (PRM `0x0bd`/`0x235`), and `libMWF.so` shadow-inheritance bridge |
+| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | Vlog top Still/Movie/S&Q key & W/T zoom, 180° selfie OSD XOR, touch-wake guard, `osal_msg_size` & 100-frame health reset (merged `sched`) |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | Core media dispatcher & inflight `mpr` lock tracker; split submodules [fsys](src/g4host_bridge_fsys.h) (`Fsys_FormatV2`), [dmm](src/g4host_bridge_dmm.h), [avbbc](src/g4host_bridge_avbbc.h) |
+| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Isolated Gen 5 `0x02cf` KV store (`GBK5` + CRC32 + 500ms async debounce coalesce, DISP histogram / Clean HDMI / IEM virtual defaults) |
+| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC streaming bridge, ConflictLock wait, key cache & Micro-HDMI hotplug sync |
 | [src/libObjShim.S](src/libObjShim.S) | Minimal ELF compatibility stub library exporting essential missing Gen 5 entrypoints |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | Standalone host C unit test suite (zero Sony dependencies; tests IPC rewrites, DMM safety, beep remapping, etc.) |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | Standalone host C unit test suite (47 test cases covering IPC, config, DMM, KV, sound remapping, burst fix, etc.) |
 
 ---
 
@@ -113,9 +126,11 @@ flowchart TB
 ZVE10-AppFw/
 ├── src/                      # C/ASM runtime shims, protocol bridge headers, and host unit tests
 ├── tools/
-│   ├── build/                # Input preparation, same-hash ELF symbol renaming, binary patches, ext2 packaging
+│   ├── build/                # Input preparation, same-hash ELF symbol renaming, patches, theme overlay & ext2 packaging
+│   ├── diag/                 # Boot log analyzer & diagnostics
 │   ├── qemu/                 # QEMU (-M zve10) initramfs builder, soft-rasterizer, and Web touch console
 │   └── flash/                # camtool (Jiritsu/MSC), toolkit_fastboot, WBI1-safe differential flasher & recovery
+├── tests/                    # Python regression, config smoke & build/flash unit tests
 ├── manifests/                # Deterministic build manifests (prod_image_manifest.json, rename_plan.json, etc.)
 ├── docs/                     # Architecture diagrams, engineering axioms, extraction, QEMU & flashing guides
 │   └── assets/               # Real-hardware photos, QEMU screencast, and maintainer sponsor QR codes
@@ -155,10 +170,9 @@ uv run python tools/build/prepare_inputs.py `
 ### Step 2: Patch Libraries & Cross-Compile Shims
 
 ```powershell
-# 1. Gen 4 host preprocessing (im.elf relay + libMWF shadow + libIMDB trim)
+# 1. Gen 4 host preprocessing (im.elf relay + libMWF shadow + libIMDB trim; libObj.so stays factory-intact)
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
-uv run python tools/build/patch_libobj.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
 
 # 2. Gen 5 SONAME rewrite & same-hash symbol isolation
@@ -168,14 +182,17 @@ uv run python tools/build/batch_rename_g5.py
 # 3. Cross-compile stub & bootloader shim (e_flags=0x05000002, GLIBC<=2.4)
 uv run --with ziglang python tools/build/build_libobjshim.py
 uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
+# For production real-device release builds without IPC probe logging overhead:
+# uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe
 ```
 
 ### Step 3A: Run Host Unit Tests (No Proprietary Binaries Needed)
 
-Verify IPC rewrites, DMM protections, and beep path mapping locally under Linux / WSL2 / MSYS2:
+Verify all 47 C unit tests and the Python smoke/regression suite locally without proprietary binaries:
 
 ```bash
-gcc -Wall -Wextra -Werror -O2 src/test_bridge_media.c -o /tmp/test_bridge_media && /tmp/test_bridge_media
+gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media
+uv run --with pytest pytest tests -q
 ```
 
 ### Step 3B: Verify Menu & Touch in QEMU (`-M zve10`) Web UI

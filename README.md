@@ -24,7 +24,7 @@
 > 1. **零专有固件分发**：本仓库**不包含**任何索尼专有固件、分区镜像、共享库或 UI 资源（`appFw.so`、`libObj.so`、`nflasha15.bin` 等）。开发者需自行从合法拥有的设备或官方升级包提取基线至本地 `firmware/` 目录（已由 `.gitignore` 忽略）。
 > 2. **保留非索尼开源/刷机载荷**：仓库仅包含非索尼的底层 Fastboot 刷机载荷（`tools/flash/stage2.bin`、`tools/flash/stage2_turbo_cmd25.bin`、`tools/flash/hardware/fastboot_zve10.bin`）与开源 `pmca` 组件（详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
 > 3. **已知功能边界（创意外观 / 自定义 LUT）**：
->    - **创意外观（`FL`、`VV` 等）**：目前仅 UI 菜单可展示，底层 ISP 查找表与渲染管线尚未打通，需开发者自行提取适配（参考：[751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)）。
+>    - **创意外观（`FL`、`VV2`、`IN`、`SH` 等）**：现已默认通过 **`creative_look_pp=1`** 自动合成映射至四代硬件 Picture Profile（`PID 0x4066` 54B）实时出图；五代原厂 ISP 查找表与完整 LUT 管线尚未直接接入（如需原厂级查表可参考 [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)）。
 >    - **自定义 User LUT**：需配合 [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) 的流程进行训练与生成。
 > 4. **刷机前置备份**：执行任何真机写操作前，必须完整备份原厂 `nflasha15.bin`（`/usr`）与 `nflasha5.bin`（`WBI1`），并严格遵守 `0x2C000` 扇区保护规程。
 
@@ -52,12 +52,17 @@
 | **开机直入静态拍照 + 新触控 UI** | ✅ 真机已验证 | 通过 `0x01d6eb5a` 启动分支补丁与 `0x02cf1111` 钳位直入拍照模式，触控与竖向菜单稳定运行 |
 | **静态拍照存盘（`DSC*.JPG`）** | ✅ 真机已验证 | 修复 `osal_msg_size` 池桶 `>=` 判据与 `NID 0x1006` Gen4→Gen5 `+0x20 B` 对齐偏移，`mpr::RecordStill` 返回 `mpr_err = 0` |
 | **手动镜头无镜头释放快门** | ✅ 真机已验证 | `CamUserIf` 消息 `0x4074` 原地协议重写 + `0x4085 = 1` 解锁无镜头快门释放 |
-| **曝光 / ISO / VDF / DISP 联锁** | ✅ 真机已验证 | VDF 透传无超时，曝光三要素、半按快门与 `DISP_MODE_OPTION` 掩码正常联锁（`FL`/`VV` 渲染见上方边界声明） |
+| **曝光 / ISO / VDF / DISP 联锁与直方图** | ✅ 真机已验证 | VDF 透传无超时，曝光三要素、半按快门、`DISP_MODE_OPTION` 掩码及 DISP 实时直方图（`0x02cf0cb0`）正常联锁 |
+| **连拍 `Hi` 崩溃修复与 `Hi+` (11fps)** | ✅ 代码修复 / 待实测 | 拦截 `PID 0x401b` 将五代堆栈专用 `cap_mode=0x21` 改写为四代 `0x01` 消除 2 张后硬复位；`cont_hi_plus=1` 可选将菜单 `Hi` 升级为 ZV-E10 `Hi+`（11fps） |
 | **静态照片回放预览** | ✅ 真机已验证 | `6000×4000` 正常打开；部分滑动缩略图 DMM 池将在独立分支逐项验证，避免破坏主回放 |
-| **五代 `0x02cf` 隔离设置持久化** | 🧪 PR #4 实测中 | 在 `/setting/astra/g5_backup.kv` 实现 `GBK5` + CRC32 写透原子落盘（**绝不触碰原厂 `BACKUP.BIN`**） |
-| **全系统提示音 / 快门音** | 🧪 PR #4 实测中 | 挂钩 `appFw.so GOT[fopen]`（`0x0377ad38`），将 `/usr/share/avsystemsound/*.bin` 映射至 `Dslr_Emnt_*.bin` |
-| **视频录制收尾 / 视频回放 / 关机断电** | 🚧 研发攻坚中 | 推进 `MprIfMcmd::RecSubCmd` / `AVBBC Enc*` 编码桥接、`MprIfMcmd::Play` 命令式播放与 `sen.elf` ↔ PMIC 断电通道 |
-| **自定义皮肤 / HNCS 色彩 / 5GHz Wi-Fi & FTP** | 🔭 长期演进目标 | 在基础拍照/录像/设置/电源闭环完成后逐步推进UI 皮肤定制、色彩工作流与无线传图增强 |
+| **五代 `0x02cf` 隔离设置持久化** | ✅ 已合入实测 | `/setting/astra/g5_backup.kv` 实现 `GBK5` + CRC32 + 500ms 异步合并防抖落盘（**绝不触碰原厂 `BACKUP.BIN`**） |
+| **SD 卡热配置（`astra.ini`）与自动导日志** | ✅ 已合入实测 | 支持 25 项运行配置同步至 `/ASTRA/astra.ini`（EFCS、静音电子后帘 `silent_shutter`、`cont_hi_plus`、防闪烁 `0x4116` 等）并自动导出 `/log/astra/*` 至 `/ASTRA/logs/` |
+| **创意外观 PP 合成与硬件按键 / 翻转屏 / E 卡口** | ✅ 已合入实测 | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B 硬件 PP、顶部 Still/Movie/S&Q 与 W/T 变焦杆、180° 自拍 OSD XOR、E 卡口快门/镜头解锁及镜头补偿自动（`0x40a1..a3`） |
+| **全系统提示音 / 快门音 & 主题叠加工具** | ✅ 已合入实测 | `GOT[fopen]` 映射 `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`；`apply_theme_overlay.py` 支持音效/主题无损叠加与 `--revert` 回退 |
+| **机内格式化 & USB UVC / HDMI / IEM 弹窗** | ✅ 已合入实测 | 桥接 `Fsys_FormatV2`（A 盘安全护栏）、USB UVC/UAC 推流、Micro-HDMI 同步与 Clean HDMI（`hdmi_clean_output`）、抑制 IEM 弹窗（`hide_iem_nag`） |
+| **视频录制与成片合片（`C*.MP4`）** | ✅ 真机已验证 | 隔离五代 `0x02f9` Backup 子系统、适配四代 `0x18 B` `AudioInfo` 步长（解决 `err=0xb`）并以 PrFILE2 `pf2_combine` 实现 `Fsys_Combine` 簇链合片（停录/合片正常） |
+| **WBI 热启动镜像写入** | ⏸️ 排期延后 | 阶段性延后至核心录像闭环之后再统一联调 `nflasha5` `WBI1` 暖启动写入 |
+| **自定义皮肤 / 完整色彩工作流 / 5GHz Wi-Fi & FTP** | 🔭 长期演进目标 | 在基础拍照/录像/设置/电源闭环完成后逐步推进 UI 皮肤定制、色彩工作流与无线传图增强 |
 
 ---
 
@@ -71,8 +76,10 @@ flowchart TB
     end
 
     subgraph Shim["跨代引导与运行时垫片 (src/)"]
-        Loader["appFwBoot_g4host.c\n16 MB 专属栈加载器 · GOT/IPC 总线路由"]
-        Bridges["模块化协议桥接层\nisp / optics / input / media / backup / usb / sched"]
+        Loader["appFwBoot_g4host.c\n16 MB 专属栈调度 · GOT/IPC 路由"]
+        Targets["target_qemu / target_real\nQEMU 与真机平台适配层"]
+        CoreCfg["core_hook (W^X) / astra_config (astra.ini)"]
+        Bridges["模块化协议桥接层\nipc / isp / optics / input / media(fsys,dmm,avbbc) / backup / usb"]
         ObjShim["libObjShim.S\n最小兼容性符号桩"]
     end
 
@@ -83,9 +90,12 @@ flowchart TB
 
     AppFw --> Loader
     LibMp5 --> Loader
+    Loader --> Targets
+    Loader --> CoreCfg
     Loader --> Bridges
     AppFw --> ObjShim
     Bridges --> Host
+    Targets --> Host
     ObjShim --> Host
     Host --> Drivers
 ```
@@ -94,16 +104,19 @@ flowchart TB
 
 | 文件 | 职责说明 |
 | :--- | :--- |
-| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | 核心引导垫片：创建 **16 MB 专属栈线程**（规避 2,730 个 `.init_array` 构造函数栈溢出）、安装 GOT/IPC 钩子、执行 `g4_handoff_real_device` 显存/硬件交接 |
-| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP、曝光参数、`NID 0x1006` 拍照载荷对齐、`0x4074` 原地协议改写与开机强制拍照分支补丁 |
-| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、光学与 MWF 影子继承桥接，兼顾带触点 E 卡口镜头与纯手动镜头 |
-| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | 物理按键（半按快门/REC/菜单）与 Gen 4 原生触控坐标（`0x026c`）协议映射 |
-| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | DMM/DCF 媒体探测、AVBBC 音视频诊断、`avsystemsound` `fopen` 音效路径桥接与 `MprIfMcmd` 接口探测 |
-| `src/g4host_bridge_backup.h` *(PR #4)* | 五代 `0x02cf` 设置隔离 KV 持久化层（`GBK5` + CRC32 + `fsync` + 写透落盘，严禁污染四代 `BACKUP.BIN`） |
-| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB 连接与 PTP/MTP 协议跨代兼容桥接 |
-| [src/g4host_bridge_sched.h](src/g4host_bridge_sched.h) | 线程调度与 `osal_msg_size` 池桶消息兼容辅助 |
+| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | 核心引导垫片（<5,500 行）：创建 **16 MB 专属栈线程**、安装 GOT/IPC 钩子并协调各桥接子模块与目标适配层 |
+| [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | 平台适配拆分：QEMU 软光栅 / UART 注入后端 与 真机 `g4_handoff_real_device` 显存/看门狗/WBI/日志采集后端 |
+| [src/g4host_core_hook.h](src/g4host_core_hook.h) | 单页 W^X 跳板池、Thumb-2 指令边界与 PC 相对预检校验器、`dl_iterate_phdr` 模块基址缓存 |
+| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` 25 项热配置解析、`efcs`/`silent_shutter`/`cont_hi_plus` 等开关、SD 卡双向同步与自动导日志 |
+| [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` 跨代消息改写器：`0x4074`、`0x4049`（无镜头锁）、`0x401b`/`0x400e`（连拍 `Hi` 修复与 `Hi+`）、`0x1006`、`0x2040`、`0x204e` |
+| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP / 色彩模式映射、Creative Look（`FL`/`VV2`/`IN`/`SH`）→ `0x4066` 54B Picture Profile 合成与开机强制拍照补丁 |
+| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E 卡口物理快门/镜头卡口解锁（PRM `0x0bd`/`0x235`）与 MWF 影子继承桥接 |
+| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | Vlog 顶部 Still/Movie/S&Q 键与 W/T 变焦杆、180° 自拍 OSD XOR、触控方向联动、`osal_msg_size` 与 100 帧健康复位（已合并原 `sched`） |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | 媒体管理核心调度与 `mpr` 在途锁追踪；拆分 [fsys](src/g4host_bridge_fsys.h)（含 `Fsys_FormatV2`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) 三子模块 |
+| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | 五代 `0x02cf` 隔离 KV 存储（`GBK5` + CRC32 + 500ms 异步合并防抖，以及直方图 / Clean HDMI / IEM 虚拟默认值） |
+| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC 推流桥接、ConflictLock 等待、按键缓存与 Micro-HDMI 热插拔同步 |
 | [src/libObjShim.S](src/libObjShim.S) | 提供五代依赖的最小 ELF 符号兼容桩（仅导出必要入口） |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | 无专有依赖的宿主机 C 单元测试套件（验证 IPC 载荷改写、DMM 保护、音效路径映射等核心逻辑） |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | 无专有依赖的宿主机 C 单元测试套件（47 项用例，全面覆盖 IPC、热配置、DMM、Backup KV、音效、连拍等逻辑） |
 
 ---
 
@@ -113,9 +126,11 @@ flowchart TB
 ZVE10-AppFw/
 ├── src/                      # C/ASM 运行时垫片、跨代桥接头文件与宿主机单元测试
 ├── tools/
-│   ├── build/                # 输入准备、等长同 Hash 符号重命名、补丁与 300 MB ext2 打包校验
+│   ├── build/                # 输入准备、等长同 Hash 符号重命名、补丁、主题叠加与 300 MB ext2 打包校验
+│   ├── diag/                 # 真机 boot.log 自动诊断与异常分析脚本
 │   ├── qemu/                 # QEMU (-M zve10) initramfs 打包、软光栅与 Web 触控控制台
 │   └── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保护差量刷写与救砖工具
+├── tests/                    # Python 回归、配置键冒烟检查与构建/刷写单测套件
 ├── manifests/                # prod_image_manifest.json、rename_plan.json 等确定性清单
 ├── docs/                     # 架构图、工程公理、固件提取、QEMU 搭建与真机刷写手册
 │   └── assets/               # 真机截图、QEMU 录屏与赞助二维码
@@ -155,10 +170,9 @@ uv run python tools/build/prepare_inputs.py `
 ### Step 2：预处理宿主库与交叉编译垫片
 
 ```powershell
-# 1. 四代宿主预处理（im.elf 后台接力 + libMWF 影子继承 + libIMDB 裁剪）
+# 1. 四代宿主预处理（im.elf 后台接力 + libMWF 影子继承 + libIMDB 裁剪；libObj.so 保持出厂原件）
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
-uv run python tools/build/patch_libobj.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
 
 # 2. 五代库 SONAME 改写与等长同 Hash 符号隔离
@@ -168,14 +182,17 @@ uv run python tools/build/batch_rename_g5.py
 # 3. 交叉编译桩库与跨代引导垫片 (e_flags=0x05000002, GLIBC<=2.4)
 uv run --with ziglang python tools/build/build_libobjshim.py
 uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
+# 真机生产发布包建议关闭 IPC probe 以消除热路径日志开销：
+# uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe
 ```
 
 ### Step 3A：运行宿主机单元测试（零专有固件依赖）
 
-无需任何索尼二进制即可在 Linux / WSL2 / MSYS2 环境验证桥接逻辑：
+无需任何索尼二进制即可在 Linux / WSL2 / MSYS2 环境运行 47 项 C 单元测试与 Python 冒烟回归：
 
 ```bash
-gcc -Wall -Wextra -Werror -O2 src/test_bridge_media.c -o /tmp/test_bridge_media && /tmp/test_bridge_media
+gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media
+uv run --with pytest pytest tests -q
 ```
 
 ### Step 3B：QEMU (`-M zve10`) Web UI 仿真验证

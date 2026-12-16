@@ -9,7 +9,9 @@
   - build_out/libappFwBoot_g5.so（原版五代引导器符号对齐副本）
 """
 import argparse
+from datetime import datetime
 import hashlib
+import re
 import struct
 import subprocess
 import sys
@@ -25,13 +27,36 @@ TARGET_EFLAGS = 0x05000002
 MAX_GLIBC = (2, 4)
 
 
-def compile_and_verify(out_name: str, stack_mb: int, extra_defs: list[str]) -> Path:
+def detect_build_version() -> tuple[str, str]:
+    git_sha = "nogit"
+    try:
+        sha = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if sha:
+            dirty = subprocess.check_output(
+                ["git", "-C", str(ROOT), "status", "--porcelain", "--", "src", "tools/build"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            git_sha = f"{sha}_dirty" if dirty else sha
+    except Exception:
+        pass
+    git_sha = re.sub(r"[^0-9A-Za-z_]", "_", git_sha) or "nogit"
+    build_time = datetime.now().strftime("%Y%m%d_%H%M")
+    return git_sha, build_time
+
+
+def compile_and_verify(out_name: str, stack_mb: int, extra_defs: list[str], git_sha: str, build_time: str) -> Path:
     out = OUT / out_name
     cmd = [
         sys.executable, "-m", "ziglang", "cc", "-target", "arm-linux-gnueabi.2.4",
         "-mcpu=cortex_a9", "-mthumb", "-shared", "-fPIC", "-O2", "-s",
-        "-Wall", "-Wextra", "-Wno-unused-function",
+        "-Wall", "-Wextra",
         "-fvisibility=hidden", f"-DASTRA_STACK_SIZE=({stack_mb}u*1024u*1024u)",
+        f"-DASTRA_GIT_SHA={git_sha}", f"-DASTRA_BUILD_TIME={build_time}",
         *extra_defs,
         "-Wl,-z,lazy", "-Wl,-z,norelro", "-Wl,-z,max-page-size=0x1000",
         "-Wl,-soname,appFwBoot.so", "-o", str(out), str(SRC),
@@ -63,7 +88,7 @@ def compile_and_verify(out_name: str, stack_mb: int, extra_defs: list[str]) -> P
     print(f"[+] {out.name} 导出:", exports)
     print(f"[+] {out.name} 外部依赖:", undef)
     print(f"[+] {out.name} 版本需求:", sorted(vers))
-    expected_exports = {"Application_System_Init"}
+    expected_exports = {"Application_System_Init", "testcmd_scn_init", "testcmd_scn_exit"}
     assert set(exports) == expected_exports, f"导出表异常: {exports}"
     assert not bad, f"存在高于 glibc 2.11 的版本需求: {bad}"
     return out
@@ -81,18 +106,22 @@ def main():
     a = ap.parse_args()
     OUT.mkdir(exist_ok=True)
     probe_defs = ["-DASTRA_ENABLE_IPC_PROBE=0"] if a.no_ipc_probe else []
+    git_sha, build_time = detect_build_version()
+    print(f"[+] Build stamp: git={git_sha} time={build_time}")
 
     outputs: list[Path] = []
     if a.target in ("qemu", "all"):
-        outputs.append(compile_and_verify("appFwBoot.so", a.stack_mb, [*probe_defs]))
+        outputs.append(compile_and_verify("appFwBoot.so", a.stack_mb, [*probe_defs], git_sha, build_time))
     if a.target in ("real", "all"):
-        outputs.append(compile_and_verify("appFwBoot_real.so", a.stack_mb, ["-DZVE10_REAL_DEVICE", *probe_defs]))
+        outputs.append(compile_and_verify("appFwBoot_real.so", a.stack_mb, ["-DZVE10_REAL_DEVICE", *probe_defs], git_sha, build_time))
     if a.target in ("sandbox", "all"):
         outputs.append(
             compile_and_verify(
                 "appFwBoot_sandbox.so",
                 a.stack_mb,
                 ["-DZVE10_REAL_DEVICE", "-DZVE10_USB_SANDBOX", *probe_defs],
+                git_sha,
+                build_time,
             )
         )
 

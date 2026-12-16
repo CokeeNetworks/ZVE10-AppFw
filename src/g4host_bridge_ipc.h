@@ -1,0 +1,374 @@
+/**
+ * @file g4host_bridge_ipc.h
+ * @brief CamUserIf 跨代 OSAL IPC 消息包原地改写/规范化模块 (四代 <-> 五代)
+ *
+ * 从 appFwBoot_g4host.c 抽离的纯协议二进制结构改写函数，供真机注入与主机/ARM
+ * 单元测试共同复用与回归验证：
+ *   1. g5_rewrite_pid_4074_g5_to_g4_inplace  - PID 0x4074 全量设置同步包 (G5 -> G4)
+ *   2. g5_sanitize_pid_4049_nolens_lock     - PID 0x4049 无镜头快门锁放行 (G5 -> G4)
+ *   3. g5_rewrite_nid_204e_g4_to_g5_inplace - NID 0x204e 初始化全量同步包 (G4 -> G5)
+ *   4. g5_rewrite_nid_1006_g4_to_g5         - NID 0x1006 静态拍摄信息通知 (G4 -> G5, +0x20 B)
+ *   5. g5_normalize_nid_2040_gain_inplace   - NID 0x2040 ISO/Gain 索引越界钳位 (G4 -> G5)
+ *   6. g5_sanitize_pid_401b_cap_mode_inplace - PID 0x401b 连拍 cap_mode 0x21->0x01 及可选 Hi+ (G5 -> G4)
+ *   7. g5_apply_pid_400e_cont_hi_plus_inplace / g5_apply_pid_4074_cont_hi_plus_inplace - 连拍 Hi+ 升级
+ */
+
+#ifndef G4HOST_BRIDGE_IPC_H
+#define G4HOST_BRIDGE_IPC_H
+
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+static inline uint32_t g5_ipc_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint16_t g5_ipc_u16le(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+typedef struct {
+    int      nolens_filled;
+    uint16_t pid_4099_before;
+    uint8_t  val_4099_before;
+    uint8_t  val_4099_after;
+    uint16_t pid_40e3;
+    uint8_t  val_40e3;
+    uint16_t pid_4105;
+    uint8_t  val_4105;
+    uint16_t pid_416f;
+    uint8_t  val_416f;
+    uint8_t  val_40a1;
+    uint8_t  val_40a2;
+    uint8_t  val_40a3;
+    uint8_t  val_4116;
+} g5_4074_fix_info_t;
+
+/* PID 0x4074 跨代包原地改写 (兼容 osal_msg_size 池桶尺寸 sz >= 0x704):
+ *   1) 补齐四代 0x4085 (SET_NO_LENS_RELEASE_MODE)=1 @+0x304，解锁手动镜头快门 (保持 0x40b8 @+0x3f1 为 0);
+ *   2) 补齐/覆写四代 0x4099 (SET_FRONT_ESHUTTER) @+0x329 (9B)，默认 1 (开启电子前帘) 或受 EFCS_OFF_PATH 置 0，并观测 0x40e3/0x4105;
+ *   3) 剔除 buf[0x63c] (0x412e 五代第 2 字节)，左移 0x4131..0x416f (0x63 B) 到 +0x63c..+0x69e;
+ *   4) 清零尾部 0x69f..0x703 (0x65 B，清除残余及 8 条五代独有字段 0x4171..0x417a)。
+ */
+static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz, uint8_t want_efcs, uint8_t want_silent, g5_4074_fix_info_t *info)
+{
+    if (info != NULL) {
+        memset(info, 0, sizeof(*info));
+    }
+    if (buf == NULL || sz < 0x704u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4074u) {
+        return 0;
+    }
+    /* 幂等保护：若 +0x63c 处已是 0x4131 说明已完成左移 */
+    if (g5_ipc_u16le(&buf[0x63cu + 2u]) == 0x4131u) {
+        return 0;
+    }
+    if (info != NULL) {
+        info->pid_4099_before = g5_ipc_u16le(&buf[0x329u + 2u]);
+        info->val_4099_before = buf[0x331u];
+        info->val_40a1 = buf[0x369u];
+        info->val_40a2 = buf[0x372u];
+        info->val_40a3 = buf[0x37bu];
+        info->val_4116 = buf[0x5e0u];
+        info->pid_40e3 = g5_ipc_u16le(&buf[0x4b0u + 2u]);
+        info->val_40e3 = buf[0x4b8u];
+        info->pid_4105 = g5_ipc_u16le(&buf[0x567u + 2u]);
+        info->val_4105 = buf[0x56fu];
+    }
+    /* 可选：强制 0x40e3 (SET_SILENT_SHUTTER_MODE)=1，走全电子快门（电子后帘）。 */
+    if (want_silent != 0u) {
+        buf[0x4b8u] = 1u;
+        if (info != NULL) {
+            info->val_40e3 = 1u;
+        }
+    }
+    if (buf[0x304u] == 0u && buf[0x306u] == 0u && buf[0x307u] == 0u) {
+        buf[0x304u] = 5u;
+        buf[0x305u] = 0u;
+        buf[0x306u] = 0x85u;
+        buf[0x307u] = 0x40u;
+        memcpy(&buf[0x308u], &buf[4], 4u);
+        buf[0x30cu] = 1u;
+        if (info != NULL) {
+            info->nolens_filled = 1;
+        }
+    }
+    /* 补齐/覆写四代 0x4099 (SET_FRONT_ESHUTTER) @+0x329 (9B): 默认开启电子前帘(1)避免机械双响，存在 EFCS_OFF_PATH 时置 0 */
+    buf[0x329u] = 5u;
+    buf[0x32au] = 0u;
+    buf[0x32bu] = 0x99u;
+    buf[0x32cu] = 0x40u;
+    memcpy(&buf[0x32du], &buf[4], 4u);
+    buf[0x331u] = want_efcs;
+    if (info != NULL) {
+        info->val_4099_after = want_efcs;
+    }
+    memmove(buf + 0x63cu, buf + 0x63du, 0x63u);
+    memset(buf + 0x69fu, 0, 0x704u - 0x69fu);
+    if (info != NULL) {
+        info->pid_416f = g5_ipc_u16le(&buf[0x696u + 2u]);
+        info->val_416f = buf[0x69eu];
+    }
+    return 1;
+}
+
+/* 镜头光学补偿全自动注入 (0x40a1 阴影 / 0x40a2 色差 / 0x40a3 畸变 @+0x361/+0x36a/+0x373, 各 9B) */
+static inline int g5_apply_pid_4074_lens_comp_inplace(uint8_t *buf, uint32_t sz, int force_auto)
+{
+    if (!force_auto || buf == NULL || sz < 0x704u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4074u) {
+        return 0;
+    }
+    static const uint32_t k_offs[3] = { 0x361u, 0x36au, 0x373u };
+    static const uint16_t k_pids[3] = { 0x40a1u, 0x40a2u, 0x40a3u };
+    for (int i = 0; i < 3; i++) {
+        uint32_t off = k_offs[i];
+        buf[off + 0u] = 5u;
+        buf[off + 1u] = 0u;
+        buf[off + 2u] = (uint8_t)(k_pids[i] & 0xffu);
+        buf[off + 3u] = (uint8_t)(k_pids[i] >> 8);
+        memcpy(&buf[off + 4u], &buf[4], 4u);
+        buf[off + 8u] = 1u; /* AUTO */
+    }
+    return 1;
+}
+
+/* NID 0x204e 跨代包原地重排 (兼容池桶尺寸 sz >= 0x5b9):
+ * 补齐 0x2037 缺失第 6 字节 (buf[0x20a] 补 0)，顺移 0x2038..0x20b3 并用 0x20b5 空项替换五代移除的 0x20b4
+ */
+static inline int g5_rewrite_nid_204e_g4_to_g5_inplace(uint8_t *buf, uint32_t sz)
+{
+    if (buf == NULL || sz < 0x5b9u) {
+        return 0;
+    }
+    if (buf[0] != 6u || g5_ipc_u16le(&buf[2]) != 0x204eu) {
+        return 0;
+    }
+    /* 幂等保护：若 +0x5b0 处已是 0x20b5 说明已完成重排 */
+    if (g5_ipc_u16le(&buf[0x5b0u + 2u]) == 0x20b5u) {
+        return 0;
+    }
+    static const uint8_t k_nid_20b5[9] = { 0x06u, 0x00u, 0xb5u, 0x20u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+    uint8_t tmp[0x5b9u];
+    memcpy(tmp, buf, 0x20au);
+    tmp[0x20au] = 0u;
+    memcpy(tmp + 0x20bu, buf + 0x20au, 0x3a5u);
+    memcpy(tmp + 0x5b0u, k_nid_20b5, 9u);
+    memcpy(buf, tmp, 0x5b9u);
+    return 1;
+}
+
+/* NID 0x1006 (NID_STILL_INFO_NOTIFY) 四代->五代结构对齐:
+ * 四代 raw_info (+0x164) 长 0x120 B，总长 0x2ac (684 B)，format_selector 在 +0x288；
+ * 五代 raw_info (+0x164) 长 0x140 B (+0x20 B)，总长 0x2cc (716 B)，format_selector 在 +0x2a8。
+ * 若不后移 0x20 B，五代把 +0x2a8 当作 format_selector 并落入 NONE(3)，导致 mpr_RecordStill(J0=0,R0=0) -> err 0x3。
+ */
+static inline int g5_rewrite_nid_1006_g4_to_g5(const uint8_t *in, uint32_t in_sz, uint8_t *out, uint32_t *out_sz)
+{
+    if (in == NULL || out == NULL || in_sz < 0x2acu) {
+        return 0;
+    }
+    if (in[0] != 4u || g5_ipc_u16le(&in[2]) != 0x1006u) {
+        return 0;
+    }
+    uint32_t g4_fmt = g5_ipc_u32le(&in[0x288u]);
+    if (g4_fmt > 2u) {
+        return 0;
+    }
+    memcpy(out, in, 0x284u);
+    memset(out + 0x284u, 0, 0x20u);
+    memcpy(out + 0x2a4u, in + 0x284u, 0x28u);
+    if (out_sz != NULL) {
+        *out_sz = 0x2ccu;
+    }
+    return 1;
+}
+
+/* 拦截 CamUserIf PID 0x4049 (PID_SET_RELEASE_LOCK, mask=0x200000 缺省无镜头锁):
+ * 当有效 setting_release_wo_lens == 0 (ENABLE) 且 UI 仍尝试下发无镜头锁 (enable=1) 时改写为 0。 */
+static inline int g5_sanitize_pid_4049_nolens_lock(uint8_t *buf, uint32_t sz, uint8_t effective_release_wo_lens)
+{
+    if (buf == NULL || sz < 13u || effective_release_wo_lens != 0u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4049u) {
+        return 0;
+    }
+    if (g5_ipc_u32le(&buf[8]) != 0x200000u || buf[12] != 1u) {
+        return 0;
+    }
+    buf[12] = 0u;
+    return 1;
+}
+
+/* 规范化 NID 0x2040 (NID_GAIN): 越界 gain_idx 钳位至 [0x07, 0x2f] 且清零 mode_flag */
+static inline int g5_normalize_nid_2040_gain_inplace(
+    uint8_t *buf, uint32_t sz,
+    uint8_t *out_raw_idx, uint8_t *out_raw_flag, uint8_t *out_norm_idx)
+{
+    if (buf == NULL || (sz != 0u && sz < 10u)) {
+        return 0;
+    }
+    if (buf[0] != 6u || g5_ipc_u16le(&buf[2]) != 0x2040u) {
+        return 0;
+    }
+    uint8_t raw_idx = buf[8];
+    uint8_t raw_flag = buf[9];
+    if (raw_idx >= 0x07u && raw_idx <= 0x2fu && raw_flag == 0u) {
+        return 0;
+    }
+    uint8_t norm_idx = (raw_idx < 0x07u) ? 0x07u : ((raw_idx > 0x2fu) ? 0x2fu : raw_idx);
+    buf[8] = norm_idx;
+    buf[9] = 0u;
+    if (out_raw_idx != NULL)  *out_raw_idx  = raw_idx;
+    if (out_raw_flag != NULL) *out_raw_flag = raw_flag;
+    if (out_norm_idx != NULL) *out_norm_idx = norm_idx;
+    return 1;
+}
+
+/* 防闪烁模式覆写 (PID 0x4116 @+0x5d8, 9B): force_on!=0 时强制 开启(1) */
+static inline int g5_apply_pid_4074_anti_flicker_inplace(uint8_t *buf, uint32_t sz, int force_on)
+{
+    if (!force_on || buf == NULL || sz < 0x704u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4074u) {
+        return 0;
+    }
+    buf[0x5d8u + 0u] = 5u;
+    buf[0x5d8u + 1u] = 0u;
+    buf[0x5d8u + 2u] = 0x16u;
+    buf[0x5d8u + 3u] = 0x41u;
+    memcpy(&buf[0x5d8u + 4u], &buf[4], 4u);
+    buf[0x5e0u] = 1u;
+    return 1;
+}
+
+/* 规范化 PID 0x401b (PID_SET_CAP_MODE, G5 -> G4):
+ *   1) 五代 ZV-1M2 连拍 Hi 下发 cap_mode=0x21 (堆栈高速管线)，四代 ZV-E10 ExcConf[0x40]=0 不支持 0x21，
+ *      直接下发会导致实拍 2 张后底层硬复位；必须改写为四代合法的 0x01。
+ *   2) 当 map_hi_to_hi_plus!=0 且 cap_mode==0x01、cont_speed==0 (Hi) 时，升级为 3 (ZV-E10 Hi+ 11fps)。
+ */
+static inline int g5_sanitize_pid_401b_cap_mode_inplace(
+    uint8_t *buf, uint32_t sz, int map_hi_to_hi_plus,
+    uint8_t *out_orig_cap, uint8_t *out_new_cap,
+    uint8_t *out_orig_spd, uint8_t *out_new_spd)
+{
+    if (buf == NULL || (sz != 0u && sz < 10u)) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x401bu) {
+        return 0;
+    }
+    uint8_t orig_cap = buf[8];
+    uint8_t orig_spd = buf[9];
+    uint8_t new_cap  = orig_cap;
+    uint8_t new_spd  = orig_spd;
+    if (new_cap == 0x21u) {
+        new_cap = 0x01u;
+    }
+    if (map_hi_to_hi_plus != 0 && new_cap == 0x01u && new_spd == 0u) {
+        new_spd = 3u;
+    }
+    if (new_cap == orig_cap && new_spd == orig_spd) {
+        return 0;
+    }
+    buf[8] = new_cap;
+    buf[9] = new_spd;
+    if (out_orig_cap != NULL) *out_orig_cap = orig_cap;
+    if (out_new_cap != NULL)  *out_new_cap  = new_cap;
+    if (out_orig_spd != NULL) *out_orig_spd = orig_spd;
+    if (out_new_spd != NULL)  *out_new_spd  = new_spd;
+    return 1;
+}
+
+/* 可选：将独立 PID 0x400e (PID_SET_DRIVE_MODE) 中连拍 Hi (drive=1, spd=0) 升级为 ZV-E10 Hi+ (spd=3) */
+static inline int g5_apply_pid_400e_cont_hi_plus_inplace(
+    uint8_t *buf, uint32_t sz, int map_hi_to_hi_plus,
+    uint8_t *out_orig_spd, uint8_t *out_new_spd)
+{
+    if (!map_hi_to_hi_plus || buf == NULL || (sz != 0u && sz < 10u)) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x400eu) {
+        return 0;
+    }
+    if (buf[8] != 1u || buf[9] != 0u) {
+        return 0;
+    }
+    buf[9] = 3u;
+    if (out_orig_spd != NULL) *out_orig_spd = 0u;
+    if (out_new_spd != NULL)  *out_new_spd  = 3u;
+    return 1;
+}
+
+/* 可选：将全量同步包 PID 0x4074 @+0x4a 内嵌 PID 0x400e 中连拍 Hi (drive=1, spd=0) 升级为 Hi+ (spd=3) */
+static inline int g5_apply_pid_4074_cont_hi_plus_inplace(uint8_t *buf, uint32_t sz, int map_hi_to_hi_plus)
+{
+    if (!map_hi_to_hi_plus || buf == NULL || sz < 0x704u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4074u) {
+        return 0;
+    }
+    if (buf[0x4au] == 5u && g5_ipc_u16le(&buf[0x4au + 2u]) == 0x400eu &&
+        buf[0x4au + 8u] == 1u && buf[0x4au + 9u] == 0u) {
+        buf[0x4au + 9u] = 3u;
+        return 1;
+    }
+    return 0;
+}
+
+/* NID 0x1006 1s 滑动窗口高频连拍水位统计 */
+typedef struct {
+    uint32_t total;
+    uint32_t inplace;
+    uint32_t realloc_cnt;
+    uint32_t skip;
+    uint32_t short_pkt;
+    uint64_t win_start_ms;
+    uint32_t win_cnt;
+    uint32_t peak_per_sec;
+} g5_nid_1006_burst_stats_t;
+
+static inline uint32_t g5_nid_1006_record_burst(
+    g5_nid_1006_burst_stats_t *st, uint64_t now_ms, int outcome)
+{
+    if (!st) return 0u;
+    st->total++;
+    switch (outcome) {
+        case 1: st->inplace++;     break;
+        case 2: st->realloc_cnt++; break;
+        case 3: st->skip++;        break;
+        case 4: st->short_pkt++;   break;
+        default: break;
+    }
+    if (st->win_start_ms == 0ULL || now_ms < st->win_start_ms ||
+        (now_ms - st->win_start_ms) >= 1000ULL) {
+        st->win_start_ms = now_ms;
+        st->win_cnt = 1u;
+    } else {
+        st->win_cnt++;
+    }
+    if (st->win_cnt > st->peak_per_sec) {
+        st->peak_per_sec = st->win_cnt;
+    }
+    return st->peak_per_sec;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* G4HOST_BRIDGE_IPC_H */

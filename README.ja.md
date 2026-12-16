@@ -24,7 +24,7 @@
 > 1. **プロプライエタリファームウェアの非同梱**：本リポジトリにはソニー独自のファームウェア、パーティションダンプ、共有ライブラリ、UI アセット（`appFw.so`、`libObj.so`、`nflasha15.bin` 等）は**一切含まれていません**。開発者自身の正当な実機または公式アップデータからローカルの `firmware/` ディレクトリ（`.gitignore` 指定済み）へ抽出してください。
 > 2. **同梱されている非ソニー製ペイロード**：非ソニー製の低レベル書き込み補助ペイロード（`tools/flash/stage2.bin`、`tools/flash/stage2_turbo_cmd25.bin`、`tools/flash/hardware/fastboot_zve10.bin`）およびオープンソース `pmca` コンポーネントのみ同梱しています（詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照）。
 > 3. **既知の制約（クリエイティブルック / カスタム LUT）**：
->    - **クリエイティブルック（`FL`、`VV` 等）**：現時点では UI メニュー表示のみ対応しており、下層の ISP ルックアップテーブルと描画パイプラインは未接続です。別機種からの抽出・適合が必要です（参考：[751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)）。
+>    - **クリエイティブルック（`FL`、`VV2`、`IN`、`SH` 等）**：デフォルト有効の **`creative_look_pp=1`** により Gen 4 ハードウェア Picture Profile（`PID 0x4066` 54B）へ自動合成されます。Gen 5 純正 ISP ルックアップテーブル自体は未接続です（LUT ベース実装は [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) を参照）。
 >    - **カスタム User LUT**：[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) のパイプラインを用いた学習・生成が必要です。
 > 4. **書き込み前の必須バックアップ**：実機への書き込み操作前には必ず純正 `nflasha15.bin`（`/usr`）および `nflasha5.bin`（`WBI1`）の完全バックアップを取得し、`0x2C000` セクタ保護ルールを厳守してください。
 
@@ -52,11 +52,16 @@
 | **静止画モード起動 + 新タッチ UI** | ✅ 実機検証済み | `0x01d6eb5a` 分岐パッチと `0x02cf1111` クランプにより静止画モードで起動。タッチ・縦型メニュー安定動作 |
 | **静止画 SD 保存（`DSC*.JPG`）** | ✅ 実機検証済み | `osal_msg_size` プールバケット `>=` 判定および `NID 0x1006` Gen4→Gen5 `+0x20 B` アラインメント修正により `mpr_err = 0` で保存成功 |
 | **マニュアルレンズ（レンズなしレリーズ）** | ✅ 実機検証済み | `CamUserIf` `0x4074` インプレース書き換え + `0x4085 = 1` によりレリーズ許可を解除 |
-| **露出 / ISO / VDF / DISP 連動** | ✅ 実機検証済み | VDF パススルータイムアウト 0 回、半押し・露出 3 要素・`DISP_MODE_OPTION` マスク正常連動（`FL`/`VV` 描画除く） |
+| **露出 / ISO / VDF / DISP 連動＆ヒストグラム** | ✅ 実機検証済み | VDF パススルータイムアウト 0 回、半押し・露出 3 要素・`DISP_MODE_OPTION`・DISP リアルタイムヒストグラム（`0x02cf0cb0`）正常動作 |
+| **連写 `Hi` クラッシュ修正 & `Hi+` (11fps)** | ✅ 修正済み / 検証待ち | `PID 0x401b` の積層 CMOS 用 `cap_mode=0x21` を `0x01` へ書き換えて 2 枚後のハードリセットを解消。`cont_hi_plus=1` でメニュー `Hi` を ZV-E10 `Hi+` (11fps) 化可能 |
 | **静止画再生プレビュー** | ✅ 実機検証済み | 6000×4000 デコード動作。サムネイルスワイプ用 DMM プール再マップは再生安定性保護のため別ブランチへ分離 |
-| **Gen 5 `0x02cf` 隔離設定永続化** | 🧪 PR #4 検証中 | `/setting/astra/g5_backup.kv` へ `GBK5` + CRC32 アトミックライトスルー保存（**純正 `BACKUP.BIN` には一切触れない設計**） |
-| **システム電子音 / シャッター音** | 🧪 PR #4 検証中 | `appFw.so GOT[fopen]`（`0x0377ad38`）フックにより `/usr/share/avsystemsound/*.bin` を `Dslr_Emnt_*.bin` へリダイレクト |
-| **動画録画停止 / 動画再生 / PMIC 電源断** | 🚧 開発中 | `MprIfMcmd::RecSubCmd` / `AVBBC Enc*`、`MprIfMcmd::Play` 命令式プレイヤー、`sen.elf` ↔ PMIC 電源断経路を解析・実装中 |
+| **Gen 5 `0x02cf` 隔離設定永続化** | ✅ 統合済み | `/setting/astra/g5_backup.kv` へ `GBK5` + CRC32 + 500ms 非同期デバウンス保存（**純正 `BACKUP.BIN` には一切触れない設計**） |
+| **SD カード熱設定（`astra.ini`）＆自動ログ出力** | ✅ 統合済み | `/ASTRA/astra.ini` で 25 個の実行時キー（EFCS・電子後幕静音 `silent_shutter`・`cont_hi_plus`・フリッカーレス `0x4116` 等）を同期し `/ASTRA/logs/` へ自動書き出し |
+| **Creative Look PP 合成 / 物理キー / 自撮り / E マウント** | ✅ 統合済み | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B PP 合成、天面 Still/Movie/S&Q ＆ W/T ズーム、180° 自撮り OSD XOR、E マウント/レンズ補正自動（`0x40a1..a3`） |
+| **システム電子音 / シャッター音 & テーマ重ね合わせ** | ✅ 統合済み | `GOT[fopen]` で `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin` にマップ。`apply_theme_overlay.py` で無損失適用・`--revert` 復元 |
+| **カメラ内フォーマット & USB UVC / HDMI / IEM 抑制** | ✅ 統合済み | `Fsys_FormatV2` 安全ブリッジ、USB UVC/UAC ストリーミング、Micro-HDMI 同期・Clean HDMI（`hdmi_clean_output`）、IEM ポップアップ抑制（`hide_iem_nag`） |
+| **動画録画＆結合出力（`C*.MP4`）** | ✅ 実機検証済み | Gen 5 `0x02f9` Backup サブシステム分離、Gen 4 `0x18 B` `AudioInfo` ストライド適合（`err=0xb` 解消）、PrFILE2 `pf2_combine` による `Fsys_Combine` 結合実装で録画・保存完了（`f9b76a5`） |
+| **WBI ウォームブートイメージ生成** | ⏸️ 延期中 | 動画録画の完結後に `nflasha5` `WBI1` 書込み検証を再開予定 |
 | **カスタムスキン / 色彩ワークフロー / 5GHz Wi-Fi & FTP** | 🔭 長期目標 | 録画・再生・設定永続化・電源断の基盤完成後に順次展開予定 |
 
 ---
@@ -71,8 +76,10 @@ flowchart TB
     end
 
     subgraph Shim["世代間ブートローダー＆ランタイムシム (src/)"]
-        Loader["appFwBoot_g4host.c\n16 MB 専用スタックローダー · GOT/IPC ルーター"]
-        Bridges["モジュール別プロトコルブリッジ\nisp / optics / input / media / backup / usb / sched"]
+        Loader["appFwBoot_g4host.c\n16 MB 専用スタックコーディネータ · GOT/IPC ルーター"]
+        Targets["target_qemu / target_real\nQEMU＆実機プラットフォームアダプタ"]
+        CoreCfg["core_hook (W^X) / astra_config (astra.ini)"]
+        Bridges["モジュール別プロトコルブリッジ\nipc / isp / optics / input / media(fsys,dmm,avbbc) / backup / usb"]
         ObjShim["libObjShim.S\n最小互換シンボルスタブ"]
     end
 
@@ -83,9 +90,12 @@ flowchart TB
 
     AppFw --> Loader
     LibMp5 --> Loader
+    Loader --> Targets
+    Loader --> CoreCfg
     Loader --> Bridges
     AppFw --> ObjShim
     Bridges --> Host
+    Targets --> Host
     ObjShim --> Host
     Host --> Drivers
 ```
@@ -94,16 +104,19 @@ flowchart TB
 
 | ファイル | 役割 |
 | :--- | :--- |
-| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | メインシムローダー：**16 MB 専用スタックスレッド**生成（2,730 個の `.init_array` コンストラクタによる溢れ回避）、GOT/IPC フック、`g4_handoff_real_device` 実行 |
-| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP・露出変換、`NID 0x1006` 撮影ペイロード整合、`0x4074` インプレース書き換え、強制静止画起動パッチ |
-| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | 電子接点 E マウント／マニュアルレンズ両対応の VDF・光学・`libMWF.so` シャドウ継承ブリッジ |
-| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | 物理ボタン（半押し・REC・MENU）および Gen 4 タッチ座標（`0x026c`）プロトコル変換 |
-| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | DMM/DCF プローブ、AVBBC 診断、`avsystemsound` `fopen` 音声パスブリッジ、`MprIfMcmd` 検査 |
-| `src/g4host_bridge_backup.h` *(PR #4)* | Gen 5 `0x02cf` 隔離 KV ストア（`GBK5` + CRC32 + `fsync` ライトスルー；純正 `BACKUP.BIN` と完全分離） |
-| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB 接続および PTP/MTP 世代間互換ブリッジ |
-| [src/g4host_bridge_sched.h](src/g4host_bridge_sched.h) | スケジューリングおよび `osal_msg_size` プールバケット互換補助 |
+| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | メインシムコーディネータ（<5,500 行）：**16 MB 専用スタックスレッド**生成、GOT/IPC フック統合、サブモジュール連携 |
+| [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | プラットフォームアダプタ：QEMU ソフトラスタライザ／UART 入力 と 実機 `g4_handoff_real_device` 表示・WDT・WBI・ログ回収 |
+| [src/g4host_core_hook.h](src/g4host_core_hook.h) | 単一ページ W^X トランポリンプール、Thumb-2 命令/PC 相対検証器、`dl_iterate_phdr` ベースキャッシュ |
+| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` 25 キー設定パーサ（`efcs`/`silent_shutter`/`cont_hi_plus` 等）、SD 同期＆自動ログ出力 |
+| [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` 書き換え：`0x4074`、`0x4049`（レンズなしロック解除）、`0x401b`/`0x400e`（連写 `Hi` 修正＆`Hi+`）、`0x1006`、`0x2040`、`0x204e` |
+| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP・カラーモード変換、Creative Look（`FL`/`VV2`/`IN`/`SH`）→ `0x4066` 54B PP 合成、強制静止画起動パッチ |
+| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E マウントシャッター/レンズロック解除（PRM `0x0bd`/`0x235`）、`libMWF.so` シャドウ継承ブリッジ |
+| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | 天面 Still/Movie/S&Q キー＆W/T ズーム、180° 自撮り OSD XOR、タッチ連動、`osal_msg_size`・100 フレーム正常リセット（`sched` 統合） |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | メディア管理ディスパッチャ＆`mpr` ロック追跡。[fsys](src/g4host_bridge_fsys.h)（`Fsys_FormatV2`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) へ分割 |
+| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Gen 5 `0x02cf` 隔離 KV ストア（`GBK5` + CRC32 + 500ms 非同期デバウンス保存、ヒストグラム/Clean HDMI/IEM 既定値） |
+| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC ストリーミングブリッジ、ConflictLock 待機、キーキャッシュ＆Micro-HDMI 同期 |
 | [src/libObjShim.S](src/libObjShim.S) | Gen 5 依存の最小 ELF 互換スタブライブラリ |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | ソニー独自バイナリ不要のホスト C 単体テスト（IPC 書き換え・DMM 保護・音声パス解決等を検証） |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | ソニー独自バイナリ不要のホスト C 単体テスト（47 項目：IPC・設定・DMM・KV・音声パス・連写修正等を検証） |
 
 ---
 
@@ -113,9 +126,11 @@ flowchart TB
 ZVE10-AppFw/
 ├── src/                      # C/ASM ランタイムシム、プロトコルブリッジヘッダ、ホスト単体テスト
 ├── tools/
-│   ├── build/                # 入力準備、同一 Hash シンボル改名、バイナリパッチ、300 MB ext2 ビルド検証
+│   ├── build/                # 入力準備、同一 Hash シンボル改名、パッチ、テーマ重ね合わせ、300 MB ext2 検証
+│   ├── diag/                 # 実機 boot.log 自動診断・異常解析スクリプト
 │   ├── qemu/                 # QEMU (-M zve10) initramfs 生成、ソフトラスタライザ＆Web タッチコンソール
 │   └── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保護差分フラッシュ＆復旧ツール
+├── tests/                    # Python 回帰・設定キー スモークチェック・ビルド/フラッシュ単体テスト
 ├── manifests/                # prod_image_manifest.json、rename_plan.json 等の確定マニフェスト
 ├── docs/                     # アーキテクチャ図、設計公理、抽出・QEMU・実機書き込みガイド
 │   └── assets/               # 実機スクリーンショット、QEMU 録画、スポンサー QR コード
@@ -155,10 +170,9 @@ uv run python tools/build/prepare_inputs.py `
 ### Step 2：ライブラリ前処理とシムのクロスコンパイル
 
 ```powershell
-# 1. Gen 4 ホスト前処理 (im.elf リレー起動 + libMWF シャドウ継承 + libIMDB トリム)
+# 1. Gen 4 ホスト前処理 (im.elf リレー起動 + libMWF シャドウ継承 + libIMDB トリム; libObj.so は純正維持)
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
-uv run python tools/build/patch_libobj.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
 
 # 2. Gen 5 SONAME 書き換え＆等長同一 Hash シンボル分離
@@ -168,14 +182,17 @@ uv run python tools/build/batch_rename_g5.py
 # 3. スタブ＆世代間ブートローダーシムのクロスビルド (e_flags=0x05000002, GLIBC<=2.4)
 uv run --with ziglang python tools/build/build_libobjshim.py
 uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
+# 実機リリース時は IPC probe ログ負荷を抑えるため以下を推奨：
+# uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe
 ```
 
 ### Step 3A：ホスト単体テストの実行（独自バイナリ不要）
 
-ソニー独自バイナリなしで Linux / WSL2 / MSYS2 環境にてブリッジロジックを検証できます：
+ソニー独自バイナリなしで 47 項目の C 単体テストおよび Python スモーク回帰テストを実行できます：
 
 ```bash
-gcc -Wall -Wextra -Werror -O2 src/test_bridge_media.c -o /tmp/test_bridge_media && /tmp/test_bridge_media
+gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media
+uv run --with pytest pytest tests -q
 ```
 
 ### Step 3B：QEMU (`-M zve10`) Web UI でのメニュー・タッチ検証

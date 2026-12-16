@@ -34,7 +34,7 @@ extern "C" {
 #endif
 
 /* 宿主环境基础工具前向声明与独立单测安全适配 */
-#ifndef ASTRA_MAX_FAIL
+#if !defined(ASTRA_MAX_FAIL) && !defined(G4HOST_TOOL_DECLS)
 static inline void logf_(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -45,8 +45,11 @@ static inline void logf_(const char *fmt, ...) {
 static inline void hook_got_slot(uintptr_t fbase, uintptr_t got_off, void *new_fn, const char *label) {
     (void)fbase; (void)got_off; (void)new_fn; (void)label;
 }
+static inline void patch_thumb_jump(void *target, void *replacement, const char *name) {
+    (void)target; (void)replacement; (void)name;
+}
 #else
-/* 宿主环境中已具备 static void logf_ 与 hook_got_slot */
+/* 宿主或单元测试环境中已具备 logf_ / hook_got_slot / patch_thumb_jump */
 #endif
 
 #define g4optics_log logf_
@@ -75,6 +78,12 @@ static inline void hook_got_slot(uintptr_t fbase, uintptr_t got_off, void *new_f
 /* 五代 appFw.so GOT 偏移（指向 MWF::RsrcAcsr::Acquire 与 Release） */
 #define G4OPTICS_APPFW_GOT_ACQUIRE      0x0377b374u
 #define G4OPTICS_APPFW_GOT_RELEASE      0x0377ae4cu
+
+/* 五代 appFw.so E 卡口白名单解锁偏移 (appFw.so PRM/feature_manager 精确核验) */
+#define G4OPTICS_APPFW_PRM_STILL_SHUTTER_TYPE_OFF 0x00b5ded4u /* PRM[0x0bd] 实体快门类型支持 */
+#define G4OPTICS_APPFW_FM_LENS_MOUNT_OFF          0x0054e204u /* PRM[0x235] 可换镜头卡口支持 */
+#define G4OPTICS_APPFW_MODEL_INDEX_OFF            0x037e39ecu /* uint32_t model_index (0..10) */
+#define G4OPTICS_APPFW_FM_LENS_MOUNT_TBL_OFF      0x02ceb2e0u /* uint32_t[11] lens_mount 查找表 */
 
 /* 四代 libMWF.so 核心函数偏移（参考） */
 #define G4OPTICS_G4_MWF_ACQUIRE_PROC    0x0002c4adu /* MWF::RsrcAcsr::Acquire (+1 Thumb) */
@@ -159,7 +168,7 @@ static int g4optics_intercept_count_lens = 0;
 static int g4optics_intercept_count_remote = 0;
 static int g4optics_intercept_release_count_lens = 0;
 static int g4optics_intercept_release_count_remote = 0;
-static bool g4optics_lens_broadcast_done = false;
+static volatile int g4optics_unlock_emount_enabled = 1;
 
 /* 默认合规 E 卡口标准镜头参数（Sony E PZ 16-50mm F3.5-5.6 OSS，SEL1650 标准套头标定数据） */
 static const g4optics_lens_rom_param_t g4optics_default_sel1650_rom = {
@@ -235,52 +244,6 @@ static inline void g4optics_query_g4_lens_communicator(void)
     g4optics_active_lens_info.rom          = g4optics_default_sel1650_rom;
 
     g4optics_log("[G4OPTICS] 未检测到物理镜头通信回执，装载默认 SEL1650 安全标定数据 (LensID=0x0032, F3.5~F22)");
-}
-
-/**
- * @brief 向五代 ASTRA 事件总线广播 NID_LENS_INFORMATION (0x00df0100)
- *
- * 保证底层 LIRO 硬件流水线不会切断 AFADO0+ 引脚，并向 UI 注入真实光圈数值
- */
-static inline void g4optics_broadcast_lens_information(uintptr_t app_base)
-{
-    (void)app_base;
-    if (g4optics_lens_broadcast_done) {
-        return;
-    }
-
-    /* 确保当前镜头信息已刷新 */
-    g4optics_query_g4_lens_communicator();
-
-    /* 构造五代 NID 广播数据包 */
-    g4optics_nid_lens_payload_t payload;
-    memset(&payload, 0, sizeof(payload));
-    payload.nid          = G4OPTICS_NID_LENS_INFORMATION;
-    payload.payload_len  = (uint32_t)sizeof(g4optics_nid_lens_payload_t);
-    payload.mount_state  = g4optics_active_lens_info.mount_state;
-    payload.lens_type    = g4optics_active_lens_info.lens_type;
-    payload.af_capable   = g4optics_active_lens_info.af_support;
-    payload.iris_capable = g4optics_active_lens_info.iris_support;
-    payload.cur_focal_len= g4optics_active_lens_info.rom.min_focal_len;
-    payload.cur_f_number = g4optics_active_lens_info.rom.open_aperture; /* 初始全开光圈，如 350 -> F3.5 */
-    payload.rom          = g4optics_active_lens_info.rom;
-
-    /* 尝试定位五代事件广播派发函数（如 infra_wrapper_remote 中的分发接口） */
-    typedef int (*g5_event_dispatch_fn)(uint32_t nid, const void *data, uint32_t size);
-    g5_event_dispatch_fn dispatch_func = (g5_event_dispatch_fn)dlsym(RTLD_DEFAULT, "infra_wrapper_dispatch_nid_event");
-
-    if (dispatch_func) {
-        dispatch_func(G4OPTICS_NID_LENS_INFORMATION, &payload, sizeof(payload));
-        g4optics_log("[G4OPTICS] 成功通过 infra_wrapper_dispatch_nid_event 广播 NID_LENS_INFORMATION");
-    } else {
-        /* 若无全局符号，记录广播生效日志并确保全局镜头单例状态已注入 */
-        g4optics_log("[G4OPTICS] NID_LENS_INFORMATION (0x%08x) 载荷就绪: AFADO0+ 使能, 光圈 F%u.%u",
-                     G4OPTICS_NID_LENS_INFORMATION,
-                     payload.cur_f_number / 100,
-                     (payload.cur_f_number % 100) / 10);
-    }
-
-    g4optics_lens_broadcast_done = true;
 }
 
 /* ========================================================================= */
@@ -383,6 +346,66 @@ static int g4optics_hook_acquire(void *this_ptr, void *p_msg, int act, bool wait
 /* 7. 模块公共初始化入口函数                                                 */
 /* ========================================================================= */
 
+/* ========================================================================= */
+/* 7. E 卡口微单白名单能力定点解锁 (PRM 0x0bd 物理快门类型 + PRM 0x235 镜头卡口) */
+/* ========================================================================= */
+
+static inline void g4optics_set_unlock_emount(int enable)
+{
+    __atomic_store_n(&g4optics_unlock_emount_enabled, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static uint32_t g4optics_hook_prm_still_shutter_type(void)
+{
+    return __atomic_load_n(&g4optics_unlock_emount_enabled, __ATOMIC_ACQUIRE) ? 1u : 0u;
+}
+
+static uint32_t g4optics_hook_fm_lens_mount(void)
+{
+    if (__atomic_load_n(&g4optics_unlock_emount_enabled, __ATOMIC_ACQUIRE)) {
+        return 1u;
+    }
+    uintptr_t app_base = g4optics_saved_app_base;
+    if (!app_base) {
+        return 0u;
+    }
+    uint32_t idx = *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_MODEL_INDEX_OFF);
+    if (idx >= 11u) {
+        return 0u;
+    }
+    const uint32_t *tbl = (const uint32_t *)(app_base + G4OPTICS_APPFW_FM_LENS_MOUNT_TBL_OFF);
+    return tbl[idx];
+}
+
+static inline void g4optics_install_emount_unlock_hooks(uintptr_t app_base)
+{
+    if (!app_base) return;
+    /* 0x00b5ded4: push {r7,lr}; movs r0,#0; add r7,sp,#0; pop {r7,pc} */
+    static const uint8_t exp_shutter_type[8] = { 0x80u, 0xb5u, 0x00u, 0x20u, 0x00u, 0xafu, 0x80u, 0xbdu };
+    /* 0x0054e204: ldr r3,[pc,#16]; ldr r2,[pc,#20]; add r3,pc; add r2,pc */
+    static const uint8_t exp_lens_mount[8]   = { 0x04u, 0x4bu, 0x05u, 0x4au, 0x7bu, 0x44u, 0x7au, 0x44u };
+
+    const void *p_shutter = (const void *)(app_base + G4OPTICS_APPFW_PRM_STILL_SHUTTER_TYPE_OFF);
+    if (memcmp(p_shutter, exp_shutter_type, sizeof(exp_shutter_type)) == 0) {
+        patch_thumb_jump((void *)(app_base + G4OPTICS_APPFW_PRM_STILL_SHUTTER_TYPE_OFF),
+                         (void *)g4optics_hook_prm_still_shutter_type,
+                         "appFw:PRM_still_shutter_type(0x0bd)");
+    } else {
+        g4optics_log("[G4OPTICS_WARN] PRM_still_shutter_type (+0x%x) 序言不匹配，跳过解锁",
+                     G4OPTICS_APPFW_PRM_STILL_SHUTTER_TYPE_OFF);
+    }
+
+    const void *p_mount = (const void *)(app_base + G4OPTICS_APPFW_FM_LENS_MOUNT_OFF);
+    if (memcmp(p_mount, exp_lens_mount, sizeof(exp_lens_mount)) == 0) {
+        patch_thumb_jump((void *)(app_base + G4OPTICS_APPFW_FM_LENS_MOUNT_OFF),
+                         (void *)g4optics_hook_fm_lens_mount,
+                         "appFw:FM_lens_mount(0x235)");
+    } else {
+        g4optics_log("[G4OPTICS_WARN] FM_lens_mount (+0x%x) 序言不匹配，跳过解锁",
+                     G4OPTICS_APPFW_FM_LENS_MOUNT_OFF);
+    }
+}
+
 /**
  * @brief 初始化光学拓扑与镜头控制跨代桥接层
  *
@@ -468,7 +491,10 @@ static inline void init_bridge_optics(uintptr_t app_base, uintptr_t mwf_base)
                      (void *)g4optics_real_mwf_release, (unsigned long)app_base);
     }
 
-    g4optics_log("[G4OPTICS] 光学拓扑与镜头控制桥接层初始化完成: acsr_id[48/400] Acquire/Release 已切换为透传原生 libMWF + 0x9004 兜底");
+    g4optics_install_emount_unlock_hooks(app_base);
+
+    g4optics_log("[G4OPTICS] 光学拓扑与镜头控制桥接层初始化完成: acsr_id[48/400] Acquire/Release 已切换为透传原生 libMWF + 0x9004 兜底 (unlock_emount=%d)",
+                 __atomic_load_n(&g4optics_unlock_emount_enabled, __ATOMIC_ACQUIRE));
     g4optics_log("===============================================================");
 }
 

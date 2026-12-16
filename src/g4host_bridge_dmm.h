@@ -1,0 +1,211 @@
+#ifndef G4HOST_BRIDGE_MEDIA_H
+#error "Include g4host_bridge_media.h instead of g4host_bridge_dmm.h directly."
+#endif
+
+#ifndef G4HOST_BRIDGE_DMM_H
+#define G4HOST_BRIDGE_DMM_H
+
+/*
+ * ============================================================================
+ * 模块 1c：DMM 动态内存池跨代映射与 DCF 兜底分配器子模块 (A5 拆分)
+ *   - 维护 DMM 0x660 (0x114000 B mmap) 合成句柄表，透传并保护 dmm_alloc_core / dmm_close_and_free
+ *   - 保留 appFw (0x64d->0x50b3f) 与 libmp5 18 项五代 DmmMemInfo unit_type 映射表
+ * ============================================================================
+ */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define G4MEDIA_DMM_DCF_UNIT_TYPE         0x660u
+#define G4MEDIA_DMM_DCF_SIZE              0x00113898u
+#define G4MEDIA_DMM_DCF_MMAP_SIZE         0x00114000u
+#define G4MEDIA_DMM_HANDLE_BASE           0x7f00u
+#define G4MEDIA_DMM_MAX_SLOTS             16u
+
+typedef void *(*g4media_dmm_alloc_core_fn_t)(uint32_t unit_type, uint32_t a1, uint32_t cmd, uint32_t a3,
+                                             void *out_unit, uint32_t flag, void *p_munmap);
+typedef int (*g4media_dmm_close_and_free_fn_t)(uint32_t unit_handle);
+
+typedef struct {
+    void     *addr;
+    size_t    size;
+    uint16_t  handle;
+    uint32_t  unit_type;
+    uint8_t   in_use;
+} g4media_dmm_slot_t;
+
+static g4media_dmm_alloc_core_fn_t     g4media_orig_dmm_alloc_core     = NULL;
+static g4media_dmm_close_and_free_fn_t g4media_orig_dmm_close_and_free = NULL;
+static g4media_dmm_slot_t              g4media_dmm_slots[G4MEDIA_DMM_MAX_SLOTS];
+static pthread_mutex_t                 g4media_dmm_lock                = PTHREAD_MUTEX_INITIALIZER;
+
+/**
+ * @brief 将 appFw.so 五代回放滑屏缓存 DMM unit_type=0x64d 映射为四代物理槽位 0x00050b3f
+ */
+static inline uint32_t g4media_remap_appfw_dmm_unit_type(uint32_t unit_type)
+{
+    if (unit_type == 0x0000064du) {
+        return 0x00050b3fu;
+    }
+    return unit_type;
+}
+
+/**
+ * @brief 将 libmp5.so 仅存在于五代的 18 个 DmmMemInfo unit_type 映射为四代 av-cam.bin 真实物理池与备选链
+ */
+static inline int g4media_remap_mp5_dmm_unit_type(uint32_t unit_type,
+                                                  uint32_t *out_primary,
+                                                  uint32_t *out_fallback1,
+                                                  uint32_t *out_fallback2)
+{
+    uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
+    switch (unit_type) {
+    case 0x0008122bu:
+    case 0x00081227u:
+        p0 = 0x000003ceu;
+        break;
+    case 0x0008120cu:
+        p0 = 0x000003cfu;
+        break;
+    case 0x00080f1au:
+    case 0x00080f1bu:
+    case 0x00080f1cu:
+        p0 = 0x000002bcu;
+        p1 = 0x00000321u;
+        break;
+    case 0x0008101au:
+    case 0x0008101cu:
+        p0 = 0x000002bdu;
+        break;
+    case 0x0008111eu:
+    case 0x00081120u:
+    case 0x00081123u:
+    case 0x00081159u:
+    case 0x000002c1u:
+        p0 = 0x000002beu;
+        p1 = 0x00000311u;
+        p2 = 0x00000337u;
+        break;
+    case 0x00080f1du:
+    case 0x0008105cu:
+    case 0x000003c3u:
+        p0 = 0x000003c6u;
+        break;
+    case 0x0008101du:
+        p0 = 0x000002c6u;
+        p1 = 0x000002bdu;
+        break;
+    case 0x0000039bu:
+        p0 = 0x0000039au;
+        p1 = 0x000002c6u;
+        break;
+    case 0x0000064du:
+        p0 = 0x00050b3fu;
+        break;
+    default:
+        return 0;
+    }
+    if (out_primary)   *out_primary   = p0;
+    if (out_fallback1) *out_fallback1 = p1;
+    if (out_fallback2) *out_fallback2 = p2;
+    return 1;
+}
+
+static void *g4media_hook_dmm_alloc_core(uint32_t unit_type, uint32_t a1, uint32_t cmd, uint32_t a3,
+                                         void *out_unit, uint32_t flag, void *p_munmap)
+{
+    /* 保持原样透传四代 DMM，不再抢先重映射 codec unit_type（避免回归导致相册回放 munmap EINVAL） */
+    void *orig_rc = g4media_orig_dmm_alloc_core
+        ? g4media_orig_dmm_alloc_core(unit_type, a1, cmd, a3, out_unit, flag, p_munmap)
+        : NULL;
+    if (orig_rc != NULL) {
+        return orig_rc;
+    }
+
+    if (cmd == 1u && unit_type == G4MEDIA_DMM_DCF_UNIT_TYPE && out_unit != NULL) {
+        void *buf = mmap(NULL, G4MEDIA_DMM_DCF_MMAP_SIZE, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (buf == MAP_FAILED) {
+            logf_("G4_MEDIA_DMM_ERR: fallback mmap(0x%x) 失败 errno=%d",
+                  (unsigned)G4MEDIA_DMM_DCF_MMAP_SIZE, errno);
+            return NULL;
+        }
+
+        uint16_t handle = 0u;
+        pthread_mutex_lock(&g4media_dmm_lock);
+        for (size_t i = 0u; i < G4MEDIA_DMM_MAX_SLOTS; i++) {
+            if (!g4media_dmm_slots[i].in_use) {
+                handle = (uint16_t)(G4MEDIA_DMM_HANDLE_BASE + i);
+                g4media_dmm_slots[i].addr      = buf;
+                g4media_dmm_slots[i].size      = G4MEDIA_DMM_DCF_MMAP_SIZE;
+                g4media_dmm_slots[i].handle    = handle;
+                g4media_dmm_slots[i].unit_type = unit_type;
+                g4media_dmm_slots[i].in_use    = 1u;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g4media_dmm_lock);
+
+        if (handle == 0u) {
+            munmap(buf, G4MEDIA_DMM_DCF_MMAP_SIZE);
+            logf_("G4_MEDIA_DMM_ERR: 合成句柄表已满 (max=%u)，回退分配失败", (unsigned)G4MEDIA_DMM_MAX_SLOTS);
+            return NULL;
+        }
+
+        uint8_t *uo = (uint8_t *)out_unit;
+        memset(uo, 0, 0x60u);
+        g4media_wr16(uo + 0x04u, handle);
+        g4media_wr32(uo + 0x0cu, unit_type);
+        g4media_wr32(uo + 0x10u, G4MEDIA_DMM_DCF_SIZE);
+        g4media_wr32(uo + 0x14u, (uint32_t)(uintptr_t)buf);
+        g4media_wr32(uo + 0x50u, (uint32_t)(uintptr_t)buf);
+
+        logf_("G4_MEDIA_DMM: fallback mmap for unit_type=0x%x -> handle=0x%04x buf=%p size=0x%x",
+              unit_type, (unsigned)handle, buf, (unsigned)G4MEDIA_DMM_DCF_MMAP_SIZE);
+        return buf;
+    }
+
+    if (cmd == 1u && g4media_cfys_take_log_slot(0)) {
+        logf_("G4_MEDIA_DMM_WARN: dmm_alloc_core(unit_type=0x%x, cmd=%u, out=%p) -> NULL",
+              unit_type, cmd, out_unit);
+    }
+    return NULL;
+}
+
+static int g4media_hook_dmm_close_and_free(uint32_t unit_handle)
+{
+    uint16_t h = (uint16_t)(unit_handle & 0xffffu);
+    if (h >= G4MEDIA_DMM_HANDLE_BASE && h < G4MEDIA_DMM_HANDLE_BASE + G4MEDIA_DMM_MAX_SLOTS) {
+        size_t idx = (size_t)(h - G4MEDIA_DMM_HANDLE_BASE);
+        void *addr = NULL;
+        size_t sz  = 0u;
+        uint32_t utype = 0u;
+        pthread_mutex_lock(&g4media_dmm_lock);
+        if (g4media_dmm_slots[idx].in_use && g4media_dmm_slots[idx].handle == h) {
+            addr  = g4media_dmm_slots[idx].addr;
+            sz    = g4media_dmm_slots[idx].size;
+            utype = g4media_dmm_slots[idx].unit_type;
+            g4media_dmm_slots[idx].in_use    = 0u;
+            g4media_dmm_slots[idx].addr      = NULL;
+            g4media_dmm_slots[idx].size      = 0u;
+            g4media_dmm_slots[idx].handle    = 0u;
+            g4media_dmm_slots[idx].unit_type = 0u;
+        }
+        pthread_mutex_unlock(&g4media_dmm_lock);
+
+        if (addr != NULL && sz > 0u) {
+            munmap(addr, sz);
+            logf_("G4_MEDIA_DMM: close_and_free handle=0x%04x unit_type=0x%x -> munmap(%p, 0x%x)",
+                  (unsigned)h, utype, addr, (unsigned)sz);
+            return 0;
+        }
+    }
+    return g4media_orig_dmm_close_and_free ? g4media_orig_dmm_close_and_free(unit_handle) : 0;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* G4HOST_BRIDGE_DMM_H */

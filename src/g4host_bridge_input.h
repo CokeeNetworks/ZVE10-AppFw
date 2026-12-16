@@ -24,6 +24,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <time.h>
 #include <sys/time.h>
 #include <string.h>
@@ -41,20 +42,146 @@ static void logf_(const char *fmt, ...);
 static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *name);
 #endif
 
-/* 前向声明宿主已有按键/触屏注入接口（与宿主 static 保持完全一致） */
+#ifndef G5_EV_TACT_POWER_ON
+#define G5_EV_TACT_POWER_ON  0x020f0005u
+#define G5_EV_TACT_POWER_OFF 0x020f0004u
+#endif
+
+#ifndef G5_EV_TACT_EXPOSURE_MODE_ON
+#define G5_EV_TACT_EXPOSURE_MODE_ON   0x02240001u
+#define G5_EV_TACT_EXPOSURE_MODE_OFF  0x0216008eu
+#define G5_EV_TACT_TELE_ON            0x020f00e7u
+#define G5_EV_TACT_TELE_OFF           0x020f00e9u
+#define G5_EV_TACT_WIDE_ON            0x020f00eau
+#define G5_EV_TACT_WIDE_OFF           0x020f00ecu
+#endif
+
+/* ZV-E10 顶部 Still/Movie/S&Q 模式键与 W/T 变焦杆硬件原码解析 */
+static inline int g4input_resolve_vlog_raw_key(
+    uint32_t raw_code, int32_t status, uint32_t custom_mode_code,
+    int has_appfw_mode, int has_appfw_tele, int has_appfw_wide,
+    uint32_t *out_forward_raw_code, uint32_t *out_g5_ev)
+{
+    if (custom_mode_code != 0u && raw_code == custom_mode_code) {
+        if (raw_code != 0x01c0u || !has_appfw_mode) {
+            if (out_forward_raw_code) *out_forward_raw_code = 0x01c0u;
+            if (out_g5_ev) *out_g5_ev = (status != 0) ? G5_EV_TACT_EXPOSURE_MODE_ON : G5_EV_TACT_EXPOSURE_MODE_OFF;
+            return 1;
+        }
+        return 0;
+    }
+    if (raw_code == 0x0021u && !has_appfw_tele) {
+        if (out_forward_raw_code) *out_forward_raw_code = 0x0021u;
+        if (out_g5_ev) *out_g5_ev = (status != 0) ? G5_EV_TACT_TELE_ON : G5_EV_TACT_TELE_OFF;
+        return 1;
+    }
+    if (raw_code == 0x001fu && !has_appfw_wide) {
+        if (out_forward_raw_code) *out_forward_raw_code = 0x001fu;
+        if (out_g5_ev) *out_g5_ev = (status != 0) ? G5_EV_TACT_WIDE_ON : G5_EV_TACT_WIDE_OFF;
+        return 1;
+    }
+    return 0;
+}
+
+/* ZV-E10 侧翻屏霍尔姿态事件原码 (appFw.so 0x037db0ac 键码表确证) */
+#define G4INPUT_RAW_PANEL_POS_CLOSE   0x01bbu
+#define G4INPUT_RAW_PANEL_FLIP_V      0x01bcu
+#define G4INPUT_RAW_PANEL_FLIP_H      0x01bdu
+#define G4INPUT_RAW_PANEL_POS_SIDEWAY 0x01beu
+#define G4INPUT_RAW_PANEL_HINGE_DET   0x01bfu
+
+#define G4DISP_PANEL_FLAG_CLOSE   (1u << 0)
+#define G4DISP_PANEL_FLAG_FLIP_V  (1u << 1)
+#define G4DISP_PANEL_FLAG_FLIP_H  (1u << 2)
+#define G4DISP_PANEL_FLAG_SIDEWAY (1u << 3)
+#define G4DISP_PANEL_FLAG_HINGE   (1u << 4)
+
+typedef struct {
+    int      baseline_valid;
+    uint32_t baseline_rot;
+    int      last_raw_valid;
+    uint32_t last_raw_rot;
+    uint32_t last_out_rot;
+    uint32_t flip_flags;
+} g4disp_osd_rot_state_t;
+
+static inline void g4disp_osd_rot_reset(g4disp_osd_rot_state_t *st)
+{
+    if (st) memset(st, 0, sizeof(*st));
+}
+
+static inline int g4disp_update_panel_flip_flags(g4disp_osd_rot_state_t *st, uint32_t raw_code, int32_t status)
+{
+    if (!st) return 0;
+    uint32_t bit = 0u;
+    switch (raw_code) {
+        case G4INPUT_RAW_PANEL_POS_CLOSE:   bit = G4DISP_PANEL_FLAG_CLOSE;   break;
+        case G4INPUT_RAW_PANEL_FLIP_V:      bit = G4DISP_PANEL_FLAG_FLIP_V;  break;
+        case G4INPUT_RAW_PANEL_FLIP_H:      bit = G4DISP_PANEL_FLAG_FLIP_H;  break;
+        case G4INPUT_RAW_PANEL_POS_SIDEWAY: bit = G4DISP_PANEL_FLAG_SIDEWAY; break;
+        case G4INPUT_RAW_PANEL_HINGE_DET:   bit = G4DISP_PANEL_FLAG_HINGE;   break;
+        default: return 0;
+    }
+    if (status != 0) {
+        st->flip_flags |= bit;
+    } else {
+        st->flip_flags &= ~bit;
+    }
+    return 1;
+}
+
+static inline uint32_t g4disp_compute_osd_desc5(
+    g4disp_osd_rot_state_t *st, uint32_t desc5, int enable_xor, int *out_changed)
+{
+    if (out_changed) *out_changed = 0;
+    uint32_t raw_rot = desc5 & 0x3u;
+    uint32_t out_rot = 0u;
+
+    if (!st) {
+        return desc5 & ~0x3u;
+    }
+
+    if (!enable_xor) {
+        if (!st->last_raw_valid || st->last_raw_rot != raw_rot || st->last_out_rot != 0u) {
+            if (out_changed) *out_changed = 1;
+        }
+        st->last_raw_valid = 1;
+        st->last_raw_rot = raw_rot;
+        st->last_out_rot = 0u;
+        return desc5 & ~0x3u;
+    }
+
+    if (!st->baseline_valid) {
+        st->baseline_rot = raw_rot;
+        st->baseline_valid = 1;
+    }
+    out_rot = (raw_rot ^ st->baseline_rot) & 0x3u;
+    if (!st->last_raw_valid || st->last_raw_rot != raw_rot || st->last_out_rot != out_rot) {
+        if (out_changed) *out_changed = 1;
+    }
+    st->last_raw_valid = 1;
+    st->last_raw_rot = raw_rot;
+    st->last_out_rot = out_rot;
+    return (desc5 & ~0x3u) | out_rot;
+}
+
+static inline void g4disp_compute_tp_dirs(
+    uint8_t base_dir0, uint8_t base_dir1, uint32_t out_rot, int enable_tp_xor,
+    uint8_t *out_dir0, uint8_t *out_dir1)
+{
+    uint8_t d0 = base_dir0;
+    uint8_t d1 = base_dir1;
+    if (enable_tp_xor) {
+        d0 ^= (uint8_t)(out_rot & 1u);
+        d1 ^= (uint8_t)((out_rot >> 1) & 1u);
+    }
+    if (out_dir0) *out_dir0 = d0;
+    if (out_dir1) *out_dir1 = d1;
+}
+
+/* 前向声明宿主已有按键注入接口（与宿主 static 保持完全一致） */
 static int g5_send_internal_event(uint32_t ev_id);
 static int g5_inject_g4_key(uint32_t g4_code, int is_press);
-static void g5_touch_push(uint8_t kind, int16_t x, int16_t y);
-static uint64_t g5_msec_now(void);
-
-/* 五代 WindowSurface 鼠标/触控注入函数指针前向声明 */
-#ifndef G4HOST_WS_SYMS_DECLARED
-#define G4HOST_WS_SYMS_DECLARED
-static void *(*g_pGetWS)(void);
-static void (*g_pPress)(void *, uint8_t, uint8_t, const uint64_t *);
-static void (*g_pRel)(void *, uint8_t, uint8_t, const uint64_t *);
-static void (*g_pMove)(void *, uint8_t, int16_t, int16_t, const uint64_t *);
-#endif
 
 /* 四代通用输入事件结构体 (24 字节) */
 typedef struct {
@@ -67,52 +194,7 @@ typedef struct {
 } g4input_infra_event_t;
 
 /* 内部状态记录 */
-static volatile uint32_t g4input_tp_count = 0;
 static volatile uint32_t g4input_power_switch_state = 1; /* 1=ON, 0=OFF */
-
-/**
- * @brief 触控回调拦截桩：挂载于 libObj:InputService::callback_tp_raw (0x11cb75)
- * 
- * 函数签名：void callback_tp_raw(int channel, _InfraInputEvent *ev)
- * 当四代硬件产生触屏中断时，此处实时获取物理触摸坐标并注入五代系统。
- */
-static int g4input_hook_callback_tp_raw(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3)
-{
-    (void)a0; (void)a2; (void)a3;
-    if (a1 > 0x1000u && (a1 & 3u) == 0) {
-        uint16_t x   = *(const uint16_t *)(a1 + 4u);
-        uint16_t y   = *(const uint16_t *)(a1 + 6u);
-        uint32_t act = *(const uint32_t *)(a1 + 8u); /* 1=Down, 2=Up, 3=Move */
-
-        /* 1. 注入五代 WindowSurface 原生指针交互 */
-        void *ws = g_pGetWS ? g_pGetWS() : NULL;
-        uint64_t t_now = g5_msec_now();
-        if (ws) {
-            if (act == 1u) { /* Touch Down */
-                if (g_pMove) g_pMove(ws, 0, (int16_t)x, (int16_t)y, &t_now);
-                if (g_pPress) g_pPress(ws, 0, 1, &t_now);
-            } else if (act == 3u) { /* Touch Move */
-                if (g_pMove) g_pMove(ws, 0, (int16_t)x, (int16_t)y, &t_now);
-            } else if (act == 2u) { /* Touch Up */
-                if (g_pMove) g_pMove(ws, 0, (int16_t)x, (int16_t)y, &t_now);
-                if (g_pRel) g_pRel(ws, 0, 1, &t_now);
-            }
-        }
-
-        /* 2. 推入通用触屏事件队列 g_touch_q */
-        uint8_t kind = (act == 1u) ? 1u : ((act == 2u) ? 3u : 2u);
-        g5_touch_push(kind, (int16_t)x, (int16_t)y);
-
-        /* 3. 节流诊断日志 */
-        uint32_t cnt = __sync_add_and_fetch(&g4input_tp_count, 1u);
-        if (cnt <= 15u || (cnt % 60u) == 0u) {
-            logf_("[G4INPUT_TP #%u] act=%u (%s) xy=(%u, %u) ws=%p",
-                  cnt, act, (act == 1u ? "DOWN" : (act == 2u ? "UP" : "MOVE")),
-                  (unsigned)x, (unsigned)y, ws);
-        }
-    }
-    return 0;
-}
 
 /**
  * @brief 四代物理按键/电源拨片过滤与转译分发
@@ -123,10 +205,10 @@ static inline int g4input_process_key_event(uint32_t keycode, int32_t status)
     if (keycode == 0x01d2u) { /* SLIKEY_SLI_POWER_OFF: 拨片拨至 OFF */
         g4input_power_switch_state = 0;
         logf_("[G4INPUT] >>> 检测到电源拨片拨至 OFF (0x01d2)！触发五代安全关机流程 <<<");
-        /* 合成五代 EVENT_INPUT_TACT_POWER_ON (0x020f0005) 与 EVENT_INPUT_TACT_POWER_OFF (0x020f0006) */
-        g5_send_internal_event(0x020f0005u);
+        /* 合成五代 EVENT_INPUT_TACT_POWER_ON (0x020f0005) 与 EVENT_INPUT_TACT_POWER_OFF (0x020f0004) */
+        g5_send_internal_event(G5_EV_TACT_POWER_ON);
         usleep(30000); /* 30ms 脉宽 */
-        g5_send_internal_event(0x020f0006u);
+        g5_send_internal_event(G5_EV_TACT_POWER_OFF);
         return 1;
     } else if (keycode == 0x01d1u) { /* SLIKEY_SLI_POWER: 拨片拨至 ON */
         g4input_power_switch_state = 1;
@@ -136,9 +218,9 @@ static inline int g4input_process_key_event(uint32_t keycode, int32_t status)
         int is_press = (status != 0);
         logf_("[G4INPUT] 收到电源按键事件 (0x0002, press=%d)", is_press);
         if (is_press) {
-            g5_send_internal_event(0x020f0005u);
+            g5_send_internal_event(G5_EV_TACT_POWER_ON);
         } else {
-            g5_send_internal_event(0x020f0006u);
+            g5_send_internal_event(G5_EV_TACT_POWER_OFF);
         }
         return 1;
     }
@@ -294,6 +376,92 @@ static inline void init_bridge_input(uintptr_t libobj_base, uintptr_t app_base)
     }
 
     logf_("[G4INPUT] 输入子系统与触屏/按键/电源桥接层初始化完毕！");
+}
+
+/* =========================================================================
+ * A4: 帧渲染健康复位与冷/热启动触控激活去重生命周期 (合并原 g4host_bridge_sched.h)
+ * ========================================================================= */
+
+static volatile uint32_t g4sched_fail_cleared = 0u;
+
+/**
+ * @brief 冷启动安全计数保护：稳定渲染满 100 帧后，单次覆写容灾标记清除故障累积
+ */
+static inline void g4sched_clear_fail_v2_if_healthy(uint32_t frame_idx)
+{
+    if (frame_idx < 100u) {
+        return;
+    }
+    if (!__sync_bool_compare_and_swap(&g4sched_fail_cleared, 0u, 1u)) {
+        return;
+    }
+
+#ifdef FAILCNT_PATH
+    const char *fail_path = FAILCNT_PATH;
+#else
+    const char *fail_path = "/setting/astra/fail_v2";
+#endif
+
+    int success_cnt = 0;
+    int fd = open(fail_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd >= 0) {
+        ssize_t nw = write(fd, "0\n", 2);
+        if (nw == 2) {
+            (void)fsync(fd);
+            success_cnt++;
+        }
+        close(fd);
+    }
+
+    logf_("[G4SCHED] 稳定渲染满 100 帧，单次复位启动故障标记 (%s -> 0, ok=%d)",
+          fail_path, success_cnt);
+}
+
+/**
+ * @brief 真实 drawFramebuffer 完成回调：驱动冷启动健康计数清零
+ */
+static inline void g4sched_on_frame_drawn(uint32_t frame_idx)
+{
+    g4sched_clear_fail_v2_if_healthy(frame_idx);
+}
+
+/**
+ * @brief 原生硬件 GPU 调度模式就绪日志入口
+ */
+static inline void init_bridge_sched(uintptr_t ob5_base)
+{
+    if (!ob5_base) {
+        logf_("[G4SCHED_WARN] init_bridge_sched: 传入 ob5_base 为空，跳过初始化");
+        return;
+    }
+    logf_("[G4SCHED] 原生硬件 GPU 调度模式就绪 (已解除 rm_wait 阻塞，由真实 drawFramebuffer 计数触发健康复位)");
+}
+
+typedef struct {
+    uint32_t wake_count;
+    uint32_t last_reason; /* 1=UI_READY, 2=WBI_WAKE */
+    uint64_t last_wake_ms;
+} g4input_touch_wake_state_t;
+
+/**
+ * @brief 冷/热启动触控激活去重门控，避免 SetTpEventSw 被同源事件短时风暴重复触发
+ */
+static inline int g4input_touch_wake_should_fire(g4input_touch_wake_state_t *st,
+                                                 uint32_t reason,
+                                                 uint64_t now_ms,
+                                                 uint64_t min_gap_ms)
+{
+    if (!st || reason == 0u) {
+        return 0;
+    }
+    if (st->wake_count == 0u || st->last_reason != reason ||
+        (now_ms >= st->last_wake_ms && (now_ms - st->last_wake_ms) >= min_gap_ms)) {
+        st->wake_count++;
+        st->last_reason = reason;
+        st->last_wake_ms = now_ms;
+        return 1;
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

@@ -5,10 +5,14 @@
 
 ## 1. 核心命令速查表 (Quick Reference)
 
-所有 Python 操作均统一通过 `uv` 工具链执行。在终端进入项目根目录 `ZVE10-AppFw`（或原 `ZVE10-ASTRA-Port`）后执行：
+所有 Python 操作均统一通过 `uv` 工具链执行。在终端进入项目根目录 `ZVE10-AppFw`（或 `ZVE10-Astra-Public`）后执行：
 
-| 操作目标 | 终端执行命令 (`ZVE10-AppFw`) | 说明 |
+| 操作目标 | 终端执行命令 | 说明 |
 | :--- | :--- | :--- |
+| **编译真机生产版 `appFwBoot_real.so`** | `uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe` | 关闭高频 IPC probe 日志开销；需全目标调试编 `all` 时将参数替换为 `--target all` |
+| **运行宿主机 C / Python 回归测试** | `uv run --with pytest pytest tests -q` | 运行配置键/构建/刷写/日志分析回归；C 单测用 `gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media` |
+| **真机启动日志离线诊断** | `uv run python tools/diag/analyze_boot_log.py <boot.log>` | 自动汇总崩溃信号、看门狗复位、IPC 错误码、DMM 与连拍统计 |
+| **无损主题 / 音效 / 配置叠加** | `uv run python tools/build/apply_theme_overlay.py --overlay-dir <主题目录> --staging-root <解包根目录>` | 支持 `--dry-run` 预检与 `--revert` 原样恢复备份 |
 | **触发 Pico 串口注入 Fastboot** | `uv run --with pyserial python tools/flash/hardware\inject_payload.py --port COM7 --file tools/flash/hardware\stage1.bin --duration 15 --record-gap 0.002` | 通过 Pico 串口向 BootROM 注入配套 `stage1.bin` (`18D1:4EE0`, 15秒窗口，30秒内连接相机 USB 到电脑) |
 | **设备超级块与 WBI1 状态探针** | `uv run --with pyusb --with libusb-package python tools/flash/probe_state.py` | 自动加载 `stage2-flash.bin` 并读取 `nflasha15` (0x16C000) 超级块与 `nflasha5` (0x2C000) `WBI1` 引导头 |
 | **只读判定当前设备镜像指纹** | `uv run --with pyusb --with libusb-package python tools/flash/check_image.py` | 差分刷写前只读检查设备当前 `nflasha15` 镜像 |
@@ -44,10 +48,9 @@ uv run --with pyusb --with libusb-package python -c "import usb.core, libusb_pac
 
 ## 3. 进入 Fastboot 模式标准规程
 
-1. **接线准备**：Pico 注入器 USB 插入电脑（确认串口号如 `COM12`），相机 Type-C 连接注入器转接板与电脑 USB；
+1. **接线准备**：Pico 注入器 USB 插入电脑（确认串口号如 `COM7` / `COM12`），相机 Type-C 连接注入器转接板与电脑 USB；
 2. **启动串口注入监听（15 秒窗口，注入配套 `stage1.bin`）**：
    ```powershell
-   cd ZVE10-AppFw
    uv run --with pyserial python tools/flash/hardware\inject_payload.py --port COM7 --file tools/flash/hardware\stage1.bin --duration 15 --record-gap 0.002
    ```
 3. **通电握手**：在 15 秒窗口内，相机装入电池并将开关拨至 **ON**，30 秒内将相机 USB-C 改接电脑，确认枚举出 `18D1:4EE0`；
@@ -55,46 +58,59 @@ uv run --with pyusb --with libusb-package python -c "import usb.core, libusb_pac
 
 ---
 
-## 4. `ZVE10-AppFw` 工作空间目录结构
+## 4. 仓库目录结构 (`ZVE10-AppFw`)
 
 ```text
-ZVE10-AppFw\ (原 ZVE10-ASTRA-Port\)
-├── PLAN.md                           # 新工作空间完整架构公理、偏移表与四阶段实施计划
-├── OPERATIONS_RUNBOOK.md             # 本运行手册与操作规程
-├── firmware/backup/                # 【救砖圣杯】ZV-E10 官方出厂原始分区备份 (只读基线)
-│   ├── nflasha15.bin                 # 300MB 出厂 /usr 镜像 (SHA256: cb15bc41...)
-│   ├── nflasha5.bin                  # 60MB 出厂 WBI1 暖启动引导分区 (含 0x2C000 WBI1 头)
-│   ├── nflasha2.bin                  # 20MB 出厂 /setting 分区备份
-│   ├── _sha256sums.txt               # 出厂备份哈希校验表
-│   └── BACKUP_MANIFEST.md            # 分区布局与备份血统说明
-├── 02_gen4_zve10_base\               # ZV-E10（四代）核心明文宿主、硬件服务与镜头协议
-│   ├── bin\                          # im.elf, sen.elf, bootin.elf
-│   ├── lib\                          # 四代 libObj.so, libIMDB (37044/37204), libInfraSKD.so, libInfraLensCommunicator.so, libmpr*.so
-│   └── sabin\                        # 四代 E 卡口光学标定与 DSP 参数表 (77 个文件)
-├── 03_gen5_zv1m2_astra\              # ZV-1M2（五代 ASTRA）核心 UI 引擎与触控资产
-│   ├── lib\                          # appFw.so (64.3MB), appFwBoot.so, libOb5.so, libmp5.so, libFsys5.so, AdjChkConfig.so 等
-│   └── share\app\                    # 五代 ASTRA UI 完整资源目录 (81.6MB, 232 个文件)
-├── tools/flash/               # 硬件注入、极速刷机、状态探针、日志提取与 Jiritsu 工具链
-│   ├── hardware\                     # inject_payload.py, inspect_pico.py, fastboot_zve10.bin
-│   ├── camtool\                      # cam.py, jiritsu_lib.py, patch_engine.py, payload/, recipes/, vendor/pmca/
-│   ├── stage2_turbo_cmd25.bin        # CMD25 24MHz 4-bit 极速写驱动 (2,000 B)
-│   ├── stage2.bin                    # CMD17 只读提取驱动 (1,316 B)
-│   ├── flash_robust.py               # 差分与全量安全刷写器 (保护 0x2C000)
-│   ├── restore_factory_pure.py       # 一键恢复出厂 nflasha15 + WBI1 固化 (原生内置 30s 保活心跳)
-│   ├── restore_wbi_auto.py           # WBI1 引导头自动修复程序 (支持常驻保活)
-│   ├── fastboot_keepalive.py         # 统一 Fastboot 会话保活库与独立维持守护程序
-│   ├── probe_state.py / check_image.py / execute_e2_lite.py
-│   └── extract_fat_logs.py / read_blackbox_verified.py / ext2_read.py / ext2_write.py
-└── 05_build_and_patch\               # 核心逆向补丁、符号桩与 16MB 大栈引导参考
-    ├── test_g5_bootloader.c          # 真机验证通过的五代大栈线程加载序列参考源码
-    ├── p2_disasm_appfwboot.py / parse_exact_boot.py / build_fixed_appfwboot.py
-    ├── generate_hybrid_imdb.py / libIMDB_g5.so
-    └── p2_patch_soname.py / p2_closure_check.py / p2_gen_stub.py / build_libobjshim.py / libObjShim.S / libObjShim.so
+ZVE10-AppFw\
+├── src\                              # 跨代引导垫片、平台适配、热配置与协议桥接源码
+│   ├── appFwBoot_g4host.c            # 核心协调器 (<5,500 行) 与 16 MB 专属栈加载器
+│   ├── g4host_target_qemu.h / _real.h# QEMU 与真机平台适配层
+│   ├── g4host_core_hook.h            # 单页 W^X 跳板池、Thumb-2 校验器与 dl_iterate_phdr 缓存
+│   ├── g4host_astra_config.h         # 25 项 /ASTRA/astra.ini 热配置解析与 SD 同步/导日志
+│   ├── g4host_bridge_ipc.h           # 0x4074 / 0x4049 / 0x401b / 0x400e / 0x1006 / 0x2040 / 0x204e 改写器
+│   ├── g4host_bridge_{isp,optics,input,media,fsys,dmm,avbbc,backup,usb}.h
+│   ├── libObjShim.S                  # 五代新增符号空桩 (93 函数 + 2 数据符号)
+│   └── test_bridge_media.c           # 47 项宿主机 C 单元测试套件
+├── tools\
+│   ├── build\                        # prepare_inputs, elf_samehash_rename, build_appfwboot, build_prod_image, verify_prod_image, apply_theme_overlay
+│   ├── diag\                         # analyze_boot_log.py 真机日志诊断脚本
+│   ├── qemu\                         # prepare_astra_qemu.sh, astra_web_qemu.py, start-astra-web.ps1
+│   └── flash\                        # hardware/, camtool/, toolkit_fastboot/, flash_robust.py, probe_state.py, restore_*.py
+├── manifests\                        # prod_image_manifest.json, rename_plan.json, usr_tree.json
+├── tests\                            # pytest 冒烟与回归测试套件
+├── docs\                             # architecture.md, methodology.md, hardware-flashing-and-recovery.md 等
+└── firmware\                         # 用户本地提取的固件工作目录 (.gitignore 忽略)
+    ├── backup\                       # 【救砖基线】原厂 nflasha15.bin / nflasha5.bin / nflasha2.bin
+    ├── gen4\ & gen4_fw203\          # 提取的四代明文宿主与库
+    └── gen5\                         # 提取并隔离重命名的五代 ASTRA 库与资源
 ```
 
 ---
 
-## 5. 常见故障自愈指南 (Troubleshooting)
+## 5. SD 卡热配置 (`/ASTRA/astra.ini`) 与自动日志导出
+
+相机插入 SD 卡并开机后，会自动在卡内创建/同步 `/ASTRA/astra.ini`（同步至机身 `/setting/astra/astra.ini`）并导出 `/log/astra/*` 至 `/ASTRA/logs/`。常用开关（完整 25 项见 `src/g4host_astra_config.h`）：
+
+| 配置键 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `efcs` | `1` | `1`=开启电子前帘快门 (`PID 0x4099=1`)，`0`=关闭（机械双响） |
+| `silent_shutter` | `0` | `1`=强制全电子静音快门（电子后帘，`PID 0x40e3=1`）；也可创建 `/log/astra/silent` |
+| `cont_hi_plus` | `0` | `0`=菜单连拍 `Hi` 对应 ZV-E10 原生 `Hi` (8fps)；`1`=升级为 ZV-E10 `Hi+` (11fps，需修正 `0x401b` 并改写 `cont_speed=3`) |
+| `creative_look_pp` | `1` | `1`=将五代 Creative Look (`FL`/`VV2`/`IN`/`SH`) 合成至四代硬件 Picture Profile (`0x4066` 54B) |
+| `anti_flicker` | `0` | `1`=强制防闪烁开启 (`PID 0x4116=1`) |
+| `disp_histogram` | `1` | `1`=默认开启 DISP 实时直方图 (`BKID 0x02cf0cb0=0`) |
+| `unlock_emount` | `1` | `1`=白名单解锁 E 卡口快门类型 (`PRM 0x0bd`) 与镜头卡口 (`PRM 0x235`) |
+| `lens_comp_auto` | `0` | `1`=在 `0x4074` 中强制镜头阴影/色差/畸变补偿为自动 (`0x40a1..a3=1`) |
+| `allow_in_camera_format` | `1` | `1`=允许桥接机内格式化 (`Fsys_FormatV2`，仅放行 A 盘并带安全护栏) |
+| `hdmi_clean_output` | `0` | `1`=默认干净 HDMI 输出 (`BKID 0x02cf049a=0`) |
+| `hide_iem_nag` | `1` | `1`=抑制 Creators' / Imaging Edge Mobile 提示弹窗 |
+| `auto_export_logs` | `1` | `1`=开机同步 SD 卡时自动拷出 `version.txt`/`boot*.log`/`crash*` 到 `/ASTRA/logs/` |
+
+> **注**：WBI 热启动镜像写入（`make_wbi`）已排期延后至录像等核心闭环完成后再统一联调，日常测试请勿手动触发。
+
+---
+
+## 6. 常见故障自愈指南 (Troubleshooting)
 
 ### Q1：插入电池后相机完全没反应，底盘红灯也不亮？
 - **根因**：扇区 `0x2C000`（`nflasha5` 分区头部）的 `WBI1` 签名受损。

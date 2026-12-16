@@ -85,6 +85,28 @@ static volatile uint32_t g_g4usb_seq297_run_cnt = 0u;
 static volatile uint32_t g_g4usb_seq294_run_cnt = 0u;
 static volatile uint32_t g_g4usb_qdisp_stall_ticks = 0u;
 
+/* I5: ConflictLock 等待保护与 USB 键态缓存命中计数器 */
+typedef int (*g4usb_pre_msc_flush_cb_t)(void);
+static g4usb_pre_msc_flush_cb_t g_g4usb_pre_msc_flush_cb = NULL;
+static volatile uint32_t        g_g4usb_conflict_wait_max_ms = 3000u;
+static volatile uint32_t        g_g4usb_conflict_step_ms = 50u;
+static volatile uint32_t        g_g4usb_jack_cache_hits = 0u;
+static volatile uint32_t        g_g4usb_jack_query_calls = 0u;
+
+/* F6: Micro-HDMI 热插拔与 USB UVC/UAC Streaming 状态追踪 */
+static volatile int             g_g4usb_hdmi_connected = 0;
+static volatile int             g_g4usb_hdmi_seen = 0;
+static volatile int             g_g4usb_uvc_streaming_enabled = 1;
+static volatile int             g_g4usb_uvc_state = 0; /* 0=OFF, 1=OPEN, 2=CFG, 3=STREAMING */
+static volatile uint32_t        g_g4usb_uvc_buspower_handoffs = 0u;
+
+static inline void g4usb_set_conflict_wait_ms(uint32_t max_ms)
+{
+    if (max_ms < 80u) max_ms = 80u;
+    if (max_ms > 10000u) max_ms = 10000u;
+    __atomic_store_n(&g_g4usb_conflict_wait_max_ms, max_ms, __ATOMIC_RELEASE);
+}
+
 /* ----------------------------------------------------------------------------
  * 2. 常量与协议命令字定义 (Constants & IPC Signatures)
  * ---------------------------------------------------------------------------- */
@@ -97,11 +119,16 @@ static volatile uint32_t g_g4usb_qdisp_stall_ticks = 0u;
 #define G5_MODEL_REPROCESS_EVENT_USB_JACK_ON    0x010001aau
 #define G5_MODEL_REPROCESS_EVENT_USB_JACK_OFF   0x010001abu
 
-/* 五代 InfraInput USB 逻辑键码与底层物理键码 (appFw.so 0x00533cc0 / 0x00541138 双向映射表实锤) */
+/* 五代 InfraInput USB/HDMI 逻辑键码与底层物理键码 (appFw.so 0x00533cc0 / 0x034c95fc / 0x034ed438 实锤) */
 #define G5_PHY_KEYCODE_USB_JACK                 0x0000026fu /* 623 (appFw 逻辑键码) */
 #define G5_PHY_KEYCODE_USB_JACK_CHARGER         0x00000272u /* 626 (appFw 逻辑键码) */
+#define G5_PHY_KEYCODE_HDMI_JACK                0x00000273u /* 627 (UIBIZ_KEY_HDMI_JACK) */
 #define G5_RAW_PHY_KEYCODE_USB_JACK             0x07000001u /* Dev 7 Local 1 底层物理键码 */
 #define G5_RAW_PHY_KEYCODE_USB_JACK_CHARGER     0x07000004u /* Dev 7 Local 4 底层物理键码 */
+#define G5_RAW_PHY_KEYCODE_HDMI_JACK            0x08010001u /* Dev 8 Local 1 底层 HDMI 键码 */
+
+#define G5_EVENT_INPUT_HDMI_JACK_ON             0x020f0008u /* EVENT_INPUT_HDMI_JACK_ON */
+#define G5_EVENT_INPUT_HDMI_JACK_OFF            0x020f0009u /* EVENT_INPUT_HDMI_JACK_OFF */
 
 /* 四代 USB 控制器命令与状态常量 (libUsbControl.so Category 0x6103) */
 #define G4_USB_CATEGORY_ID                      0x6103u
@@ -114,9 +141,12 @@ static volatile uint32_t g_g4usb_qdisp_stall_ticks = 0u;
  * 3. 底层 Thumb 挂钩与跳板基础设施 (Self-contained Hook Utilities)
  * ---------------------------------------------------------------------------- */
 
-/* Thumb 绝对跳转安装器（8 字节：ldr.w pc, [pc, #0] + 4 字节绝对目标） */
+/* Thumb 绝对跳转与跳板安装器：宿主已引入 g4host_core_hook.h 时共享单页 W^X 跳板池 */
 static inline void g4usb_patch_thumb_jump(void *target, void *replacement, const char *name)
 {
+#ifdef G4HOST_CORE_HOOK_H
+    g4hook_patch_thumb_jump(target, replacement, name);
+#else
     uintptr_t addr = (uintptr_t)target & ~1u;
     uintptr_t page = addr & ~4095u;
     if (mprotect((void *)page, 4096 * 2, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
@@ -129,11 +159,15 @@ static inline void g4usb_patch_thumb_jump(void *target, void *replacement, const
     } else {
         g4usb_log("HOOK: %s (%p) mprotect 失败 errno=%d", name, (void *)addr, errno);
     }
+#endif
 }
 
 /* 备份并跳转前 8 字节（要求 4 字节对齐且前 8B 无 PC 相对寻址或跨界指令），返回可执行原函数跳板 (+1 Thumb) */
 static inline void *g4usb_make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *name)
 {
+#ifdef G4HOST_CORE_HOOK_H
+    return g4hook_make_thumb_trampoline_8(va, hook_fn, name);
+#else
     uintptr_t addr = va & ~1u;
     if ((addr & 3u) != 0u) {
         g4usb_log("HOOK: %s (%p) 未按 4 字节对齐，无法安全生成 8B 跳板", name, (void *)addr);
@@ -154,11 +188,15 @@ static inline void *g4usb_make_thumb_trampoline_8(uintptr_t va, void *hook_fn, c
     g4usb_patch_thumb_jump((void *)addr, hook_fn, name);
     g4usb_log("HOOK: %s (%p -> %p, tramp=%p) 跳板安装成功", name, (void *)addr, hook_fn, (void *)pool);
     return (void *)(pool + 1);
+#endif
 }
 
-/* 动态获取模块加载基址 */
+/* 动态获取模块加载基址 (已引入 g4host_core_hook.h 时走 dl_iterate_phdr 缓存) */
 static inline uintptr_t g4usb_get_module_base(const char *name)
 {
+#ifdef G4HOST_CORE_HOOK_H
+    return g4hook_find_module_base(name);
+#else
     FILE *fp = fopen("/proc/self/maps", "r");
     if (!fp) return 0;
     char line[512];
@@ -175,15 +213,21 @@ static inline uintptr_t g4usb_get_module_base(const char *name)
     }
     fclose(fp);
     return base;
+#endif
 }
 
 /* ----------------------------------------------------------------------------
  * 4. 五代内部事件发送通道 (Gen 5 Event Injection Pipeline)
  * ---------------------------------------------------------------------------- */
 
-/* 向五代 ASTRA 事件总线注入内部事件（appFw.so @ 0x0054e9d9u） */
+/* 向五代 ASTRA 事件总线注入内部事件（appFw.so @ 0x0054e9d9u，统一 pkt[6]={ev,0,1,0,0,0}） */
 static inline int g4usb_send_internal_event(uint32_t event_id)
 {
+#ifdef G4HOST_CORE_HOOK_H
+    int rc = g4hook_send_g5_internal_event(g_g4usb_app_base, event_id);
+    g4usb_log("向五代总线注入事件: event_id=0x%08x, rc=%d", event_id, rc);
+    return rc;
+#else
     if (!g_g4usb_app_base) {
         g4usb_log("事件发送失败: g_g4usb_app_base 为空 (event=0x%08x)", event_id);
         return -1;
@@ -197,10 +241,11 @@ static inline int g4usb_send_internal_event(uint32_t event_id)
     }
     typedef int (*g5_send_ev_fn_t)(const void *payload, uint32_t size);
     g5_send_ev_fn_t send_fn = (g5_send_ev_fn_t)(g_g4usb_app_base + 0x0054e9d9u);
-    uint32_t pkt[6] = { event_id, 0u, 0u, 1u, 0u, 0u };
+    uint32_t pkt[6] = { event_id, 0u, 1u, 0u, 0u, 0u };
     int rc = send_fn(pkt, (uint32_t)sizeof(pkt));
     g4usb_log("向五代总线注入事件: event_id=0x%08x, rc=%d", event_id, rc);
     return rc;
+#endif
 }
 
 /* ----------------------------------------------------------------------------
@@ -299,6 +344,7 @@ static inline void *g4usb_resolve_usb_ctrl_instance(void)
 /* 读取四代 libUsbControl::GetJackStatus(this, local_type) 实时状态 */
 static inline int g4usb_query_g4_jack_status(uint32_t local_type)
 {
+    __sync_add_and_fetch(&g_g4usb_jack_query_calls, 1u);
     void *ctrl = g4usb_resolve_usb_ctrl_instance();
     if (ctrl && g_g4usb_usb_base) {
         typedef int (*g4usb_get_jack_fn_t)(void *this_ptr, uint32_t jack_type);
@@ -322,13 +368,14 @@ static inline int g4usb_query_g4_jack_status(uint32_t local_type)
             int st = cached_fn(ctrl, local_type);
             int norm = (st != 0) ? 1 : 0;
             if (local_type >= 1u && local_type <= 4u) {
-                g_g4usb_jack_state[local_type] = norm;
+                __atomic_store_n(&g_g4usb_jack_state[local_type], norm, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
             }
             return norm;
         }
     }
     if (local_type >= 1u && local_type <= 4u) {
-        return g_g4usb_jack_state[local_type] ? 1 : 0;
+        return __atomic_load_n(&g_g4usb_jack_state[local_type], __ATOMIC_ACQUIRE) ? 1 : 0;
     }
     return 0;
 }
@@ -347,7 +394,29 @@ static inline int g4usb_keycode_to_local_jack(uint32_t keycode, uint32_t *out_lo
     return 0;
 }
 
-/* 拦截五代 appFw.so @ 0x01c7a89c (get_input_status)，直接校准 keycode=623/626 状态 */
+static inline int g4usb_is_hdmi_keycode(uint32_t keycode)
+{
+    return (keycode == G5_PHY_KEYCODE_HDMI_JACK || keycode == G5_RAW_PHY_KEYCODE_HDMI_JACK);
+}
+
+static inline int g4usb_is_hdmi_connected(void)
+{
+    return (__atomic_load_n(&g_g4usb_hdmi_connected, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+}
+
+static inline void g4usb_set_hdmi_connected(int connected)
+{
+    int norm = connected ? 1 : 0;
+    int prev = __atomic_exchange_n(&g_g4usb_hdmi_connected, norm, __ATOMIC_ACQ_REL);
+    int was_seen = __atomic_exchange_n(&g_g4usb_hdmi_seen, 1, __ATOMIC_ACQ_REL);
+    if (!was_seen || prev != norm) {
+        uint32_t ev = norm ? G5_EVENT_INPUT_HDMI_JACK_ON : G5_EVENT_INPUT_HDMI_JACK_OFF;
+        g4usb_log("HDMI_JACK 状态更新 (connected=%d -> %d) -> 注入 0x%08x", prev, norm, ev);
+        g4usb_send_internal_event(ev);
+    }
+}
+
+/* 拦截五代 appFw.so @ 0x01c7a89c (get_input_status)，直接校准 keycode=623/626/627 状态 */
 typedef uint32_t *(*g4usb_appfw_get_input_status_fn_t)(uint32_t *out_pair, uint32_t keycode);
 static g4usb_appfw_get_input_status_fn_t g4usb_orig_appfw_get_input_status = NULL;
 
@@ -370,6 +439,10 @@ static uint32_t *g4usb_hook_appfw_get_input_status(uint32_t *out_pair, uint32_t 
             g4usb_log("appFw::get_input_status 校准: key=0x%x (%u) orig=%u -> real=%u (ctrl=%p)",
                       keycode, keycode, orig_st, out_pair[0], g_g4usb_usb_ctrl_this);
         }
+    } else if (out_pair && g4usb_is_hdmi_keycode(keycode) &&
+               __atomic_load_n(&g_g4usb_hdmi_seen, __ATOMIC_ACQUIRE) != 0) {
+        out_pair[0] = (uint32_t)g4usb_is_hdmi_connected();
+        out_pair[1] = 0u;
     }
     return ret;
 }
@@ -400,6 +473,17 @@ static int g4usb_hook_ob5_GetPhyKeyStatus(void *self, int phys_keycode, uint32_t
         }
         return real_st;
     }
+    if (g4usb_is_hdmi_keycode((uint32_t)phys_keycode) &&
+        __atomic_load_n(&g_g4usb_hdmi_seen, __ATOMIC_ACQUIRE) != 0) {
+        int hdmi_st = g4usb_is_hdmi_connected();
+        if (out_data) {
+            out_data[0] = (uint32_t)phys_keycode;
+            out_data[1] = 0u;
+            out_data[2] = (uint32_t)hdmi_st;
+            out_data[3] = 0u;
+        }
+        return hdmi_st;
+    }
     return orig_ret;
 }
 
@@ -411,7 +495,15 @@ static int g4usb_hook_ob5_GetPhyKeyStatusCache(void *self, int phys_keycode, uin
 
     uint32_t local = 0u;
     if (g_g4usb_real_host_ready && g4usb_keycode_to_local_jack((uint32_t)phys_keycode, &local)) {
-        int real_st = g4usb_query_g4_jack_status(local);
+        int real_st;
+        if (__atomic_load_n(&g_g4usb_jack_seen, __ATOMIC_ACQUIRE) != 0 &&
+            local >= 1u && local <= 4u) {
+            __sync_add_and_fetch(&g_g4usb_jack_cache_hits, 1u);
+            real_st = (__atomic_load_n(&g_g4usb_jack_state[local], __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+        } else {
+            real_st = g4usb_query_g4_jack_status(local);
+            __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
+        }
         if (out_data) {
             out_data[0] = (uint32_t)phys_keycode;
             out_data[1] = 0u;
@@ -426,50 +518,75 @@ static int g4usb_hook_ob5_GetPhyKeyStatusCache(void *self, int phys_keycode, uin
         }
         return real_st;
     }
+    if (g4usb_is_hdmi_keycode((uint32_t)phys_keycode) &&
+        __atomic_load_n(&g_g4usb_hdmi_seen, __ATOMIC_ACQUIRE) != 0) {
+        int hdmi_st = g4usb_is_hdmi_connected();
+        if (out_data) {
+            out_data[0] = (uint32_t)phys_keycode;
+            out_data[1] = 0u;
+            out_data[2] = (uint32_t)hdmi_st;
+            out_data[3] = 0u;
+        }
+        return hdmi_st;
+    }
     return orig_ret;
 }
 
-/* USB 事件白名单判别（供宿主 hook_callback_direct 调用） */
+/* USB/HDMI 事件白名单判别（供宿主 hook_callback_direct 调用） */
 static inline bool g4usb_is_usb_allowed_event(uint32_t keycode)
 {
     return (keycode == G5_EVENT_INPUT_KEY_USB_JACK_ON ||
             keycode == G5_EVENT_INPUT_KEY_USB_JACK_OFF ||
             keycode == G5_EVENT_INPUT_KEY_USB_JACK_CHARGER_ON ||
             keycode == G5_EVENT_INPUT_KEY_USB_JACK_CHARGER_OFF ||
+            keycode == G5_EVENT_INPUT_HDMI_JACK_ON ||
+            keycode == G5_EVENT_INPUT_HDMI_JACK_OFF ||
             keycode == G5_PHY_KEYCODE_USB_JACK ||
             keycode == G5_PHY_KEYCODE_USB_JACK_CHARGER ||
+            keycode == G5_PHY_KEYCODE_HDMI_JACK ||
             keycode == G5_RAW_PHY_KEYCODE_USB_JACK ||
-            keycode == G5_RAW_PHY_KEYCODE_USB_JACK_CHARGER);
+            keycode == G5_RAW_PHY_KEYCODE_USB_JACK_CHARGER ||
+            keycode == G5_RAW_PHY_KEYCODE_HDMI_JACK);
 }
 
-/* 回调事件过滤与转码：若为 USB 事件则直接转发五代，返回 0 表示已接管 */
+/* 回调事件过滤与转码：若为 USB/HDMI 事件则直接转发五代，返回 0 表示已接管 */
 static inline int g4usb_filter_callback_event(uint32_t keycode, int32_t status)
 {
     if (!g4usb_is_usb_allowed_event(keycode)) {
-        return -1; /* 非 USB 白名单事件，交由宿主继续处理 */
+        return -1; /* 非 USB/HDMI 白名单事件，交由宿主继续处理 */
     }
     int norm = (status != 0) ? 1 : 0;
     uint32_t ev = keycode;
     if (keycode == G5_PHY_KEYCODE_USB_JACK || keycode == G5_RAW_PHY_KEYCODE_USB_JACK) {
-        g_g4usb_jack_state[1] = norm;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[1], norm, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
         ev = norm ? G5_EVENT_INPUT_KEY_USB_JACK_ON : G5_EVENT_INPUT_KEY_USB_JACK_OFF;
     } else if (keycode == G5_PHY_KEYCODE_USB_JACK_CHARGER || keycode == G5_RAW_PHY_KEYCODE_USB_JACK_CHARGER) {
-        g_g4usb_jack_state[3] = norm;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[3], norm, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
         ev = norm ? G5_EVENT_INPUT_KEY_USB_JACK_CHARGER_ON : G5_EVENT_INPUT_KEY_USB_JACK_CHARGER_OFF;
+    } else if (keycode == G5_PHY_KEYCODE_HDMI_JACK || keycode == G5_RAW_PHY_KEYCODE_HDMI_JACK) {
+        __atomic_store_n(&g_g4usb_hdmi_connected, norm, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_hdmi_seen, 1, __ATOMIC_RELEASE);
+        ev = norm ? G5_EVENT_INPUT_HDMI_JACK_ON : G5_EVENT_INPUT_HDMI_JACK_OFF;
+    } else if (keycode == G5_EVENT_INPUT_HDMI_JACK_ON) {
+        __atomic_store_n(&g_g4usb_hdmi_connected, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_hdmi_seen, 1, __ATOMIC_RELEASE);
+    } else if (keycode == G5_EVENT_INPUT_HDMI_JACK_OFF) {
+        __atomic_store_n(&g_g4usb_hdmi_connected, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_hdmi_seen, 1, __ATOMIC_RELEASE);
     } else if (keycode == G5_EVENT_INPUT_KEY_USB_JACK_ON) {
-        g_g4usb_jack_state[1] = 1;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[1], 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
     } else if (keycode == G5_EVENT_INPUT_KEY_USB_JACK_OFF) {
-        g_g4usb_jack_state[1] = 0;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[1], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
     } else if (keycode == G5_EVENT_INPUT_KEY_USB_JACK_CHARGER_ON) {
-        g_g4usb_jack_state[3] = 1;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[3], 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
     } else if (keycode == G5_EVENT_INPUT_KEY_USB_JACK_CHARGER_OFF) {
-        g_g4usb_jack_state[3] = 0;
-        g_g4usb_jack_seen = 1;
+        __atomic_store_n(&g_g4usb_jack_state[3], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_jack_seen, 1, __ATOMIC_RELEASE);
     }
     g4usb_log("hook_callback_direct 放行 USB 事件: keycode=0x%08x status=%d -> inject=0x%08x",
               keycode, (int)status, ev);
@@ -1065,6 +1182,91 @@ static int g4usb_hook_MscStopTimer(uint32_t *req, uint32_t *err_out)
 }
 
 /* ----------------------------------------------------------------------------
+ * 7a. F6: Category 0x21 USB UVC/UAC Streaming Wrapper Hooks + BusPower Handover
+ * ---------------------------------------------------------------------------- */
+
+static g4usb_msc_2arg_fn_t g4usb_orig_UvcOpen        = NULL;
+static g4usb_msc_2arg_fn_t g4usb_orig_UvcClose       = NULL;
+static g4usb_msc_2arg_fn_t g4usb_orig_UvcStartCfg    = NULL;
+static g4usb_msc_2arg_fn_t g4usb_orig_UvcStopCfg     = NULL;
+static g4usb_msc_2arg_fn_t g4usb_orig_UvcStartStream = NULL;
+static g4usb_msc_2arg_fn_t g4usb_orig_UvcStopStream  = NULL;
+
+static inline void g4usb_set_uvc_streaming_enabled(int enable)
+{
+    __atomic_store_n(&g_g4usb_uvc_streaming_enabled, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static inline int g4usb_get_uvc_state(void)
+{
+    return __atomic_load_n(&g_g4usb_uvc_state, __ATOMIC_ACQUIRE);
+}
+
+static inline int g4usb_wrap_uvc_2arg(const char *tag,
+                                      g4usb_msc_2arg_fn_t orig_fn,
+                                      void *a0,
+                                      void *a1,
+                                      int handoff_buspower,
+                                      int target_state)
+{
+    int enabled = __atomic_load_n(&g_g4usb_uvc_streaming_enabled, __ATOMIC_ACQUIRE);
+    if (!g_g4usb_real_host_ready || !orig_fn || !enabled) {
+        if (a1) {
+            *(uint32_t *)a1 = 0u;
+        }
+        if (!enabled) {
+            __atomic_store_n(&g_g4usb_uvc_state, 0, __ATOMIC_RELEASE);
+        }
+        g4usb_log("%s(%s): 安全旁路返回 0", tag, enabled ? "QEMU" : "DISABLED");
+        return 0;
+    }
+    if (handoff_buspower) {
+        if (g_g4usb_pre_msc_flush_cb != NULL) {
+            (void)g_g4usb_pre_msc_flush_cb();
+        }
+        g4usb_stop_buspower_if_active();
+        __sync_add_and_fetch(&g_g4usb_uvc_buspower_handoffs, 1u);
+    }
+    int rc = orig_fn(a0, a1);
+    uint32_t out_err = a1 ? *(const volatile uint32_t *)a1 : 0u;
+    if (rc == 0) {
+        __atomic_store_n(&g_g4usb_uvc_state, target_state, __ATOMIC_RELEASE);
+    }
+    g4usb_log("%s -> rc=%d out=0x%x state=%d", tag, rc, out_err, target_state);
+    return rc;
+}
+
+static int g4usb_hook_UvcOpen(void *a0, void *a1)
+{
+    return g4usb_wrap_uvc_2arg("UvcOpen(0x02b1f430)", g4usb_orig_UvcOpen, a0, a1, 1, 1);
+}
+
+static int g4usb_hook_UvcClose(void *a0, void *a1)
+{
+    return g4usb_wrap_uvc_2arg("UvcClose(0x02b1f454)", g4usb_orig_UvcClose, a0, a1, 0, 0);
+}
+
+static int g4usb_hook_UvcStartCfg(void *a0, void *a1)
+{
+    return g4usb_wrap_uvc_2arg("UvcStartCfg(0x02b1f4c0)", g4usb_orig_UvcStartCfg, a0, a1, 1, 2);
+}
+
+static int g4usb_hook_UvcStopCfg(void *a0, void *a1)
+{
+    return g4usb_wrap_uvc_2arg("UvcStopCfg(0x02b1f4e4)", g4usb_orig_UvcStopCfg, a0, a1, 0, 1);
+}
+
+static int g4usb_hook_UvcStartStream(void *a0, void *a1)
+{
+    return g4usb_wrap_uvc_2arg("UvcStartStream(0x02b1f508)", g4usb_orig_UvcStartStream, a0, a1, 1, 3);
+}
+
+static int g4usb_hook_UvcStopStream(void *a0, void *a1)
+{
+    return g4usb_wrap_uvc_2arg("UvcStopStream(0x02b1f52c)", g4usb_orig_UvcStopStream, a0, a1, 0, 2);
+}
+
+/* ----------------------------------------------------------------------------
  * 7b. 五代 seq 0x297 / 0x294 / 0x298 调度链路穿透、冲突死锁自愈与执行监控
  * ---------------------------------------------------------------------------- */
 
@@ -1224,12 +1426,16 @@ static int g4usb_hook_add_runq(void *mgr, void *seq_obj, uint32_t seq_id, uintpt
     return rc;
 }
 
-/* appFw.so @ 0x028747a8 -> wait_conflict(seq_obj)：拦截并解除 USB 序列的跨代冲突死等 */
+/* appFw.so @ 0x028747a8 -> wait_conflict(seq_obj)：优先等待真实写卡序列释放 (<=3s)，超时仅对僵死伪冲突兜底放行 */
 static int g4usb_hook_wait_conflict(void *seq_obj)
 {
     uint32_t sid = seq_obj ? *(const volatile uint32_t *)((uintptr_t)seq_obj + 4u) : 0u;
     if (!g4usb_is_usb_seq_id(sid)) {
         return g4usb_orig_wait_conflict ? g4usb_orig_wait_conflict(seq_obj) : 0;
+    }
+
+    if (g_g4usb_pre_msc_flush_cb != NULL) {
+        (void)g_g4usb_pre_msc_flush_cb();
     }
 
     uint32_t cids[4] = { 0u, 0u, 0u, 0u };
@@ -1239,9 +1445,29 @@ static int g4usb_hook_wait_conflict(void *seq_obj)
         return g4usb_orig_wait_conflict ? g4usb_orig_wait_conflict(seq_obj) : 0;
     }
 
-    g4usb_log("wait_conflict(0x028747a8): 检测到 seq_id=0x%x 被 %u 个冲突序列阻塞 [0x%x,0x%x,0x%x,0x%x]，让出 80ms 后绕过 0x02c2d0b0 死等",
-              sid, wcnt, cids[0], cids[1], cids[2], cids[3]);
-    usleep(80000);
+    uint32_t max_ms = __atomic_load_n(&g_g4usb_conflict_wait_max_ms, __ATOMIC_ACQUIRE);
+    uint32_t step_ms = __atomic_load_n(&g_g4usb_conflict_step_ms, __ATOMIC_ACQUIRE);
+    if (step_ms < 10u) step_ms = 10u;
+    if (max_ms < step_ms) max_ms = step_ms;
+
+    g4usb_log("wait_conflict(0x028747a8): seq_id=0x%x 被 %u 个冲突序列阻塞 [0x%x,0x%x,0x%x,0x%x]，开始轮询等待释放 (max=%u ms step=%u ms)",
+              sid, wcnt, cids[0], cids[1], cids[2], cids[3], max_ms, step_ms);
+
+    uint32_t waited_ms = 0u;
+    while (waited_ms < max_ms) {
+        usleep((useconds_t)step_ms * 1000u);
+        waited_ms += step_ms;
+        memset(cids, 0, sizeof(cids));
+        wcnt = g4usb_read_wait_list(seq_obj, cids, 4u);
+        if (wcnt == 0u) {
+            g4usb_log("wait_conflict(0x028747a8): seq_id=0x%x 冲突序列已在 %u ms 后自然清空，放行 run()",
+                      sid, waited_ms);
+            return g4usb_orig_wait_conflict ? g4usb_orig_wait_conflict(seq_obj) : 0;
+        }
+    }
+
+    g4usb_log("wait_conflict_WARN(0x028747a8): seq_id=0x%x 等待 %u ms 后仍余 %u 个冲突序列 [0x%x,0x%x,0x%x,0x%x]，判定跨代僵死冲突并兜底放行",
+              sid, waited_ms, wcnt, cids[0], cids[1], cids[2], cids[3]);
     return 0;
 }
 
@@ -1442,6 +1668,25 @@ static inline void init_bridge_usb(uintptr_t app_base, uintptr_t usb_base)
 
         g4usb_orig_MscRegCb2 = (g4usb_msc_2arg_fn_t)g4usb_install_tramp8_checked(
             app_base + 0x02b1ed50u, sig_wrap, (void *)g4usb_hook_MscRegCb2, "appFw:MscRegCb2_02b1ed50");
+
+        /* F6: Category 0x21 USB UVC/UAC Streaming Wrapper Hooks */
+        g4usb_orig_UvcOpen = (g4usb_msc_2arg_fn_t)g4usb_install_tramp8_checked(
+            app_base + 0x02b1f430u, sig_wrap, (void *)g4usb_hook_UvcOpen, "appFw:UvcOpen_02b1f430");
+
+        g4usb_orig_UvcClose = (g4usb_msc_2arg_fn_t)g4usb_install_tramp8_checked(
+            app_base + 0x02b1f454u, sig_wrap, (void *)g4usb_hook_UvcClose, "appFw:UvcClose_02b1f454");
+
+        g4usb_orig_UvcStartCfg = (g4usb_msc_2arg_fn_t)g4usb_install_tramp8_checked(
+            app_base + 0x02b1f4c0u, sig_wrap, (void *)g4usb_hook_UvcStartCfg, "appFw:UvcStartCfg_02b1f4c0");
+
+        g4usb_orig_UvcStopCfg = (g4usb_msc_2arg_fn_t)g4usb_install_tramp8_checked(
+            app_base + 0x02b1f4e4u, sig_wrap, (void *)g4usb_hook_UvcStopCfg, "appFw:UvcStopCfg_02b1f4e4");
+
+        g4usb_orig_UvcStartStream = (g4usb_msc_2arg_fn_t)g4usb_install_tramp8_checked(
+            app_base + 0x02b1f508u, sig_wrap, (void *)g4usb_hook_UvcStartStream, "appFw:UvcStartStream_02b1f508");
+
+        g4usb_orig_UvcStopStream = (g4usb_msc_2arg_fn_t)g4usb_install_tramp8_checked(
+            app_base + 0x02b1f52cu, sig_wrap, (void *)g4usb_hook_UvcStopStream, "appFw:UvcStopStream_02b1f52c");
 
         /* 全链路穿透：seq 0x297 / 0x294 入队 -> 主队列派发 -> thread[5] 冲突等待解除 -> run() */
         g4usb_orig_seq297_enq = (g4usb_seq_enq_fn_t)g4usb_install_tramp8_checked(
