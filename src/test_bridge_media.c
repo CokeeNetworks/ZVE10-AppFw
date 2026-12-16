@@ -1359,7 +1359,7 @@ static void test_astra_ini_config_and_sd_sync(void)
                 cfg.boot_still_guard == 1 && cfg.disp_histogram == 1 &&
                 cfg.vlog_hw_keys == 1 && cfg.mode_key_code == 0x01c0u &&
                 cfg.unlock_emount == 1 && cfg.lens_comp_auto == 0 &&
-                cfg.model_wait_ms == 6000);
+                cfg.model_wait_ms == 6000 && cfg.allow_in_camera_format == 1);
 
     static const char sample_ini[] =
         "\xef\xbb\xbf# comment line\r\n"
@@ -1380,6 +1380,7 @@ static void test_astra_ini_config_and_sd_sync(void)
         "unlock_emount = 0\r\n"
         "lens_comp_auto = 1\r\n"
         "model_wait_ms = 99999 ; clamped to 30000\r\n"
+        "allow_in_camera_format = 0\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1399,6 +1400,7 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.unlock_emount == 0);
     TEST_ASSERT(cfg.lens_comp_auto == 1);
     TEST_ASSERT(cfg.model_wait_ms == 30000);
+    TEST_ASSERT(cfg.allow_in_camera_format == 0);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -2176,6 +2178,126 @@ static void test_mpr_inflight_lock_tracker(void)
 
     g4media_orig_mpr_set_playback_param = saved_pb;
     g4media_orig_mpr_enter_rec = saved_er;
+}
+
+static int      g_mock_fsys_format_calls = 0;
+static uint8_t  g_mock_fsys_format_drv   = 0u;
+static uint32_t g_mock_fsys_format_opt   = 0u;
+static int mock_g4_fsys_format_v2(uint8_t drv_letter, uint32_t opt)
+{
+    g_mock_fsys_format_calls++;
+    g_mock_fsys_format_drv = drv_letter;
+    g_mock_fsys_format_opt = opt;
+    return 0;
+}
+
+static uint32_t g_mock_mgmt_mask = 0u;
+static int mock_mpr_mgmt5_del(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4)
+{
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+    uint32_t op = 0u; g4media_mpr_inflight_snapshot(&op, NULL, NULL);
+    TEST_ASSERT(op == 7u);
+    g_mock_mgmt_mask |= (1u << 0);
+    return 0;
+}
+static int mock_mpr_mgmt5_prot(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4)
+{
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+    uint32_t op = 0u; g4media_mpr_inflight_snapshot(&op, NULL, NULL);
+    TEST_ASSERT(op == 8u);
+    g_mock_mgmt_mask |= (1u << 1);
+    return 0;
+}
+static int mock_mpr_mgmt5_rot(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4)
+{
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+    uint32_t op = 0u; g4media_mpr_inflight_snapshot(&op, NULL, NULL);
+    TEST_ASSERT(op == 9u);
+    g_mock_mgmt_mask |= (1u << 2);
+    return 0;
+}
+static int mock_mpr_mgmt5_rat(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4)
+{
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4;
+    uint32_t op = 0u; g4media_mpr_inflight_snapshot(&op, NULL, NULL);
+    TEST_ASSERT(op == 10u);
+    g_mock_mgmt_mask |= (1u << 3);
+    return 0;
+}
+static int mock_mpr_repair(const void *p)
+{
+    (void)p;
+    uint32_t op = 0u; g4media_mpr_inflight_snapshot(&op, NULL, NULL);
+    TEST_ASSERT(op == 11u);
+    g_mock_mgmt_mask |= (1u << 4);
+    return 0;
+}
+static int mock_mpr_flush_db(uint32_t mask)
+{
+    (void)mask;
+    uint32_t op = 0u; g4media_mpr_inflight_snapshot(&op, NULL, NULL);
+    TEST_ASSERT(op == 12u);
+    g_mock_mgmt_mask |= (1u << 5);
+    return 0;
+}
+
+static void test_fsys_format_v2_and_mpr_media_mgmt(void)
+{
+    g4media_mpr_inflight_reset_for_test();
+    g4media_g4_fsys.resolved = 1;
+    g4media_g4_fsys.available = 1;
+    g4media_g4_fsys.fsys_format = mock_g4_fsys_format_v2;
+    g_mock_fsys_format_calls = 0;
+
+    /* 1. 开关关闭时禁止格式化 */
+    g4media_set_allow_in_camera_format(0);
+    g_mock_sd_inserted = 1;
+    TEST_ASSERT((uint32_t)g4media_c_fsys_format_v2('A', 0u) == 0x80010002u);
+    TEST_ASSERT(g_mock_fsys_format_calls == 0);
+    g4media_set_allow_in_camera_format(1);
+
+    /* 2. 非 'A' 盘符安全拒绝，防止误格其他分区 */
+    TEST_ASSERT((uint32_t)g4media_c_fsys_format_v2('B', 0u) == 0x80010002u);
+    TEST_ASSERT((uint32_t)g4media_c_fsys_format_v2('C', 0u) == 0x80010002u);
+    TEST_ASSERT(g_mock_fsys_format_calls == 0);
+
+    /* 3. 无卡在位拒绝 */
+    g_mock_sd_inserted = 0;
+    TEST_ASSERT((uint32_t)g4media_c_fsys_format_v2('A', 0u) == 0x80010002u);
+    TEST_ASSERT(g_mock_fsys_format_calls == 0);
+
+    /* 4. 合法在位 SD 卡格式化：透传四代 Fsys_FormatV2 并清理设备缓存与 inflight 槽位 */
+    g_mock_sd_inserted = 1;
+    g4media_cache_store(0x1000u, "/dev/mmcaa", 'A');
+    TEST_ASSERT(g4media_c_fsys_format_v2('A', 1u) == 0);
+    TEST_ASSERT(g_mock_fsys_format_calls == 1 && g_mock_fsys_format_drv == 'A' && g_mock_fsys_format_opt == 1u);
+    g4media_dev_cache_entry_t ce;
+    TEST_ASSERT(g4media_cache_lookup_copy(0x1000u, &ce) == 0);
+    uint32_t op = 99u; g4media_mpr_inflight_snapshot(&op, NULL, NULL);
+    TEST_ASSERT(op == 0u);
+
+    /* 5. mpr Delete/Protect/Rotate/Rating/Repair/flushDB 透传与 inflight 清理校验 */
+    g4media_orig_mpr_delete   = mock_mpr_mgmt5_del;
+    g4media_orig_mpr_protect  = mock_mpr_mgmt5_prot;
+    g4media_orig_mpr_rotate   = mock_mpr_mgmt5_rot;
+    g4media_orig_mpr_rating   = mock_mpr_mgmt5_rat;
+    g4media_orig_mpr_repair   = mock_mpr_repair;
+    g4media_orig_mpr_flush_db = mock_mpr_flush_db;
+    g_mock_mgmt_mask = 0u;
+
+    TEST_ASSERT(g4media_wrap_mpr_delete(0u, 0u, 0u, 0u, 0u) == 0);
+    TEST_ASSERT(g4media_wrap_mpr_protect(0u, 1u, 1u, 0u, 0u) == 0);
+    TEST_ASSERT(g4media_wrap_mpr_rotate(0u, 90u, 0u, 0u, 0u) == 0);
+    TEST_ASSERT(g4media_wrap_mpr_rating(0u, 5u, 0u, 0u, 0u) == 0);
+    TEST_ASSERT(g4media_wrap_mpr_repair(NULL) == 0);
+    TEST_ASSERT(g4media_wrap_mpr_flush_db(1u) == 0);
+    TEST_ASSERT(g_mock_mgmt_mask == 0x3fu);
+    g4media_mpr_inflight_snapshot(&op, NULL, NULL);
+    TEST_ASSERT(op == 0u);
+
+    g4media_orig_mpr_delete = NULL; g4media_orig_mpr_protect = NULL;
+    g4media_orig_mpr_rotate = NULL; g4media_orig_mpr_rating = NULL;
+    g4media_orig_mpr_repair = NULL; g4media_orig_mpr_flush_db = NULL;
 }
 
 int main(void)
@@ -3365,7 +3487,11 @@ int main(void)
     test_mpr_inflight_lock_tracker();
     printf("[PASS 41] model_future 超时可配与 mpr::* 在途持锁者追踪校验通过\n");
 
+    /* 42. F2: Fsys_FormatV2 机内格式化护栏与 mpr Delete/Protect/Rotate/Rating/Repair/flushDB 桥接 */
+    test_fsys_format_v2_and_mpr_media_mgmt();
+    printf("[PASS 42] Fsys_FormatV2 安全护栏与 mpr 媒体管理全闭环校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 41 项单元测试全部通过！===\n");
+    printf("=== 全部 42 项单元测试全部通过！===\n");
     return 0;
 }
