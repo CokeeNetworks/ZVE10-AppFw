@@ -5649,13 +5649,21 @@ static int g5_inject_raw_infra_event(uint32_t raw_code, int32_t status, uint32_t
     return 0;
 }
 
+static inline int g5_is_high_freq_dial_code(uint32_t code)
+{
+    return (code == 0x10000016u || code == 0x10000011u || code == 0x10000017u ||
+            (code >= 0x10000000u && code <= 0x10000004u) ||
+            code == 0x02d2u || code == 0x02d3u || code == 0x02d4u ||
+            code == 0x02e1u || code == 0x02e7u || code == 0x02e9u);
+}
+
 static void g5_appfw_in_dispatch(unsigned slot, int ch, void *ev_ptr)
 {
     if (ev_ptr) {
         const g5_infra_input_ev_t *ev = (const g5_infra_input_ev_t *)ev_ptr;
-        /* 屏蔽 10Hz 传感器事件 (0x18000001)、高频拨轮 (0x10000016) 与触摸移动 (0x06000001/0x80000001)，保留全部低频物理键与电源开关追踪 */
+        /* 屏蔽 10Hz 传感器事件 (0x18000001)、高频拨轮与触摸移动 (0x06000001/0x80000001)，保留全部低频物理键与电源开关追踪 */
         int is_sensor = (ev->event_code == 0x18000001u);
-        int is_dial = (ev->event_code == 0x10000016u);
+        int is_dial = g5_is_high_freq_dial_code(ev->event_code);
         int is_tp_move = (ev->event_code == 0x06000001u && (uint32_t)ev->status == 0x80000001u);
         if (!is_sensor && !is_dial && !is_tp_move) {
             uint32_t cnt = __sync_add_and_fetch(&g_g5_appfw_in_ev_cnt, 1u);
@@ -5745,16 +5753,18 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
 {
     if (!ev_ptr) return;
     const g5_infra_input_ev_t *ev = (const g5_infra_input_ev_t *)ev_ptr;
-    /* 屏蔽 10Hz 高频传感器 (0x18000001)、高频拨轮 (0x10000016) 与触摸移动，保留全量低频按键及电源开关状态 */
-    if (ev->event_code == 0x18000001u || ev->event_code == 0x10000016u ||
+    /* 屏蔽 10Hz 高频传感器 (0x18000001) 与触摸移动；高频拨轮仅跳过诊断日志，保留下方 KURU_LEFT 转发判定 */
+    if (ev->event_code == 0x18000001u ||
         (ev->event_code == 0x06000001u && (uint32_t)ev->status == 0x80000001u)) {
         return;
     }
 
-    uint32_t cnt = __sync_add_and_fetch(&g_g5_in_raw_cnt, 1u);
-    logf_("G5_IN_ALL_RAW[#%u ch=%d]: code=0x%08x st=%d prev=0x%x ex=0x%x rep=%u tp=(%d,%d)",
-          cnt, ch, ev->event_code, ev->status, ev->prev_status, ev->ex_info, ev->repeat,
-          (int)ev->tp_x, (int)ev->tp_y);
+    if (!g5_is_high_freq_dial_code(ev->event_code)) {
+        uint32_t cnt = __sync_add_and_fetch(&g_g5_in_raw_cnt, 1u);
+        logf_("G5_IN_ALL_RAW[#%u ch=%d]: code=0x%08x st=%d prev=0x%x ex=0x%x rep=%u tp=(%d,%d)",
+              cnt, ch, ev->event_code, ev->status, ev->prev_status, ev->ex_info, ev->repeat,
+              (int)ev->tp_x, (int)ev->tp_y);
+    }
 
     /* 若 appFw 原生 SetEventKeyList 未订阅 KURU_LEFT (0x10000000)，由诊断全键回调转发至 appFw */
     if (!g_g5_appfw_has_kuru_left && ev->event_code == 0x10000000u &&
@@ -7235,14 +7245,13 @@ static void g5_hook_translate_3_evs(void *mgr, uint32_t *ev1, uint32_t *ev2, uin
     } else if (code == 0x02e9u || code == 0x10000017u) {
         /* 0x02e9 原仅接受 st==±30 且只发 WHEEL3，统一兼容任意非零增量并映射为 WHEEL */
         if (st != 0) mapped = (st > 0) ? 0x02050000u : 0x02050001u;
-    } else if (code == 0x01d2u && orig_ev1 == 0x143u) {
-        mapped = (st != 0) ? 0x020f0005u : 0x020f0004u;
     }
+    /* 0x01d2 电源拨片统一由 g5_real_diag_input_cb 成对注入 0x0002 (PRESS->30ms->RELEASE)，此处不重复单边触发 0x020f0005 */
 
     if (mapped != orig_ev1) {
         *ev1 = mapped;
         uint32_t cnt = __sync_add_and_fetch(&g_g5_tr3_dial_log_cnt, 1u);
-        if (cnt <= 80u || (cnt % 40u) == 0u) {
+        if (cnt <= 16u || (cnt % 100u) == 0u) {
             logf_("G5_TR3_DIAL[#%u]: code=0x%08x st=%d orig=0x%08x -> mapped=0x%08x",
                   cnt, code, st, orig_ev1, mapped);
         }
