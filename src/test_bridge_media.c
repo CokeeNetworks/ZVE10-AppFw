@@ -1359,7 +1359,8 @@ static void test_astra_ini_config_and_sd_sync(void)
                 cfg.boot_still_guard == 1 && cfg.disp_histogram == 1 &&
                 cfg.vlog_hw_keys == 1 && cfg.mode_key_code == 0x01c0u &&
                 cfg.unlock_emount == 1 && cfg.lens_comp_auto == 0 &&
-                cfg.model_wait_ms == 6000 && cfg.allow_in_camera_format == 1);
+                cfg.model_wait_ms == 6000 && cfg.allow_in_camera_format == 1 &&
+                cfg.creative_look_pp == 1);
 
     static const char sample_ini[] =
         "\xef\xbb\xbf# comment line\r\n"
@@ -1381,6 +1382,7 @@ static void test_astra_ini_config_and_sd_sync(void)
         "lens_comp_auto = 1\r\n"
         "model_wait_ms = 99999 ; clamped to 30000\r\n"
         "allow_in_camera_format = 0\r\n"
+        "creative_look_pp = 0\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1401,6 +1403,7 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.lens_comp_auto == 1);
     TEST_ASSERT(cfg.model_wait_ms == 30000);
     TEST_ASSERT(cfg.allow_in_camera_format == 0);
+    TEST_ASSERT(cfg.creative_look_pp == 0);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -2298,6 +2301,62 @@ static void test_fsys_format_v2_and_mpr_media_mgmt(void)
     g4media_orig_mpr_delete = NULL; g4media_orig_mpr_protect = NULL;
     g4media_orig_mpr_rotate = NULL; g4media_orig_mpr_rating = NULL;
     g4media_orig_mpr_repair = NULL; g4media_orig_mpr_flush_db = NULL;
+}
+
+static void test_creative_look_pp_synthesis_and_sd_recipes(void)
+{
+    g4isp_reset_look_recipes();
+
+    /* 1. FL (0x0f) 在 0x4074 中的 COLOR_MODE 线码重映射 + 54B Picture Profile 合成 */
+    uint8_t p4074[0x704u];
+    memset(p4074, 0, sizeof(p4074));
+    p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
+    p4074[4] = 0x55u; p4074[5] = 0x66u; p4074[6] = 0x77u; p4074[7] = 0x88u;
+    p4074[G4ISP_4074_OFF_COLOR_MODE + 8u] = (uint8_t)G4ISP_G5_WIRE_FL;
+
+    uint8_t raw_look = 0u;
+    int pp_applied = 0;
+    g4isp_apply_creative_look_in_4074(p4074, sizeof(p4074), 1, &raw_look, &pp_applied);
+    TEST_ASSERT(raw_look == (uint8_t)G4ISP_G5_WIRE_FL && pp_applied == 1);
+    TEST_ASSERT(p4074[G4ISP_4074_OFF_COLOR_MODE + 8u] == (uint8_t)G4ISP_G4_COLOR_DEEP);
+    const uint8_t *pp = &p4074[G4ISP_4074_OFF_PP];
+    TEST_ASSERT(pp[0] == 5u && pp[2] == 0x66u && pp[3] == 0x40u);
+    TEST_ASSERT(memcmp(&pp[4], &p4074[4], 4u) == 0);
+    TEST_ASSERT(pp[0x08u] == 3u && (int8_t)pp[0x15u] == -4 && pp[0x1au] == 2u && pp[0x35u] == 1u);
+
+    /* 2. 用户手动开启原生 PP1..10 (pp[0x35] != 0) 时必须无条件让路，绝不覆盖用户曲线 */
+    uint8_t user_pp[G4ISP_PP_MSG_SIZE];
+    g4isp_init_pp_54b_defaults(user_pp);
+    user_pp[0x1au] = 8u; /* e.g. S-Log3 gamma */
+    user_pp[0x35u] = 8u; /* PP8 Active */
+    g4isp_set_active_g5_look((uint8_t)G4ISP_G5_WIRE_IN);
+    TEST_ASSERT(g4isp_on_live_pp_tx(user_pp, sizeof(user_pp), 1) == 0);
+    TEST_ASSERT(user_pp[0x1au] == 8u && user_pp[0x35u] == 8u);
+
+    /* 关闭原生 PP 后，恢复活跃 Creative Look (IN) 合成 */
+    user_pp[0x35u] = 0u;
+    TEST_ASSERT(g4isp_on_live_pp_tx(user_pp, sizeof(user_pp), 1) == 1);
+    TEST_ASSERT(user_pp[0x1au] == 3u && (int8_t)user_pp[0x17u] == 3 && user_pp[0x35u] == 1u);
+
+    /* 3. SD 卡自定义胶片配方 ASTRA/looks/fl.ini 解析与钳位 */
+    const char *sd_root = "/tmp/test_astra_look_sd_f4";
+    (void)mkdir(sd_root, 0755);
+    (void)mkdir("/tmp/test_astra_look_sd_f4/ASTRA", 0755);
+    (void)mkdir("/tmp/test_astra_look_sd_f4/ASTRA/looks", 0755);
+    static const char custom_fl[] =
+        "gamma=6\nblack_level=-12\nsaturation=99\ndepth_r=-7\ncolor_phase=-99\n";
+    TEST_ASSERT(g4astra_write_atomic_buf("/tmp/test_astra_look_sd_f4/ASTRA/looks/fl.ini",
+                                         custom_fl, sizeof(custom_fl) - 1u) == 0);
+    TEST_ASSERT(g4isp_load_custom_look_recipes_from_sd(sd_root) == 1);
+    memset(&p4074[G4ISP_4074_OFF_PP], 0, G4ISP_PP_MSG_SIZE);
+    p4074[G4ISP_4074_OFF_COLOR_MODE + 8u] = (uint8_t)G4ISP_G5_WIRE_FL;
+    g4isp_apply_creative_look_in_4074(p4074, sizeof(p4074), 1, &raw_look, &pp_applied);
+    TEST_ASSERT(pp_applied == 1);
+    TEST_ASSERT(pp[0x1au] == 6u && (int8_t)pp[0x17u] == -12);
+    TEST_ASSERT((int8_t)pp[0x15u] == 32 && (int8_t)pp[0x0fu] == -7 && (int8_t)pp[0x16u] == -7);
+
+    (void)unlink("/tmp/test_astra_look_sd_f4/ASTRA/looks/fl.ini");
+    g4isp_reset_look_recipes();
 }
 
 int main(void)
@@ -3491,7 +3550,11 @@ int main(void)
     test_fsys_format_v2_and_mpr_media_mgmt();
     printf("[PASS 42] Fsys_FormatV2 安全护栏与 mpr 媒体管理全闭环校验通过\n");
 
+    /* 43. F4: Creative Look (FL/VV2/IN/SH) -> 0x4066 54B 硬件 PP 合成与 SD 卡自定义胶片配方 */
+    test_creative_look_pp_synthesis_and_sd_recipes();
+    printf("[PASS 43] Creative Look 0x4066 54B 硬件 PP 合成与原生 PP 让路校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 42 项单元测试全部通过！===\n");
+    printf("=== 全部 43 项单元测试全部通过！===\n");
     return 0;
 }
