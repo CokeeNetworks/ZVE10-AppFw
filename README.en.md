@@ -30,20 +30,18 @@
 
 ---
 
-## Showcase (Real Hardware & QEMU Emulation)
+## Real-Hardware Showcase (Still / Movie UI & Touch Demo)
 
-| Shooting Main UI (Gen 5 Touch OSD) | New Vertical Grouped Menu | Creative Look `FL` (PP Synthesis Supported) |
+| Real-Hardware Still Shooting Touch UI | Real-Hardware Movie & CineVlog Touch UI | Real-Hardware Touch Playback (`Zoom I/O`) |
 | :---: | :---: | :---: |
-| ![Shooting Main UI](docs/assets/demo-shooting-ui.jpg) | ![New Vertical Menu](docs/assets/demo-new-menu.jpg) | ![Creative Look FL UI](docs/assets/demo-creative-look-fl.jpg) |
+| ![Real-Hardware Still Shooting Touch UI](docs/assets/demo-shooting-still.jpg) | ![Real-Hardware Movie and CineVlog Touch UI](docs/assets/demo-shooting-movie.jpg) | ![Real-Hardware Touch Playback and Zoom](docs/assets/demo-playback-touch.jpg) |
 
-<details>
-<summary><b>Expand: QEMU (<code>-M zve10</code>) Web UI Software Rasterizer & Touch Screencast</b></summary>
+**Real-Hardware Touch Interaction Demo (9-Grid Gallery → Touch Zoom & Pan → Still Shooting UI → Photo Swiping):**
 
 <p align="center">
-  <img src="docs/assets/demo-qemu-screencast.gif" alt="QEMU Web UI Screencast">
+  <img src="docs/assets/demo-real-touch.gif" width="480" alt="ZV-E10 Real-Hardware Touch Interaction Demo"><br>
+  <sub>Full-resolution MP4 with audio: <a href="docs/assets/demo-real-touch.mp4"><code>docs/assets/demo-real-touch.mp4</code></a></sub>
 </p>
-
-</details>
 
 ---
 

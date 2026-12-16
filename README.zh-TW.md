@@ -30,20 +30,18 @@
 
 ---
 
-## 成果展示（實機拍攝 & QEMU 模擬）
+## 實機拍攝展示（拍照 / 錄影 UI & 觸控操作示範）
 
-| 實機拍攝主畫面（Gen 5 觸控 OSD） | 實機新版直向分組選單 | 實機創意外觀 `FL`（已支援硬體 PP 合成） |
+| 實機靜態拍照觸控主畫面 | 實機錄影 / CineVlog 觸控介面 | 實機相簿回放與觸控縮放 (`Zoom I/O`) |
 | :---: | :---: | :---: |
-| ![實機拍攝主畫面](docs/assets/demo-shooting-ui.jpg) | ![實機新版直向選單](docs/assets/demo-new-menu.jpg) | ![實機創意外觀 FL 選單](docs/assets/demo-creative-look-fl.jpg) |
+| ![實機靜態拍照觸控主畫面](docs/assets/demo-shooting-still.jpg) | ![實機錄影與 CineVlog 觸控介面](docs/assets/demo-shooting-movie.jpg) | ![實機相簿回放與觸控縮放](docs/assets/demo-playback-touch.jpg) |
 
-<details>
-<summary><b>點擊展開：QEMU (<code>-M zve10</code>) Web UI 軟體光柵模擬與觸控操作錄影</b></summary>
+**實機觸控互動實錄（9 宮格相簿點選 → 觸控縮放平移 → 拍照主畫面 → 滑動切換相片）：**
 
 <p align="center">
-  <img src="docs/assets/demo-qemu-screencast.gif" alt="QEMU Web UI 模擬錄影">
+  <img src="docs/assets/demo-real-touch.gif" width="480" alt="ZV-E10 實機觸控互動示範動圖"><br>
+  <sub>完整原畫含音訊示範影片：<a href="docs/assets/demo-real-touch.mp4"><code>docs/assets/demo-real-touch.mp4</code></a></sub>
 </p>
-
-</details>
 
 ---
 
