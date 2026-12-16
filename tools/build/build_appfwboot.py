@@ -63,7 +63,7 @@ def compile_and_verify(out_name: str, stack_mb: int, extra_defs: list[str]) -> P
     print(f"[+] {out.name} 导出:", exports)
     print(f"[+] {out.name} 外部依赖:", undef)
     print(f"[+] {out.name} 版本需求:", sorted(vers))
-    expected_exports = {"Application_System_Init"}
+    expected_exports = {"Application_System_Init", "testcmd_scn_init", "testcmd_scn_exit"}
     assert set(exports) == expected_exports, f"导出表异常: {exports}"
     assert not bad, f"存在高于 glibc 2.11 的版本需求: {bad}"
     return out
