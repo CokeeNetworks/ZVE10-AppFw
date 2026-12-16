@@ -1360,7 +1360,7 @@ static void test_astra_ini_config_and_sd_sync(void)
                 cfg.vlog_hw_keys == 1 && cfg.mode_key_code == 0x01c0u &&
                 cfg.unlock_emount == 1 && cfg.lens_comp_auto == 0 &&
                 cfg.model_wait_ms == 6000 && cfg.allow_in_camera_format == 1 &&
-                cfg.creative_look_pp == 1);
+                cfg.creative_look_pp == 1 && cfg.anti_flicker == 0);
 
     static const char sample_ini[] =
         "\xef\xbb\xbf# comment line\r\n"
@@ -1383,6 +1383,7 @@ static void test_astra_ini_config_and_sd_sync(void)
         "model_wait_ms = 99999 ; clamped to 30000\r\n"
         "allow_in_camera_format = 0\r\n"
         "creative_look_pp = 0\r\n"
+        "anti_flicker = 1\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1404,6 +1405,7 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.model_wait_ms == 30000);
     TEST_ASSERT(cfg.allow_in_camera_format == 0);
     TEST_ASSERT(cfg.creative_look_pp == 0);
+    TEST_ASSERT(cfg.anti_flicker == 1);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -2357,6 +2359,56 @@ static void test_creative_look_pp_synthesis_and_sd_recipes(void)
 
     (void)unlink("/tmp/test_astra_look_sd_f4/ASTRA/looks/fl.ini");
     g4isp_reset_look_recipes();
+}
+
+static void test_f7_anti_flicker_burst_and_custom_key_kv(void)
+{
+    /* 1. 防闪烁 PID 0x4116 @+0x5d8 注入 */
+    uint8_t p4074[0x704u];
+    memset(p4074, 0, sizeof(p4074));
+    p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
+    p4074[4] = 0x12u; p4074[5] = 0x34u; p4074[6] = 0x56u; p4074[7] = 0x78u;
+    TEST_ASSERT(g5_apply_pid_4074_anti_flicker_inplace(p4074, sizeof(p4074), 0) == 0);
+    TEST_ASSERT(g5_apply_pid_4074_anti_flicker_inplace(p4074, sizeof(p4074), 1) == 1);
+    TEST_ASSERT(g5_ipc_u16le(&p4074[0x5d8u + 2u]) == 0x4116u && p4074[0x5e0u] == 1u);
+
+    /* 2. NID 0x1006 20 连拍滑动窗口峰值水位统计 */
+    g5_nid_1006_burst_stats_t bs;
+    memset(&bs, 0, sizeof(bs));
+    uint32_t pk = 0u;
+    for (uint32_t i = 0u; i < 12u; i++) {
+        pk = g5_nid_1006_record_burst(&bs, 1000ULL + i * 50ULL, (i % 2u == 0u) ? 1 : 2);
+    }
+    TEST_ASSERT(pk == 12u && bs.total == 12u && bs.inplace == 6u && bs.realloc_cnt == 6u);
+    /* 跨过 1s 窗口，峰值保留 12/s */
+    pk = g5_nid_1006_record_burst(&bs, 2500ULL, 3);
+    TEST_ASSERT(pk == 12u && bs.win_cnt == 1u && bs.skip == 1u && bs.total == 13u);
+
+    /* 3. CustomKey/Fn 连续快速写入 24 键防抖合并压测与重加载校验 */
+    const char *kv_path = "/tmp/test_g4backup_f7_customkey.bin";
+    (void)unlink(kv_path);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    g4backup_set_debounce_ms(50u);
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, 0x02cf2000u, NULL) == -1);
+    for (uint32_t i = 0u; i < 24u; i++) {
+        uint8_t val[2] = { (uint8_t)(0x20u + i), (uint8_t)(0x80u + i) };
+        TEST_ASSERT(g4backup_hook_write_vsize(0x02cfu, 0x02cf2000u + i, val, 2u) == 0);
+    }
+    /* 已登记 2B schema 后再经无尺寸 hook_write 连续覆写 24 键并防抖合并 */
+    for (uint32_t i = 0u; i < 24u; i++) {
+        uint8_t val2[2] = { (uint8_t)(0x10u + i), (uint8_t)i };
+        TEST_ASSERT(g4backup_hook_write(0x02cfu, 0x02cf2000u + i, val2) == 0);
+    }
+    TEST_ASSERT(g4backup_hook_sync_subsystem(0x02cfu) == 0);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    for (uint32_t i = 0u; i < 24u; i++) {
+        uint8_t r2[2] = {0};
+        TEST_ASSERT(g4backup_hook_nread(0x02cf2000u + i, r2, 2u) == 2);
+        TEST_ASSERT(r2[0] == (uint8_t)(0x10u + i) && r2[1] == (uint8_t)i);
+    }
+    (void)unlink(kv_path);
 }
 
 int main(void)
@@ -3554,7 +3606,11 @@ int main(void)
     test_creative_look_pp_synthesis_and_sd_recipes();
     printf("[PASS 43] Creative Look 0x4066 54B 硬件 PP 合成与原生 PP 让路校验通过\n");
 
+    /* 44. F7: 防闪烁 0x4116 覆写、NID 0x1006 连拍峰值水位与 24 键 CustomKey 防抖压测 */
+    test_f7_anti_flicker_burst_and_custom_key_kv();
+    printf("[PASS 44] 防闪烁 0x4116、NID 0x1006 连拍水位与 CustomKey KV 合并压测通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 43 项单元测试全部通过！===\n");
+    printf("=== 全部 44 项单元测试全部通过！===\n");
     return 0;
 }

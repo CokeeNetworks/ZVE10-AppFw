@@ -58,6 +58,7 @@ typedef struct {
     int      model_wait_ms;
     int      allow_in_camera_format;
     int      creative_look_pp;
+    int      anti_flicker;
     int      verbose_diag;
     uint32_t loaded_from_internal;
     uint32_t synced_from_sd;
@@ -83,6 +84,7 @@ static g4astra_cfg_t   g4astra_cfg = {
     6000,    /* model_wait_ms */
     1,       /* allow_in_camera_format */
     1,       /* creative_look_pp */
+    0,       /* anti_flicker */
     0,       /* verbose_diag */
     0u,      /* loaded_from_internal */
     0u       /* synced_from_sd */
@@ -110,6 +112,7 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->model_wait_ms          = 6000;
     cfg->allow_in_camera_format = 1;
     cfg->creative_look_pp       = 1;
+    cfg->anti_flicker           = 0;
     cfg->verbose_diag           = 0;
     cfg->loaded_from_internal   = 0u;
     cfg->synced_from_sd         = 0u;
@@ -262,6 +265,8 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->allow_in_camera_format = g4astra_parse_bool(val, cfg->allow_in_camera_format);
     } else if (g4astra_ascii_strieq(key, "creative_look_pp")) {
         cfg->creative_look_pp = g4astra_parse_bool(val, cfg->creative_look_pp);
+    } else if (g4astra_ascii_strieq(key, "anti_flicker")) {
+        cfg->anti_flicker = g4astra_parse_bool(val, cfg->anti_flicker);
     } else if (g4astra_ascii_strieq(key, "verbose_diag")) {
         cfg->verbose_diag = g4astra_parse_bool(val, cfg->verbose_diag);
     }
@@ -396,7 +401,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d flk=%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.force_photo, snap.no_fallback,
@@ -406,7 +411,8 @@ static inline void g4astra_cfg_init(const char *internal_path)
           snap.vlog_hw_keys, (unsigned)snap.mode_key_code,
           snap.selfie_osd_xor, snap.selfie_tp_xor,
           snap.unlock_emount, snap.lens_comp_auto, snap.model_wait_ms,
-          snap.allow_in_camera_format, snap.creative_look_pp, snap.verbose_diag);
+          snap.allow_in_camera_format, snap.creative_look_pp,
+          snap.anti_flicker, snap.verbose_diag);
 }
 
 static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg_t *cfg)
@@ -462,6 +468,8 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "allow_in_camera_format=%d\n"
         "# 1=Synthesize Gen5 FL/VV2/IN/SH Creative Look via Gen4 0x4066 Picture Profile, 0=COLOR_MODE only\n"
         "creative_look_pp=%d\n"
+        "# 1=Force anti-flicker shooting ON (PID 0x4116=1) in 0x4074, 0=Respect Gen5/KV\n"
+        "anti_flicker=%d\n"
         "# 1=Verbose diagnostics, 0=Normal\n"
         "verbose_diag=%d\n",
         c.efcs, c.force_photo, c.no_fallback, c.auto_export_logs,
@@ -470,7 +478,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         c.vlog_hw_keys, (unsigned)c.mode_key_code,
         c.selfie_osd_xor, c.selfie_tp_xor,
         c.unlock_emount, c.lens_comp_auto, c.model_wait_ms,
-        c.allow_in_camera_format, c.creative_look_pp, c.verbose_diag);
+        c.allow_in_camera_format, c.creative_look_pp, c.anti_flicker, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
 }
@@ -818,6 +826,14 @@ static inline int g4astra_cfg_get_creative_look_pp(void)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.creative_look_pp;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_anti_flicker(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.anti_flicker;
     pthread_mutex_unlock(&g4astra_cfg_lock);
     return v;
 }

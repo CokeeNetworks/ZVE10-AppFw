@@ -3406,16 +3406,20 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                     info.val_40a2 = msg_rw[0x372u];
                     info.val_40a3 = msg_rw[0x37bu];
                 }
+                if (g4astra_cfg_get_anti_flicker() != 0 &&
+                    g5_apply_pid_4074_anti_flicker_inplace(msg_rw, msz, 1)) {
+                    info.val_4116 = msg_rw[0x5e0u];
+                }
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
                 if (fc <= 20u || (fc % 50u) == 0u) {
-                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u shutter_4105=0x%04x:%u defocus_416f=0x%04x:%u lcomp=[%u,%u,%u] look=0x%02x pp_syn=%d)",
+                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u shutter_4105=0x%04x:%u defocus_416f=0x%04x:%u lcomp=[%u,%u,%u] look=0x%02x pp_syn=%d flk=%u)",
                           fc, msz, info.nolens_filled,
                           (unsigned)info.pid_4099_before, (unsigned)info.val_4099_before, (unsigned)info.val_4099_after,
                           (unsigned)info.pid_40e3, (unsigned)info.val_40e3,
                           (unsigned)info.pid_4105, (unsigned)info.val_4105,
                           (unsigned)info.pid_416f, (unsigned)info.val_416f,
                           (unsigned)info.val_40a1, (unsigned)info.val_40a2, (unsigned)info.val_40a3,
-                          (unsigned)raw_look, pp_applied);
+                          (unsigned)raw_look, pp_applied, (unsigned)info.val_4116);
                 }
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u &&
@@ -3441,6 +3445,16 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             if (lc <= 20u || (lc % 50u) == 0u) {
                 logf_("G5_CAM_TX_LENS_COMP #%u: qid=0x%08x pid=0x%04x sz=%u val=%u",
                       lc, qid, (unsigned)pid, msz, (unsigned)msg_rw[8]);
+            }
+        } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x4116u && (msz == 0u || msz >= 9u)) {
+            static volatile uint32_t s_flk_tx_cnt = 0u;
+            if (g4astra_cfg_get_anti_flicker() != 0) {
+                msg_rw[8] = 1u;
+            }
+            uint32_t kc = __sync_add_and_fetch(&s_flk_tx_cnt, 1u);
+            if (kc <= 20u || (kc % 50u) == 0u) {
+                logf_("G5_CAM_TX_FLICKER #%u: qid=0x%08x pid=0x4116 sz=%u val=%u",
+                      kc, qid, msz, (unsigned)msg_rw[8]);
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x416fu && (msz == 0u || msz >= 9u)) {
             static volatile uint32_t s_defocus_tx_cnt = 0u;
@@ -3677,6 +3691,8 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
                 }
             }
         } else if (mtype == 4u && mid == 0x1006u) {
+            static pthread_mutex_t s_burst_lock = PTHREAD_MUTEX_INITIALIZER;
+            static g5_nid_1006_burst_stats_t g_nid_1006_burst_stats = {0};
             uint32_t cap_id  = (msz >= 0x10u)  ? g5_probe_u32le(&msg_rw[0x0cu])  : 0u;
             uint32_t jpg_h0  = (msz >= 0xb8u)  ? g5_probe_u32le(&msg_rw[0xb4u])  : 0u;
             uint32_t jpg_h1  = (msz >= 0x138u) ? g5_probe_u32le(&msg_rw[0x134u]) : 0u;
@@ -3690,8 +3706,11 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
                     if (msz >= 0x2ccu) {
                         memcpy(msg_rw, tmp1006, 0x2ccu);
                         uint32_t fc = __sync_add_and_fetch(&g_probe_g5_1006_fix_cnt, 1u);
-                        logf_("G5_CAM_RX_FIX_1006 #%u: inplace sz=%u cap=0x%x fmt=%u (was_2a8=0x%x) jpg=[0x%x,0x%x] raw=0x%x",
-                              fc, msz, cap_id, g4_fmt, raw_2a8, jpg_h0, jpg_h1, raw_h0);
+                        pthread_mutex_lock(&s_burst_lock);
+                        uint32_t pk = g5_nid_1006_record_burst(&g_nid_1006_burst_stats, g5_msec_now(), 1);
+                        pthread_mutex_unlock(&s_burst_lock);
+                        logf_("G5_CAM_RX_FIX_1006 #%u: inplace sz=%u cap=0x%x fmt=%u (was_2a8=0x%x) jpg=[0x%x,0x%x] raw=0x%x burst_peak=%u/s",
+                              fc, msz, cap_id, g4_fmt, raw_2a8, jpg_h0, jpg_h1, raw_h0, pk);
                     } else if (g_probe_osal_valloc_msg_wait && g_probe_osal_free_msg) {
                         void *new_msg = NULL;
                         int alloc_rc = g_probe_osal_valloc_msg_wait(qid, &new_msg, 0x2ccu, 1u);
@@ -3701,19 +3720,34 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
                             (void)g_probe_osal_free_msg(qid, msg_rw);
                             *out_msg = new_msg;
                             uint32_t fc = __sync_add_and_fetch(&g_probe_g5_1006_fix_cnt, 1u);
-                            logf_("G5_CAM_RX_FIX_1006 #%u: realloc %u->716 cap=0x%x fmt=%u (was_2a8=0x%x) jpg=[0x%x,0x%x] raw=0x%x",
-                                  fc, msz, cap_id, g4_fmt, raw_2a8, jpg_h0, jpg_h1, raw_h0);
+                            pthread_mutex_lock(&s_burst_lock);
+                            uint32_t pk = g5_nid_1006_record_burst(&g_nid_1006_burst_stats, g5_msec_now(), 2);
+                            pthread_mutex_unlock(&s_burst_lock);
+                            logf_("G5_CAM_RX_FIX_1006 #%u: realloc %u->716 cap=0x%x fmt=%u (was_2a8=0x%x) jpg=[0x%x,0x%x] raw=0x%x burst_peak=%u/s",
+                                  fc, msz, cap_id, g4_fmt, raw_2a8, jpg_h0, jpg_h1, raw_h0, pk);
                         } else {
+                            pthread_mutex_lock(&s_burst_lock);
+                            (void)g5_nid_1006_record_burst(&g_nid_1006_burst_stats, g5_msec_now(), 3);
+                            pthread_mutex_unlock(&s_burst_lock);
                             logf_("G5_CAM_RX_FIX_1006 WARN: valloc(716) failed rc=%d sz=%u", alloc_rc, msz);
                         }
                     } else {
+                        pthread_mutex_lock(&s_burst_lock);
+                        (void)g5_nid_1006_record_burst(&g_nid_1006_burst_stats, g5_msec_now(), 3);
+                        pthread_mutex_unlock(&s_burst_lock);
                         logf_("G5_CAM_RX_FIX_1006 WARN: valloc/free unavailable sz=%u", msz);
                     }
                 } else {
+                    pthread_mutex_lock(&s_burst_lock);
+                    (void)g5_nid_1006_record_burst(&g_nid_1006_burst_stats, g5_msec_now(), 3);
+                    pthread_mutex_unlock(&s_burst_lock);
                     logf_("G5_CAM_RX_FIX_1006 SKIP: sz=%u cap=0x%x g4_fmt=0x%x raw_2a8=0x%x jpg=[0x%x,0x%x] raw=0x%x",
                           msz, cap_id, g4_fmt, raw_2a8, jpg_h0, jpg_h1, raw_h0);
                 }
             } else {
+                pthread_mutex_lock(&s_burst_lock);
+                (void)g5_nid_1006_record_burst(&g_nid_1006_burst_stats, g5_msec_now(), 4);
+                pthread_mutex_unlock(&s_burst_lock);
                 logf_("G5_CAM_RX_FIX_1006 SHORT: sz=%u", msz);
             }
         }

@@ -46,6 +46,7 @@ typedef struct {
     uint8_t  val_40a1;
     uint8_t  val_40a2;
     uint8_t  val_40a3;
+    uint8_t  val_4116;
 } g5_4074_fix_info_t;
 
 /* PID 0x4074 跨代包原地改写 (兼容 osal_msg_size 池桶尺寸 sz >= 0x704):
@@ -75,6 +76,7 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
         info->val_40a1 = buf[0x369u];
         info->val_40a2 = buf[0x372u];
         info->val_40a3 = buf[0x37bu];
+        info->val_4116 = buf[0x5e0u];
         info->pid_40e3 = g5_ipc_u16le(&buf[0x4b0u + 2u]);
         info->val_40e3 = buf[0x4b8u];
         info->pid_4105 = g5_ipc_u16le(&buf[0x567u + 2u]);
@@ -224,6 +226,61 @@ static inline int g5_normalize_nid_2040_gain_inplace(
     if (out_raw_flag != NULL) *out_raw_flag = raw_flag;
     if (out_norm_idx != NULL) *out_norm_idx = norm_idx;
     return 1;
+}
+
+/* 防闪烁模式覆写 (PID 0x4116 @+0x5d8, 9B): force_on!=0 时强制 开启(1) */
+static inline int g5_apply_pid_4074_anti_flicker_inplace(uint8_t *buf, uint32_t sz, int force_on)
+{
+    if (!force_on || buf == NULL || sz < 0x704u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4074u) {
+        return 0;
+    }
+    buf[0x5d8u + 0u] = 5u;
+    buf[0x5d8u + 1u] = 0u;
+    buf[0x5d8u + 2u] = 0x16u;
+    buf[0x5d8u + 3u] = 0x41u;
+    memcpy(&buf[0x5d8u + 4u], &buf[4], 4u);
+    buf[0x5e0u] = 1u;
+    return 1;
+}
+
+/* NID 0x1006 1s 滑动窗口高频连拍水位统计 */
+typedef struct {
+    uint32_t total;
+    uint32_t inplace;
+    uint32_t realloc_cnt;
+    uint32_t skip;
+    uint32_t short_pkt;
+    uint64_t win_start_ms;
+    uint32_t win_cnt;
+    uint32_t peak_per_sec;
+} g5_nid_1006_burst_stats_t;
+
+static inline uint32_t g5_nid_1006_record_burst(
+    g5_nid_1006_burst_stats_t *st, uint64_t now_ms, int outcome)
+{
+    if (!st) return 0u;
+    st->total++;
+    switch (outcome) {
+        case 1: st->inplace++;     break;
+        case 2: st->realloc_cnt++; break;
+        case 3: st->skip++;        break;
+        case 4: st->short_pkt++;   break;
+        default: break;
+    }
+    if (st->win_start_ms == 0ULL || now_ms < st->win_start_ms ||
+        (now_ms - st->win_start_ms) >= 1000ULL) {
+        st->win_start_ms = now_ms;
+        st->win_cnt = 1u;
+    } else {
+        st->win_cnt++;
+    }
+    if (st->win_cnt > st->peak_per_sec) {
+        st->peak_per_sec = st->win_cnt;
+    }
+    return st->peak_per_sec;
 }
 
 #ifdef __cplusplus
