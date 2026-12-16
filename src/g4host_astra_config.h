@@ -49,6 +49,8 @@ typedef struct {
     int      usb_conflict_wait_ms;
     int      boot_still_guard;
     int      disp_histogram;
+    int      vlog_hw_keys;
+    uint32_t mode_key_code;
     int      verbose_diag;
     uint32_t loaded_from_internal;
     uint32_t synced_from_sd;
@@ -56,18 +58,20 @@ typedef struct {
 
 static pthread_mutex_t g4astra_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
 static g4astra_cfg_t   g4astra_cfg = {
-    1,     /* efcs */
-    0,     /* force_photo */
-    0,     /* no_fallback */
-    1,     /* auto_export_logs */
-    500,   /* kv_debounce_ms */
-    0,     /* enter_rec_synth_on_err */
-    3000,  /* usb_conflict_wait_ms */
-    1,     /* boot_still_guard */
-    1,     /* disp_histogram */
-    0,     /* verbose_diag */
-    0u,    /* loaded_from_internal */
-    0u     /* synced_from_sd */
+    1,       /* efcs */
+    0,       /* force_photo */
+    0,       /* no_fallback */
+    1,       /* auto_export_logs */
+    500,     /* kv_debounce_ms */
+    0,       /* enter_rec_synth_on_err */
+    3000,    /* usb_conflict_wait_ms */
+    1,       /* boot_still_guard */
+    1,       /* disp_histogram */
+    1,       /* vlog_hw_keys */
+    0x01c0u, /* mode_key_code */
+    0,       /* verbose_diag */
+    0u,      /* loaded_from_internal */
+    0u       /* synced_from_sd */
 };
 static volatile int g4astra_sd_synced = 0;
 
@@ -83,6 +87,8 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->usb_conflict_wait_ms   = 3000;
     cfg->boot_still_guard       = 1;
     cfg->disp_histogram         = 1;
+    cfg->vlog_hw_keys           = 1;
+    cfg->mode_key_code          = 0x01c0u;
     cfg->verbose_diag           = 0;
     cfg->loaded_from_internal   = 0u;
     cfg->synced_from_sd         = 0u;
@@ -175,6 +181,27 @@ static inline int g4astra_parse_int_clamped(const char *val, int min_v, int max_
     return v;
 }
 
+static inline uint32_t g4astra_parse_u32_clamped(const char *val, uint32_t min_v, uint32_t max_v, uint32_t def_val)
+{
+    if (!val || *val == '\0') return def_val;
+    int base = 10;
+    const char *p = val;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        base = 16;
+        p += 2;
+    }
+    if (*p == '\0') return def_val;
+    char *end = NULL;
+    errno = 0;
+    unsigned long parsed = strtoul(val, &end, base);
+    if (errno != 0 || end == val || (end != NULL && *end != '\0')) {
+        return def_val;
+    }
+    if (parsed < (unsigned long)min_v) return min_v;
+    if (parsed > (unsigned long)max_v) return max_v;
+    return (uint32_t)parsed;
+}
+
 static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, const char *val)
 {
     if (!cfg || !key || !val) return;
@@ -196,6 +223,10 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->boot_still_guard = g4astra_parse_bool(val, cfg->boot_still_guard);
     } else if (g4astra_ascii_strieq(key, "disp_histogram")) {
         cfg->disp_histogram = g4astra_parse_bool(val, cfg->disp_histogram);
+    } else if (g4astra_ascii_strieq(key, "vlog_hw_keys")) {
+        cfg->vlog_hw_keys = g4astra_parse_bool(val, cfg->vlog_hw_keys);
+    } else if (g4astra_ascii_strieq(key, "mode_key_code")) {
+        cfg->mode_key_code = g4astra_parse_u32_clamped(val, 0u, 0xffffu, cfg->mode_key_code);
     } else if (g4astra_ascii_strieq(key, "verbose_diag")) {
         cfg->verbose_diag = g4astra_parse_bool(val, cfg->verbose_diag);
     }
@@ -330,13 +361,14 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.force_photo, snap.no_fallback,
           snap.auto_export_logs, snap.kv_debounce_ms,
           snap.enter_rec_synth_on_err, snap.usb_conflict_wait_ms,
-          snap.boot_still_guard, snap.disp_histogram, snap.verbose_diag);
+          snap.boot_still_guard, snap.disp_histogram,
+          snap.vlog_hw_keys, (unsigned)snap.mode_key_code, snap.verbose_diag);
 }
 
 static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg_t *cfg)
@@ -350,7 +382,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         pthread_mutex_unlock(&g4astra_cfg_lock);
     }
 
-    char txt[1536];
+    char txt[3072];
     int n = snprintf(
         txt, sizeof(txt),
         "# Sony ZV-E10 ASTRA Hot-Config (SD: /ASTRA/astra.ini)\n"
@@ -374,11 +406,16 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "boot_still_guard=%d\n"
         "# 1=Enable DISP live histogram default (BKID 0x02cf0cb0=0 VALID), 0=Factory default\n"
         "disp_histogram=%d\n"
+        "# 1=Enable ZV-E10 top Still/Movie/S&Q mode key & W/T zoom lever forwarding, 0=Disabled\n"
+        "vlog_hw_keys=%d\n"
+        "# Raw InfraInput code for top Still/Movie/S&Q key (0=Disabled, default 0x01c0)\n"
+        "mode_key_code=0x%04x\n"
         "# 1=Verbose diagnostics, 0=Normal\n"
         "verbose_diag=%d\n",
         c.efcs, c.force_photo, c.no_fallback, c.auto_export_logs,
         c.kv_debounce_ms, c.enter_rec_synth_on_err,
-        c.usb_conflict_wait_ms, c.boot_still_guard, c.disp_histogram, c.verbose_diag);
+        c.usb_conflict_wait_ms, c.boot_still_guard, c.disp_histogram,
+        c.vlog_hw_keys, (unsigned)c.mode_key_code, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
 }
@@ -654,6 +691,22 @@ static inline int g4astra_cfg_get_disp_histogram(void)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.disp_histogram;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_vlog_hw_keys(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.vlog_hw_keys;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline uint32_t g4astra_cfg_get_mode_key_code(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    uint32_t v = g4astra_cfg.mode_key_code;
     pthread_mutex_unlock(&g4astra_cfg_lock);
     return v;
 }

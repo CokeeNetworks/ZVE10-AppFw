@@ -459,9 +459,22 @@ static inline uintptr_t g4hook_find_module_base(const char *name)
 /* ========================================================================= */
 
 #ifndef G5_EV_TACT_POWER_ON
-#define G5_EV_TACT_POWER_ON  0x020f0005u
-#define G5_EV_TACT_POWER_OFF 0x020f0004u
+#define G5_EV_TACT_POWER_ON          0x020f0005u
+#define G5_EV_TACT_POWER_OFF         0x020f0004u
 #endif
+
+/* ZV-E10 / Gen5 Vlog 实体操控与模式切换内部事件 ID (appFw.so 0x034cxxxx 事件名表精确实证) */
+#define G5_EV_TACT_EXPOSURE_MODE_ON   0x02240001u /* EVENT_INPUT_TACT_EXPOSURE_MODE_ON (顶部 Still/Movie/S&Q 切换) */
+#define G5_EV_TACT_EXPOSURE_MODE_OFF  0x0216008eu /* EVENT_INPUT_TACT_EXPOSURE_MODE_OFF */
+#define G5_EV_TACT_TELE_ON            0x020f00e7u /* EVENT_INPUT_TACT_TELE_ON (W/T 变焦杆 TELE 按下) */
+#define G5_EV_TACT_TELE_REPEAT        0x020f00e8u /* EVENT_INPUT_TACT_TELE_REPEAT */
+#define G5_EV_TACT_TELE_OFF           0x020f00e9u /* EVENT_INPUT_TACT_TELE_OFF */
+#define G5_EV_TACT_WIDE_ON            0x020f00eau /* EVENT_INPUT_TACT_WIDE_ON (W/T 变焦杆 WIDE 按下) */
+#define G5_EV_TACT_WIDE_REPEAT        0x020f00ebu /* EVENT_INPUT_TACT_WIDE_REPEAT */
+#define G5_EV_TACT_WIDE_OFF           0x020f00ecu /* EVENT_INPUT_TACT_WIDE_OFF */
+#define G5_EV_LENS_ZOOM_OFF           0x02090000u /* EVENT_INPUT_KEY_LENS_ZOOM_LEVER_OFF */
+#define G5_EV_LENS_ZOOM_TELE_ON       0x02090001u /* EVENT_INPUT_KEY_LENS_ZOOM_LEVER_TELE_ON */
+#define G5_EV_LENS_ZOOM_WIDE_ON       0x02090002u /* EVENT_INPUT_KEY_LENS_ZOOM_LEVER_WIDE_ON */
 
 typedef int (*g4hook_g5_send_ev_fn_t)(const void *payload, uint32_t size);
 static g4hook_g5_send_ev_fn_t g4hook_custom_g5_send_ev_fn = NULL;

@@ -41,6 +41,8 @@ typedef struct {
     uint8_t  val_40e3;
     uint16_t pid_4105;
     uint8_t  val_4105;
+    uint16_t pid_416f;
+    uint8_t  val_416f;
 } g5_4074_fix_info_t;
 
 /* PID 0x4074 跨代包原地改写 (兼容 osal_msg_size 池桶尺寸 sz >= 0x704):
@@ -95,6 +97,10 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
     }
     memmove(buf + 0x63cu, buf + 0x63du, 0x63u);
     memset(buf + 0x69fu, 0, 0x704u - 0x69fu);
+    if (info != NULL) {
+        info->pid_416f = g5_ipc_u16le(&buf[0x696u + 2u]);
+        info->val_416f = buf[0x69eu];
+    }
     return 1;
 }
 

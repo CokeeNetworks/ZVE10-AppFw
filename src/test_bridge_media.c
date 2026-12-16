@@ -59,6 +59,25 @@ static void patch_thumb_jump(void *target, void *replacement, const char *name)
 #include "g4host_bridge_isp.h"
 #include "g4host_astra_config.h"
 
+static uint32_t g_mock_input_last_g5_ev = 0u;
+static uint32_t g_mock_input_last_g4_key = 0u;
+static int      g_mock_input_last_g4_press = 0;
+
+static int g5_send_internal_event(uint32_t ev_id)
+{
+    g_mock_input_last_g5_ev = ev_id;
+    return 0;
+}
+
+static int g5_inject_g4_key(uint32_t g4_code, int is_press)
+{
+    g_mock_input_last_g4_key = g4_code;
+    g_mock_input_last_g4_press = is_press;
+    return 0;
+}
+
+#include "g4host_bridge_input.h"
+
 /* 测试可控硬件状态 */
 static int         g_mock_sd_inserted   = 0;
 static int         g_mock_sd_mounted    = 0;
@@ -1328,7 +1347,8 @@ static void test_astra_ini_config_and_sd_sync(void)
     g4astra_cfg_set_defaults(&cfg);
     TEST_ASSERT(cfg.efcs == 1 && cfg.force_photo == 0 && cfg.kv_debounce_ms == 500 &&
                 cfg.usb_conflict_wait_ms == 3000 && cfg.auto_export_logs == 1 &&
-                cfg.boot_still_guard == 1 && cfg.disp_histogram == 1);
+                cfg.boot_still_guard == 1 && cfg.disp_histogram == 1 &&
+                cfg.vlog_hw_keys == 1 && cfg.mode_key_code == 0x01c0u);
 
     static const char sample_ini[] =
         "\xef\xbb\xbf# comment line\r\n"
@@ -1342,6 +1362,8 @@ static void test_astra_ini_config_and_sd_sync(void)
         "usb_conflict_wait_ms = 12 ; clamped to 80\r\n"
         "boot_still_guard = 0\r\n"
         "disp_histogram = 0\r\n"
+        "vlog_hw_keys = 0\r\n"
+        "mode_key_code = 0x01c5\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1354,6 +1376,8 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.usb_conflict_wait_ms == 80);
     TEST_ASSERT(cfg.boot_still_guard == 0);
     TEST_ASSERT(cfg.disp_histogram == 0);
+    TEST_ASSERT(cfg.vlog_hw_keys == 0);
+    TEST_ASSERT(cfg.mode_key_code == 0x01c5u);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -1932,6 +1956,56 @@ static void test_camuserif_ipc_rewriters(void)
     n2040[8] = 0x60u; n2040[9] = 0u;
     TEST_ASSERT(g5_normalize_nid_2040_gain_inplace(n2040, 10u, &r_idx, &r_flag, &n_idx) == 1);
     TEST_ASSERT(r_idx == 0x60u && r_flag == 0u && n_idx == 0x2fu && n2040[8] == 0x2fu && n2040[9] == 0u);
+}
+
+static void test_vlog_hw_key_mapping_and_defocus_416f(void)
+{
+    uint32_t fwd = 0u, ev = 0u;
+
+    /* 1. 顶部 Still/Movie/S&Q 模式键：appFw 未订阅时转发 0x01c0 -> 0x02240001 / 0x0216008e */
+    TEST_ASSERT(g4input_resolve_vlog_raw_key(0x01c0u, 1, 0x01c0u, 0, 1, 1, &fwd, &ev) == 1);
+    TEST_ASSERT(fwd == 0x01c0u && ev == G5_EV_TACT_EXPOSURE_MODE_ON);
+    TEST_ASSERT(g4input_resolve_vlog_raw_key(0x01c0u, 0, 0x01c0u, 0, 1, 1, &fwd, &ev) == 1);
+    TEST_ASSERT(fwd == 0x01c0u && ev == G5_EV_TACT_EXPOSURE_MODE_OFF);
+    /* appFw 已原生订阅默认 0x01c0 时不重复转发；若 astra.ini 映射非 0x01c0 物理码则转译至 0x01c0 */
+    TEST_ASSERT(g4input_resolve_vlog_raw_key(0x01c0u, 1, 0x01c0u, 1, 1, 1, &fwd, &ev) == 0);
+    TEST_ASSERT(g4input_resolve_vlog_raw_key(0x01c5u, 1, 0x01c5u, 1, 1, 1, &fwd, &ev) == 1);
+    TEST_ASSERT(fwd == 0x01c0u && ev == G5_EV_TACT_EXPOSURE_MODE_ON);
+    /* mode_key_code=0 显式关闭模式键转译 */
+    TEST_ASSERT(g4input_resolve_vlog_raw_key(0x01c0u, 1, 0u, 0, 1, 1, &fwd, &ev) == 0);
+
+    /* 2. W/T 变焦杆：0x0021 (TELE) / 0x001f (WIDE) 仅在 appFw 未订阅时转发 */
+    TEST_ASSERT(g4input_resolve_vlog_raw_key(0x0021u, 1, 0x01c0u, 1, 0, 0, &fwd, &ev) == 1);
+    TEST_ASSERT(fwd == 0x0021u && ev == G5_EV_TACT_TELE_ON);
+    TEST_ASSERT(g4input_resolve_vlog_raw_key(0x0021u, 0, 0x01c0u, 1, 0, 0, &fwd, &ev) == 1);
+    TEST_ASSERT(fwd == 0x0021u && ev == G5_EV_TACT_TELE_OFF);
+    TEST_ASSERT(g4input_resolve_vlog_raw_key(0x001fu, 1, 0x01c0u, 1, 0, 0, &fwd, &ev) == 1);
+    TEST_ASSERT(fwd == 0x001fu && ev == G5_EV_TACT_WIDE_ON);
+    TEST_ASSERT(g4input_resolve_vlog_raw_key(0x001fu, 0, 0x01c0u, 1, 0, 0, &fwd, &ev) == 1);
+    TEST_ASSERT(fwd == 0x001fu && ev == G5_EV_TACT_WIDE_OFF);
+    TEST_ASSERT(g4input_resolve_vlog_raw_key(0x0021u, 1, 0x01c0u, 1, 1, 1, &fwd, &ev) == 0);
+
+    /* 3. g4input_process_key_event 基础动作链路 + 0x4074 中的 0x416f 背景虚化字段对齐 */
+    g_mock_input_last_g4_key = 0u;
+    g_mock_input_last_g4_press = -1;
+    TEST_ASSERT(g4input_process_key_event(0x01c0u, 1) == 0);
+    TEST_ASSERT(g_mock_input_last_g4_key == 0x01c0u && g_mock_input_last_g4_press == 1);
+    g_mock_input_last_g5_ev = 0u;
+    TEST_ASSERT(g4input_process_key_event(0x0002u, 1) == 1);
+    TEST_ASSERT(g_mock_input_last_g5_ev == G5_EV_TACT_POWER_ON);
+
+    uint8_t p4074[0x704u];
+    memset(p4074, 0, sizeof(p4074));
+    p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
+    /* 五代 0x416f 位于 +0x697，左移 1B 后应落回四代 +0x696 并由 info.pid_416f/val_416f 捕获 */
+    p4074[0x63du + 0x02u] = 0x31u; p4074[0x63du + 0x03u] = 0x41u;
+    p4074[0x697u + 0x00u] = 5u;
+    p4074[0x697u + 0x02u] = 0x6fu; p4074[0x697u + 0x03u] = 0x41u;
+    p4074[0x697u + 0x08u] = 1u;
+    g5_4074_fix_info_t info;
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, &info) == 1);
+    TEST_ASSERT(info.pid_416f == 0x416fu && info.val_416f == 1u);
+    TEST_ASSERT(g5_ipc_u16le(&p4074[0x696u + 2u]) == 0x416fu && p4074[0x69eu] == 1u);
 }
 
 int main(void)
@@ -3105,7 +3179,11 @@ int main(void)
     test_camuserif_ipc_rewriters();
     printf("[PASS 37] CamUserIf 五大跨代 IPC 包改写器单元测试全部通过\n");
 
+    /* 38. F5 + I4-C: ZV-E10 顶部 Still/Movie/S&Q 模式键、W/T 变焦杆与 0x416f 虚化对齐 */
+    test_vlog_hw_key_mapping_and_defocus_416f();
+    printf("[PASS 38] ZV-E10 Vlog 实体模式键/W-T变焦/0x416f 一键虚化校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 37 项单元测试全部通过！===\n");
+    printf("=== 全部 38 项单元测试全部通过！===\n");
     return 0;
 }

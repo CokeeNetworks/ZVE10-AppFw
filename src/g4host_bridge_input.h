@@ -46,6 +46,42 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G5_EV_TACT_POWER_OFF 0x020f0004u
 #endif
 
+#ifndef G5_EV_TACT_EXPOSURE_MODE_ON
+#define G5_EV_TACT_EXPOSURE_MODE_ON   0x02240001u
+#define G5_EV_TACT_EXPOSURE_MODE_OFF  0x0216008eu
+#define G5_EV_TACT_TELE_ON            0x020f00e7u
+#define G5_EV_TACT_TELE_OFF           0x020f00e9u
+#define G5_EV_TACT_WIDE_ON            0x020f00eau
+#define G5_EV_TACT_WIDE_OFF           0x020f00ecu
+#endif
+
+/* ZV-E10 顶部 Still/Movie/S&Q 模式键与 W/T 变焦杆硬件原码解析 */
+static inline int g4input_resolve_vlog_raw_key(
+    uint32_t raw_code, int32_t status, uint32_t custom_mode_code,
+    int has_appfw_mode, int has_appfw_tele, int has_appfw_wide,
+    uint32_t *out_forward_raw_code, uint32_t *out_g5_ev)
+{
+    if (custom_mode_code != 0u && raw_code == custom_mode_code) {
+        if (raw_code != 0x01c0u || !has_appfw_mode) {
+            if (out_forward_raw_code) *out_forward_raw_code = 0x01c0u;
+            if (out_g5_ev) *out_g5_ev = (status != 0) ? G5_EV_TACT_EXPOSURE_MODE_ON : G5_EV_TACT_EXPOSURE_MODE_OFF;
+            return 1;
+        }
+        return 0;
+    }
+    if (raw_code == 0x0021u && !has_appfw_tele) {
+        if (out_forward_raw_code) *out_forward_raw_code = 0x0021u;
+        if (out_g5_ev) *out_g5_ev = (status != 0) ? G5_EV_TACT_TELE_ON : G5_EV_TACT_TELE_OFF;
+        return 1;
+    }
+    if (raw_code == 0x001fu && !has_appfw_wide) {
+        if (out_forward_raw_code) *out_forward_raw_code = 0x001fu;
+        if (out_g5_ev) *out_g5_ev = (status != 0) ? G5_EV_TACT_WIDE_ON : G5_EV_TACT_WIDE_OFF;
+        return 1;
+    }
+    return 0;
+}
+
 /* 前向声明宿主已有按键注入接口（与宿主 static 保持完全一致） */
 static int g5_send_internal_event(uint32_t ev_id);
 static int g5_inject_g4_key(uint32_t g4_code, int is_press);

@@ -3368,11 +3368,12 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             if (g5_rewrite_pid_4074_g5_to_g4_inplace(msg_rw, msz, want_efcs, &info)) {
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
                 if (fc <= 20u || (fc % 50u) == 0u) {
-                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u shutter_4105=0x%04x:%u)",
+                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u shutter_4105=0x%04x:%u defocus_416f=0x%04x:%u)",
                           fc, msz, info.nolens_filled,
                           (unsigned)info.pid_4099_before, (unsigned)info.val_4099_before, (unsigned)info.val_4099_after,
                           (unsigned)info.pid_40e3, (unsigned)info.val_40e3,
-                          (unsigned)info.pid_4105, (unsigned)info.val_4105);
+                          (unsigned)info.pid_4105, (unsigned)info.val_4105,
+                          (unsigned)info.pid_416f, (unsigned)info.val_416f);
                 }
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u &&
@@ -3389,6 +3390,13 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             if (sc <= 20u || (sc % 50u) == 0u) {
                 logf_("G5_CAM_TX_SHUTTER #%u: qid=0x%08x pid=0x%04x sz=%u val=%u->%u",
                       sc, qid, (unsigned)pid, msz, (unsigned)orig_v, (unsigned)new_v);
+            }
+        } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x416fu && (msz == 0u || msz >= 9u)) {
+            static volatile uint32_t s_defocus_tx_cnt = 0u;
+            uint32_t dc = __sync_add_and_fetch(&s_defocus_tx_cnt, 1u);
+            if (dc <= 20u || (dc % 50u) == 0u) {
+                logf_("G5_CAM_TX_DEFOCUS #%u: qid=0x%08x pid=0x416f sz=%u val=%u",
+                      dc, qid, msz, (unsigned)msg_rw[8]);
             }
         } else if (msg_rw[0] == 5u && pid == 0x4049u && msz >= 13u &&
                    g5_probe_u32le(&msg_rw[8]) == 0x200000u && msg_rw[12] == 1u) {
@@ -5457,6 +5465,9 @@ static int                           g_g5_appfw_in_cb_ids[G5_APPFW_IN_MAX_SLOTS]
 static volatile uint32_t             g_g5_appfw_in_slot_cnt = 0;
 static volatile uint32_t             g_g5_appfw_in_ev_cnt = 0;
 static volatile int                  g_g5_appfw_has_kuru_left = 0;
+static volatile int                  g_g5_appfw_has_mode_key = 0;
+static volatile int                  g_g5_appfw_has_tele_key = 0;
+static volatile int                  g_g5_appfw_has_wide_key = 0;
 
 static int g5_inject_raw_infra_event(uint32_t raw_code, int32_t status, uint32_t prev_status)
 {
@@ -5576,6 +5587,12 @@ static int g5_hook_appfw_in_set_keylist(void *self, int cb_id, const void *list,
             const uint32_t *ent = (const uint32_t *)((const uint8_t *)list + (size_t)i * 12u);
             if (ent[0] == 0x10000000u) {
                 g_g5_appfw_has_kuru_left = 1;
+            } else if (ent[0] == 0x01c0u) {
+                g_g5_appfw_has_mode_key = 1;
+            } else if (ent[0] == 0x0021u) {
+                g_g5_appfw_has_tele_key = 1;
+            } else if (ent[0] == 0x001fu) {
+                g_g5_appfw_has_wide_key = 1;
             }
             if (i < lim) {
                 int n = snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%s0x%x(%x,%x)",
@@ -5631,6 +5648,25 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
     if (!g_g5_appfw_has_kuru_left && ev->event_code == 0x10000000u &&
         g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
         g5_inject_raw_infra_event(ev->event_code, ev->status, ev->prev_status);
+    }
+
+    /* ZV-E10 顶部 Still/Movie/S&Q 模式键与 W/T 变焦杆转发 */
+    if (g4astra_cfg_get_vlog_hw_keys() != 0 &&
+        g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
+        uint32_t fwd_code = 0u, g5_ev = 0u;
+        if (g4input_resolve_vlog_raw_key(ev->event_code, ev->status,
+                                         g4astra_cfg_get_mode_key_code(),
+                                         g_g5_appfw_has_mode_key,
+                                         g_g5_appfw_has_tele_key,
+                                         g_g5_appfw_has_wide_key,
+                                         &fwd_code, &g5_ev)) {
+            int inj_rc = g5_inject_raw_infra_event(fwd_code, ev->status, ev->prev_status);
+            if (inj_rc != 0) {
+                (void)g5_send_internal_event(g5_ev);
+            }
+            logf_("G5_IN_VLOG_FWD: raw=0x%04x st=%d -> fwd=0x%04x ev=0x%08x (inj_rc=%d)",
+                  ev->event_code, ev->status, fwd_code, g5_ev, inj_rc);
+        }
     }
 
     /* ZV-E10 二段电源拨片 OFF (0x01d2): 异步交由工作线程刷盘 KV 并发送 0x0002 st=1->0，避免在输入回调内阻塞休眠 */
@@ -6155,6 +6191,10 @@ static const g4_to_g5_key_map_t g_key_bridge_map[] = {
     { "C1",          0x0066u, 0x02060000u, 0x02060001u }, /* 自定义/虚化键，兼容 0x02060000/0x02150000 */
     { "C2",          0x70e7u, 0x02030000u, 0x02030001u }, /* 自定义2/垃圾桶 */
     { "C3",          0x70ecu, 0x02150006u, 0x02150007u },
+    { "MODE_BTN",    0x01c0u, G5_EV_TACT_EXPOSURE_MODE_ON, G5_EV_TACT_EXPOSURE_MODE_OFF }, /* 顶部 Still/Movie/S&Q 模式键 */
+    { "ZOOM_WIDE_RAW", 0x001fu, G5_EV_TACT_WIDE_ON, G5_EV_TACT_WIDE_OFF },                /* 快门同轴 W/T 变焦杆 WIDE */
+    { "SIRCS_ZOOM_TELE", 0x01fcu, G5_EV_TACT_TELE_ON, G5_EV_TACT_TELE_OFF },              /* SIRCS 变焦 TELE */
+    { "SIRCS_ZOOM_WIDE", 0x01fdu, G5_EV_TACT_WIDE_ON, G5_EV_TACT_WIDE_OFF },              /* SIRCS 变焦 WIDE */
     { "REC",         0x01f0u, 0x020f000du, 0x020f000eu }, /* 录制按键 */
     { "SHUTTER_S1",  0x01f4u, 0x020e000eu, 0x020e000fu }, /* 半按对焦 */
     { "SHUTTER_S1_ZVE10", 0x01f1u, 0x020e000eu, 0x020e000fu }, /* 真机 ZV-E10 半按对焦 */
@@ -6180,6 +6220,9 @@ static const g4_to_g5_key_map_t g_key_bridge_map[] = {
     { "S2_QEMU",     0x02u, 0x020e0000u, 0x020e0001u },
     { "WHEEL_R_QEMU",0x21u, 0x02050000u, 0u },
     { "WHEEL_L_QEMU",0x22u, 0x02050001u, 0u },
+    { "MODE_QEMU",   0x23u, G5_EV_TACT_EXPOSURE_MODE_ON, G5_EV_TACT_EXPOSURE_MODE_OFF },
+    { "ZOOM_W_QEMU", 0x24u, G5_EV_TACT_WIDE_ON, G5_EV_TACT_WIDE_OFF },
+    { "ZOOM_T_QEMU", 0x25u, G5_EV_TACT_TELE_ON, G5_EV_TACT_TELE_OFF },
 };
 
 static int g5_do_inject_g4_key_raw(uint32_t g4_code, int is_press)
