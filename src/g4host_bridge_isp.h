@@ -27,6 +27,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#ifndef ASTRA_ENABLE_IPC_PROBE
+#define ASTRA_ENABLE_IPC_PROBE 1
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -213,6 +217,7 @@ static inline int g4isp_check_and_seed_peak_thresh_tbl(uint16_t *tbl) {
     return 1;
 }
 
+#if ASTRA_ENABLE_IPC_PROBE
 static inline void g4isp_diag_peak_detect_shm(uint32_t phys_addr) {
     if (phys_addr == 0u) {
         return;
@@ -245,6 +250,45 @@ static inline void g4isp_diag_peak_detect_shm(uint32_t phys_addr) {
           (unsigned)g4isp_rd16(shm + 0x18u), (unsigned)g4isp_rd16(shm + 0x1au),
           (unsigned)g4isp_rd16(shm + 0x24u), (unsigned)g4isp_rd16(shm + 0x26u),
           g4isp_rd32(shm + 0x30u), g4isp_rd32(shm + 0x34u));
+}
+#endif /* ASTRA_ENABLE_IPC_PROBE */
+
+static inline int g4isp_handle_adf_peak_detect_resp(
+    uintptr_t tbl_va, uint8_t en, int orig_rc, uint32_t err, uint32_t phys, uint64_t dt_ms)
+{
+    uint32_t pc = __sync_add_and_fetch(&g_g4isp_ctx.adf_peak_log_count, 1u);
+    if (pc <= 16u) {
+        logf_("G4ISP: [ADF_PEAK #%u] 0x0058003f cmd=0x0123 en=%u -> rc=%d err=0x%08x phys=0x%08x dt=%llu ms",
+              pc, (unsigned)en, orig_rc, err, phys, (unsigned long long)dt_ms);
+    }
+    int seeded = 0;
+    if (en == 1u && err == 0u) {
+        if (tbl_va != 0u) {
+            uint16_t *tbl = (uint16_t *)tbl_va;
+            uint16_t b0 = tbl[0], b1 = tbl[1], b14 = tbl[14], b15 = tbl[15];
+            seeded = g4isp_check_and_seed_peak_thresh_tbl(tbl);
+            if (pc <= 16u || seeded != 0) {
+                logf_("G4ISP: [ADF_PEAK_TBL @0x%lx] before=[%u %u .. %u %u] seeded=%d after=[%u %u .. %u %u]",
+                      (unsigned long)tbl,
+                      (unsigned)b0, (unsigned)b1, (unsigned)b14, (unsigned)b15,
+                      seeded,
+                      (unsigned)tbl[0], (unsigned)tbl[1], (unsigned)tbl[14], (unsigned)tbl[15]);
+                logf_("G4ISP: [ADF_PEAK_TBL_FULL] [%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u]",
+                      (unsigned)tbl[0], (unsigned)tbl[1], (unsigned)tbl[2], (unsigned)tbl[3],
+                      (unsigned)tbl[4], (unsigned)tbl[5], (unsigned)tbl[6], (unsigned)tbl[7],
+                      (unsigned)tbl[8], (unsigned)tbl[9], (unsigned)tbl[10], (unsigned)tbl[11],
+                      (unsigned)tbl[12], (unsigned)tbl[13], (unsigned)tbl[14], (unsigned)tbl[15]);
+            }
+        }
+#if ASTRA_ENABLE_IPC_PROBE
+        if (pc <= 16u && phys != 0u) {
+            g4isp_diag_peak_detect_shm(phys);
+        }
+#else
+        (void)phys;
+#endif
+    }
+    return seeded;
 }
 
 static inline void g4isp_fill_vdf_fake_ack(void *resp, uint32_t resp_len) {
@@ -530,31 +574,9 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
             uint8_t en = (req != NULL && req_len >= 9u) ? ((const uint8_t *)req)[8] : 0u;
             uint32_t err = (resp != NULL && resp_len >= 12u) ? ((const uint32_t *)resp)[2] : 0u;
             uint32_t phys = (resp != NULL && resp_len >= 16u) ? ((const uint32_t *)resp)[3] : 0u;
-            uint32_t pc = __sync_add_and_fetch(&g_g4isp_ctx.adf_peak_log_count, 1u);
-            if (pc <= 16u) {
-                logf_("G4ISP: [ADF_PEAK #%u] 0x0058003f cmd=0x0123 en=%u -> rc=%d err=0x%08x phys=0x%08x dt=%llu ms",
-                      pc, (unsigned)en, orig_rc, err, phys, (unsigned long long)dt);
-                if (en == 1u && err == 0u) {
-                    if (g_g4isp_ctx.app_base != 0u) {
-                        uint16_t *tbl = (uint16_t *)(g_g4isp_ctx.app_base + G4ISP_APPFW_OFF_PEAK_THRESH_TBL);
-                        uint16_t b0 = tbl[0], b1 = tbl[1], b14 = tbl[14], b15 = tbl[15];
-                        int seeded = g4isp_check_and_seed_peak_thresh_tbl(tbl);
-                        logf_("G4ISP: [ADF_PEAK_TBL @0x%lx] before=[%u %u .. %u %u] seeded=%d after=[%u %u .. %u %u]",
-                              (unsigned long)tbl,
-                              (unsigned)b0, (unsigned)b1, (unsigned)b14, (unsigned)b15,
-                              seeded,
-                              (unsigned)tbl[0], (unsigned)tbl[1], (unsigned)tbl[14], (unsigned)tbl[15]);
-                        logf_("G4ISP: [ADF_PEAK_TBL_FULL] [%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u]",
-                              (unsigned)tbl[0], (unsigned)tbl[1], (unsigned)tbl[2], (unsigned)tbl[3],
-                              (unsigned)tbl[4], (unsigned)tbl[5], (unsigned)tbl[6], (unsigned)tbl[7],
-                              (unsigned)tbl[8], (unsigned)tbl[9], (unsigned)tbl[10], (unsigned)tbl[11],
-                              (unsigned)tbl[12], (unsigned)tbl[13], (unsigned)tbl[14], (unsigned)tbl[15]);
-                    }
-                    if (phys != 0u) {
-                        g4isp_diag_peak_detect_shm(phys);
-                    }
-                }
-            }
+            uintptr_t tbl_va = (g_g4isp_ctx.app_base != 0u)
+                ? (g_g4isp_ctx.app_base + G4ISP_APPFW_OFF_PEAK_THRESH_TBL) : 0u;
+            (void)g4isp_handle_adf_peak_detect_resp(tbl_va, en, orig_rc, err, phys, dt);
         }
         return orig_rc;
     }
@@ -606,36 +628,6 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
                       tc, cmd, subsys, (unsigned long long)dt, r2, orig_rc);
             }
             return 0;
-        }
-        if (subsys == G4ISP_SUBSYS_ADF && cmd == G4ISP_CMD_ADF_SET_PEAK_DETECT) {
-            uint8_t en = (req != NULL && req_len >= 9u) ? ((const uint8_t *)req)[8] : 0u;
-            uint32_t err = (resp != NULL && resp_len >= 12u) ? ((const uint32_t *)resp)[2] : 0u;
-            uint32_t phys = (resp != NULL && resp_len >= 16u) ? ((const uint32_t *)resp)[3] : 0u;
-            uint32_t pc = __sync_add_and_fetch(&g_g4isp_ctx.adf_peak_log_count, 1u);
-            if (pc <= 16u) {
-                logf_("G4ISP: [ADF_PEAK #%u] 0x0058003f cmd=0x0123 en=%u -> rc=%d err=0x%08x phys=0x%08x dt=%llu ms",
-                      pc, (unsigned)en, orig_rc, err, phys, (unsigned long long)dt);
-                if (en == 1u && err == 0u) {
-                    if (g_g4isp_ctx.app_base != 0u) {
-                        uint16_t *tbl = (uint16_t *)(g_g4isp_ctx.app_base + G4ISP_APPFW_OFF_PEAK_THRESH_TBL);
-                        uint16_t b0 = tbl[0], b1 = tbl[1], b14 = tbl[14], b15 = tbl[15];
-                        int seeded = g4isp_check_and_seed_peak_thresh_tbl(tbl);
-                        logf_("G4ISP: [ADF_PEAK_TBL @0x%lx] before=[%u %u .. %u %u] seeded=%d after=[%u %u .. %u %u]",
-                              (unsigned long)tbl,
-                              (unsigned)b0, (unsigned)b1, (unsigned)b14, (unsigned)b15,
-                              seeded,
-                              (unsigned)tbl[0], (unsigned)tbl[1], (unsigned)tbl[14], (unsigned)tbl[15]);
-                        logf_("G4ISP: [ADF_PEAK_TBL_FULL] [%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u]",
-                              (unsigned)tbl[0], (unsigned)tbl[1], (unsigned)tbl[2], (unsigned)tbl[3],
-                              (unsigned)tbl[4], (unsigned)tbl[5], (unsigned)tbl[6], (unsigned)tbl[7],
-                              (unsigned)tbl[8], (unsigned)tbl[9], (unsigned)tbl[10], (unsigned)tbl[11],
-                              (unsigned)tbl[12], (unsigned)tbl[13], (unsigned)tbl[14], (unsigned)tbl[15]);
-                    }
-                    if (phys != 0u) {
-                        g4isp_diag_peak_detect_shm(phys);
-                    }
-                }
-            }
         }
         return orig_rc;
     }

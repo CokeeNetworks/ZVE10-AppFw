@@ -1315,6 +1315,20 @@ static void test_avbbc_210_dump_and_adf_peak_tbl(void)
     TEST_ASSERT(s_mock_isp_last_qid == G4ISP_QUEUE_ADF_DN);
     TEST_ASSERT(g_g4isp_ctx.adf_peak_log_count == 1u);
 
+    /* Case A: 超过 16 次日志预算后，实机 [0..0, 0xFFFF] 哨兵阈值表仍须正常完成播种 */
+    g_g4isp_ctx.adf_peak_log_count = 20u;
+    memset(tbl, 0, sizeof(tbl));
+    tbl[G4ISP_PEAK_THRESH_COUNT - 1u] = 0xFFFFu;
+    TEST_ASSERT(g4isp_handle_adf_peak_detect_resp((uintptr_t)tbl, 1u, 0, 0u, 0u, 2ULL) == 1);
+    TEST_ASSERT(tbl[0] == 130u && tbl[G4ISP_PEAK_THRESH_COUNT - 1u] == 23197u);
+    TEST_ASSERT(g_g4isp_ctx.adf_peak_log_count == 21u);
+
+    /* Case B: 0x005a0048 (STILL_AUX_DN) 队列不再误触发 ADF 0x0123 分支 */
+    TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_STILL_AUX_DN, req123, sizeof(req123), resp, sizeof(resp)) == 0);
+    TEST_ASSERT(s_mock_isp_send_calls == 2);
+    TEST_ASSERT(s_mock_isp_last_qid == G4ISP_QUEUE_STILL_AUX_DN);
+    TEST_ASSERT(g_g4isp_ctx.adf_peak_log_count == 21u);
+
     g_g4isp_ctx = saved_isp_ctx;
     g_orig_g4isp_send_and_wait_cmp = saved_isp_orig;
     g4media_avbbc_log_budget = saved_budget;
