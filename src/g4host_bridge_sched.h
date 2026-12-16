@@ -59,10 +59,11 @@ static inline void g4sched_clear_fail_v2_if_healthy(uint32_t frame_idx)
     int fd = open(fail_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd >= 0) {
         ssize_t nw = write(fd, "0\n", 2);
-        close(fd);
         if (nw == 2) {
+            (void)fsync(fd);
             success_cnt++;
         }
+        close(fd);
     }
 
     logf_("[G4SCHED] 稳定渲染满 100 帧，单次复位启动故障标记 (%s -> 0, ok=%d)",

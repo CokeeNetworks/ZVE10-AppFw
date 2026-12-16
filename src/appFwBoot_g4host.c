@@ -43,6 +43,7 @@
 #define ASTRA_STACK_SIZE (16u * 1024u * 1024u)
 #endif
 #define ASTRA_MAX_FAIL 3
+#define NO_FALLBACK_PATH LOG_DIR "/no_fallback"
 
 #ifdef ZVE10_USB_SANDBOX
 #define LOG_DIR       "/tmp/astra_sb"
@@ -2196,6 +2197,7 @@ static void    *g_init_arg;
 static pthread_mutex_t g_logmu = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_astra_running = 0;
 static pthread_t g_astra_th = 0;
+static volatile long g_astra_main_tid = 0;
 
 /* 缓存 WidgetSystem 函数指针，避免辅助线程频繁 dlopen/dlsym 争抢链接器锁 */
 static void *(*g_pGetWS)(void) = NULL;
@@ -3897,6 +3899,9 @@ static void g5_hook_appfw_draw_framebuffer(void *ge) {
     if (g_orig_draw_framebuffer) {
         g_orig_draw_framebuffer(ge);
     }
+#ifndef ZVE10_REAL_DEVICE
+    g4sched_on_frame_drawn(c);
+#endif
 }
 
 static void dump_maps_summary(void)
@@ -4556,9 +4561,10 @@ static void crash_handler(int sig, siginfo_t *si, void *uc_)
         return;
     }
 
-    /* 宿主保护机制：不向宿主 raise(sig)，仅终止崩溃线程以保全 im.elf */
-    pthread_t me = pthread_self();
-    int is_main = g_astra_th && pthread_equal(me, g_astra_th);
+    /* 宿主保护机制：不向宿主 raise(sig)，仅终止崩溃线程以保全 im.elf（异步信号安全 TID 判定） */
+    long me_tid = (long)syscall(SYS_gettid);
+    long main_tid = __atomic_load_n(&g_astra_main_tid, __ATOMIC_ACQUIRE);
+    int is_main = (main_tid > 0 && me_tid == main_tid);
     if (is_main) {
         __atomic_store_n(&g_astra_running, 0, __ATOMIC_RELEASE);
         crash_bump_failcnt_async_safe();
@@ -5922,6 +5928,7 @@ static void *astra_thread(void *unused)
     (void)unused;
     int dummy;
     g_astra_th = pthread_self();
+    __atomic_store_n(&g_astra_main_tid, (long)syscall(SYS_gettid), __ATOMIC_RELEASE);
     g_astra_running = 1;
     logf_("G1 AppFw 专属线程启动 tid=%p sp~%p stack=%u", (void *)g_astra_th, (void *)&dummy, ASTRA_STACK_SIZE);
     if (chdir(APPDIR) != 0) logf_("chdir %s 失败 errno=%d", APPDIR, errno);
@@ -8929,11 +8936,21 @@ __attribute__((minsize, cold))
 static void *watchdog_thread(void *unused)
 {
     (void)unused;
-    /* 15 秒时系统已稳定进入 60fps drawfb 循环，立即清零失败计数，避免正常关机误判为启动失败 */
+    /* 15 秒时仅在真实画面渲染健康或已进入主 UI 且有成帧输出时才确认清零 FAILCNT，防止黑屏死锁被误洗白 */
     sleep(15);
-    if (g_astra_running) {
-        write_int(FAILCNT_PATH, 0);
-        logf_("ASTRA 存活满 15s，主绘制循环健康，启动失败计数安全清零");
+    if (!g_astra_running) return NULL;
+#ifdef ZVE10_REAL_DEVICE
+    uint32_t frames = __atomic_load_n(&g_real_drawfb_done_cnt, __ATOMIC_ACQUIRE);
+#else
+    uint32_t frames = __atomic_load_n(&g_draw_fb_cnt, __ATOMIC_ACQUIRE);
+#endif
+    uint32_t ui_ok = __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_ACQUIRE);
+    if (frames >= 100u || (frames >= 2u && ui_ok != 0u)) {
+        g4sched_clear_fail_v2_if_healthy(100u);
+        logf_("ASTRA_WD: 存活 15s 且画面渲染健康 (frames=%u ui_ok=%u)，已确认启动失败计数归零", frames, ui_ok);
+    } else {
+        logf_("ASTRA_WD_WARN: 存活 15s 但未通过画面健康校验 (frames=%u ui_ok=%u)，保留 %s 供下次重启触发自动回退",
+              frames, ui_ok, FAILCNT_PATH);
     }
     return NULL;
 }
@@ -9043,9 +9060,16 @@ int Application_System_Init(void *arg)
 
     int fails = read_int(FAILCNT_PATH, 0);
     if (fails >= ASTRA_MAX_FAIL) {
-        logf_("ASTRA_WARN: 历史失败计数达到上限 %d，自动清零复位以保证主系统平稳拉起", fails);
-        write_int(FAILCNT_PATH, 0);
-        fails = 0;
+        if (access(NO_FALLBACK_PATH, F_OK) == 0) {
+            logf_("ASTRA_WARN: 历史失败计数=%d 达到上限，检测到 %s 调试标志，复位计数继续拉起五代",
+                  fails, NO_FALLBACK_PATH);
+            write_int(FAILCNT_PATH, 0);
+            fails = 0;
+        } else {
+            logf_("ASTRA_FALLBACK: 连续启动失败计数=%d 达到上限 %d，自动回退四代原厂 UI 防止黑屏死循环",
+                  fails, ASTRA_MAX_FAIL);
+            return fallback_g4("连续启动失败达到上限");
+        }
     }
     write_int(FAILCNT_PATH, fails + 1);
 
