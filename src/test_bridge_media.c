@@ -51,6 +51,7 @@ static void patch_thumb_jump(void *target, void *replacement, const char *name)
 }
 
 #include "g4host_core_hook.h"
+#include "g4host_bridge_ipc.h"
 #include "g4host_bridge_media.h"
 #include "g4host_bridge_usb.h"
 #include "g4host_bridge_backup.h"
@@ -1845,6 +1846,94 @@ static void test_avbbc_210_dump_and_adf_peak_tbl(void)
     g4media_orig_send_msg_to_avbbc = saved_tx;
 }
 
+static void test_camuserif_ipc_rewriters(void)
+{
+    /* 1. PID 0x4074 (G5 -> G4): 边界拒收 + 补 0x4085/0x4099 + 剔 0x63c + 幂等 */
+    uint8_t p4074[0x710u];
+    memset(p4074, 0xeeu, sizeof(p4074));
+    g5_4074_fix_info_t info;
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(NULL, 0x704u, 1u, &info) == 0);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x703u, 1u, &info) == 0);
+
+    p4074[0] = 5u; p4074[1] = 0u;
+    p4074[2] = 0x74u; p4074[3] = 0x40u;
+    p4074[4] = 0x11u; p4074[5] = 0x22u; p4074[6] = 0x33u; p4074[7] = 0x44u;
+    memset(&p4074[0x304u], 0, 9u);
+    p4074[0x329u + 2u] = 0x99u; p4074[0x329u + 3u] = 0x40u; p4074[0x331u] = 0u;
+    p4074[0x4b0u + 2u] = 0xe3u; p4074[0x4b0u + 3u] = 0x40u; p4074[0x4b8u] = 2u;
+    p4074[0x567u + 2u] = 0x05u; p4074[0x567u + 3u] = 0x41u; p4074[0x56fu] = 3u;
+    p4074[0x63cu] = 0x99u; /* 多余第 2 字节待剔除 */
+    p4074[0x63du + 0u] = 5u; p4074[0x63du + 1u] = 0u;
+    p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
+    p4074[0x63du + 0x62u] = 0x5au;
+
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, &info) == 1);
+    TEST_ASSERT(info.nolens_filled == 1 && info.pid_4099_before == 0x4099u &&
+                info.val_4099_before == 0u && info.val_4099_after == 1u &&
+                info.pid_40e3 == 0x40e3u && info.val_40e3 == 2u &&
+                info.pid_4105 == 0x4105u && info.val_4105 == 3u);
+    TEST_ASSERT(g5_ipc_u16le(&p4074[0x304u + 2u]) == 0x4085u && p4074[0x30cu] == 1u);
+    TEST_ASSERT(g5_ipc_u16le(&p4074[0x329u + 2u]) == 0x4099u && p4074[0x331u] == 1u);
+    TEST_ASSERT(g5_ipc_u16le(&p4074[0x63cu + 2u]) == 0x4131u && p4074[0x63cu + 0x62u] == 0x5au);
+    TEST_ASSERT(p4074[0x69fu] == 0u && p4074[0x703u] == 0u);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, &info) == 0); /* 幂等 */
+
+    /* 2. PID 0x4049 无镜头锁拦截 */
+    uint8_t p4049[16];
+    memset(p4049, 0, sizeof(p4049));
+    p4049[0] = 5u; p4049[2] = 0x49u; p4049[3] = 0x40u;
+    p4049[8] = 0x00u; p4049[9] = 0x00u; p4049[10] = 0x20u; p4049[11] = 0x00u;
+    p4049[12] = 1u;
+    TEST_ASSERT(g5_sanitize_pid_4049_nolens_lock(p4049, 12u, 0u) == 0);
+    TEST_ASSERT(g5_sanitize_pid_4049_nolens_lock(p4049, 13u, 1u) == 0 && p4049[12] == 1u);
+    TEST_ASSERT(g5_sanitize_pid_4049_nolens_lock(p4049, 13u, 0u) == 1 && p4049[12] == 0u);
+    TEST_ASSERT(g5_sanitize_pid_4049_nolens_lock(p4049, 13u, 0u) == 0);
+
+    /* 3. NID 0x204e (G4 -> G5): 0x20a 补 0 + 后段顺移 + 尾部 0x20b5 + 幂等 */
+    uint8_t n204e[0x5b9u];
+    memset(n204e, 0x11u, sizeof(n204e));
+    n204e[0] = 6u; n204e[1] = 0u; n204e[2] = 0x4eu; n204e[3] = 0x20u;
+    n204e[0x209u] = 0x3au;
+    n204e[0x20au] = 0x77u;
+    n204e[0x20au + 0x3a4u] = 0x88u;
+    TEST_ASSERT(g5_rewrite_nid_204e_g4_to_g5_inplace(n204e, 0x5b8u) == 0);
+    TEST_ASSERT(g5_rewrite_nid_204e_g4_to_g5_inplace(n204e, 0x5b9u) == 1);
+    TEST_ASSERT(n204e[0x209u] == 0x3au && n204e[0x20au] == 0u && n204e[0x20bu] == 0x77u);
+    TEST_ASSERT(n204e[0x20bu + 0x3a4u] == 0x88u);
+    TEST_ASSERT(g5_ipc_u16le(&n204e[0x5b0u + 2u]) == 0x20b5u);
+    TEST_ASSERT(g5_rewrite_nid_204e_g4_to_g5_inplace(n204e, 0x5b9u) == 0); /* 幂等 */
+
+    /* 4. NID 0x1006 (G4 -> G5): +0x284..+0x2a3 插入 32B 零区, format_selector +0x288 -> +0x2a8 */
+    uint8_t n1006_in[0x2acu], n1006_out[0x2ccu];
+    memset(n1006_in, 0x22u, sizeof(n1006_in));
+    n1006_in[0] = 4u; n1006_in[1] = 0u; n1006_in[2] = 0x06u; n1006_in[3] = 0x10u;
+    n1006_in[0x284u] = 0xaau;
+    n1006_in[0x288u] = 3u; n1006_in[0x289u] = 0u; n1006_in[0x28au] = 0u; n1006_in[0x28bu] = 0u;
+    uint32_t n1006_out_sz = 0u;
+    TEST_ASSERT(g5_rewrite_nid_1006_g4_to_g5(n1006_in, 0x2acu, n1006_out, &n1006_out_sz) == 0); /* fmt>2 拒收 */
+    n1006_in[0x288u] = 2u; /* RAW+JPEG */
+    n1006_in[0x2abu] = 0xccu;
+    TEST_ASSERT(g5_rewrite_nid_1006_g4_to_g5(n1006_in, 0x2abu, n1006_out, &n1006_out_sz) == 0);
+    TEST_ASSERT(g5_rewrite_nid_1006_g4_to_g5(n1006_in, 0x2acu, n1006_out, &n1006_out_sz) == 1);
+    TEST_ASSERT(n1006_out_sz == 0x2ccu);
+    TEST_ASSERT(n1006_out[0x283u] == 0x22u && n1006_out[0x284u] == 0u && n1006_out[0x2a3u] == 0u);
+    TEST_ASSERT(n1006_out[0x2a4u] == 0xaau && g5_ipc_u32le(&n1006_out[0x2a8u]) == 2u && n1006_out[0x2cbu] == 0xccu);
+
+    /* 5. NID 0x2040 ISO/Gain 索引范围 [0x07, 0x2f] 钳位 */
+    uint8_t n2040[12];
+    memset(n2040, 0, sizeof(n2040));
+    n2040[0] = 6u; n2040[2] = 0x40u; n2040[3] = 0x20u;
+    uint8_t r_idx = 0u, r_flag = 0u, n_idx = 0u;
+    n2040[8] = 0x10u; n2040[9] = 0u;
+    TEST_ASSERT(g5_normalize_nid_2040_gain_inplace(n2040, 10u, &r_idx, &r_flag, &n_idx) == 0);
+    n2040[8] = 0x02u; n2040[9] = 3u;
+    TEST_ASSERT(g5_normalize_nid_2040_gain_inplace(n2040, 10u, &r_idx, &r_flag, &n_idx) == 1);
+    TEST_ASSERT(r_idx == 0x02u && r_flag == 3u && n_idx == 0x07u && n2040[8] == 0x07u && n2040[9] == 0u);
+    n2040[8] = 0x60u; n2040[9] = 0u;
+    TEST_ASSERT(g5_normalize_nid_2040_gain_inplace(n2040, 10u, &r_idx, &r_flag, &n_idx) == 1);
+    TEST_ASSERT(r_idx == 0x60u && r_flag == 0u && n_idx == 0x2fu && n2040[8] == 0x2fu && n2040[9] == 0u);
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -3012,7 +3101,11 @@ int main(void)
     test_backup_disp_histogram_default_and_user_override();
     printf("[PASS 36] DISP 实时直方图 BKID 0x02cf0cb0 默认 VALID(0) 与开关覆写通过\n");
 
+    /* 37. A3: CamUserIf 0x4074/0x4049/0x1006/0x2040/0x204e 跨代改写器与幂等/边界校验 */
+    test_camuserif_ipc_rewriters();
+    printf("[PASS 37] CamUserIf 五大跨代 IPC 包改写器单元测试全部通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 36 项单元测试全部通过！===\n");
+    printf("=== 全部 37 项单元测试全部通过！===\n");
     return 0;
 }

@@ -1,0 +1,198 @@
+/**
+ * @file g4host_bridge_ipc.h
+ * @brief CamUserIf 跨代 OSAL IPC 消息包原地改写/规范化模块 (四代 <-> 五代)
+ *
+ * 从 appFwBoot_g4host.c 抽离的纯协议二进制结构改写函数，供真机注入与主机/ARM
+ * 单元测试共同复用与回归验证：
+ *   1. g5_rewrite_pid_4074_g5_to_g4_inplace  - PID 0x4074 全量设置同步包 (G5 -> G4)
+ *   2. g5_sanitize_pid_4049_nolens_lock     - PID 0x4049 无镜头快门锁放行 (G5 -> G4)
+ *   3. g5_rewrite_nid_204e_g4_to_g5_inplace - NID 0x204e 初始化全量同步包 (G4 -> G5)
+ *   4. g5_rewrite_nid_1006_g4_to_g5         - NID 0x1006 静态拍摄信息通知 (G4 -> G5, +0x20 B)
+ *   5. g5_normalize_nid_2040_gain_inplace   - NID 0x2040 ISO/Gain 索引越界钳位 (G4 -> G5)
+ */
+
+#ifndef G4HOST_BRIDGE_IPC_H
+#define G4HOST_BRIDGE_IPC_H
+
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+static inline uint32_t g5_ipc_u32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint16_t g5_ipc_u16le(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+typedef struct {
+    int      nolens_filled;
+    uint16_t pid_4099_before;
+    uint8_t  val_4099_before;
+    uint8_t  val_4099_after;
+    uint16_t pid_40e3;
+    uint8_t  val_40e3;
+    uint16_t pid_4105;
+    uint8_t  val_4105;
+} g5_4074_fix_info_t;
+
+/* PID 0x4074 跨代包原地改写 (兼容 osal_msg_size 池桶尺寸 sz >= 0x704):
+ *   1) 补齐四代 0x4085 (SET_NO_LENS_RELEASE_MODE)=1 @+0x304，解锁手动镜头快门 (保持 0x40b8 @+0x3f1 为 0);
+ *   2) 补齐/覆写四代 0x4099 (SET_FRONT_ESHUTTER) @+0x329 (9B)，默认 1 (开启电子前帘) 或受 EFCS_OFF_PATH 置 0，并观测 0x40e3/0x4105;
+ *   3) 剔除 buf[0x63c] (0x412e 五代第 2 字节)，左移 0x4131..0x416f (0x63 B) 到 +0x63c..+0x69e;
+ *   4) 清零尾部 0x69f..0x703 (0x65 B，清除残余及 8 条五代独有字段 0x4171..0x417a)。
+ */
+static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz, uint8_t want_efcs, g5_4074_fix_info_t *info)
+{
+    if (info != NULL) {
+        memset(info, 0, sizeof(*info));
+    }
+    if (buf == NULL || sz < 0x704u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4074u) {
+        return 0;
+    }
+    /* 幂等保护：若 +0x63c 处已是 0x4131 说明已完成左移 */
+    if (g5_ipc_u16le(&buf[0x63cu + 2u]) == 0x4131u) {
+        return 0;
+    }
+    if (info != NULL) {
+        info->pid_4099_before = g5_ipc_u16le(&buf[0x329u + 2u]);
+        info->val_4099_before = buf[0x331u];
+        info->pid_40e3 = g5_ipc_u16le(&buf[0x4b0u + 2u]);
+        info->val_40e3 = buf[0x4b8u];
+        info->pid_4105 = g5_ipc_u16le(&buf[0x567u + 2u]);
+        info->val_4105 = buf[0x56fu];
+    }
+    if (buf[0x304u] == 0u && buf[0x306u] == 0u && buf[0x307u] == 0u) {
+        buf[0x304u] = 5u;
+        buf[0x305u] = 0u;
+        buf[0x306u] = 0x85u;
+        buf[0x307u] = 0x40u;
+        memcpy(&buf[0x308u], &buf[4], 4u);
+        buf[0x30cu] = 1u;
+        if (info != NULL) {
+            info->nolens_filled = 1;
+        }
+    }
+    /* 补齐/覆写四代 0x4099 (SET_FRONT_ESHUTTER) @+0x329 (9B): 默认开启电子前帘(1)避免机械双响，存在 EFCS_OFF_PATH 时置 0 */
+    buf[0x329u] = 5u;
+    buf[0x32au] = 0u;
+    buf[0x32bu] = 0x99u;
+    buf[0x32cu] = 0x40u;
+    memcpy(&buf[0x32du], &buf[4], 4u);
+    buf[0x331u] = want_efcs;
+    if (info != NULL) {
+        info->val_4099_after = want_efcs;
+    }
+    memmove(buf + 0x63cu, buf + 0x63du, 0x63u);
+    memset(buf + 0x69fu, 0, 0x704u - 0x69fu);
+    return 1;
+}
+
+/* NID 0x204e 跨代包原地重排 (兼容池桶尺寸 sz >= 0x5b9):
+ * 补齐 0x2037 缺失第 6 字节 (buf[0x20a] 补 0)，顺移 0x2038..0x20b3 并用 0x20b5 空项替换五代移除的 0x20b4
+ */
+static inline int g5_rewrite_nid_204e_g4_to_g5_inplace(uint8_t *buf, uint32_t sz)
+{
+    if (buf == NULL || sz < 0x5b9u) {
+        return 0;
+    }
+    if (buf[0] != 6u || g5_ipc_u16le(&buf[2]) != 0x204eu) {
+        return 0;
+    }
+    /* 幂等保护：若 +0x5b0 处已是 0x20b5 说明已完成重排 */
+    if (g5_ipc_u16le(&buf[0x5b0u + 2u]) == 0x20b5u) {
+        return 0;
+    }
+    static const uint8_t k_nid_20b5[9] = { 0x06u, 0x00u, 0xb5u, 0x20u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u };
+    uint8_t tmp[0x5b9u];
+    memcpy(tmp, buf, 0x20au);
+    tmp[0x20au] = 0u;
+    memcpy(tmp + 0x20bu, buf + 0x20au, 0x3a5u);
+    memcpy(tmp + 0x5b0u, k_nid_20b5, 9u);
+    memcpy(buf, tmp, 0x5b9u);
+    return 1;
+}
+
+/* NID 0x1006 (NID_STILL_INFO_NOTIFY) 四代->五代结构对齐:
+ * 四代 raw_info (+0x164) 长 0x120 B，总长 0x2ac (684 B)，format_selector 在 +0x288；
+ * 五代 raw_info (+0x164) 长 0x140 B (+0x20 B)，总长 0x2cc (716 B)，format_selector 在 +0x2a8。
+ * 若不后移 0x20 B，五代把 +0x2a8 当作 format_selector 并落入 NONE(3)，导致 mpr_RecordStill(J0=0,R0=0) -> err 0x3。
+ */
+static inline int g5_rewrite_nid_1006_g4_to_g5(const uint8_t *in, uint32_t in_sz, uint8_t *out, uint32_t *out_sz)
+{
+    if (in == NULL || out == NULL || in_sz < 0x2acu) {
+        return 0;
+    }
+    if (in[0] != 4u || g5_ipc_u16le(&in[2]) != 0x1006u) {
+        return 0;
+    }
+    uint32_t g4_fmt = g5_ipc_u32le(&in[0x288u]);
+    if (g4_fmt > 2u) {
+        return 0;
+    }
+    memcpy(out, in, 0x284u);
+    memset(out + 0x284u, 0, 0x20u);
+    memcpy(out + 0x2a4u, in + 0x284u, 0x28u);
+    if (out_sz != NULL) {
+        *out_sz = 0x2ccu;
+    }
+    return 1;
+}
+
+/* 拦截 CamUserIf PID 0x4049 (PID_SET_RELEASE_LOCK, mask=0x200000 缺省无镜头锁):
+ * 当有效 setting_release_wo_lens == 0 (ENABLE) 且 UI 仍尝试下发无镜头锁 (enable=1) 时改写为 0。 */
+static inline int g5_sanitize_pid_4049_nolens_lock(uint8_t *buf, uint32_t sz, uint8_t effective_release_wo_lens)
+{
+    if (buf == NULL || sz < 13u || effective_release_wo_lens != 0u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4049u) {
+        return 0;
+    }
+    if (g5_ipc_u32le(&buf[8]) != 0x200000u || buf[12] != 1u) {
+        return 0;
+    }
+    buf[12] = 0u;
+    return 1;
+}
+
+/* 规范化 NID 0x2040 (NID_GAIN): 越界 gain_idx 钳位至 [0x07, 0x2f] 且清零 mode_flag */
+static inline int g5_normalize_nid_2040_gain_inplace(
+    uint8_t *buf, uint32_t sz,
+    uint8_t *out_raw_idx, uint8_t *out_raw_flag, uint8_t *out_norm_idx)
+{
+    if (buf == NULL || (sz != 0u && sz < 10u)) {
+        return 0;
+    }
+    if (buf[0] != 6u || g5_ipc_u16le(&buf[2]) != 0x2040u) {
+        return 0;
+    }
+    uint8_t raw_idx = buf[8];
+    uint8_t raw_flag = buf[9];
+    if (raw_idx >= 0x07u && raw_idx <= 0x2fu && raw_flag == 0u) {
+        return 0;
+    }
+    uint8_t norm_idx = (raw_idx < 0x07u) ? 0x07u : ((raw_idx > 0x2fu) ? 0x2fu : raw_idx);
+    buf[8] = norm_idx;
+    buf[9] = 0u;
+    if (out_raw_idx != NULL)  *out_raw_idx  = raw_idx;
+    if (out_raw_flag != NULL) *out_raw_flag = raw_flag;
+    if (out_norm_idx != NULL) *out_norm_idx = norm_idx;
+    return 1;
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* G4HOST_BRIDGE_IPC_H */
