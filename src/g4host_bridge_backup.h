@@ -74,6 +74,14 @@ static inline void g4backup_set_write_cb(g4backup_write_cb_t cb) { g4backup_writ
 #define G4BACKUP_BKID_HDMI_INFO_DISPLAY       0x02cf049au /* BKID_APP_setting_hdmi_info_display: 0=OFF(Clean), 1=ON (1 B) */
 #define G4BACKUP_BKID_IEM_INSTALL_INVALID     0x02cf0b71u /* BKID_APP_is_invalid_display_iem_installation: 1=HIDE_NAG */
 #define G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID 0x02cf0b8au /* BKID_APP_is_invalid_display_iem_installation_for_send_to_smartphone: 1=HIDE_NAG */
+#define G4BACKUP_BKID_MYMENU_G1_SLOT0        0x02cf0c85u /* BKID_APP_mymenu_group1_setting_list0 (4B item_id) */
+#define G4BACKUP_BKID_MYMENU_G1_SLOT1        0x02cf0c86u /* BKID_APP_mymenu_group1_setting_list1 (4B item_id) */
+#define G4BACKUP_BKID_MYMENU_G1_SLOT2        0x02cf0c87u /* BKID_APP_mymenu_group1_setting_list2 (4B item_id) */
+#define G4BACKUP_BKID_MYMENU_G1_SLOT3        0x02cf0c88u /* BKID_APP_mymenu_group1_setting_list3 (4B item_id) */
+#define G4BACKUP_MYMENU_ITEM_SILENT_MODE     0x00000107u /* 静音模式 (0x0200a500) */
+#define G4BACKUP_MYMENU_ITEM_SHUTTER_TYPE    0x0000010du /* 快门类型 (0x0200a96a: 自动/机械/电子快门) */
+#define G4BACKUP_MYMENU_ITEM_EFCS            0x0000010fu /* 电子前帘快门 (0x0200886b) */
+#define G4BACKUP_MYMENU_ITEM_SHUTTER_SPEED   0x0000015cu /* 快门速度 (0x0200a6dd) */
 #define G4BACKUP_BKID_MPR_EXT_RTM             0x02f90014u /* xavcsMovieMeta::Init: 1B, 0=标准RTM(0x1200/0x1400), 1=扩展(+0x7800) */
 #define G4BACKUP_BKID_MPR_RESUME_TBL_A        0x02f90016u /* capidtbl 恢复缓存表，不落盘 */
 #define G4BACKUP_BKID_MPR_RESUME_REQ          0x02f90017u /* capidtbl 恢复请求标志，不落盘 */
@@ -332,36 +340,73 @@ static inline g4backup_kv_entry_t *g4backup_kv_find_locked(uint32_t attr, uint32
 static int g4backup_enable_hist_default = 1;
 static int g4backup_enable_hdmi_clean_default = 0;
 static int g4backup_enable_hide_iem_nag_default = 1;
+static int g4backup_enable_cokee_mymenu_default = 1;
 
-static inline int g4backup_get_virtual_default_byte_locked(uint32_t id, uint8_t *out_val)
+static inline void g4backup_put_le32(uint8_t out_val[4], uint32_t v)
+{
+    out_val[0] = (uint8_t)(v & 0xffu);
+    out_val[1] = (uint8_t)((v >> 8) & 0xffu);
+    out_val[2] = (uint8_t)((v >> 16) & 0xffu);
+    out_val[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static inline int g4backup_get_virtual_default_locked(uint32_t id, uint8_t out_val[4], uint16_t *out_sz)
 {
     if (g4backup_kv_find_locked(0u, id) != NULL) {
         return 0;
     }
     if (id == G4BACKUP_BKID_RELEASE_WO_LENS) {
-        if (out_val) *out_val = 0u;
+        if (out_val) { memset(out_val, 0, 4u); out_val[0] = 0u; }
+        if (out_sz)  *out_sz = 1u;
         return 1;
     }
     if (g4backup_enable_hist_default != 0 && id == G4BACKUP_BKID_VALID_DISP_HISTOGRAM) {
-        if (out_val) *out_val = 0u;
+        if (out_val) { memset(out_val, 0, 4u); out_val[0] = 0u; }
+        if (out_sz)  *out_sz = 1u;
         return 1;
     }
     if (g4backup_enable_hdmi_clean_default != 0 && id == G4BACKUP_BKID_HDMI_INFO_DISPLAY) {
-        if (out_val) *out_val = 0u;
+        if (out_val) { memset(out_val, 0, 4u); out_val[0] = 0u; }
+        if (out_sz)  *out_sz = 1u;
         return 1;
     }
     if (g4backup_enable_hide_iem_nag_default != 0 &&
         (id == G4BACKUP_BKID_IEM_INSTALL_INVALID || id == G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID)) {
-        if (out_val) *out_val = 1u;
+        if (out_val) { memset(out_val, 0, 4u); out_val[0] = 1u; }
+        if (out_sz)  *out_sz = 1u;
         return 1;
+    }
+    if (g4backup_enable_cokee_mymenu_default != 0) {
+        uint32_t item_id = 0u;
+        if (id == G4BACKUP_BKID_MYMENU_G1_SLOT0)      item_id = G4BACKUP_MYMENU_ITEM_SILENT_MODE;
+        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT1) item_id = G4BACKUP_MYMENU_ITEM_SHUTTER_TYPE;
+        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT2) item_id = G4BACKUP_MYMENU_ITEM_EFCS;
+        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT3) item_id = G4BACKUP_MYMENU_ITEM_SHUTTER_SPEED;
+        if (item_id != 0u) {
+            if (out_val) g4backup_put_le32(out_val, item_id);
+            if (out_sz)  *out_sz = 4u;
+            return 1;
+        }
     }
     return 0;
 }
 
+static inline int g4backup_get_virtual_default_byte_locked(uint32_t id, uint8_t *out_val)
+{
+    uint8_t buf[4] = {0, 0, 0, 0};
+    uint16_t sz = 0u;
+    if (!g4backup_get_virtual_default_locked(id, buf, &sz)) {
+        return 0;
+    }
+    if (out_val) {
+        *out_val = buf[0];
+    }
+    return 1;
+}
+
 static inline int g4backup_is_default_zero_bkid_locked(uint32_t id)
 {
-    uint8_t val = 0u;
-    return g4backup_get_virtual_default_byte_locked(id, &val);
+    return g4backup_get_virtual_default_locked(id, NULL, NULL);
 }
 
 static inline void g4backup_set_disp_histogram_default(int enable)
@@ -382,6 +427,13 @@ static inline void g4backup_set_hide_iem_nag_default(int enable)
 {
     pthread_mutex_lock(&g4backup_lock);
     g4backup_enable_hide_iem_nag_default = enable ? 1 : 0;
+    pthread_mutex_unlock(&g4backup_lock);
+}
+
+static inline void g4backup_set_cokee_mymenu_default(int enable)
+{
+    pthread_mutex_lock(&g4backup_lock);
+    g4backup_enable_cokee_mymenu_default = enable ? 1 : 0;
     pthread_mutex_unlock(&g4backup_lock);
 }
 
@@ -606,6 +658,7 @@ static inline void g4backup_reset_all_state_for_test(void)
     g4backup_enable_hist_default = 1;
     g4backup_enable_hdmi_clean_default = 0;
     g4backup_enable_hide_iem_nag_default = 1;
+    g4backup_enable_cokee_mymenu_default = 1;
     g4backup_debounce_ms = 500u;
     g4backup_max_defer_ms = 2000u;
     g4backup_first_dirty_mono_ms = 0u;
@@ -1012,20 +1065,26 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                     memcpy(it->buf, g4backup_entry_data_const(e), cpy);
                     applied++;
                 } else {
-                    uint8_t def_b = 0u;
-                    if (g4backup_get_virtual_default_byte_locked(it->id, &def_b)) {
+                    uint8_t def_buf[4] = {0, 0, 0, 0};
+                    uint16_t def_sz = 0u;
+                    if (g4backup_get_virtual_default_locked(it->id, def_buf, &def_sz)) {
+                        uint32_t cpy = ((uint32_t)def_sz < it->size) ? (uint32_t)def_sz : it->size;
                         memset(it->buf, 0, it->size);
-                        if (it->size > 0u) {
-                            ((uint8_t *)it->buf)[0] = def_b;
-                        }
+                        memcpy(it->buf, def_buf, cpy);
                         applied++;
                         const char *vname = "release_wo_lens";
                         if (it->id == G4BACKUP_BKID_VALID_DISP_HISTOGRAM) vname = "disp_histogram";
                         else if (it->id == G4BACKUP_BKID_HDMI_INFO_DISPLAY) vname = "hdmi_clean_output";
                         else if (it->id == G4BACKUP_BKID_IEM_INSTALL_INVALID ||
                                  it->id == G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID) vname = "hide_iem_nag";
-                        logf_("G4_BACKUP: 默认覆写 BKID 0x%08x (%s) -> %u (KV 无用户记录)",
-                              it->id, vname, (unsigned)def_b);
+                        else if (it->id >= G4BACKUP_BKID_MYMENU_G1_SLOT0 &&
+                                 it->id <= G4BACKUP_BKID_MYMENU_G1_SLOT3) vname = "cokee_mymenu";
+                        uint32_t log_v = (def_sz >= 4u)
+                            ? ((uint32_t)def_buf[0] | ((uint32_t)def_buf[1] << 8) |
+                               ((uint32_t)def_buf[2] << 16) | ((uint32_t)def_buf[3] << 24))
+                            : (uint32_t)def_buf[0];
+                        logf_("G4_BACKUP: 默认覆写 BKID 0x%08x (%s) -> 0x%x (KV 无用户记录)",
+                              it->id, vname, log_v);
                     }
                 }
             }
@@ -1041,7 +1100,7 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
     for (size_t i = 0u; i < n; i++) {
         if (g4backup_kv_find_locked(0u, ids[i]) != NULL) {
             hits++;
-        } else if (g4backup_get_virtual_default_byte_locked(ids[i], NULL)) {
+        } else if (g4backup_get_virtual_default_locked(ids[i], NULL, NULL)) {
             virtual_hits++;
         }
     }
@@ -1059,10 +1118,12 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                 }
                 memcpy(bufs[i], g4backup_entry_data_const(e), cpy);
             } else {
-                uint8_t def_b = 0u;
-                if (g4backup_get_virtual_default_byte_locked(ids[i], &def_b)) {
+                uint8_t def_buf[4] = {0, 0, 0, 0};
+                uint16_t def_sz = 0u;
+                if (g4backup_get_virtual_default_locked(ids[i], def_buf, &def_sz)) {
+                    uint32_t cpy = ((uint32_t)def_sz < sizes[i]) ? (uint32_t)def_sz : sizes[i];
                     memset(bufs[i], 0, sizes[i]);
-                    ((uint8_t *)bufs[i])[0] = def_b;
+                    memcpy(bufs[i], def_buf, cpy);
                 }
             }
         }
@@ -1138,10 +1199,12 @@ static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size)
         pthread_mutex_unlock(&g4backup_lock);
         return (int)size;
     }
-    uint8_t def_b = 0u;
-    if (g4backup_get_virtual_default_byte_locked(id, &def_b)) {
+    uint8_t def_buf[4] = {0, 0, 0, 0};
+    uint16_t def_sz = 0u;
+    if (g4backup_get_virtual_default_locked(id, def_buf, &def_sz)) {
+        uint32_t cpy = ((uint32_t)def_sz < size) ? (uint32_t)def_sz : size;
         memset(buf, 0, size);
-        ((uint8_t *)buf)[0] = def_b;
+        memcpy(buf, def_buf, cpy);
         g4backup_log_read_locked("nread", id, size, 1);
         pthread_mutex_unlock(&g4backup_lock);
         return (int)size;
@@ -1182,12 +1245,13 @@ static int g4backup_hook_read(uint32_t id, void *buf)
         pthread_mutex_unlock(&g4backup_lock);
         return sz;
     }
-    uint8_t def_b = 0u;
-    if (g4backup_get_virtual_default_byte_locked(id, &def_b)) {
-        ((uint8_t *)buf)[0] = def_b;
-        g4backup_log_read_locked("read", id, 1u, 1);
+    uint8_t def_buf[4] = {0, 0, 0, 0};
+    uint16_t def_sz = 0u;
+    if (g4backup_get_virtual_default_locked(id, def_buf, &def_sz)) {
+        memcpy(buf, def_buf, def_sz);
+        g4backup_log_read_locked("read", id, (uint32_t)def_sz, 1);
         pthread_mutex_unlock(&g4backup_lock);
-        return 1;
+        return (int)def_sz;
     }
     uint16_t msz = 0u;
     uint8_t mval[4];
@@ -1225,10 +1289,12 @@ static int g4backup_hook_read_4byte(uint32_t id, void *buf)
         pthread_mutex_unlock(&g4backup_lock);
         return 4;
     }
-    uint8_t def_b = 0u;
-    if (g4backup_get_virtual_default_byte_locked(id, &def_b)) {
+    uint8_t def_buf[4] = {0, 0, 0, 0};
+    uint16_t def_sz = 0u;
+    if (g4backup_get_virtual_default_locked(id, def_buf, &def_sz)) {
+        uint32_t cpy = (def_sz < 4u) ? (uint32_t)def_sz : 4u;
         memset(buf, 0, 4u);
-        ((uint8_t *)buf)[0] = def_b;
+        memcpy(buf, def_buf, cpy);
         g4backup_log_read_locked("read_4Byte", id, 4u, 1);
         pthread_mutex_unlock(&g4backup_lock);
         return 4;

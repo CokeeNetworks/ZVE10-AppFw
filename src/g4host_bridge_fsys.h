@@ -734,16 +734,23 @@ static int g4media_c_fsys_write_and_flush(uint32_t fd, const void *buf, uint32_t
 }
 
 /* 四代 libInfraFsys.so 缺失的 6 个五代 Fsys_* 符号适配器 */
-static int g4media_c_fsys_lock(const char *path, uint32_t mode)
+static int g4media_c_fsys_lock(void *fd, uint32_t mode)
 {
-    if (!g4media_is_plausible_cstr(path)) {
+    if (fd == NULL) {
         return (int)0x80000030u;
     }
-    if (path[1] == ':' && !g4media_is_drive_mounted_in_g4((uint8_t)path[0])) {
-        return (int)0x80010002u;
+    const char *maybe_path = (const char *)fd;
+    if (g4media_is_plausible_cstr(maybe_path)) {
+        if (maybe_path[1] == ':' && !g4media_is_drive_mounted_in_g4((uint8_t)maybe_path[0])) {
+            return (int)0x80010002u;
+        }
+        if (g4media_cfys_take_log_slot(0)) {
+            logf_("G4_MEDIA_CFYS: Fsys_Lock('%s', mode=0x%x) -> 0", maybe_path, mode);
+        }
+        return 0;
     }
     if (g4media_cfys_take_log_slot(0)) {
-        logf_("G4_MEDIA_CFYS: Fsys_Lock('%s', mode=0x%x) -> 0", path, mode);
+        logf_("G4_MEDIA_CFYS: Fsys_Lock(fd=%p, mode=0x%x) -> 0", fd, mode);
     }
     return 0;
 }

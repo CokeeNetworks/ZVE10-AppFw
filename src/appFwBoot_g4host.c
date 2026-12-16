@@ -1058,6 +1058,7 @@ static uintptr_t get_module_base_maps(const char *name)
 #include "g4host_bridge_isp.h"
 #include "g4host_bridge_input.h"
 #include "g4host_bridge_backup.h"
+#include "g4host_bridge_menu.h"
 
 #if defined(ZVE10_REAL_DEVICE) && !defined(ZVE10_USB_SANDBOX)
 static int stub_mpr_log_queue_read(void)
@@ -3212,6 +3213,7 @@ static void *astra_thread(void *unused)
         g4backup_set_hide_iem_nag_default(g4astra_cfg_get_hide_iem_nag());
         g4backup_install_hooks(app_base, v30_mp5_base);
         g4backup_set_write_cb(g5_backup_write_cb);
+        g4menu_install_hooks(app_base);
         hook_got_slot(app_base, 0x0377ad38u, (void *)g5_hook_appfw_fopen, "appFw.so GOT[fopen]");
 
         /* DAG 3: 光学拓扑与镜头控制层 (消除 mwf_err[0x9004]，广播镜头 ROM，解除 F--，白名单解锁 E 卡口快门/卡口) */
