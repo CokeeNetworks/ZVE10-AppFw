@@ -1360,7 +1360,9 @@ static void test_astra_ini_config_and_sd_sync(void)
                 cfg.vlog_hw_keys == 1 && cfg.mode_key_code == 0x01c0u &&
                 cfg.unlock_emount == 1 && cfg.lens_comp_auto == 0 &&
                 cfg.model_wait_ms == 6000 && cfg.allow_in_camera_format == 1 &&
-                cfg.creative_look_pp == 1 && cfg.anti_flicker == 0);
+                cfg.creative_look_pp == 1 && cfg.anti_flicker == 0 &&
+                cfg.uvc_streaming == 1 && cfg.hdmi_clean_output == 0 &&
+                cfg.hide_iem_nag == 1);
 
     static const char sample_ini[] =
         "\xef\xbb\xbf# comment line\r\n"
@@ -1384,6 +1386,9 @@ static void test_astra_ini_config_and_sd_sync(void)
         "allow_in_camera_format = 0\r\n"
         "creative_look_pp = 0\r\n"
         "anti_flicker = 1\r\n"
+        "uvc_streaming = 0\r\n"
+        "hdmi_clean_output = 1\r\n"
+        "hide_iem_nag = 0\r\n"
         "verbose_diag = ON\r\n"
         "unknown_key = 42\r\n";
     g4astra_cfg_parse_buf(&cfg, sample_ini, sizeof(sample_ini) - 1u);
@@ -1406,6 +1411,9 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.allow_in_camera_format == 0);
     TEST_ASSERT(cfg.creative_look_pp == 0);
     TEST_ASSERT(cfg.anti_flicker == 1);
+    TEST_ASSERT(cfg.uvc_streaming == 0);
+    TEST_ASSERT(cfg.hdmi_clean_output == 1);
+    TEST_ASSERT(cfg.hide_iem_nag == 0);
     TEST_ASSERT(cfg.verbose_diag == 1);
 
     /* 2. 准备机身日志并验证：无 SD INI 时生成模板 + 自动拷出日志到 <sd>/ASTRA/logs */
@@ -2409,6 +2417,95 @@ static void test_f7_anti_flicker_burst_and_custom_key_kv(void)
         TEST_ASSERT(r2[0] == (uint8_t)(0x10u + i) && r2[1] == (uint8_t)i);
     }
     (void)unlink(kv_path);
+}
+
+static uint32_t s_mock_uvc_calls = 0u;
+static int mock_uvc_ok_2arg(void *a0, void *a1)
+{
+    (void)a0;
+    s_mock_uvc_calls++;
+    if (a1) {
+        *(uint32_t *)a1 = 0u;
+    }
+    return 0;
+}
+
+static void test_f6_uvc_streaming_hdmi_and_iem_suppression(void)
+{
+    /* 1. F6: USB UVC/UAC Streaming Category 0x21 状态机 0->1->2->3->2->1->0 与 BusPower 让权/旁路 */
+    g4usb_orig_UvcOpen        = mock_uvc_ok_2arg;
+    g4usb_orig_UvcClose       = mock_uvc_ok_2arg;
+    g4usb_orig_UvcStartCfg    = mock_uvc_ok_2arg;
+    g4usb_orig_UvcStopCfg     = mock_uvc_ok_2arg;
+    g4usb_orig_UvcStartStream = mock_uvc_ok_2arg;
+    g4usb_orig_UvcStopStream  = mock_uvc_ok_2arg;
+    g_g4usb_real_host_ready = 1;
+    g_g4usb_usb_base = 0; /* 测试模式下跳过 real libBusPower dlopen，但仍计数与刷盘 */
+    g_g4usb_pre_msc_flush_cb = mock_pre_msc_flush;
+    s_mock_pre_msc_flush_calls = 0;
+    s_mock_uvc_calls = 0u;
+    g_g4usb_uvc_buspower_handoffs = 0u;
+    __atomic_store_n(&g_g4usb_uvc_state, 0, __ATOMIC_RELEASE);
+    g4usb_set_uvc_streaming_enabled(1);
+
+    uint32_t uvc_req = 1u;
+    uint32_t uvc_out = 0xdeadbeefu;
+    TEST_ASSERT(g4usb_hook_UvcOpen(&uvc_req, &uvc_out) == 0 && uvc_out == 0u && g4usb_get_uvc_state() == 1);
+    TEST_ASSERT(g4usb_hook_UvcStartCfg(&uvc_req, &uvc_out) == 0 && g4usb_get_uvc_state() == 2);
+    TEST_ASSERT(g4usb_hook_UvcStartStream(&uvc_req, &uvc_out) == 0 && g4usb_get_uvc_state() == 3);
+    TEST_ASSERT(g4usb_hook_UvcStopStream(&uvc_req, &uvc_out) == 0 && g4usb_get_uvc_state() == 2);
+    TEST_ASSERT(g4usb_hook_UvcStopCfg(&uvc_req, &uvc_out) == 0 && g4usb_get_uvc_state() == 1);
+    TEST_ASSERT(g4usb_hook_UvcClose(&uvc_req, &uvc_out) == 0 && g4usb_get_uvc_state() == 0);
+    TEST_ASSERT(s_mock_uvc_calls == 6u && g_g4usb_uvc_buspower_handoffs == 3u && s_mock_pre_msc_flush_calls == 3);
+
+    /* uvc_streaming=0 旁路清零返回 0；QEMU 模式 (real_host_ready=0) 亦安全清零 */
+    g4usb_set_uvc_streaming_enabled(0);
+    uvc_out = 0x12345678u;
+    TEST_ASSERT(g4usb_hook_UvcOpen(&uvc_req, &uvc_out) == 0 && uvc_out == 0u && s_mock_uvc_calls == 6u);
+    g4usb_set_uvc_streaming_enabled(1);
+    g_g4usb_real_host_ready = 0;
+    uvc_out = 0xabcdef01u;
+    TEST_ASSERT(g4usb_hook_UvcStartStream(&uvc_req, &uvc_out) == 0 && uvc_out == 0u && s_mock_uvc_calls == 6u);
+
+    /* 2. Micro-HDMI 热插拔状态同步 (0x0273 / 0x08010001 / 0x020f0008 / 0x020f0009) */
+    g_g4usb_hdmi_connected = 0;
+    g_g4usb_hdmi_seen = 0;
+    TEST_ASSERT(g4usb_is_usb_allowed_event(G5_PHY_KEYCODE_HDMI_JACK));
+    TEST_ASSERT(g4usb_is_usb_allowed_event(G5_RAW_PHY_KEYCODE_HDMI_JACK));
+    TEST_ASSERT(g4usb_is_usb_allowed_event(G5_EVENT_INPUT_HDMI_JACK_ON));
+    TEST_ASSERT(g4usb_is_usb_allowed_event(G5_EVENT_INPUT_HDMI_JACK_OFF));
+    TEST_ASSERT(g4usb_filter_callback_event(G5_RAW_PHY_KEYCODE_HDMI_JACK, 1) == 0);
+    TEST_ASSERT(g4usb_is_hdmi_connected() == 1);
+    uint32_t hdmi_out[4] = {0};
+    TEST_ASSERT(g4usb_hook_ob5_GetPhyKeyStatusCache(NULL, (int)G5_RAW_PHY_KEYCODE_HDMI_JACK, hdmi_out) == 1);
+    TEST_ASSERT(hdmi_out[2] == 1u);
+    TEST_ASSERT(g4usb_filter_callback_event(G5_EVENT_INPUT_HDMI_JACK_OFF, 0) == 0);
+    TEST_ASSERT(g4usb_is_hdmi_connected() == 0);
+    TEST_ASSERT(g4usb_hook_ob5_GetPhyKeyStatusCache(NULL, (int)G5_PHY_KEYCODE_HDMI_JACK, hdmi_out) == 0);
+
+    /* 3. Clean HDMI (0x02cf049a) 与 IEM/Creators' 弹窗抑制 (0x02cf0b71 / 0x02cf0b8a) 虚拟默认值与 KV 覆盖 */
+    const char *kv_path = "/tmp/test_g4backup_f6_hdmi_iem.bin";
+    (void)unlink(kv_path);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    uint8_t bv = 0xffu;
+    /* 默认 hide_iem_nag=1 -> 1; hdmi_clean_output=0 -> -1 */
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_IEM_INSTALL_INVALID, &bv, 1u) == 1 && bv == 1u);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID, &bv, 1u) == 1 && bv == 1u);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_HDMI_INFO_DISPLAY, &bv, 1u) == -1);
+
+    g4backup_set_hdmi_clean_default(1);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_HDMI_INFO_DISPLAY, &bv, 1u) == 1 && bv == 0u);
+    /* 用户显式写入必须覆盖虚拟默认值 */
+    uint8_t user_on = 1u;
+    TEST_ASSERT(g4backup_hook_write_vsize(0x02cfu, G4BACKUP_BKID_HDMI_INFO_DISPLAY, &user_on, 1u) == 0);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_HDMI_INFO_DISPLAY, &bv, 1u) == 1 && bv == 1u);
+    g4backup_set_hide_iem_nag_default(0);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_IEM_INSTALL_INVALID, &bv, 1u) == -1);
+    (void)unlink(kv_path);
+    g4backup_reset_all_state_for_test();
+    g_g4usb_pre_msc_flush_cb = NULL;
 }
 
 int main(void)
@@ -3610,7 +3707,11 @@ int main(void)
     test_f7_anti_flicker_burst_and_custom_key_kv();
     printf("[PASS 44] 防闪烁 0x4116、NID 0x1006 连拍水位与 CustomKey KV 合并压测通过\n");
 
+    /* 45. F6: USB UVC/UAC Streaming、Micro-HDMI 状态同步、Clean HDMI 与 IEM 弹窗抑制 */
+    test_f6_uvc_streaming_hdmi_and_iem_suppression();
+    printf("[PASS 45] F6 UVC Streaming / HDMI 热插拔 / Clean HDMI 与 IEM 抑制校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 44 项单元测试全部通过！===\n");
+    printf("=== 全部 45 项单元测试全部通过！===\n");
     return 0;
 }

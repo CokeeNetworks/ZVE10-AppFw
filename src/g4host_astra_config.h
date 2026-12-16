@@ -60,6 +60,9 @@ typedef struct {
     int      allow_in_camera_format;
     int      creative_look_pp;
     int      anti_flicker;
+    int      uvc_streaming;
+    int      hdmi_clean_output;
+    int      hide_iem_nag;
     int      verbose_diag;
     uint32_t loaded_from_internal;
     uint32_t synced_from_sd;
@@ -87,6 +90,9 @@ static g4astra_cfg_t   g4astra_cfg = {
     1,       /* allow_in_camera_format */
     1,       /* creative_look_pp */
     0,       /* anti_flicker */
+    1,       /* uvc_streaming */
+    0,       /* hdmi_clean_output */
+    1,       /* hide_iem_nag */
     0,       /* verbose_diag */
     0u,      /* loaded_from_internal */
     0u       /* synced_from_sd */
@@ -116,6 +122,9 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->allow_in_camera_format = 1;
     cfg->creative_look_pp       = 1;
     cfg->anti_flicker           = 0;
+    cfg->uvc_streaming          = 1;
+    cfg->hdmi_clean_output      = 0;
+    cfg->hide_iem_nag           = 1;
     cfg->verbose_diag           = 0;
     cfg->loaded_from_internal   = 0u;
     cfg->synced_from_sd         = 0u;
@@ -272,6 +281,12 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->creative_look_pp = g4astra_parse_bool(val, cfg->creative_look_pp);
     } else if (g4astra_ascii_strieq(key, "anti_flicker")) {
         cfg->anti_flicker = g4astra_parse_bool(val, cfg->anti_flicker);
+    } else if (g4astra_ascii_strieq(key, "uvc_streaming")) {
+        cfg->uvc_streaming = g4astra_parse_bool(val, cfg->uvc_streaming);
+    } else if (g4astra_ascii_strieq(key, "hdmi_clean_output")) {
+        cfg->hdmi_clean_output = g4astra_parse_bool(val, cfg->hdmi_clean_output);
+    } else if (g4astra_ascii_strieq(key, "hide_iem_nag")) {
+        cfg->hide_iem_nag = g4astra_parse_bool(val, cfg->hide_iem_nag);
     } else if (g4astra_ascii_strieq(key, "verbose_diag")) {
         cfg->verbose_diag = g4astra_parse_bool(val, cfg->verbose_diag);
     }
@@ -406,7 +421,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d flk=%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d flk=%d uvc=%d hdmi_clean=%d hide_iem=%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.silent_shutter, snap.force_photo, snap.no_fallback,
@@ -417,7 +432,8 @@ static inline void g4astra_cfg_init(const char *internal_path)
           snap.selfie_osd_xor, snap.selfie_tp_xor,
           snap.unlock_emount, snap.lens_comp_auto, snap.model_wait_ms,
           snap.allow_in_camera_format, snap.creative_look_pp,
-          snap.anti_flicker, snap.verbose_diag);
+          snap.anti_flicker, snap.uvc_streaming, snap.hdmi_clean_output,
+          snap.hide_iem_nag, snap.verbose_diag);
 }
 
 static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg_t *cfg)
@@ -431,7 +447,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         pthread_mutex_unlock(&g4astra_cfg_lock);
     }
 
-    char txt[3072];
+    char txt[3584];
     int n = snprintf(
         txt, sizeof(txt),
         "# Sony ZV-E10 ASTRA Hot-Config (SD: /ASTRA/astra.ini)\n"
@@ -477,6 +493,12 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "creative_look_pp=%d\n"
         "# 1=Force anti-flicker shooting ON (PID 0x4116=1) in 0x4074, 0=Respect Gen5/KV\n"
         "anti_flicker=%d\n"
+        "# 1=Enable USB UVC/UAC streaming wrapper bridge (Category 0x21 + BusPower handoff), 0=Bypass\n"
+        "uvc_streaming=%d\n"
+        "# 1=Default Clean HDMI output (BKID 0x02cf049a=0 HDMI Info Display OFF), 0=Factory default\n"
+        "hdmi_clean_output=%d\n"
+        "# 1=Suppress Creators'/Imaging Edge Mobile install nag (BKID 0x02cf0b71/0b8a=1), 0=Factory default\n"
+        "hide_iem_nag=%d\n"
         "# 1=Verbose diagnostics, 0=Normal\n"
         "verbose_diag=%d\n",
         c.efcs, c.silent_shutter, c.force_photo, c.no_fallback, c.auto_export_logs,
@@ -485,7 +507,8 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         c.vlog_hw_keys, (unsigned)c.mode_key_code,
         c.selfie_osd_xor, c.selfie_tp_xor,
         c.unlock_emount, c.lens_comp_auto, c.model_wait_ms,
-        c.allow_in_camera_format, c.creative_look_pp, c.anti_flicker, c.verbose_diag);
+        c.allow_in_camera_format, c.creative_look_pp, c.anti_flicker,
+        c.uvc_streaming, c.hdmi_clean_output, c.hide_iem_nag, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
 }
@@ -849,6 +872,30 @@ static inline int g4astra_cfg_get_anti_flicker(void)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.anti_flicker;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_uvc_streaming(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.uvc_streaming;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_hdmi_clean_output(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.hdmi_clean_output;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_hide_iem_nag(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.hide_iem_nag;
     pthread_mutex_unlock(&g4astra_cfg_lock);
     return v;
 }

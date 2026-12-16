@@ -6232,6 +6232,8 @@ static void *astra_thread(void *unused)
         g4media_install_c_fsys_got_hooks(app_base, v30_mp5_base, v30_ob5_base);
         g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
         g4backup_set_disp_histogram_default(g4astra_cfg_get_disp_histogram());
+        g4backup_set_hdmi_clean_default(g4astra_cfg_get_hdmi_clean_output());
+        g4backup_set_hide_iem_nag_default(g4astra_cfg_get_hide_iem_nag());
         g4backup_install_hooks(app_base, v30_mp5_base);
         hook_got_slot(app_base, 0x0377ad38u, (void *)g5_hook_appfw_fopen, "appFw.so GOT[fopen]");
 
@@ -6248,6 +6250,7 @@ static void *astra_thread(void *unused)
         uintptr_t usb_base = get_module_base_maps("libUsbControl.so");
         g_g4usb_pre_msc_flush_cb = g4backup_flush_if_dirty;
         g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
+        g4usb_set_uvc_streaming_enabled(g4astra_cfg_get_uvc_streaming());
         init_bridge_usb(app_base, usb_base);
 
         /* OSAL IPC 跨代收发只读诊断探针 (观测 0x00030001 / 0x00020002 / 0x0059000e / 0x0061003c) */
@@ -9064,8 +9067,11 @@ static void *real_heartbeat_thread(void *unused)
                         __atomic_store_n(&g4astra_sd_synced, 0, __ATOMIC_RELEASE);
                     } else {
                         g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
+                        g4usb_set_uvc_streaming_enabled(g4astra_cfg_get_uvc_streaming());
                         g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
                         g4backup_set_disp_histogram_default(g4astra_cfg_get_disp_histogram());
+                        g4backup_set_hdmi_clean_default(g4astra_cfg_get_hdmi_clean_output());
+                        g4backup_set_hide_iem_nag_default(g4astra_cfg_get_hide_iem_nag());
                         g4optics_set_unlock_emount(g4astra_cfg_get_unlock_emount());
                         g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
                         g4media_set_allow_in_camera_format(g4astra_cfg_get_allow_in_camera_format());
