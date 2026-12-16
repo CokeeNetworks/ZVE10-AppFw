@@ -46,6 +46,7 @@
 #define NO_FALLBACK_PATH LOG_DIR "/no_fallback"
 #define MAKE_WBI_PATH    LOG_DIR "/make_wbi"
 #define EFCS_OFF_PATH    LOG_DIR "/efcs_off"
+#define SILENT_ON_PATH   LOG_DIR "/silent"   /* 强制 PID 0x40e3 (SET_SILENT_SHUTTER_MODE)=1，电子后帘测试 */
 #define VERSION_PATH     LOG_DIR "/version.txt"
 #define ASTRA_INI_PATH   STATE_DIR "/astra.ini"
 
@@ -3394,8 +3395,10 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x4074u && msz >= 0x704u) {
             uint8_t want_efcs = (g4astra_cfg_get_efcs() != 0 && access(EFCS_OFF_PATH, F_OK) != 0) ? 1u : 0u;
+            uint8_t want_silent = (g4astra_cfg_get_silent_shutter() != 0 ||
+                                   access(SILENT_ON_PATH, F_OK) == 0) ? 1u : 0u;
             g5_4074_fix_info_t info;
-            if (g5_rewrite_pid_4074_g5_to_g4_inplace(msg_rw, msz, want_efcs, &info)) {
+            if (g5_rewrite_pid_4074_g5_to_g4_inplace(msg_rw, msz, want_efcs, want_silent, &info)) {
                 uint8_t raw_look = 0u;
                 int pp_applied = 0;
                 g4isp_apply_creative_look_in_4074(msg_rw, msz, g4astra_cfg_get_creative_look_pp(),
@@ -3430,6 +3433,10 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             uint8_t new_v = orig_v;
             if (pid == 0x4099u) {
                 new_v = (g4astra_cfg_get_efcs() != 0 && access(EFCS_OFF_PATH, F_OK) != 0) ? 1u : 0u;
+                msg_rw[8] = new_v;
+            } else if (pid == 0x40e3u &&
+                       (g4astra_cfg_get_silent_shutter() != 0 || access(SILENT_ON_PATH, F_OK) == 0)) {
+                new_v = 1u;
                 msg_rw[8] = new_v;
             }
             uint32_t sc = __sync_add_and_fetch(&s_shutter_tx_cnt, 1u);

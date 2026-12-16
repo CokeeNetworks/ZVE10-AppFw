@@ -55,7 +55,7 @@ typedef struct {
  *   3) 剔除 buf[0x63c] (0x412e 五代第 2 字节)，左移 0x4131..0x416f (0x63 B) 到 +0x63c..+0x69e;
  *   4) 清零尾部 0x69f..0x703 (0x65 B，清除残余及 8 条五代独有字段 0x4171..0x417a)。
  */
-static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz, uint8_t want_efcs, g5_4074_fix_info_t *info)
+static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz, uint8_t want_efcs, uint8_t want_silent, g5_4074_fix_info_t *info)
 {
     if (info != NULL) {
         memset(info, 0, sizeof(*info));
@@ -81,6 +81,13 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
         info->val_40e3 = buf[0x4b8u];
         info->pid_4105 = g5_ipc_u16le(&buf[0x567u + 2u]);
         info->val_4105 = buf[0x56fu];
+    }
+    /* 可选：强制 0x40e3 (SET_SILENT_SHUTTER_MODE)=1，走全电子快门（电子后帘）。 */
+    if (want_silent != 0u) {
+        buf[0x4b8u] = 1u;
+        if (info != NULL) {
+            info->val_40e3 = 1u;
+        }
     }
     if (buf[0x304u] == 0u && buf[0x306u] == 0u && buf[0x307u] == 0u) {
         buf[0x304u] = 5u;

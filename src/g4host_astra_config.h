@@ -41,6 +41,7 @@ static void logf_(const char *fmt, ...);
 
 typedef struct {
     int      efcs;
+    int      silent_shutter;
     int      force_photo;
     int      no_fallback;
     int      auto_export_logs;
@@ -67,6 +68,7 @@ typedef struct {
 static pthread_mutex_t g4astra_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
 static g4astra_cfg_t   g4astra_cfg = {
     1,       /* efcs */
+    0,       /* silent_shutter */
     0,       /* force_photo */
     0,       /* no_fallback */
     1,       /* auto_export_logs */
@@ -95,6 +97,7 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
 {
     if (!cfg) return;
     cfg->efcs                   = 1;
+    cfg->silent_shutter         = 0;
     cfg->force_photo            = 0;
     cfg->no_fallback            = 0;
     cfg->auto_export_logs       = 1;
@@ -231,6 +234,8 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
     if (!cfg || !key || !val) return;
     if (g4astra_ascii_strieq(key, "efcs")) {
         cfg->efcs = g4astra_parse_bool(val, cfg->efcs);
+    } else if (g4astra_ascii_strieq(key, "silent_shutter")) {
+        cfg->silent_shutter = g4astra_parse_bool(val, cfg->silent_shutter);
     } else if (g4astra_ascii_strieq(key, "force_photo")) {
         cfg->force_photo = g4astra_parse_bool(val, cfg->force_photo);
     } else if (g4astra_ascii_strieq(key, "no_fallback")) {
@@ -401,10 +406,10 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d flk=%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d flk=%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
-          snap.efcs, snap.force_photo, snap.no_fallback,
+          snap.efcs, snap.silent_shutter, snap.force_photo, snap.no_fallback,
           snap.auto_export_logs, snap.kv_debounce_ms,
           snap.enter_rec_synth_on_err, snap.usb_conflict_wait_ms,
           snap.boot_still_guard, snap.disp_histogram,
@@ -434,6 +439,8 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "[astra]\n"
         "# 1=Enable EFCS (0x4099=1), 0=Mechanical/Off\n"
         "efcs=%d\n"
+        "# 1=Force silent shutter mode (0x40e3=1, full electronic shutter/electronic rear curtain), 0=Respect Gen5/KV\n"
+        "silent_shutter=%d\n"
         "# 1=Force static photo entry bypass (0x01d6eb5a), 0=Disabled\n"
         "force_photo=%d\n"
         "# 1=Keep booting Gen5 even if fail count reaches limit, 0=Safe auto-fallback to Gen4\n"
@@ -472,7 +479,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "anti_flicker=%d\n"
         "# 1=Verbose diagnostics, 0=Normal\n"
         "verbose_diag=%d\n",
-        c.efcs, c.force_photo, c.no_fallback, c.auto_export_logs,
+        c.efcs, c.silent_shutter, c.force_photo, c.no_fallback, c.auto_export_logs,
         c.kv_debounce_ms, c.enter_rec_synth_on_err,
         c.usb_conflict_wait_ms, c.boot_still_guard, c.disp_histogram,
         c.vlog_hw_keys, (unsigned)c.mode_key_code,
@@ -698,6 +705,14 @@ static inline int g4astra_cfg_get_efcs(void)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.efcs;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_silent_shutter(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.silent_shutter;
     pthread_mutex_unlock(&g4astra_cfg_lock);
     return v;
 }

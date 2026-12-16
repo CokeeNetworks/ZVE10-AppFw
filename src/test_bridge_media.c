@@ -1904,8 +1904,8 @@ static void test_camuserif_ipc_rewriters(void)
     uint8_t p4074[0x710u];
     memset(p4074, 0xeeu, sizeof(p4074));
     g5_4074_fix_info_t info;
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(NULL, 0x704u, 1u, &info) == 0);
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x703u, 1u, &info) == 0);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(NULL, 0x704u, 1u, 0u, &info) == 0);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x703u, 1u, 0u, &info) == 0);
 
     p4074[0] = 5u; p4074[1] = 0u;
     p4074[2] = 0x74u; p4074[3] = 0x40u;
@@ -1919,7 +1919,7 @@ static void test_camuserif_ipc_rewriters(void)
     p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
     p4074[0x63du + 0x62u] = 0x5au;
 
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, &info) == 1);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 0u, &info) == 1);
     TEST_ASSERT(info.nolens_filled == 1 && info.pid_4099_before == 0x4099u &&
                 info.val_4099_before == 0u && info.val_4099_after == 1u &&
                 info.pid_40e3 == 0x40e3u && info.val_40e3 == 2u &&
@@ -1928,7 +1928,7 @@ static void test_camuserif_ipc_rewriters(void)
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x329u + 2u]) == 0x4099u && p4074[0x331u] == 1u);
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x63cu + 2u]) == 0x4131u && p4074[0x63cu + 0x62u] == 0x5au);
     TEST_ASSERT(p4074[0x69fu] == 0u && p4074[0x703u] == 0u);
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, &info) == 0); /* 幂等 */
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, 0u, &info) == 0); /* 幂等 */
 
     /* 2. PID 0x4049 无镜头锁拦截 */
     uint8_t p4049[16];
@@ -2031,7 +2031,7 @@ static void test_vlog_hw_key_mapping_and_defocus_416f(void)
     p4074[0x697u + 0x02u] = 0x6fu; p4074[0x697u + 0x03u] = 0x41u;
     p4074[0x697u + 0x08u] = 1u;
     g5_4074_fix_info_t info;
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, &info) == 1);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 0u, &info) == 1);
     TEST_ASSERT(info.pid_416f == 0x416fu && info.val_416f == 1u);
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x696u + 2u]) == 0x416fu && p4074[0x69eu] == 1u);
 }
