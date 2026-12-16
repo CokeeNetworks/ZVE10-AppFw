@@ -106,6 +106,7 @@ __attribute__((constructor)) void astra_canary_ctor(void)
 
 static void logf_(const char *fmt, ...);
 #include "g4host_astra_config.h"
+#include "g4host_core_hook.h"
 
 static void astra_assert_ignore(const char *assertion, const char *file, unsigned int line, const char *function)
 {
@@ -142,6 +143,7 @@ static void patch_function_noop(void *func_ptr, const char *name)
 
 static void logf_(const char *fmt, ...);
 #include "g4host_astra_config.h"
+#include "g4host_core_hook.h"
 
 #ifndef ZVE10_REAL_DEVICE
 
@@ -383,128 +385,30 @@ static int g5_present_unpack(unsigned char *dst, size_t ds,
 
 #endif /* !ZVE10_REAL_DEVICE */
 
-/* Thumb 绝对跳转安装器（8 字节：ldr.w pc, [pc, #0] + 4 字节绝对目标，要求 4B 对齐） */
+/* Thumb 绝对跳转与单页 W^X 跳板委托给 g4host_core_hook.h (带 Thumb-2 半字边界/PC 相对预检) */
 static void patch_thumb_jump(void *target, void *replacement, const char *name)
 {
-    uintptr_t addr = (uintptr_t)target & ~1u;
-    if ((addr & 3u) != 0u) {
-        logf_("HOOK_ERR: %s (%p) 非 4 字节对齐，拒绝写入 8B Thumb 跳板（请改用 patch_thumb_jump_unaligned12）",
-              name, (void *)addr);
-        return;
-    }
-    uintptr_t page = addr & ~4095u;
-    size_t mlen = ((addr & 4095u) + 8u > 4096u) ? 8192u : 4096u;
-    if (mprotect((void *)page, mlen, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-        unsigned char *p = (unsigned char *)addr;
-        p[0] = 0xdf; p[1] = 0xf8; p[2] = 0x00; p[3] = 0xf0; /* ldr.w pc, [pc, #0] */
-        uint32_t to = (uint32_t)(uintptr_t)replacement;
-        memcpy(p + 4, &to, 4);
-        __builtin___clear_cache((char *)addr, (char *)addr + 8);
-        logf_("HOOK: %s (%p -> %p) 安装成功", name, (void *)addr, replacement);
-    } else {
-        logf_("HOOK: %s (%p) mprotect(%zu) 失败 errno=%d", name, (void *)addr, mlen, errno);
-    }
+    g4hook_patch_thumb_jump(target, replacement, name);
 }
 
-/* 针对 2 mod 4 对齐的 Thumb 函数安装 12 字节绝对跳转（nop.n + ldr.w pc,[pc,#0] + 4B 目标 + nop.n） */
 static void patch_thumb_jump_unaligned12(uintptr_t target, void *replacement, const char *name)
 {
-    uintptr_t addr = target & ~1u;
-    uintptr_t page = addr & ~4095u;
-    if (mprotect((void *)page, 4096 * 2, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-        uint16_t *p16 = (uint16_t *)addr;
-        p16[0] = 0xBF00u; /* nop.n 使 addr+2 为 4B 对齐 */
-        p16[1] = 0xF8DFu; /* ldr.w pc, [pc, #0] */
-        p16[2] = 0xF000u;
-        uint32_t to = (uint32_t)(uintptr_t)replacement;
-        memcpy((void *)(addr + 6u), &to, 4);
-        p16[5] = 0xBF00u; /* nop.n */
-        __builtin___clear_cache((char *)addr, (char *)addr + 12);
-        logf_("HOOK: %s (0x%lx -> %p) 12B 非对齐跳转安装成功", name, (unsigned long)addr, replacement);
-    } else {
-        logf_("HOOK: %s (0x%lx) mprotect 失败 errno=%d", name, (unsigned long)addr, errno);
-    }
+    g4hook_patch_thumb_jump_unaligned12(target, replacement, name);
 }
 
-/* 备份并跳转前 8 字节（要求 4 字节对齐且原指令无 PC 相对寻址），返回可执行原函数跳板 (+1 Thumb) */
 static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *name)
 {
-    uintptr_t addr = va & ~1u;
-    if ((addr & 3u) != 0u) {
-        logf_("HOOK_GL: %s (%p) 未按 4 字节对齐，拒绝安装 ldr.w pc,[pc,#0] 跳板以防 Align(PC,4) 错位崩溃",
-              name, (void *)addr);
-        return NULL;
-    }
-    uint8_t *pool = (uint8_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
-                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (pool == MAP_FAILED) return NULL;
-    memcpy(pool, (const void *)addr, 8);
-    uint16_t *t16 = (uint16_t *)(pool + 8);
-    t16[0] = 0xF8DFu; /* ldr.w pc, [pc, #0] */
-    t16[1] = 0xF000u;
-    *(uint32_t *)(pool + 12) = (uint32_t)(addr + 8u + 1u);
-    __builtin___clear_cache((char *)pool, (char *)pool + 16);
-    patch_thumb_jump((void *)addr, hook_fn, name);
-    logf_("HOOK_GL: %s (%p -> %p, tramp=%p) 安装成功", name, (void *)addr, hook_fn, (void *)pool);
-    return (void *)(pool + 1);
+    return g4hook_make_thumb_trampoline_8(va, hook_fn, name);
 }
 
 static void *make_thumb_trampoline_12(uintptr_t va, void *hook_fn, const char *name)
 {
-    uintptr_t addr = va & ~1u;
-    if ((addr & 3u) != 0u) {
-        logf_("HOOK_GL: %s (%p) 未按 4 字节对齐，拒绝安装 12B 跳板", name, (void *)addr);
-        return NULL;
-    }
-    uint8_t *pool = (uint8_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
-                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (pool == MAP_FAILED) return NULL;
-    memcpy(pool, (const void *)addr, 12);
-    uint16_t *t16 = (uint16_t *)(pool + 12);
-    t16[0] = 0xF8DFu; /* ldr.w pc, [pc, #0] */
-    t16[1] = 0xF000u;
-    *(uint32_t *)(pool + 16) = (uint32_t)(addr + 12u + 1u);
-    __builtin___clear_cache((char *)pool, (char *)pool + 20);
-    patch_thumb_jump((void *)addr, hook_fn, name);
-    logf_("HOOK_GL: %s (%p -> %p, tramp12=%p) 安装成功", name, (void *)addr, hook_fn, (void *)pool);
-    return (void *)(pool + 1);
+    return g4hook_make_thumb_trampoline_12(va, hook_fn, name);
 }
 
-/* 针对 2 mod 4 对齐且前 12 字节为完整无 PC 相对指令的 Thumb 函数安装跳板 */
 static void *make_thumb_trampoline_unaligned12(uintptr_t va, void *hook_fn, const char *name)
 {
-    uintptr_t addr = va & ~1u;
-    if ((addr & 3u) != 2u) {
-        logf_("REAL_OBS: %s (%p) 非 2-mod-4 对齐，拒绝安装 12B 非对齐跳板", name, (void *)addr);
-        return NULL;
-    }
-    uint8_t *pool = (uint8_t *)mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
-                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (pool == MAP_FAILED) return NULL;
-    memcpy(pool, (const void *)addr, 12);
-    uint16_t *t16 = (uint16_t *)(pool + 12);
-    t16[0] = 0xF8DFu; /* ldr.w pc, [pc, #0] */
-    t16[1] = 0xF000u;
-    *(uint32_t *)(pool + 16) = (uint32_t)(addr + 12u + 1u);
-    __builtin___clear_cache((char *)pool, (char *)pool + 20);
-
-    uintptr_t page = addr & ~4095u;
-    if (mprotect((void *)page, 4096 * 2, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        logf_("REAL_OBS: %s (%p) mprotect 失败 errno=%d", name, (void *)addr, errno);
-        munmap(pool, 4096);
-        return NULL;
-    }
-    /* 在 addr(2 mod 4) 写入 nop.n + ldr.w pc,[pc,#0](addr+2 为 4B 对齐) + hook_fn(addr+6) + nop.n */
-    uint16_t *p16 = (uint16_t *)addr;
-    p16[0] = 0xBF00u;
-    p16[1] = 0xF8DFu;
-    p16[2] = 0xF000u;
-    uint32_t to = (uint32_t)(uintptr_t)hook_fn;
-    memcpy((void *)(addr + 6u), &to, 4);
-    p16[5] = 0xBF00u;
-    __builtin___clear_cache((char *)addr, (char *)addr + 12);
-    logf_("REAL_OBS: %s (%p -> %p, tramp=%p) 12B 非对齐跳板安装成功", name, (void *)addr, hook_fn, (void *)pool);
-    return (void *)(pool + 1);
+    return g4hook_make_thumb_trampoline_unaligned12(va, hook_fn, name);
 }
 
 static uint64_t g5_msec_now(void)
@@ -2206,6 +2110,7 @@ void abort(void)
 
 static void logf_(const char *fmt, ...);
 #include "g4host_astra_config.h"
+#include "g4host_core_hook.h"
 
 static char     g_runid[48];
 static int      g_logfd = -1;

@@ -129,9 +129,12 @@ static inline void g4usb_set_conflict_wait_ms(uint32_t max_ms)
  * 3. 底层 Thumb 挂钩与跳板基础设施 (Self-contained Hook Utilities)
  * ---------------------------------------------------------------------------- */
 
-/* Thumb 绝对跳转安装器（8 字节：ldr.w pc, [pc, #0] + 4 字节绝对目标） */
+/* Thumb 绝对跳转与跳板安装器：宿主已引入 g4host_core_hook.h 时共享单页 W^X 跳板池 */
 static inline void g4usb_patch_thumb_jump(void *target, void *replacement, const char *name)
 {
+#ifdef G4HOST_CORE_HOOK_H
+    g4hook_patch_thumb_jump(target, replacement, name);
+#else
     uintptr_t addr = (uintptr_t)target & ~1u;
     uintptr_t page = addr & ~4095u;
     if (mprotect((void *)page, 4096 * 2, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
@@ -144,11 +147,15 @@ static inline void g4usb_patch_thumb_jump(void *target, void *replacement, const
     } else {
         g4usb_log("HOOK: %s (%p) mprotect 失败 errno=%d", name, (void *)addr, errno);
     }
+#endif
 }
 
 /* 备份并跳转前 8 字节（要求 4 字节对齐且前 8B 无 PC 相对寻址或跨界指令），返回可执行原函数跳板 (+1 Thumb) */
 static inline void *g4usb_make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *name)
 {
+#ifdef G4HOST_CORE_HOOK_H
+    return g4hook_make_thumb_trampoline_8(va, hook_fn, name);
+#else
     uintptr_t addr = va & ~1u;
     if ((addr & 3u) != 0u) {
         g4usb_log("HOOK: %s (%p) 未按 4 字节对齐，无法安全生成 8B 跳板", name, (void *)addr);
@@ -169,6 +176,7 @@ static inline void *g4usb_make_thumb_trampoline_8(uintptr_t va, void *hook_fn, c
     g4usb_patch_thumb_jump((void *)addr, hook_fn, name);
     g4usb_log("HOOK: %s (%p -> %p, tramp=%p) 跳板安装成功", name, (void *)addr, hook_fn, (void *)pool);
     return (void *)(pool + 1);
+#endif
 }
 
 /* 动态获取模块加载基址 */

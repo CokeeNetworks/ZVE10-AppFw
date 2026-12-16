@@ -56,6 +56,7 @@ static void patch_thumb_jump(void *target, void *replacement, const char *name)
 #define G4HOST_TOOL_DECLS
 #include "g4host_bridge_isp.h"
 #include "g4host_astra_config.h"
+#include "g4host_core_hook.h"
 
 /* 测试可控硬件状态 */
 static int         g_mock_sd_inserted   = 0;
@@ -1565,6 +1566,60 @@ static void test_media_cache_unmount_and_eject_clear(void)
     g_mock_real_dev_id = saved_dev_id;
 }
 
+static void test_core_hook_arena_and_thumb_validator(void)
+{
+    /* 1. 合法 8B 与 12B 真实序言校验 */
+    static const uint8_t sig_inhibit_entry[12] = {
+        0xb0u, 0xb5u, 0x8eu, 0xb0u, 0x00u, 0xafu,
+        0x07u, 0xf1u, 0x34u, 0x00u, 0x0cu, 0x46u
+    };
+    static const uint8_t sig_gps_lat[12] = {
+        0x2du, 0xe9u, 0xf0u, 0x47u, 0x1du, 0x46u,
+        0x93u, 0xf8u, 0x55u, 0x30u, 0x00u, 0xafu
+    };
+    static const uint8_t sig_im_write_ps[8] = {
+        0xb0u, 0xb5u, 0x41u, 0xf2u, 0x01u, 0x01u, 0x00u, 0xafu
+    };
+    static const uint8_t sig_gps_dir[8] = {
+        0x93u, 0xf8u, 0x68u, 0x20u, 0x98u, 0xb5u, 0x0cu, 0x46u
+    };
+    TEST_ASSERT(g4hook_validate_thumb_prologue(sig_inhibit_entry, 12u) == G4HOOK_OK);
+    TEST_ASSERT(g4hook_validate_thumb_prologue(sig_gps_lat, 12u) == G4HOOK_OK);
+    TEST_ASSERT(g4hook_validate_thumb_prologue(sig_im_write_ps, 8u) == G4HOOK_OK);
+    TEST_ASSERT(g4hook_validate_thumb_prologue(sig_gps_dir, 8u) == G4HOOK_OK);
+
+    /* 2. +6 处跨界 32-bit Thumb-2 指令拦截 (SPLIT_INSN) */
+    static const uint8_t sig_read_02cf1111[8] = {
+        0x90u, 0xb5u, 0x83u, 0xb0u, 0x00u, 0xafu, 0x07u, 0xf1u
+    };
+    TEST_ASSERT(g4hook_validate_thumb_prologue(sig_read_02cf1111, 8u) == G4HOOK_ERR_SPLIT_INSN);
+    TEST_ASSERT(g4hook_validate_thumb_prologue(sig_gps_lat, 8u) == G4HOOK_ERR_SPLIT_INSN);
+
+    /* 3. PC 相对寻址拦截：16-bit LDR/CBZ/B 与 32-bit BL/LDR.W/ADR.W */
+    static const uint8_t pc16_ldr[8] = { 0x04u, 0x4bu, 0xb0u, 0xb5u, 0x00u, 0xafu, 0x0cu, 0x46u };
+    static const uint8_t pc16_cbz[8] = { 0xb0u, 0xb5u, 0x10u, 0xb1u, 0x00u, 0xafu, 0x0cu, 0x46u };
+    static const uint8_t pc16_b[8]   = { 0xb0u, 0xb5u, 0x05u, 0xe0u, 0x00u, 0xafu, 0x0cu, 0x46u };
+    static const uint8_t pc32_bl[8]  = { 0xfeu, 0xf7u, 0xabu, 0xfeu, 0xb0u, 0xb5u, 0x00u, 0xafu };
+    static const uint8_t pc32_ldr[8] = { 0xdfu, 0xf8u, 0x08u, 0x00u, 0xb0u, 0xb5u, 0x00u, 0xafu };
+    static const uint8_t pc32_adr[8] = { 0x0fu, 0xf2u, 0x10u, 0x00u, 0xb0u, 0xb5u, 0x00u, 0xafu };
+    TEST_ASSERT(g4hook_validate_thumb_prologue(pc16_ldr, 8u) == G4HOOK_ERR_PCREL_INSN);
+    TEST_ASSERT(g4hook_validate_thumb_prologue(pc16_cbz, 8u) == G4HOOK_ERR_PCREL_INSN);
+    TEST_ASSERT(g4hook_validate_thumb_prologue(pc16_b, 8u)   == G4HOOK_ERR_PCREL_INSN);
+    TEST_ASSERT(g4hook_validate_thumb_prologue(pc32_bl, 8u)  == G4HOOK_ERR_PCREL_INSN);
+    TEST_ASSERT(g4hook_validate_thumb_prologue(pc32_ldr, 8u) == G4HOOK_ERR_PCREL_INSN);
+    TEST_ASSERT(g4hook_validate_thumb_prologue(pc32_adr, 8u) == G4HOOK_ERR_PCREL_INSN);
+
+    /* 4. 单页 W^X 跳板池：多次 emit 严格落在同一 4KB 页内且槽步长精确 32B */
+    uint32_t used_before = g4hook_arena_used;
+    void *t1 = g4hook_arena_emit_trampoline((uintptr_t)sig_im_write_ps, 8u);
+    void *t2 = g4hook_arena_emit_trampoline((uintptr_t)sig_gps_lat, 12u);
+    TEST_ASSERT(t1 != NULL && t2 != NULL);
+    TEST_ASSERT(((uintptr_t)t1 & 1u) == 1u && ((uintptr_t)t2 & 1u) == 1u);
+    TEST_ASSERT((uintptr_t)t2 - (uintptr_t)t1 == G4HOOK_SLOT_SZ);
+    TEST_ASSERT((((uintptr_t)t1 - 1u) & ~4095u) == (((uintptr_t)t2 - 1u) & ~4095u));
+    TEST_ASSERT(g4hook_arena_used == used_before + 2u);
+}
+
 static void test_avbbc_210_dump_and_adf_peak_tbl(void)
 {
     g4media_send_msg_to_avbbc_fn_t saved_tx = g4media_orig_send_msg_to_avbbc;
@@ -2823,7 +2878,11 @@ int main(void)
     test_media_cache_unmount_and_eject_clear();
     printf("[PASS 33] Fsys_Unmount / 热拔卡设备缓存清理与热换卡校验通过\n");
 
+    /* 34. A1 + L7: 单页 W^X 跳板池与 Thumb-2 边界/PC 相对指令静态预检 */
+    test_core_hook_arena_and_thumb_validator();
+    printf("[PASS 34] 单页 W^X Arena 与 Thumb-2 半字边界/PC 相对预检通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 33 项单元测试全部通过！===\n");
+    printf("=== 全部 34 项单元测试全部通过！===\n");
     return 0;
 }
