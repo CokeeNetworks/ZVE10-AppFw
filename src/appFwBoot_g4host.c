@@ -5462,12 +5462,29 @@ static void * volatile     g_real_g5_tp_obj = NULL;
 static volatile uint32_t   g_g5tp_vt4_cnt = 0;
 static volatile uint32_t   g_g5_mouse_press_cnt = 0;
 static volatile uint32_t   g_g5_mouse_rel_cnt = 0;
-static uintptr_t           g_g5tp_vtable_storage[12];
+#define G5TP_VTABLE_COPY_SLOTS 32
+static uintptr_t           g_g5tp_vtable_storage[2 + G5TP_VTABLE_COPY_SLOTS];
 typedef int (*g5_tp_vt4_fn_t)(void *self, uint32_t msg0);
 static g5_tp_vt4_fn_t      g_g5tp_orig_vt4 = NULL;
 typedef int (*g5_ob5_send_msg_fn_t)(void *pThis, uint32_t qid, void *buf, uint32_t size, uint32_t flags, uint32_t magic_hdr);
 static g5_ob5_send_msg_fn_t g_g5tp_ob5_send_msg = NULL;
 static volatile int         g_g5tp_hb_retried = 0;
+static volatile uint32_t    g_g5tp_ui_ready_woken = 0u;
+static volatile uint32_t    g_g5tp_wake_epoch_vt4 = 0u;
+
+static void g5_real_ensure_touch_panel_awake(const char *tag, int only_if_idle)
+{
+    void *tp = g_real_g5_tp_obj;
+    g5_ob5_send_msg_fn_t send_fn = g_g5tp_ob5_send_msg;
+    if (!tp || !send_fn) return;
+    uint32_t cur_vt4 = __atomic_load_n(&g_g5tp_vt4_cnt, __ATOMIC_ACQUIRE);
+    uint32_t base_vt4 = __atomic_load_n(&g_g5tp_wake_epoch_vt4, __ATOMIC_ACQUIRE);
+    if (only_if_idle && cur_vt4 > base_vt4) return;
+    uint32_t cmd3[2] = { 3u, 1u };
+    int rc3 = send_fn(tp, 0x01010227u, cmd3, (uint32_t)sizeof(cmd3), 2u, 0u);
+    logf_("REAL_TP_WAKE[%s]: 补发 0x01010227 cmd=3(1) (vt4=%u base=%u) -> rc=%d",
+          tag ? tag : "?", cur_vt4, base_vt4, rc3);
+}
 
 static int real_g5tp_vt4_hook(void *self, uint32_t msg0)
 {
@@ -5827,17 +5844,19 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
                     ((g5_tp_sw_fn_t)(raw_va | 1u))(pG5Tp, 0u);
                 }
 
-                /* 克隆 InfraTp vtable 以非侵入方式拦截 vtable[4] 观测 I-TpRecv 真实收包 */
+                /* 克隆 InfraTp vtable 以非侵入方式拦截 vtable[4] 观测 I-TpRecv 真实收包（扩容至 32 槽防止高层虚函数越界） */
                 uintptr_t *orig_vt = *(uintptr_t **)pG5Tp;
-                if (orig_vt && ((orig_vt[4] & ~(uintptr_t)1u) == ob5_base + 0x001fe4f2u)) {
-                    for (int vi = -2; vi < 8; vi++) {
+                if (orig_vt && (((uintptr_t)orig_vt & 3u) == 0u) &&
+                    ((orig_vt[4] & ~(uintptr_t)1u) == ob5_base + 0x001fe4f2u)) {
+                    for (int vi = -2; vi < G5TP_VTABLE_COPY_SLOTS; vi++) {
                         g_g5tp_vtable_storage[vi + 2] = orig_vt[vi];
                     }
                     g_g5tp_orig_vt4 = (g5_tp_vt4_fn_t)orig_vt[4];
                     g_g5tp_vtable_storage[4 + 2] = (uintptr_t)real_g5tp_vt4_hook;
                     __sync_synchronize();
                     *(uintptr_t **)pG5Tp = &g_g5tp_vtable_storage[2];
-                    logf_("REAL_INPUT: libOb5 InfraTp vtable[4] (0x%lx) 收包探针已挂载", (unsigned long)orig_vt[4]);
+                    logf_("REAL_INPUT: libOb5 InfraTp vtable[4] (0x%lx) 收包探针已挂载 (clone=%d slots)",
+                          (unsigned long)orig_vt[4], G5TP_VTABLE_COPY_SLOTS);
                 }
 
                 /* 打印校准/有效区参数，确认 I-TpRecv 坐标映射缩放系数不为 0 */
@@ -7460,6 +7479,9 @@ static void g5_hook_seq_power_on_run(void *self)
     }
     logf_("WBI_WAKE: sequence_power_on::run(0x02aab07c) EXIT (%llu ms)",
           (unsigned long long)(g5_msec_now() - t0));
+#ifdef ZVE10_REAL_DEVICE
+    g5_real_ensure_touch_panel_awake("WBI_POWER_ON_EXIT", 1);
+#endif
     logf_flush_sync();
 }
 
@@ -7596,6 +7618,10 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
                 int rc3 = send_fn(tp, 0x01010227u, cmd3, (uint32_t)sizeof(cmd3), 2u, 0u);
                 logf_("WBI_WAKE: infra_tp_res 后补发 LIRO 0x01010227 cmd=4(1)->rc=%d, cmd=3(1)->rc=%d",
                       rc4, rc3);
+                __atomic_store_n(&g_g5tp_wake_epoch_vt4,
+                                 __atomic_load_n(&g_g5tp_vt4_cnt, __ATOMIC_ACQUIRE),
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&g_g5tp_hb_retried, 0, __ATOMIC_RELEASE);
             }
         }
 #endif
@@ -8011,6 +8037,11 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
         n == ASTRA_SCR_SHOOTING || n == 0x1b3u ||
         (g5_get_boot_mode() == ASTRA_BOOT_NORMAL && seq >= 2u)) {
         __atomic_store_n(&g_ui_ready_pcm_ok, 1u, __ATOMIC_RELEASE);
+#ifdef ZVE10_REAL_DEVICE
+        if (__atomic_exchange_n(&g_g5tp_ui_ready_woken, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            g5_real_ensure_touch_panel_awake("UI_READY", 1);
+        }
+#endif
     }
     {
         uint32_t scr_hint = __atomic_load_n(&g_cached_top_scr, __ATOMIC_RELAXED);
@@ -8873,13 +8904,13 @@ static void *real_heartbeat_thread(void *unused)
                       (unsigned)*(const volatile uint8_t  *)((uintptr_t)tp + 0x32u),
                       (unsigned)*(const volatile uint8_t  *)((uintptr_t)tp + 0x35u),
                       *(const volatile uint32_t *)((uintptr_t)tp + 0x44u));
-                /* 若启动 10s 后 LIRO 仍未上报任何触摸包，补发一次 cmd=3(1) 防止启动阶段后续流程重置 TouchPanel 状态 */
-                if (points[i].elapsed_s == 10u && g_g5tp_vt4_cnt == 0u &&
-                    g_g5tp_ob5_send_msg != NULL && !g_g5tp_hb_retried) {
-                    g_g5tp_hb_retried = 1;
-                    uint32_t cmd3_retry[2] = { 3u, 1u };
-                    int rc3 = g_g5tp_ob5_send_msg(tp, 0x01010227u, cmd3_retry, (uint32_t)sizeof(cmd3_retry), 2u, 0u);
-                    logf_("REAL_TP_HB: +10s vt4 仍为 0，一次性补发 0x01010227 cmd=3(1) -> rc=%d", rc3);
+                /* 若启动 10s 后或 WBI 唤醒周期内 LIRO 仍未上报任何新触摸包，补发一次 cmd=3(1) 防止后续流程重置 TouchPanel 状态 */
+                if (points[i].elapsed_s == 10u &&
+                    __atomic_load_n(&g_g5tp_vt4_cnt, __ATOMIC_ACQUIRE) <= __atomic_load_n(&g_g5tp_wake_epoch_vt4, __ATOMIC_ACQUIRE) &&
+                    g_g5tp_ob5_send_msg != NULL &&
+                    __atomic_load_n(&g_g5tp_hb_retried, __ATOMIC_ACQUIRE) == 0) {
+                    __atomic_store_n(&g_g5tp_hb_retried, 1, __ATOMIC_RELEASE);
+                    g5_real_ensure_touch_panel_awake("HB_10S", 1);
                 }
             }
         }
