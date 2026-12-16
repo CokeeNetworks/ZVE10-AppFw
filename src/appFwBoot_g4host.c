@@ -45,6 +45,7 @@
 #define ASTRA_MAX_FAIL 3
 #define NO_FALLBACK_PATH LOG_DIR "/no_fallback"
 #define MAKE_WBI_PATH    LOG_DIR "/make_wbi"
+#define EFCS_OFF_PATH    LOG_DIR "/efcs_off"
 #define VERSION_PATH     LOG_DIR "/version.txt"
 
 #define ASTRA_STR_IMPL_(x) #x
@@ -3457,15 +3458,27 @@ static inline uint16_t g5_probe_u16le(const uint8_t *p)
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
+typedef struct {
+    int      nolens_filled;
+    uint16_t pid_4099_before;
+    uint8_t  val_4099_before;
+    uint8_t  val_4099_after;
+    uint16_t pid_40e3;
+    uint8_t  val_40e3;
+    uint16_t pid_4105;
+    uint8_t  val_4105;
+} g5_4074_fix_info_t;
+
 /* PID 0x4074 跨代包原地改写 (兼容 osal_msg_size 池桶尺寸 sz >= 0x704):
  *   1) 补齐四代 0x4085 (SET_NO_LENS_RELEASE_MODE)=1 @+0x304，解锁手动镜头快门 (保持 0x40b8 @+0x3f1 为 0);
- *   2) 剔除 buf[0x63c] (0x412e 五代第 2 字节)，左移 0x4131..0x416f (0x63 B) 到 +0x63c..+0x69e;
- *   3) 清零尾部 0x69f..0x703 (0x65 B，清除残余及 8 条五代独有字段 0x4171..0x417a)。
+ *   2) 补齐/覆写四代 0x4099 (SET_FRONT_ESHUTTER) @+0x329 (9B)，默认 1 (开启电子前帘) 或受 EFCS_OFF_PATH 置 0，并观测 0x40e3/0x4105;
+ *   3) 剔除 buf[0x63c] (0x412e 五代第 2 字节)，左移 0x4131..0x416f (0x63 B) 到 +0x63c..+0x69e;
+ *   4) 清零尾部 0x69f..0x703 (0x65 B，清除残余及 8 条五代独有字段 0x4171..0x417a)。
  */
-static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz, int *nolens_filled)
+static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz, uint8_t want_efcs, g5_4074_fix_info_t *info)
 {
-    if (nolens_filled != NULL) {
-        *nolens_filled = 0;
+    if (info != NULL) {
+        memset(info, 0, sizeof(*info));
     }
     if (buf == NULL || sz < 0x704u) {
         return 0;
@@ -3477,6 +3490,14 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
     if (g5_probe_u16le(&buf[0x63cu + 2u]) == 0x4131u) {
         return 0;
     }
+    if (info != NULL) {
+        info->pid_4099_before = g5_probe_u16le(&buf[0x329u + 2u]);
+        info->val_4099_before = buf[0x331u];
+        info->pid_40e3 = g5_probe_u16le(&buf[0x4b0u + 2u]);
+        info->val_40e3 = buf[0x4b8u];
+        info->pid_4105 = g5_probe_u16le(&buf[0x567u + 2u]);
+        info->val_4105 = buf[0x56fu];
+    }
     if (buf[0x304u] == 0u && buf[0x306u] == 0u && buf[0x307u] == 0u) {
         buf[0x304u] = 5u;
         buf[0x305u] = 0u;
@@ -3484,9 +3505,19 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
         buf[0x307u] = 0x40u;
         memcpy(&buf[0x308u], &buf[4], 4u);
         buf[0x30cu] = 1u;
-        if (nolens_filled != NULL) {
-            *nolens_filled = 1;
+        if (info != NULL) {
+            info->nolens_filled = 1;
         }
+    }
+    /* 补齐/覆写四代 0x4099 (SET_FRONT_ESHUTTER) @+0x329 (9B): 默认开启电子前帘(1)避免机械双响，存在 EFCS_OFF_PATH 时置 0 */
+    buf[0x329u] = 5u;
+    buf[0x32au] = 0u;
+    buf[0x32bu] = 0x99u;
+    buf[0x32cu] = 0x40u;
+    memcpy(&buf[0x32du], &buf[4], 4u);
+    buf[0x331u] = want_efcs;
+    if (info != NULL) {
+        info->val_4099_after = want_efcs;
     }
     memmove(buf + 0x63cu, buf + 0x63du, 0x63u);
     memset(buf + 0x69fu, 0, 0x704u - 0x69fu);
@@ -3574,13 +3605,32 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
         if (qid == 0x00030001u && msg_rw[0] == 5u && pid == G4ISP_PID_SET_COLOR_MODE && (msz == 0u || msz >= 9u)) {
             (void)g4isp_normalize_color_mode_wire(&msg_rw[8]);
         } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x4074u && msz >= 0x704u) {
-            int nolens = 0;
-            if (g5_rewrite_pid_4074_g5_to_g4_inplace(msg_rw, msz, &nolens)) {
+            uint8_t want_efcs = (access(EFCS_OFF_PATH, F_OK) == 0) ? 0u : 1u;
+            g5_4074_fix_info_t info;
+            if (g5_rewrite_pid_4074_g5_to_g4_inplace(msg_rw, msz, want_efcs, &info)) {
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
                 if (fc <= 20u || (fc % 50u) == 0u) {
-                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d)",
-                          fc, msz, nolens);
+                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u shutter_4105=0x%04x:%u)",
+                          fc, msz, info.nolens_filled,
+                          (unsigned)info.pid_4099_before, (unsigned)info.val_4099_before, (unsigned)info.val_4099_after,
+                          (unsigned)info.pid_40e3, (unsigned)info.val_40e3,
+                          (unsigned)info.pid_4105, (unsigned)info.val_4105);
                 }
+            }
+        } else if (qid == 0x00030001u && msg_rw[0] == 5u &&
+                   (pid == 0x4099u || pid == 0x40e3u || pid == 0x4105u) &&
+                   (msz == 0u || msz >= 9u)) {
+            static volatile uint32_t s_shutter_tx_cnt = 0u;
+            uint8_t orig_v = msg_rw[8];
+            uint8_t new_v = orig_v;
+            if (pid == 0x4099u) {
+                new_v = (access(EFCS_OFF_PATH, F_OK) == 0) ? 0u : 1u;
+                msg_rw[8] = new_v;
+            }
+            uint32_t sc = __sync_add_and_fetch(&s_shutter_tx_cnt, 1u);
+            if (sc <= 20u || (sc % 50u) == 0u) {
+                logf_("G5_CAM_TX_SHUTTER #%u: qid=0x%08x pid=0x%04x sz=%u val=%u->%u",
+                      sc, qid, (unsigned)pid, msz, (unsigned)orig_v, (unsigned)new_v);
             }
         } else if (msg_rw[0] == 5u && pid == 0x4049u && msz >= 13u &&
                    g5_probe_u32le(&msg_rw[8]) == 0x200000u && msg_rw[12] == 1u) {
