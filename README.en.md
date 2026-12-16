@@ -60,7 +60,7 @@
 | **Creative Look PP / Vlog Keys / Selfie / E-Mount** | ✅ Integrated | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B hardware PP, top Still/Movie/S&Q & W/T zoom, 180° selfie OSD XOR, E-mount shutter/lens unlock & lens comp auto (`0x40a1..a3`) |
 | **System Beep / Shutter Sound & Theme Overlay** | ✅ Integrated | `GOT[fopen]` remaps `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`; `apply_theme_overlay.py` handles lossless overlay & `--revert` |
 | **In-Camera Format, UVC/HDMI & IEM Suppression** | ✅ Integrated | Bridged `Fsys_FormatV2` (drive A safety guard), USB UVC/UAC streaming, Micro-HDMI jack sync, Clean HDMI (`hdmi_clean_output`), and IEM nag suppression |
-| **Movie Rec Stop & Video Playback** | 🚧 In Progress | Bridging `MprIfMcmd::RecSubCmd` / `AVBBC Enc*` and `MprIfMcmd::Play` imperative player (boot clamp is one-shot; Movie/S&Q unlocked at runtime) |
+| **Movie Recording & Clip Combine (`C*.MP4`)** | ✅ Verified | Isolated Gen 5 `0x02f9` Backup subsystem, adapted Gen 4 `0x18 B` `AudioInfo` stride (fixes `err=0xb`), and bridged `Fsys_Combine` via PrFILE2 `pf2_combine` (`f9b76a5`) |
 | **WBI Warm-Boot Image Write** | ⏸️ Deferred | Scheduled after core recording closure (`nflasha5` `WBI1` warm-boot validation on hold) |
 | **Custom Skins / Color Workflows / 5GHz Wi-Fi & FTP** | 🔭 Long-Term Vision | Planned milestones once core recording, playback, persistence, and power-off closures are completed |
 

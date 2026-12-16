@@ -60,7 +60,7 @@
 | **創意外觀 PP 合成與實體按鍵 / 翻轉屏 / E 接環** | ✅ 已併入實測 | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B 硬體 PP、頂部 Still/Movie/S&Q 與 W/T 變焦桿、180° 自拍 OSD XOR、E 接環快門/鏡頭解鎖及鏡頭補償自動（`0x40a1..a3`） |
 | **全系統提示音 / 快門音 & 主題疊加工具** | ✅ 已併入實測 | `GOT[fopen]` 映射 `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`；`apply_theme_overlay.py` 支援音效/主題無損疊加與 `--revert` 還原 |
 | **機內格式化 & USB UVC / HDMI / IEM 彈窗抑制** | ✅ 已併入實測 | 橋接 `Fsys_FormatV2`（A 槽安全護欄）、USB UVC/UAC 串流、Micro-HDMI 同步與 Clean HDMI（`hdmi_clean_output`）、抑制 IEM 彈窗（`hide_iem_nag`） |
-| **錄影收尾與影片回放** | 🚧 研發攻堅中 | 推進 `MprIfMcmd::RecSubCmd` / `AVBBC Enc*` 編碼橋接與 `MprIfMcmd::Play` 命令式播放（開機僅單次照片鉗位，執行期已解鎖 Movie/S&Q） |
+| **影片錄製與成片合併（`C*.MP4`）** | ✅ 實機已驗證 | 隔離五代 `0x02f9` Backup 子系統、適配四代 `0x18 B` `AudioInfo` 步長（解決 `err=0xb`）並透過 PrFILE2 `pf2_combine` 實作 `Fsys_Combine` 簇鏈合片（停錄/存檔正常） |
 | **WBI 熱啟動映像寫入** | ⏸️ 排期延後 | 階段性延後至核心錄影閉環完成後再統一聯調 `nflasha5` `WBI1` 暖啟動寫入 |
 | **自訂皮膚 / 完整色彩工作流 / 5GHz Wi-Fi & FTP** | 🔭 長期演進目標 | 待基礎拍照/錄影/設定/電源閉環完成後逐步推進 UI 皮膚客製化、色彩工作流與無線傳圖增強 |
 

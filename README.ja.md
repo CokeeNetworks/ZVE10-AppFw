@@ -60,7 +60,7 @@
 | **Creative Look PP 合成 / 物理キー / 自撮り / E マウント** | ✅ 統合済み | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B PP 合成、天面 Still/Movie/S&Q ＆ W/T ズーム、180° 自撮り OSD XOR、E マウント/レンズ補正自動（`0x40a1..a3`） |
 | **システム電子音 / シャッター音 & テーマ重ね合わせ** | ✅ 統合済み | `GOT[fopen]` で `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin` にマップ。`apply_theme_overlay.py` で無損失適用・`--revert` 復元 |
 | **カメラ内フォーマット & USB UVC / HDMI / IEM 抑制** | ✅ 統合済み | `Fsys_FormatV2` 安全ブリッジ、USB UVC/UAC ストリーミング、Micro-HDMI 同期・Clean HDMI（`hdmi_clean_output`）、IEM ポップアップ抑制（`hide_iem_nag`） |
-| **動画録画停止 & 動画再生** | 🚧 開発中 | `MprIfMcmd::RecSubCmd` / `AVBBC Enc*` および `MprIfMcmd::Play` 命令式プレイヤーを統合中（起動時静止画クランプ後は Movie/S&Q 切替解放済み） |
+| **動画録画＆結合出力（`C*.MP4`）** | ✅ 実機検証済み | Gen 5 `0x02f9` Backup サブシステム分離、Gen 4 `0x18 B` `AudioInfo` ストライド適合（`err=0xb` 解消）、PrFILE2 `pf2_combine` による `Fsys_Combine` 結合実装で録画・保存完了（`f9b76a5`） |
 | **WBI ウォームブートイメージ生成** | ⏸️ 延期中 | 動画録画の完結後に `nflasha5` `WBI1` 書込み検証を再開予定 |
 | **カスタムスキン / 色彩ワークフロー / 5GHz Wi-Fi & FTP** | 🔭 長期目標 | 録画・再生・設定永続化・電源断の基盤完成後に順次展開予定 |
 
