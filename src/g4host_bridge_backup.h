@@ -60,9 +60,16 @@ extern "C" {
 
 static void logf_(const char *fmt, ...);
 
+typedef void (*g4backup_write_cb_t)(uint32_t id, uint16_t size, const uint8_t *data);
+static g4backup_write_cb_t g4backup_write_cb = NULL;
+static inline void g4backup_set_write_cb(g4backup_write_cb_t cb) { g4backup_write_cb = cb; }
+
 #define G4BACKUP_SUBSYS_G5               0x02cfu
 #define G4BACKUP_SUBSYS_G5_MPR           0x02f9u
 #define G4BACKUP_BKID_RELEASE_WO_LENS         0x02cf02dfu /* BKID_APP_setting_release_wo_lens: 0=ENABLE, 1=DISABLE (1 B) */
+#define G4BACKUP_BKID_MENU_SILENT_SHUTTER_MODE 0x02cf016au /* BKID_APP_extern_menu_silent_shutter_mode: INVALID=0/OFF=1/ON=2 (1 B) */
+#define G4BACKUP_BKID_MENU_SHUTTER_TYPE       0x02cf014du /* BKID_APP_extern_menu_shutter_type */
+#define G4BACKUP_BKID_MENU_FRONT_E_SHUTTER_MODE 0x02cf00f8u /* BKID_APP_extern_menu_front_e_shutter_mode */
 #define G4BACKUP_BKID_VALID_DISP_HISTOGRAM    0x02cf0cb0u /* BKID_VALID_DISP_FUNC_HISTOGRAM: 0=VALID, 1=INVALID (1 B) */
 #define G4BACKUP_BKID_HDMI_INFO_DISPLAY       0x02cf049au /* BKID_APP_setting_hdmi_info_display: 0=OFF(Clean), 1=ON (1 B) */
 #define G4BACKUP_BKID_IEM_INSTALL_INVALID     0x02cf0b71u /* BKID_APP_is_invalid_display_iem_installation: 1=HIDE_NAG */
@@ -738,6 +745,32 @@ static inline int g4backup_read_effective_release_wo_lens(uint8_t *out_val, int 
     return 0;
 }
 
+/* 读取 1 字节 BKID 的有效设置：KV 有用户值则返回用户值，否则返回调用者的默认值（不写盘） */
+static inline int g4backup_read_effective_bkid_u8(uint32_t id, uint8_t *out_val, int *out_from_kv, uint8_t default_val)
+{
+    uint8_t val = default_val;
+    int from_kv = 0;
+
+    pthread_mutex_lock(&g4backup_lock);
+    if (!g4backup_loaded) {
+        (void)g4backup_load_locked();
+    }
+    const g4backup_kv_entry_t *e = g4backup_kv_find_locked(0u, id);
+    if (e != NULL && e->size > 0u) {
+        val = g4backup_entry_data_const(e)[0];
+        from_kv = 1;
+    }
+    pthread_mutex_unlock(&g4backup_lock);
+
+    if (out_val != NULL) {
+        *out_val = val;
+    }
+    if (out_from_kv != NULL) {
+        *out_from_kv = from_kv;
+    }
+    return 0;
+}
+
 static inline int g4backup_flush_if_dirty(void)
 {
     pthread_mutex_lock(&g4backup_io_lock);
@@ -1348,6 +1381,9 @@ static int g4backup_hook_write(uint32_t subsys, uint32_t id, const void *data)
         g4backup_snapshot4(data, sz, snap);
         logf_("G4_BACKUP: write #%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d sync=%d deb=%d",
               wc, subsys, id, (unsigned)sz, data, snap[0], snap[1], snap[2], snap[3], rc, sync_flush, deferred);
+    }
+    if (rc == 0 && g4backup_write_cb != NULL) {
+        g4backup_write_cb(id, sz, (const uint8_t *)data);
     }
     return rc;
 }

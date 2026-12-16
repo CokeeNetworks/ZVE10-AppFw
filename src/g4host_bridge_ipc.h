@@ -40,6 +40,7 @@ typedef struct {
     uint8_t  val_4099_before;
     uint8_t  val_4099_after;
     uint16_t pid_40e3;
+    uint8_t  val_40e3_before;
     uint8_t  val_40e3;
     uint16_t pid_4105;
     uint8_t  val_4105;
@@ -80,6 +81,7 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
         info->val_40a3 = buf[0x37bu];
         info->val_4116 = buf[0x5e0u];
         info->pid_40e3 = g5_ipc_u16le(&buf[0x4b0u + 2u]);
+        info->val_40e3_before = buf[0x4b8u];
         info->val_40e3 = buf[0x4b8u];
         info->pid_4105 = g5_ipc_u16le(&buf[0x567u + 2u]);
         info->val_4105 = buf[0x56fu];
