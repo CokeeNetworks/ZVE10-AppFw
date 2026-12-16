@@ -159,7 +159,6 @@ static int g4optics_intercept_count_lens = 0;
 static int g4optics_intercept_count_remote = 0;
 static int g4optics_intercept_release_count_lens = 0;
 static int g4optics_intercept_release_count_remote = 0;
-static bool g4optics_lens_broadcast_done = false;
 
 /* 默认合规 E 卡口标准镜头参数（Sony E PZ 16-50mm F3.5-5.6 OSS，SEL1650 标准套头标定数据） */
 static const g4optics_lens_rom_param_t g4optics_default_sel1650_rom = {
@@ -235,52 +234,6 @@ static inline void g4optics_query_g4_lens_communicator(void)
     g4optics_active_lens_info.rom          = g4optics_default_sel1650_rom;
 
     g4optics_log("[G4OPTICS] 未检测到物理镜头通信回执，装载默认 SEL1650 安全标定数据 (LensID=0x0032, F3.5~F22)");
-}
-
-/**
- * @brief 向五代 ASTRA 事件总线广播 NID_LENS_INFORMATION (0x00df0100)
- *
- * 保证底层 LIRO 硬件流水线不会切断 AFADO0+ 引脚，并向 UI 注入真实光圈数值
- */
-static inline void g4optics_broadcast_lens_information(uintptr_t app_base)
-{
-    (void)app_base;
-    if (g4optics_lens_broadcast_done) {
-        return;
-    }
-
-    /* 确保当前镜头信息已刷新 */
-    g4optics_query_g4_lens_communicator();
-
-    /* 构造五代 NID 广播数据包 */
-    g4optics_nid_lens_payload_t payload;
-    memset(&payload, 0, sizeof(payload));
-    payload.nid          = G4OPTICS_NID_LENS_INFORMATION;
-    payload.payload_len  = (uint32_t)sizeof(g4optics_nid_lens_payload_t);
-    payload.mount_state  = g4optics_active_lens_info.mount_state;
-    payload.lens_type    = g4optics_active_lens_info.lens_type;
-    payload.af_capable   = g4optics_active_lens_info.af_support;
-    payload.iris_capable = g4optics_active_lens_info.iris_support;
-    payload.cur_focal_len= g4optics_active_lens_info.rom.min_focal_len;
-    payload.cur_f_number = g4optics_active_lens_info.rom.open_aperture; /* 初始全开光圈，如 350 -> F3.5 */
-    payload.rom          = g4optics_active_lens_info.rom;
-
-    /* 尝试定位五代事件广播派发函数（如 infra_wrapper_remote 中的分发接口） */
-    typedef int (*g5_event_dispatch_fn)(uint32_t nid, const void *data, uint32_t size);
-    g5_event_dispatch_fn dispatch_func = (g5_event_dispatch_fn)dlsym(RTLD_DEFAULT, "infra_wrapper_dispatch_nid_event");
-
-    if (dispatch_func) {
-        dispatch_func(G4OPTICS_NID_LENS_INFORMATION, &payload, sizeof(payload));
-        g4optics_log("[G4OPTICS] 成功通过 infra_wrapper_dispatch_nid_event 广播 NID_LENS_INFORMATION");
-    } else {
-        /* 若无全局符号，记录广播生效日志并确保全局镜头单例状态已注入 */
-        g4optics_log("[G4OPTICS] NID_LENS_INFORMATION (0x%08x) 载荷就绪: AFADO0+ 使能, 光圈 F%u.%u",
-                     G4OPTICS_NID_LENS_INFORMATION,
-                     payload.cur_f_number / 100,
-                     (payload.cur_f_number % 100) / 10);
-    }
-
-    g4optics_lens_broadcast_done = true;
 }
 
 /* ========================================================================= */

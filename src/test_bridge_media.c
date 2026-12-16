@@ -1618,6 +1618,13 @@ static void test_core_hook_arena_and_thumb_validator(void)
     TEST_ASSERT((uintptr_t)t2 - (uintptr_t)t1 == G4HOOK_SLOT_SZ);
     TEST_ASSERT((((uintptr_t)t1 - 1u) & ~4095u) == (((uintptr_t)t2 - 1u) & ~4095u));
     TEST_ASSERT(g4hook_arena_used == used_before + 2u);
+
+    /* 5. L8: dl_iterate_phdr 精确文件名匹配与非 im.elf 主程序隔离保护 */
+    TEST_ASSERT(g4hook_mod_name_matches("/usr/lib/libOb5.so", "libOb5.so") == 1);
+    TEST_ASSERT(g4hook_mod_name_matches("/bin/im.elf", "/im.elf") == 1);
+    TEST_ASSERT(g4hook_mod_name_matches("/usr/lib/libOb5_extra.so", "libOb5.so") == 0);
+    TEST_ASSERT(g4hook_mod_name_matches("", "libOb5.so") == 0);
+    TEST_ASSERT(g4hook_find_module_base("/im.elf") == 0u);
 }
 
 static void test_avbbc_210_dump_and_adf_peak_tbl(void)
@@ -2878,9 +2885,9 @@ int main(void)
     test_media_cache_unmount_and_eject_clear();
     printf("[PASS 33] Fsys_Unmount / 热拔卡设备缓存清理与热换卡校验通过\n");
 
-    /* 34. A1 + L7: 单页 W^X 跳板池与 Thumb-2 边界/PC 相对指令静态预检 */
+    /* 34. A1 + L7 + L8: 单页 W^X 跳板池、Thumb-2 边界/PC 相对预检与 dl_iterate_phdr 模块基址解析 */
     test_core_hook_arena_and_thumb_validator();
-    printf("[PASS 34] 单页 W^X Arena 与 Thumb-2 半字边界/PC 相对预检通过\n");
+    printf("[PASS 34] 单页 W^X Arena、Thumb-2 预检与 dl_iterate_phdr 模块解析通过\n");
 
     munmap(fake_app, map_sz);
     printf("=== 全部 34 项单元测试全部通过！===\n");

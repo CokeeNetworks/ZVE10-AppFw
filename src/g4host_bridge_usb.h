@@ -179,9 +179,12 @@ static inline void *g4usb_make_thumb_trampoline_8(uintptr_t va, void *hook_fn, c
 #endif
 }
 
-/* 动态获取模块加载基址 */
+/* 动态获取模块加载基址 (已引入 g4host_core_hook.h 时走 dl_iterate_phdr 缓存) */
 static inline uintptr_t g4usb_get_module_base(const char *name)
 {
+#ifdef G4HOST_CORE_HOOK_H
+    return g4hook_find_module_base(name);
+#else
     FILE *fp = fopen("/proc/self/maps", "r");
     if (!fp) return 0;
     char line[512];
@@ -198,6 +201,7 @@ static inline uintptr_t g4usb_get_module_base(const char *name)
     }
     fclose(fp);
     return base;
+#endif
 }
 
 /* ----------------------------------------------------------------------------

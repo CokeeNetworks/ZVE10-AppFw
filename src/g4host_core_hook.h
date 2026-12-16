@@ -24,8 +24,12 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <errno.h>
+#include <link.h>
 #include <pthread.h>
 #include <sys/mman.h>
 
@@ -280,6 +284,174 @@ static inline void *g4hook_make_thumb_trampoline_unaligned12(uintptr_t va, void 
     logf_("REAL_OBS: %s (%p -> %p, tramp=%p slot=%u) 12B 非对齐跳板安装成功",
           name ? name : "?", (void *)addr, hook_fn, tramp, g4hook_arena_used);
     return tramp;
+}
+
+/* ========================================================================= */
+/* dl_iterate_phdr 模块基址解析与缓存 (L8: 取代重复 /proc/self/maps 扫描)      */
+/* ========================================================================= */
+
+#define G4HOOK_MOD_CACHE_CAP 32u
+
+typedef struct {
+    char      name[64];
+    uintptr_t base;
+} g4hook_mod_cache_entry_t;
+
+typedef struct {
+    const char *query;
+    const char *self_exe;
+    uintptr_t   out_base;
+} g4hook_dl_iter_ctx_t;
+
+static pthread_mutex_t          g4hook_mod_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static g4hook_mod_cache_entry_t g4hook_mod_cache[G4HOOK_MOD_CACHE_CAP];
+static uint32_t                 g4hook_mod_cache_cnt = 0u;
+static char                     g4hook_self_exe[256] = {0};
+static int                      g4hook_self_exe_loaded = 0;
+
+static inline const char *g4hook_basename(const char *p)
+{
+    if (!p) return "";
+    const char *slash = strrchr(p, '/');
+    return slash ? (slash + 1) : p;
+}
+
+static inline int g4hook_mod_name_matches(const char *dlpi_name, const char *query)
+{
+    if (!dlpi_name || !query || dlpi_name[0] == '\0' || query[0] == '\0') {
+        return 0;
+    }
+    if (strcmp(dlpi_name, query) == 0) {
+        return 1;
+    }
+    const char *qbase = g4hook_basename(query);
+    const char *dbase = g4hook_basename(dlpi_name);
+    if (qbase[0] == '\0' || dbase[0] == '\0') {
+        return 0;
+    }
+    return (strcmp(dbase, qbase) == 0);
+}
+
+static int g4hook_dl_phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    g4hook_dl_iter_ctx_t *ctx = (g4hook_dl_iter_ctx_t *)data;
+    if (!info || !ctx || !ctx->query) {
+        return 0;
+    }
+
+    const char *cand_name = (info->dlpi_name && info->dlpi_name[0] != '\0')
+        ? info->dlpi_name
+        : ctx->self_exe;
+    if (!g4hook_mod_name_matches(cand_name, ctx->query)) {
+        return 0;
+    }
+
+    uintptr_t min_vaddr = (uintptr_t)-1;
+    if (info->dlpi_phdr != NULL && info->dlpi_phnum > 0) {
+        for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+            if (info->dlpi_phdr[i].p_type == PT_LOAD) {
+                uintptr_t pv = (uintptr_t)info->dlpi_phdr[i].p_vaddr;
+                if (pv < min_vaddr) {
+                    min_vaddr = pv;
+                }
+            }
+        }
+    }
+    ctx->out_base = (min_vaddr != (uintptr_t)-1)
+        ? ((uintptr_t)info->dlpi_addr + min_vaddr)
+        : (uintptr_t)info->dlpi_addr;
+    return 1;
+}
+
+static inline uintptr_t g4hook_find_module_base_maps_fallback(const char *name)
+{
+    if (!name || name[0] == '\0') return 0u;
+    FILE *fp = fopen("/proc/self/maps", "r");
+    if (!fp) return 0u;
+    char line[512];
+    uintptr_t base = 0u;
+    while (fgets(line, sizeof(line), fp)) {
+        const char *path = strchr(line, '/');
+        if (!path) continue;
+        char path_buf[256];
+        size_t plen = 0u;
+        while (path[plen] != '\0' && path[plen] != '\n' && path[plen] != '\r' &&
+               plen + 1u < sizeof(path_buf)) {
+            path_buf[plen] = path[plen];
+            plen++;
+        }
+        path_buf[plen] = '\0';
+        if (g4hook_mod_name_matches(path_buf, name)) {
+            char *dash = strchr(line, '-');
+            if (dash) {
+                *dash = '\0';
+                base = (uintptr_t)strtoul(line, NULL, 16);
+                break;
+            }
+        }
+    }
+    fclose(fp);
+    return base;
+}
+
+static inline uintptr_t g4hook_find_module_base(const char *name)
+{
+    if (!name || name[0] == '\0') {
+        return 0u;
+    }
+
+    char exe_copy[256];
+    pthread_mutex_lock(&g4hook_mod_cache_lock);
+    for (uint32_t i = 0u; i < g4hook_mod_cache_cnt; i++) {
+        if (strcmp(g4hook_mod_cache[i].name, name) == 0) {
+            uintptr_t cached = g4hook_mod_cache[i].base;
+            pthread_mutex_unlock(&g4hook_mod_cache_lock);
+            return cached;
+        }
+    }
+    if (!g4hook_self_exe_loaded) {
+        ssize_t n = readlink("/proc/self/exe", g4hook_self_exe, sizeof(g4hook_self_exe) - 1u);
+        if (n > 0) {
+            g4hook_self_exe[n] = '\0';
+        } else {
+            g4hook_self_exe[0] = '\0';
+        }
+        g4hook_self_exe_loaded = 1;
+    }
+    memcpy(exe_copy, g4hook_self_exe, sizeof(exe_copy));
+    pthread_mutex_unlock(&g4hook_mod_cache_lock);
+
+    g4hook_dl_iter_ctx_t ctx;
+    ctx.query = name;
+    ctx.self_exe = exe_copy;
+    ctx.out_base = 0u;
+    (void)dl_iterate_phdr(g4hook_dl_phdr_cb, &ctx);
+
+    uintptr_t found = ctx.out_base;
+    if (found == 0u) {
+        found = g4hook_find_module_base_maps_fallback(name);
+    }
+
+    if (found != 0u) {
+        pthread_mutex_lock(&g4hook_mod_cache_lock);
+        int updated = 0;
+        for (uint32_t i = 0u; i < g4hook_mod_cache_cnt; i++) {
+            if (strcmp(g4hook_mod_cache[i].name, name) == 0) {
+                g4hook_mod_cache[i].base = found;
+                updated = 1;
+                break;
+            }
+        }
+        if (!updated && g4hook_mod_cache_cnt < G4HOOK_MOD_CACHE_CAP &&
+            strlen(name) < sizeof(g4hook_mod_cache[0].name)) {
+            g4hook_mod_cache_entry_t *e = &g4hook_mod_cache[g4hook_mod_cache_cnt++];
+            snprintf(e->name, sizeof(e->name), "%s", name);
+            e->base = found;
+        }
+        pthread_mutex_unlock(&g4hook_mod_cache_lock);
+    }
+    return found;
 }
 
 #ifdef __cplusplus

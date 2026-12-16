@@ -3073,47 +3073,10 @@ static void patch_media_check_guard(uintptr_t app_base)
     logf_("MEDIA_CHECK: 成功安装 media_check 保护桩 (0x02b1b010, 0x02b1b0c4)");
 }
 
-/* USB 模式卡死防护：拦截 USB Gadget 激活与切换，防止进入无响应模态死锁 */
-static int stub_g4_usb_start_gadget(void *fsm, int ev, void *param)
-{
-    (void)fsm; (void)ev; (void)param;
-    logf_("USB_GUARD: 拦截 UsbControl::actionGStartGadget，安全阻断 USB 挂死");
-    return -1;
-}
-
-static void install_usb_guard(uintptr_t app_base)
-{
-    (void)app_base;
-    void *hUsb = dlopen(LIBDIR "libUsbControl.so", RTLD_NOLOAD | RTLD_LAZY);
-    if (!hUsb) hUsb = dlopen(LIBDIR "libUsbControl.so", RTLD_LAZY | RTLD_GLOBAL);
-    if (hUsb) {
-        void *pStartGadget = dlsym(hUsb, "_ZN10UsbControl18actionGStartGadgetEPN3UFW3FsmEiPv");
-        if (pStartGadget) {
-            patch_thumb_jump(pStartGadget, (void *)stub_g4_usb_start_gadget, "libUsbControl:actionGStartGadget");
-            logf_("USB_GUARD: 成功拦截 libUsbControl actionGStartGadget (%p)", pStartGadget);
-        }
-    }
-}
-
-/* 消除 libmpr.so SIGSEGV (0x7ef05e 读溢出队列触发段错误) 免疫桩 */
+/* 通过 dl_iterate_phdr 段缓存解析模块基址 (L8：消除重复 /proc/self/maps 扫描与死代码 install_usb_guard) */
 static uintptr_t get_module_base_maps(const char *name)
 {
-    FILE *fp = fopen("/proc/self/maps", "r");
-    if (!fp) return 0;
-    char line[512];
-    uintptr_t base = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, name)) {
-            char *dash = strchr(line, '-');
-            if (dash) {
-                *dash = '\0';
-                base = (uintptr_t)strtoul(line, NULL, 16);
-            }
-            break;
-        }
-    }
-    fclose(fp);
-    return base;
+    return g4hook_find_module_base(name);
 }
 
 /* =========================================================================
