@@ -44,6 +44,16 @@
 #endif
 #define ASTRA_MAX_FAIL 3
 #define NO_FALLBACK_PATH LOG_DIR "/no_fallback"
+#define VERSION_PATH     LOG_DIR "/version.txt"
+
+#define ASTRA_STR_IMPL_(x) #x
+#define ASTRA_STR_(x) ASTRA_STR_IMPL_(x)
+#ifndef ASTRA_GIT_SHA
+#define ASTRA_GIT_SHA unknown
+#endif
+#ifndef ASTRA_BUILD_TIME
+#define ASTRA_BUILD_TIME unknown
+#endif
 
 #ifdef ZVE10_USB_SANDBOX
 #define LOG_DIR       "/tmp/astra_sb"
@@ -7859,6 +7869,24 @@ static int g5_hook_sdf_ipc_rx(void *out_buf, uint32_t size, uint32_t reply_qid)
     return rc;
 }
 
+static void g5_read_upm_bootmode(char *buf, size_t cap)
+{
+    if (!buf || cap == 0u) return;
+    snprintf(buf, cap, "unknown");
+    int fd = open("/proc/udm/upm_bootmode", O_RDONLY);
+    if (fd < 0) return;
+    ssize_t n = read(fd, buf, cap - 1u);
+    close(fd);
+    if (n <= 0) {
+        snprintf(buf, cap, "empty");
+        return;
+    }
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+        n--;
+    }
+    buf[n] = '\0';
+}
+
 static int g5_hook_im_write_power_state(int is_warm)
 {
     int fl = g4backup_flush_if_dirty();
@@ -9126,11 +9154,32 @@ int Application_System_Init(void *arg)
     (void)rename(LOG_PATH,                 LOG_DIR "/boot.prev.log");
     __atomic_store_n(&g_logfd, open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644), __ATOMIC_RELEASE);
     snprintf(g_runid, sizeof g_runid, "R%08lx-%d", (unsigned long)time(NULL), (int)getpid());
-#ifdef ZVE10_REAL_DEVICE
-    logf_("==== appFwBoot(g4host) v0.5 REAL-DEVICE Application_System_Init arg=%p ====", arg);
+#ifdef ZVE10_USB_SANDBOX
+    const char *target_tag = "USB-SANDBOX";
+#elif defined(ZVE10_REAL_DEVICE)
+    const char *target_tag = "REAL-DEVICE";
 #else
-    logf_("==== appFwBoot(g4host) v0.5 QEMU-MODE Application_System_Init arg=%p ====", arg);
+    const char *target_tag = "QEMU-MODE";
 #endif
+    char bootmode[32];
+    g5_read_upm_bootmode(bootmode, sizeof(bootmode));
+    logf_("==== appFwBoot(g4host) ASTRA git=%s build=%s [%s] bootmode=%s Application_System_Init arg=%p ====",
+          ASTRA_STR_(ASTRA_GIT_SHA), ASTRA_STR_(ASTRA_BUILD_TIME), target_tag, bootmode, arg);
+    {
+        int vfd = open(VERSION_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (vfd >= 0) {
+            char vbuf[256];
+            int vn = snprintf(vbuf, sizeof(vbuf),
+                              "git=%s\nbuild=%s\ntarget=%s\nrunid=%s\nbootmode=%s\n",
+                              ASTRA_STR_(ASTRA_GIT_SHA), ASTRA_STR_(ASTRA_BUILD_TIME),
+                              target_tag, g_runid, bootmode);
+            if (vn > 0) {
+                if ((size_t)vn >= sizeof(vbuf)) vn = (int)sizeof(vbuf) - 1;
+                (void)write(vfd, vbuf, (size_t)vn);
+            }
+            close(vfd);
+        }
+    }
 
     if (access(DISABLE_PATH, F_OK) == 0)
         return fallback_g4("disable 标志存在");
