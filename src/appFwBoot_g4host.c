@@ -44,6 +44,7 @@
 #endif
 #define ASTRA_MAX_FAIL 3
 #define NO_FALLBACK_PATH LOG_DIR "/no_fallback"
+#define MAKE_WBI_PATH    LOG_DIR "/make_wbi"
 #define VERSION_PATH     LOG_DIR "/version.txt"
 
 #define ASTRA_STR_IMPL_(x) #x
@@ -7891,13 +7892,46 @@ static int g5_hook_im_write_power_state(int is_warm)
 {
     int fl = g4backup_flush_if_dirty();
     sync();
-    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) ENTER is_warm=%d kv_flush=%d -> /sys/power/state='%s'",
-          is_warm, fl, (is_warm == 1) ? "warm" : "mem");
+    char bm_pre[32];
+    g5_read_upm_bootmode(bm_pre, sizeof(bm_pre));
+    uint32_t im_off_factor = 0u;
+    uint32_t im_mode = 0u;
+#ifdef ZVE10_REAL_DEVICE
+    if (g_orig_im_write_power_state != NULL) {
+        im_off_factor = *(const volatile uint32_t *)0x00015434u;
+        im_mode = *(const volatile uint32_t *)0x00015430u;
+    }
+#endif
+    int req_warm = is_warm;
+    if (req_warm != 1 && access(MAKE_WBI_PATH, F_OK) == 0) {
+#ifdef ZVE10_REAL_DEVICE
+        uint32_t frames = __atomic_load_n(&g_real_drawfb_done_cnt, __ATOMIC_ACQUIRE);
+#else
+        uint32_t frames = __atomic_load_n(&g_draw_fb_cnt, __ATOMIC_ACQUIRE);
+#endif
+        uint32_t ui_ok = __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_ACQUIRE);
+        if (g_astra_running != 0 && (frames >= 100u || (frames >= 10u && ui_ok != 0u))) {
+            /* 先删除一次性触发文件防止死循环擦写 nflasha5，并确保 FAILCNT 归零避免冻结脏计数 */
+            (void)unlink(MAKE_WBI_PATH);
+            g4sched_clear_fail_v2_if_healthy(100u);
+            req_warm = 1;
+            logf_("POWEROFF_WBI: [make_wbi] 已消费 %s 且系统健康 (frames=%u ui_ok=%u)，将 is_warm 0 -> 1 写入 /sys/power/state='warm' 固化五代 WBI 热启动镜像",
+                  MAKE_WBI_PATH, frames, ui_ok);
+        } else {
+            logf_("POWEROFF_WBI_SKIP: 检测到 %s 但未通过健康校验 (running=%d frames=%u ui_ok=%u)，保持 'mem' 不写 WBI",
+                  MAKE_WBI_PATH, g_astra_running, frames, ui_ok);
+        }
+    }
+    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) ENTER orig_warm=%d eff_warm=%d im_factor=0x%x im_mode=%u bootmode=%s kv_flush=%d -> /sys/power/state='%s'",
+          is_warm, req_warm, im_off_factor, im_mode, bm_pre, fl, (req_warm == 1) ? "warm" : "mem");
     logf_flush_sync();
-    int rc = g_orig_im_write_power_state ? g_orig_im_write_power_state(is_warm) : -1;
+    int rc = g_orig_im_write_power_state ? g_orig_im_write_power_state(req_warm) : -1;
     __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
-    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) EXIT (唤醒返回或失败) -> rc=%d", rc);
+    char bm_post[32];
+    g5_read_upm_bootmode(bm_post, sizeof(bm_post));
+    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) EXIT (唤醒返回或失败) -> rc=%d bootmode=%s",
+          rc, bm_post);
     logf_flush_sync();
     return rc;
 }
