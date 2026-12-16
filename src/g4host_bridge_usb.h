@@ -208,9 +208,14 @@ static inline uintptr_t g4usb_get_module_base(const char *name)
  * 4. 五代内部事件发送通道 (Gen 5 Event Injection Pipeline)
  * ---------------------------------------------------------------------------- */
 
-/* 向五代 ASTRA 事件总线注入内部事件（appFw.so @ 0x0054e9d9u） */
+/* 向五代 ASTRA 事件总线注入内部事件（appFw.so @ 0x0054e9d9u，统一 pkt[6]={ev,0,1,0,0,0}） */
 static inline int g4usb_send_internal_event(uint32_t event_id)
 {
+#ifdef G4HOST_CORE_HOOK_H
+    int rc = g4hook_send_g5_internal_event(g_g4usb_app_base, event_id);
+    g4usb_log("向五代总线注入事件: event_id=0x%08x, rc=%d", event_id, rc);
+    return rc;
+#else
     if (!g_g4usb_app_base) {
         g4usb_log("事件发送失败: g_g4usb_app_base 为空 (event=0x%08x)", event_id);
         return -1;
@@ -224,10 +229,11 @@ static inline int g4usb_send_internal_event(uint32_t event_id)
     }
     typedef int (*g5_send_ev_fn_t)(const void *payload, uint32_t size);
     g5_send_ev_fn_t send_fn = (g5_send_ev_fn_t)(g_g4usb_app_base + 0x0054e9d9u);
-    uint32_t pkt[6] = { event_id, 0u, 0u, 1u, 0u, 0u };
+    uint32_t pkt[6] = { event_id, 0u, 1u, 0u, 0u, 0u };
     int rc = send_fn(pkt, (uint32_t)sizeof(pkt));
     g4usb_log("向五代总线注入事件: event_id=0x%08x, rc=%d", event_id, rc);
     return rc;
+#endif
 }
 
 /* ----------------------------------------------------------------------------

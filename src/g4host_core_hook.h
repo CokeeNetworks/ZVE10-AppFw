@@ -454,6 +454,40 @@ static inline uintptr_t g4hook_find_module_base(const char *name)
     return found;
 }
 
+/* ========================================================================= */
+/* 五代内部事件总线唯一原语 (L4: appFw.so @ 0x0054e9d9 规范 24B 包格式)       */
+/* ========================================================================= */
+
+#ifndef G5_EV_TACT_POWER_ON
+#define G5_EV_TACT_POWER_ON  0x020f0005u
+#define G5_EV_TACT_POWER_OFF 0x020f0004u
+#endif
+
+typedef int (*g4hook_g5_send_ev_fn_t)(const void *payload, uint32_t size);
+static g4hook_g5_send_ev_fn_t g4hook_custom_g5_send_ev_fn = NULL;
+
+static inline int g4hook_send_g5_internal_event(uintptr_t app_base, uint32_t event_id)
+{
+    /* pkt[0]=event_id, pkt[1]=0, pkt[2]=status(1), pkt[3]=prev_status(0) */
+    uint32_t pkt[6] = { event_id, 0u, 1u, 0u, 0u, 0u };
+    if (g4hook_custom_g5_send_ev_fn != NULL) {
+        return g4hook_custom_g5_send_ev_fn(pkt, (uint32_t)sizeof(pkt));
+    }
+    if (!app_base) {
+        logf_("ASTRA_KEY_ERR: app_base=0 (event=0x%08x)", event_id);
+        return -1;
+    }
+    const uint8_t *fn_addr = (const uint8_t *)(app_base + 0x0054e9d8u);
+    static const uint8_t expected[4] = { 0x2du, 0xe9u, 0xf0u, 0x41u }; /* push.w {r4-r8, lr} */
+    if (memcmp(fn_addr, expected, sizeof(expected)) != 0) {
+        logf_("ASTRA_KEY_ERR: appFw+0x54e9d8 签名不匹配 (%02x %02x %02x %02x)",
+              fn_addr[0], fn_addr[1], fn_addr[2], fn_addr[3]);
+        return -2;
+    }
+    g4hook_g5_send_ev_fn_t send_fn = (g4hook_g5_send_ev_fn_t)(app_base + 0x0054e9d9u);
+    return send_fn(pkt, (uint32_t)sizeof(pkt));
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -41,6 +41,11 @@ static void logf_(const char *fmt, ...);
 static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *name);
 #endif
 
+#ifndef G5_EV_TACT_POWER_ON
+#define G5_EV_TACT_POWER_ON  0x020f0005u
+#define G5_EV_TACT_POWER_OFF 0x020f0004u
+#endif
+
 /* 前向声明宿主已有按键注入接口（与宿主 static 保持完全一致） */
 static int g5_send_internal_event(uint32_t ev_id);
 static int g5_inject_g4_key(uint32_t g4_code, int is_press);
@@ -67,10 +72,10 @@ static inline int g4input_process_key_event(uint32_t keycode, int32_t status)
     if (keycode == 0x01d2u) { /* SLIKEY_SLI_POWER_OFF: 拨片拨至 OFF */
         g4input_power_switch_state = 0;
         logf_("[G4INPUT] >>> 检测到电源拨片拨至 OFF (0x01d2)！触发五代安全关机流程 <<<");
-        /* 合成五代 EVENT_INPUT_TACT_POWER_ON (0x020f0005) 与 EVENT_INPUT_TACT_POWER_OFF (0x020f0006) */
-        g5_send_internal_event(0x020f0005u);
+        /* 合成五代 EVENT_INPUT_TACT_POWER_ON (0x020f0005) 与 EVENT_INPUT_TACT_POWER_OFF (0x020f0004) */
+        g5_send_internal_event(G5_EV_TACT_POWER_ON);
         usleep(30000); /* 30ms 脉宽 */
-        g5_send_internal_event(0x020f0006u);
+        g5_send_internal_event(G5_EV_TACT_POWER_OFF);
         return 1;
     } else if (keycode == 0x01d1u) { /* SLIKEY_SLI_POWER: 拨片拨至 ON */
         g4input_power_switch_state = 1;
@@ -80,9 +85,9 @@ static inline int g4input_process_key_event(uint32_t keycode, int32_t status)
         int is_press = (status != 0);
         logf_("[G4INPUT] 收到电源按键事件 (0x0002, press=%d)", is_press);
         if (is_press) {
-            g5_send_internal_event(0x020f0005u);
+            g5_send_internal_event(G5_EV_TACT_POWER_ON);
         } else {
-            g5_send_internal_event(0x020f0006u);
+            g5_send_internal_event(G5_EV_TACT_POWER_OFF);
         }
         return 1;
     }

@@ -50,13 +50,13 @@ static void patch_thumb_jump(void *target, void *replacement, const char *name)
     s_patch_jump_count++;
 }
 
+#include "g4host_core_hook.h"
 #include "g4host_bridge_media.h"
 #include "g4host_bridge_usb.h"
 #include "g4host_bridge_backup.h"
 #define G4HOST_TOOL_DECLS
 #include "g4host_bridge_isp.h"
 #include "g4host_astra_config.h"
-#include "g4host_core_hook.h"
 
 /* 测试可控硬件状态 */
 static int         g_mock_sd_inserted   = 0;
@@ -1627,6 +1627,41 @@ static void test_core_hook_arena_and_thumb_validator(void)
     TEST_ASSERT(g4hook_find_module_base("/im.elf") == 0u);
 }
 
+static uint32_t s_mock_ev_pkt[6] = {0};
+static uint32_t s_mock_ev_size = 0u;
+static int s_mock_ev_calls = 0;
+
+static int mock_g5_send_ev(const void *payload, uint32_t size)
+{
+    s_mock_ev_calls++;
+    s_mock_ev_size = size;
+    if (payload && size >= sizeof(s_mock_ev_pkt)) {
+        memcpy(s_mock_ev_pkt, payload, sizeof(s_mock_ev_pkt));
+    }
+    return 0;
+}
+
+static void test_unified_g5_internal_event_bus(void)
+{
+    g4hook_g5_send_ev_fn_t saved = g4hook_custom_g5_send_ev_fn;
+    g4hook_custom_g5_send_ev_fn = mock_g5_send_ev;
+    s_mock_ev_calls = 0;
+    s_mock_ev_size = 0u;
+    memset(s_mock_ev_pkt, 0, sizeof(s_mock_ev_pkt));
+
+    TEST_ASSERT(g4usb_send_internal_event(G5_EVENT_INPUT_KEY_USB_JACK_ON) == 0);
+    TEST_ASSERT(s_mock_ev_calls == 1 && s_mock_ev_size == 24u);
+    TEST_ASSERT(s_mock_ev_pkt[0] == G5_EVENT_INPUT_KEY_USB_JACK_ON);
+    TEST_ASSERT(s_mock_ev_pkt[1] == 0u && s_mock_ev_pkt[2] == 1u && s_mock_ev_pkt[3] == 0u);
+    TEST_ASSERT(s_mock_ev_pkt[4] == 0u && s_mock_ev_pkt[5] == 0u);
+
+    TEST_ASSERT(g4hook_send_g5_internal_event(0u, G5_EV_TACT_POWER_OFF) == 0);
+    TEST_ASSERT(s_mock_ev_calls == 2 && s_mock_ev_pkt[0] == 0x020f0004u &&
+                s_mock_ev_pkt[2] == 1u && s_mock_ev_pkt[3] == 0u);
+
+    g4hook_custom_g5_send_ev_fn = saved;
+}
+
 static void test_avbbc_210_dump_and_adf_peak_tbl(void)
 {
     g4media_send_msg_to_avbbc_fn_t saved_tx = g4media_orig_send_msg_to_avbbc;
@@ -2889,7 +2924,11 @@ int main(void)
     test_core_hook_arena_and_thumb_validator();
     printf("[PASS 34] 单页 W^X Arena、Thumb-2 预检与 dl_iterate_phdr 模块解析通过\n");
 
+    /* 35. L4: 五代 0x0054e9d9 内部事件总线 24B 包格式与关机脉冲代码统一 */
+    test_unified_g5_internal_event_bus();
+    printf("[PASS 35] 五代内部事件总线 {ev,0,1,0} 包格式与 0x020f0004/0005 统一通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 34 项单元测试全部通过！===\n");
+    printf("=== 全部 35 项单元测试全部通过！===\n");
     return 0;
 }

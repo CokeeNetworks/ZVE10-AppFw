@@ -6222,22 +6222,7 @@ static void *astra_thread(void *unused)
 
 static int g5_send_internal_event(uint32_t event_id)
 {
-    if (!g_appfw_base) {
-        logf_("ASTRA_KEY_ERR: g_appfw_base=0 (event=0x%08x)", event_id);
-        return -1;
-    }
-    const uint8_t *fn_addr = (const uint8_t *)(g_appfw_base + 0x0054e9d8u);
-    static const uint8_t expected[4] = { 0x2du, 0xe9u, 0xf0u, 0x41u };
-    if (memcmp(fn_addr, expected, sizeof(expected)) != 0) {
-        logf_("ASTRA_KEY_ERR: appFw+0x54e9d8 签名不匹配 (%02x %02x %02x %02x)",
-              fn_addr[0], fn_addr[1], fn_addr[2], fn_addr[3]);
-        return -2;
-    }
-    typedef int (*g5_send_ev_fn_t)(const void *payload, uint32_t size);
-    g5_send_ev_fn_t send_fn = (g5_send_ev_fn_t)(g_appfw_base + 0x0054e9d9u);
-    /* pkt[0]=event_id, pkt[1]=0, pkt[2]=status(1), pkt[3]=prev_status(0) */
-    uint32_t pkt[6] = { event_id, 0u, 1u, 0u, 0u, 0u };
-    return send_fn(pkt, (uint32_t)sizeof(pkt));
+    return g4hook_send_g5_internal_event(g_appfw_base, event_id);
 }
 
 /* Gen4 InfraInput 键码到五代内部动作事件 ID 的映射表 */
