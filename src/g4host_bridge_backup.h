@@ -61,11 +61,19 @@ extern "C" {
 static void logf_(const char *fmt, ...);
 
 #define G4BACKUP_SUBSYS_G5               0x02cfu
+#define G4BACKUP_SUBSYS_G5_MPR           0x02f9u
 #define G4BACKUP_BKID_RELEASE_WO_LENS         0x02cf02dfu /* BKID_APP_setting_release_wo_lens: 0=ENABLE, 1=DISABLE (1 B) */
 #define G4BACKUP_BKID_VALID_DISP_HISTOGRAM    0x02cf0cb0u /* BKID_VALID_DISP_FUNC_HISTOGRAM: 0=VALID, 1=INVALID (1 B) */
 #define G4BACKUP_BKID_HDMI_INFO_DISPLAY       0x02cf049au /* BKID_APP_setting_hdmi_info_display: 0=OFF(Clean), 1=ON (1 B) */
 #define G4BACKUP_BKID_IEM_INSTALL_INVALID     0x02cf0b71u /* BKID_APP_is_invalid_display_iem_installation: 1=HIDE_NAG */
 #define G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID 0x02cf0b8au /* BKID_APP_is_invalid_display_iem_installation_for_send_to_smartphone: 1=HIDE_NAG */
+#define G4BACKUP_BKID_MPR_EXT_RTM             0x02f90014u /* xavcsMovieMeta::Init: 1B, 0=标准RTM(0x1200/0x1400), 1=扩展(+0x7800) */
+#define G4BACKUP_BKID_MPR_RESUME_TBL_A        0x02f90016u /* capidtbl 恢复缓存表，不落盘 */
+#define G4BACKUP_BKID_MPR_RESUME_REQ          0x02f90017u /* capidtbl 恢复请求标志，不落盘 */
+#define G4BACKUP_BKID_MPR_RESUME_INFO         0x02f90019u /* capidtbl 32KB 恢复缓存，不落盘 */
+#define G4BACKUP_BKID_MPR_DCF_FOLDER_NO_A     0x02f9001au /* DcfNamer 文件夹号表 A (2B uint16_t) */
+#define G4BACKUP_BKID_MPR_DCF_FOLDER_NO_B     0x02f9001bu /* DcfNamer 录制文件夹号 B (2B uint16_t) */
+#define G4BACKUP_BKID_MPR_STILL_REMAIN_RSV    0x02f90025u /* StillRemain 预留块数 (4B uint32_t) */
 #define G4BACKUP_FILE_MAGIC           0x354B4247u /* "GBK5" */
 #define G4BACKUP_FILE_VERSION       1u
 #define G4BACKUP_MAX_VAL_SIZE       4096u
@@ -169,6 +177,7 @@ static g4backup_got_hook_cb_t   g4backup_custom_got_hook_cb = NULL;
 static uint32_t                 g4backup_nread_multi_calls = 0u;
 static uint32_t                 g4backup_read_log_calls    = 0u;
 static uint32_t                 g4backup_write_log_calls   = 0u;
+static uint32_t                 g4backup_mpr_02f9_log_calls = 0u;
 
 static g4backup_nread_multi_fn_t  g4backup_orig_nread_multi  = NULL;
 static g4backup_nread_fn_t        g4backup_orig_nread        = NULL;
@@ -191,12 +200,46 @@ static g4backup_reset_all_fn_t    g4backup_orig_reset_all    = NULL;
 
 static inline int g4backup_is_g5_id(uint32_t id)
 {
-    return ((id >> 16) == G4BACKUP_SUBSYS_G5);
+    uint32_t subsys = (id >> 16);
+    return (subsys == G4BACKUP_SUBSYS_G5 || subsys == G4BACKUP_SUBSYS_G5_MPR);
 }
 
 static inline int g4backup_is_g5_subsys(uint32_t subsys)
 {
-    return (subsys == G4BACKUP_SUBSYS_G5);
+    return (subsys == G4BACKUP_SUBSYS_G5 || subsys == G4BACKUP_SUBSYS_G5_MPR);
+}
+
+static inline int g4backup_is_mpr_ephemeral_blob_id(uint32_t id)
+{
+    return (id == G4BACKUP_BKID_MPR_RESUME_TBL_A ||
+            id == G4BACKUP_BKID_MPR_RESUME_REQ   ||
+            id == G4BACKUP_BKID_MPR_RESUME_INFO);
+}
+
+static inline int g4backup_get_mpr_fixed_default(uint32_t id, uint16_t *out_sz, uint8_t out_val[4])
+{
+    uint16_t sz = 0u;
+    switch (id) {
+    case G4BACKUP_BKID_MPR_EXT_RTM:
+        sz = 1u;
+        break;
+    case G4BACKUP_BKID_MPR_DCF_FOLDER_NO_A:
+    case G4BACKUP_BKID_MPR_DCF_FOLDER_NO_B:
+        sz = 2u;
+        break;
+    case G4BACKUP_BKID_MPR_STILL_REMAIN_RSV:
+        sz = 4u;
+        break;
+    default:
+        return 0;
+    }
+    if (out_sz != NULL) {
+        *out_sz = sz;
+    }
+    if (out_val != NULL) {
+        memset(out_val, 0, 4u);
+    }
+    return 1;
 }
 
 static inline uint32_t g4backup_crc32_update(uint32_t crc, const void *data, size_t len)
@@ -261,6 +304,10 @@ static inline uint16_t g4backup_schema_lookup_locked(uint32_t id)
         if (g4backup_kv[i].id == id && g4backup_kv[i].size > 0u) {
             return g4backup_kv[i].size;
         }
+    }
+    uint16_t msz = 0u;
+    if (g4backup_get_mpr_fixed_default(id, &msz, NULL)) {
+        return msz;
     }
     return 4u; /* 未在开机全表出现过的键安全回退 4 字节 */
 }
@@ -562,6 +609,7 @@ static inline void g4backup_reset_all_state_for_test(void)
     g4backup_nread_multi_calls = 0u;
     g4backup_read_log_calls = 0u;
     g4backup_write_log_calls = 0u;
+    g4backup_mpr_02f9_log_calls = 0u;
     pthread_mutex_unlock(&g4backup_lock);
 }
 
@@ -1019,6 +1067,13 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
 
 static inline void g4backup_log_read_locked(const char *fn, uint32_t id, uint32_t sz, int hit)
 {
+    if ((id >> 16) == G4BACKUP_SUBSYS_G5_MPR) {
+        uint32_t mc = ++g4backup_mpr_02f9_log_calls;
+        if (mc <= 12u) {
+            logf_("G4_BACKUP: mpr_02f9 %s #%u id=0x%08x sz=%u hit=%d", fn, mc, id, sz, hit);
+        }
+        return;
+    }
     uint32_t c = ++g4backup_read_log_calls;
     if (c <= 20u) {
         logf_("G4_BACKUP: %s #%u id=0x%08x sz=%u hit=%d", fn, c, id, sz, hit);
@@ -1058,6 +1113,16 @@ static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size)
         pthread_mutex_unlock(&g4backup_lock);
         return (int)size;
     }
+    uint16_t msz = 0u;
+    uint8_t mval[4];
+    if (g4backup_get_mpr_fixed_default(id, &msz, mval)) {
+        uint32_t cpy = ((uint32_t)msz < size) ? (uint32_t)msz : size;
+        memset(buf, 0, size);
+        memcpy(buf, mval, cpy);
+        g4backup_log_read_locked("nread", id, size, 1);
+        pthread_mutex_unlock(&g4backup_lock);
+        return (int)size;
+    }
     g4backup_log_read_locked("nread", id, size, 0);
     pthread_mutex_unlock(&g4backup_lock);
     return -1;
@@ -1090,6 +1155,14 @@ static int g4backup_hook_read(uint32_t id, void *buf)
         g4backup_log_read_locked("read", id, 1u, 1);
         pthread_mutex_unlock(&g4backup_lock);
         return 1;
+    }
+    uint16_t msz = 0u;
+    uint8_t mval[4];
+    if (g4backup_get_mpr_fixed_default(id, &msz, mval)) {
+        memcpy(buf, mval, msz);
+        g4backup_log_read_locked("read", id, (uint32_t)msz, 1);
+        pthread_mutex_unlock(&g4backup_lock);
+        return (int)msz;
     }
     g4backup_log_read_locked("read", id, 0u, 0);
     pthread_mutex_unlock(&g4backup_lock);
@@ -1127,6 +1200,16 @@ static int g4backup_hook_read_4byte(uint32_t id, void *buf)
         pthread_mutex_unlock(&g4backup_lock);
         return 4;
     }
+    uint16_t msz = 0u;
+    uint8_t mval[4];
+    if (g4backup_get_mpr_fixed_default(id, &msz, mval)) {
+        uint32_t cpy = (msz < 4u) ? (uint32_t)msz : 4u;
+        memset(buf, 0, 4u);
+        memcpy(buf, mval, cpy);
+        g4backup_log_read_locked("read_4Byte", id, 4u, 1);
+        pthread_mutex_unlock(&g4backup_lock);
+        return 4;
+    }
     g4backup_log_read_locked("read_4Byte", id, 4u, 0);
     pthread_mutex_unlock(&g4backup_lock);
     return -1;
@@ -1154,6 +1237,11 @@ static int g4backup_hook_get_datasize(uint32_t id)
             pthread_mutex_unlock(&g4backup_lock);
             return sz;
         }
+    }
+    uint16_t msz = 0u;
+    if (g4backup_get_mpr_fixed_default(id, &msz, NULL)) {
+        pthread_mutex_unlock(&g4backup_lock);
+        return (int)msz;
     }
     pthread_mutex_unlock(&g4backup_lock);
     return -1;
@@ -1230,6 +1318,9 @@ static int g4backup_hook_write(uint32_t subsys, uint32_t id, const void *data)
     if (!data) {
         return -1;
     }
+    if (g4backup_is_mpr_ephemeral_blob_id(id)) {
+        return 0;
+    }
 
     pthread_mutex_lock(&g4backup_lock);
     if (!g4backup_loaded) {
@@ -1266,7 +1357,13 @@ static int g4backup_hook_write_vsize(uint32_t subsys, uint32_t id, const void *d
     if (!g4backup_is_g5_subsys(subsys) && !g4backup_is_g5_id(id)) {
         return g4backup_orig_write_vsize ? g4backup_orig_write_vsize(subsys, id, data, size) : -1;
     }
-    if (!data || size == 0u || size > G4BACKUP_MAX_VAL_SIZE) {
+    if (!data || size == 0u) {
+        return -1;
+    }
+    if (g4backup_is_mpr_ephemeral_blob_id(id)) {
+        return 0;
+    }
+    if (size > G4BACKUP_MAX_VAL_SIZE) {
         return -1;
     }
 
@@ -1307,6 +1404,9 @@ static int g4backup_hook_write_setting_attr(uint32_t attr, uint32_t subsys, uint
     }
     if (!data) {
         return -1;
+    }
+    if (g4backup_is_mpr_ephemeral_blob_id(id)) {
+        return 0;
     }
 
     pthread_mutex_lock(&g4backup_lock);
@@ -1360,6 +1460,44 @@ static int g4backup_hook_sync_all(void)
 
 static int g4backup_hook_reset_subsystem(uint32_t subsys, uint32_t arg1)
 {
+    if (subsys == G4BACKUP_SUBSYS_G5_MPR) {
+        uint32_t removed = 0u;
+        int sync_flush = 0;
+        pthread_mutex_lock(&g4backup_lock);
+        if (!g4backup_loaded) {
+            (void)g4backup_load_locked();
+        }
+        size_t w = 0u;
+        for (size_t i = 0u; i < g4backup_kv_count; i++) {
+            if ((g4backup_kv[i].id >> 16) == G4BACKUP_SUBSYS_G5_MPR) {
+                if (g4backup_kv[i].heap_val != NULL) {
+                    free(g4backup_kv[i].heap_val);
+                    g4backup_kv[i].heap_val = NULL;
+                }
+                removed++;
+                continue;
+            }
+            if (w != i) {
+                g4backup_kv[w] = g4backup_kv[i];
+            }
+            w++;
+        }
+        g4backup_kv_count = w;
+        if (removed > 0u) {
+            g4backup_dirty = 1;
+            g4backup_dirty_gen++;
+            if (g4backup_debounce_ms == 0u || g4backup_schedule_flush_locked() != 0) {
+                sync_flush = 1;
+            }
+        }
+        pthread_mutex_unlock(&g4backup_lock);
+        if (sync_flush) {
+            (void)g4backup_flush_if_dirty();
+        }
+        logf_("G4_BACKUP: reset_subsystem(0x%04x, %u) 已清理 %u 条 0x02f9 MPR 键值 (保留 0x02cf 用户设置)",
+              subsys, arg1, removed);
+        return 0;
+    }
     if (g4backup_is_g5_subsys(subsys)) {
         pthread_mutex_lock(&g4backup_io_lock);
         pthread_mutex_lock(&g4backup_lock);
@@ -1468,7 +1606,7 @@ static inline void g4backup_install_hooks(uintptr_t app_base, uintptr_t mp5_base
         g4backup_apply_got_slot(mp5_base, 0x002864e8u, (void *)g4backup_hook_write,              "libmp5.so GOT[Backup_write]");
     }
 
-    logf_("G4_BACKUP: 五代 0x02cf KV 持久化覆写层挂载完成 (app=%p mp5=%p store='%s' loaded=%u)",
+    logf_("G4_BACKUP: 五代 0x02cf/0x02f9 KV 持久化覆写层挂载完成 (app=%p mp5=%p store='%s' loaded=%u)",
           (void *)app_base, (void *)mp5_base, g4backup_store_path, (unsigned)g4backup_kv_count);
 }
 

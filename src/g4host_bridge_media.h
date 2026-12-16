@@ -1627,6 +1627,9 @@ typedef int      (*g4media_dcf_load_fn_t)(uint32_t slot_idx, uint32_t enable, co
 typedef uint32_t (*g4media_dcf_remain_folders_fn_t)(const void *slot_mask_arr, uint32_t mode, void *out_arr);
 
 typedef int      (*g4media_mpr_in_only_fn_t)(const void *in_param);
+typedef void     (*g4media_mpr_notify_movie_rec_err_fn_t)(uint32_t id, uint32_t err);
+typedef void     (*g4media_mpr_movie_writer_cb_fn_t)(uint32_t p0, uint32_t evt, int p2, void *p3, uint32_t p4, void *p5);
+typedef int      (*g4media_xdmac_transfer_fn_t)(void *self);
 typedef void     (*g4media_got_hook_cb_t)(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label);
 
 static g4media_mpr_init_fn_t                         g4media_orig_mpr_init                        = NULL;
@@ -1664,11 +1667,16 @@ static g4media_mpr_mgmt5_fn_t                        g4media_orig_mpr_rotate    
 static g4media_mpr_mgmt5_fn_t                        g4media_orig_mpr_rating                      = NULL;
 static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_repair                      = NULL;
 static g4media_mpr_flush_db_fn_t                     g4media_orig_mpr_flush_db                    = NULL;
+static g4media_mpr_notify_movie_rec_err_fn_t         g4media_orig_mpr_notify_movie_rec_err        = NULL;
+static g4media_mpr_movie_writer_cb_fn_t              g4media_orig_mpr_movie_writer_cb             = NULL;
+static g4media_xdmac_transfer_fn_t                   g4media_orig_xdmac_transfer                  = NULL;
 static g4media_got_hook_cb_t                         g4media_custom_got_hook_cb                   = NULL;
 static uintptr_t                                     g4media_mp5_base                             = 0u;
 static volatile uint32_t                             g4media_cfys_log_budget                      = 256u;
 static volatile uint32_t                             g4media_movie_diag_budget                    = 96u;
 static volatile uint32_t                             g4media_drive_raw_logged                   = 0u;
+static volatile uint32_t                             g4media_xdmac_transfer_calls                 = 0u;
+static volatile uint32_t                             g4media_xdmac_transfer_err_logs              = 0u;
 
 static inline uint16_t g4media_rd16(const uint8_t *p)
 {
@@ -2403,6 +2411,38 @@ static int g4media_wrap_mpr_rec_stop(const void *in_param)
     return rc;
 }
 
+static void g4media_wrap_mpr_notify_movie_rec_err(uint32_t id, uint32_t err)
+{
+    logf_("G4_MEDIA_REC_ERR: mpr::NotifyMovieRecError(id=0x%x, err=0x%x)", id, err);
+    if (g4media_orig_mpr_notify_movie_rec_err) {
+        g4media_orig_mpr_notify_movie_rec_err(id, err);
+    }
+}
+
+static void g4media_wrap_mpr_movie_writer_cb(uint32_t p0, uint32_t evt, int p2, void *p3, uint32_t p4, void *p5)
+{
+    logf_("G4_MEDIA_REC_EVT: CallbackPointForMovieWriter(p0=0x%x, evt=0x%x, p2=%d, p4=%u)",
+          p0, evt, p2, p4);
+    if (g4media_orig_mpr_movie_writer_cb) {
+        g4media_orig_mpr_movie_writer_cb(p0, evt, p2, p3, p4, p5);
+    }
+}
+
+static int g4media_wrap_xdmac_transfer(void *self)
+{
+    int rc = g4media_orig_xdmac_transfer ? g4media_orig_xdmac_transfer(self) : -1;
+    uint32_t calls = __sync_add_and_fetch(&g4media_xdmac_transfer_calls, 1u);
+    if (rc != 0) {
+        uint32_t errs = __sync_add_and_fetch(&g4media_xdmac_transfer_err_logs, 1u);
+        if (errs <= 32u) {
+            logf_("G4_MEDIA_DMAC: XdmacLib::Transfer #%u (self=%p) -> rc=%d (ERR)", calls, self, rc);
+        }
+    } else if (calls <= 3u) {
+        logf_("G4_MEDIA_DMAC: XdmacLib::Transfer #%u (self=%p) -> rc=%d", calls, self, rc);
+    }
+    return rc;
+}
+
 static int g4media_wrap_mpr_pb_start(const void *in_param)
 {
     const uint8_t *p = (const uint8_t *)in_param;
@@ -2628,6 +2668,24 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
                                                  : (g4media_send_msg_to_avbbc_fn_t)(mp5_base + 0x0021367du);
         }
         g4media_apply_got_slot(mp5_base, 0x00285be0u, (void *)g4media_wrap_codec_send_msg_to_avbbc, "libmp5.so GOT[Codec::SendMsgToAvbbc]");
+        if (!g4media_orig_mpr_notify_movie_rec_err) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr19NotifyMovieRecErrorEjj");
+            g4media_orig_mpr_notify_movie_rec_err = sym ? (g4media_mpr_notify_movie_rec_err_fn_t)sym
+                                                        : (g4media_mpr_notify_movie_rec_err_fn_t)(mp5_base + 0x000df8f1u);
+        }
+        if (!g4media_orig_mpr_movie_writer_cb) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr27CallbackPointForMovieWriterEjjiPvjS0_");
+            g4media_orig_mpr_movie_writer_cb = sym ? (g4media_mpr_movie_writer_cb_fn_t)sym
+                                                   : (g4media_mpr_movie_writer_cb_fn_t)(mp5_base + 0x000dfb75u);
+        }
+        if (!g4media_orig_xdmac_transfer) {
+            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr8XdmacLib8TransferEv");
+            g4media_orig_xdmac_transfer = sym ? (g4media_xdmac_transfer_fn_t)sym
+                                              : (g4media_xdmac_transfer_fn_t)(mp5_base + 0x00236efdu);
+        }
+        g4media_apply_got_slot(mp5_base, 0x00287894u, (void *)g4media_wrap_mpr_notify_movie_rec_err, "libmp5.so GOT[mpr::NotifyMovieRecError]");
+        g4media_apply_got_slot(mp5_base, 0x00287830u, (void *)g4media_wrap_mpr_movie_writer_cb, "libmp5.so GOT[mpr::CallbackPointForMovieWriter]");
+        g4media_apply_got_slot(mp5_base, 0x00282888u, (void *)g4media_wrap_xdmac_transfer, "libmp5.so VTBL[XdmacLib::Transfer]");
     }
     if (app_base && mp5_base) {
         if (!g4media_orig_mpr_init) {

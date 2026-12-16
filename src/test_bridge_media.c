@@ -2631,6 +2631,142 @@ static void test_cont_shooting_401b_and_hi_plus_fix(void)
     (void)unlink(tmp_ini);
 }
 
+static int      g_mock_rec_err_calls  = 0;
+static uint32_t g_mock_rec_err_id     = 0u;
+static uint32_t g_mock_rec_err_code   = 0u;
+static int      g_mock_writer_cb_calls = 0;
+static uint32_t g_mock_writer_cb_evt  = 0u;
+static int      g_mock_xdmac_calls    = 0;
+static int      g_mock_xdmac_rc       = 0;
+
+static void mock_orig_notify_movie_rec_err(uint32_t id, uint32_t err)
+{
+    g_mock_rec_err_calls++;
+    g_mock_rec_err_id   = id;
+    g_mock_rec_err_code = err;
+}
+
+static void mock_orig_movie_writer_cb(uint32_t p0, uint32_t evt, int p2, void *p3, uint32_t p4, void *p5)
+{
+    (void)p0; (void)p2; (void)p3; (void)p4; (void)p5;
+    g_mock_writer_cb_calls++;
+    g_mock_writer_cb_evt = evt;
+}
+
+static int mock_orig_xdmac_transfer(void *self)
+{
+    (void)self;
+    g_mock_xdmac_calls++;
+    return g_mock_xdmac_rc;
+}
+
+static void test_backup_mpr_subsys_02f9_and_rec_diag_hooks(void)
+{
+    const char *kv_path = "/tmp/test_g5_backup_02f9.kv";
+    (void)unlink(kv_path);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    g4backup_orig_read         = mock_g4_bk_read;
+    g4backup_orig_write        = mock_g4_bk_write;
+    g4backup_orig_sync_subsys  = mock_g4_bk_sync_subsys;
+    g4backup_orig_reset_subsys = mock_g4_bk_reset_subsys;
+    g_mock_g4_bk_read_calls    = 0;
+    g_mock_g4_bk_write_calls   = 0;
+    g_mock_g4_bk_sync_sub_calls  = 0;
+    g_mock_g4_bk_reset_sub_calls = 0;
+
+    /* 1. 0x02f90014 (xavcsMovieMeta::Init): 返回 1 字节 0, 不脏盘、不透传 Gen4 */
+    uint8_t meta_sentinel[4] = { 0xaau, 0xbbu, 0xccu, 0xddu };
+    TEST_ASSERT(g4backup_hook_read(G4BACKUP_BKID_MPR_EXT_RTM, meta_sentinel) == 1);
+    TEST_ASSERT(meta_sentinel[0] == 0u);
+    TEST_ASSERT(meta_sentinel[1] == 0xbbu && meta_sentinel[2] == 0xccu && meta_sentinel[3] == 0xddu);
+    TEST_ASSERT(g4backup_hook_get_datasize(G4BACKUP_BKID_MPR_EXT_RTM) == 1);
+    TEST_ASSERT(g4backup_dirty == 0 && g_mock_g4_bk_read_calls == 0);
+
+    /* 2. 0x02f9001a / 0x02f9001b (DcfNamer 2B): 默认返回 2 字节 0, 写入后以 2B 持久化并重载 */
+    uint8_t dcf_buf[4] = { 0x55u, 0x66u, 0x77u, 0x88u };
+    TEST_ASSERT(g4backup_hook_read(G4BACKUP_BKID_MPR_DCF_FOLDER_NO_A, dcf_buf) == 2);
+    TEST_ASSERT(dcf_buf[0] == 0u && dcf_buf[1] == 0u && dcf_buf[2] == 0x77u && dcf_buf[3] == 0x88u);
+    TEST_ASSERT(g4backup_hook_read(G4BACKUP_BKID_MPR_DCF_FOLDER_NO_B, dcf_buf) == 2);
+    TEST_ASSERT(dcf_buf[0] == 0u && dcf_buf[1] == 0u);
+
+    uint16_t w16 = 0x0123u;
+    uint16_t r16 = 0u;
+    TEST_ASSERT(g4backup_hook_write(G4BACKUP_SUBSYS_G5_MPR, G4BACKUP_BKID_MPR_DCF_FOLDER_NO_A, &w16) == 0);
+    TEST_ASSERT(g4backup_hook_sync_subsystem(G4BACKUP_SUBSYS_G5_MPR) == 0);
+    /* 同时写一条 0x02cf 键以验证后续 0x02f9 reset 不会抹掉 0x02cf 设置 */
+    uint8_t cf_val = 0x42u;
+    TEST_ASSERT(g4backup_hook_write_vsize(G4BACKUP_SUBSYS_G5, 0x02cf0100u, &cf_val, 1u) == 0);
+    TEST_ASSERT(g4backup_hook_sync_subsystem(G4BACKUP_SUBSYS_G5) == 0);
+
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    g4backup_orig_read         = mock_g4_bk_read;
+    g4backup_orig_write        = mock_g4_bk_write;
+    g4backup_orig_sync_subsys  = mock_g4_bk_sync_subsys;
+    g4backup_orig_reset_subsys = mock_g4_bk_reset_subsys;
+    TEST_ASSERT(g4backup_hook_read(G4BACKUP_BKID_MPR_DCF_FOLDER_NO_A, &r16) == 2);
+    TEST_ASSERT(r16 == 0x0123u);
+    TEST_ASSERT(g_mock_g4_bk_read_calls == 0 && g_mock_g4_bk_write_calls == 0);
+
+    /* 3. 0x02f90025 (StillRemain 4B): nread 返回 4 字节 0 */
+    uint32_t r32 = 0xdeadbeefu;
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_MPR_STILL_REMAIN_RSV, &r32, 4u) == 4);
+    TEST_ASSERT(r32 == 0u);
+
+    /* 4. 恢复大块缓存 0x02f90019 (32KB): nread 返回 -1, write 返回 0 且不入 KV/不调 Gen4 */
+    size_t kv_before = g4backup_kv_count;
+    uint8_t big_blob[16];
+    memset(big_blob, 0x5au, sizeof(big_blob));
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_MPR_RESUME_INFO, big_blob, sizeof(big_blob)) == -1);
+    TEST_ASSERT(g4backup_hook_write(G4BACKUP_SUBSYS_G5_MPR, G4BACKUP_BKID_MPR_RESUME_INFO, big_blob) == 0);
+    TEST_ASSERT(g4backup_hook_write_vsize(G4BACKUP_SUBSYS_G5_MPR, G4BACKUP_BKID_MPR_RESUME_INFO, big_blob, 0x8000u) == 0);
+    TEST_ASSERT(g4backup_kv_count == kv_before && g_mock_g4_bk_write_calls == 0);
+
+    /* 5. reset_subsystem(0x02f9) 仅清理 0x02f9 键值，保留 0x02cf 键 */
+    TEST_ASSERT(g4backup_hook_reset_subsystem(G4BACKUP_SUBSYS_G5_MPR, 0u) == 0);
+    TEST_ASSERT(g4backup_hook_read(G4BACKUP_BKID_MPR_DCF_FOLDER_NO_A, &r16) == 2 && r16 == 0u);
+    uint8_t cf_out = 0u;
+    TEST_ASSERT(g4backup_hook_read(0x02cf0100u, &cf_out) == 1 && cf_out == 0x42u);
+    TEST_ASSERT(g_mock_g4_bk_reset_sub_calls == 0);
+
+    /* 6. libmp5 录像诊断 GOT/vtable 槽位安装与转发校验 */
+    reset_bridge_state();
+    g_mock_got_rec_cnt = 0u;
+    g4media_custom_got_hook_cb = mock_record_got_hook;
+    g4media_orig_mpr_notify_movie_rec_err = mock_orig_notify_movie_rec_err;
+    g4media_orig_mpr_movie_writer_cb      = mock_orig_movie_writer_cb;
+    g4media_orig_xdmac_transfer           = mock_orig_xdmac_transfer;
+    g4media_install_c_fsys_got_hooks(0x10000000u, 0x20000000u, 0x30000000u);
+    g4media_custom_got_hook_cb = NULL;
+
+    static const uintptr_t diag_slots[3] = { 0x00287894u, 0x00287830u, 0x00282888u };
+    for (size_t k = 0u; k < 3u; k++) {
+        int found = 0;
+        for (size_t j = 0u; j < g_mock_got_rec_cnt; j++) {
+            if (g_mock_got_recs[j].mod_base == 0x20000000u &&
+                g_mock_got_recs[j].got_off == diag_slots[k]) {
+                found = 1;
+                break;
+            }
+        }
+        TEST_ASSERT(found == 1);
+    }
+
+    g_mock_rec_err_calls = 0;
+    g_mock_writer_cb_calls = 0;
+    g_mock_xdmac_calls = 0;
+    g_mock_xdmac_rc = -7;
+    g4media_wrap_mpr_notify_movie_rec_err(0x1000u, 2u);
+    g4media_wrap_mpr_movie_writer_cb(0u, 0x40000001u, 0, NULL, 0u, NULL);
+    TEST_ASSERT(g4media_wrap_xdmac_transfer((void *)0x1234u) == -7);
+    TEST_ASSERT(g_mock_rec_err_calls == 1 && g_mock_rec_err_id == 0x1000u && g_mock_rec_err_code == 2u);
+    TEST_ASSERT(g_mock_writer_cb_calls == 1 && g_mock_writer_cb_evt == 0x40000001u);
+    TEST_ASSERT(g_mock_xdmac_calls == 1);
+
+    (void)unlink(kv_path);
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -3171,8 +3307,8 @@ int main(void)
     g4media_orig_mpr_set_issue_event = mock_real_mpr_set_issue_event;
     g4media_install_c_fsys_got_hooks(0x10000000u, 0x20000000u, 0x30000000u);
     g4media_custom_got_hook_cb = NULL;
-    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam + 1 SendMsgToAvbbc) + libOb5 (11) + appFw (11 + 17 mpr) = 63 GOT slots */
-    TEST_ASSERT(g_mock_got_rec_cnt == 63u);
+    /* libmp5 (6 + 15 + 1 SetIssueEvent + 1 GetMovieRecParam + 1 SendMsgToAvbbc + 3 movie-rec diag) + libOb5 (11) + appFw (11 + 17 mpr) = 66 GOT/vtable slots */
+    TEST_ASSERT(g_mock_got_rec_cnt == 66u);
     {
         static const uintptr_t new_mpr_slots[5] = {
             0x0377b4f8u, 0x0377b598u, 0x0377b0a0u, 0x0377b3ccu, 0x0377b1e8u
@@ -3842,7 +3978,11 @@ int main(void)
     test_cont_shooting_401b_and_hi_plus_fix();
     printf("[PASS 47] 连拍 PID 0x401b 0x21->0x01 修复与可选 Hi+ 11fps 升级校验通过\n");
 
+    /* 48. 五代 MPR Backup 子系统 0x02f9 隔离默认与录像诊断 GOT/vtable 钩子校验 */
+    test_backup_mpr_subsys_02f9_and_rec_diag_hooks();
+    printf("[PASS 48] 五代 MPR Backup 子系统 0x02f9 隔离与录像诊断钩子校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 47 项单元测试全部通过！===\n");
+    printf("=== 全部 48 项单元测试全部通过！===\n");
     return 0;
 }
