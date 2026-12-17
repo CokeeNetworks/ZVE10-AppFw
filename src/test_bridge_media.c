@@ -3608,6 +3608,26 @@ static void test_creative_look_all_looks_sliders_and_live_pp(void)
     TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b((uint8_t)G4ISP_G5_WIRE_SE, pp, seq) == 0);
     TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b((uint8_t)G4ISP_G5_WIRE_OFF, pp, seq) == 0);
 
+    /* VV 与 VV2 必须映射为不同的四代基础 COLOR_MODE 且合成参数鲜明可区分 */
+    {
+        uint8_t w_vv = (uint8_t)G4ISP_G5_WIRE_VV;
+        uint8_t w_vv2 = (uint8_t)G4ISP_G5_WIRE_VV2;
+        (void)g4isp_normalize_color_mode_wire(&w_vv);
+        (void)g4isp_normalize_color_mode_wire(&w_vv2);
+        TEST_ASSERT(w_vv == (uint8_t)G4ISP_G4_COLOR_VIVID && w_vv2 == (uint8_t)G4ISP_G4_COLOR_CLEAR);
+
+        uint8_t pp_vv[G4ISP_PP_MSG_SIZE], pp_vv2[G4ISP_PP_MSG_SIZE];
+        memset(pp_vv, 0, sizeof(pp_vv));
+        memset(pp_vv2, 0, sizeof(pp_vv2));
+        TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b((uint8_t)G4ISP_G5_WIRE_VV, pp_vv, seq) == 1);
+        TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b((uint8_t)G4ISP_G5_WIRE_VV2, pp_vv2, seq) == 1);
+        TEST_ASSERT(pp_vv[0x08u] != pp_vv2[0x08u]);
+        TEST_ASSERT(pp_vv[0x1au] != pp_vv2[0x1au]);
+        TEST_ASSERT((int8_t)pp_vv[0x17u] != (int8_t)pp_vv2[0x17u]);
+        TEST_ASSERT((int8_t)pp_vv[0x16u] != (int8_t)pp_vv2[0x16u]);
+        TEST_ASSERT((int8_t)pp_vv[0x15u] != (int8_t)pp_vv2[0x15u]);
+    }
+
     /* 从未截断 0x4074 (0x704 B) 捕获 8 枚创意外观滑块并验证基线对比差异 */
     uint8_t base_pp[G4ISP_PP_MSG_SIZE];
     memset(base_pp, 0, sizeof(base_pp));

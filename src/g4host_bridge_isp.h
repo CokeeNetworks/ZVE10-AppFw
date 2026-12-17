@@ -472,7 +472,7 @@ static inline int g4isp_normalize_color_mode_wire(uint8_t *code) {
     uint8_t mapped = raw;
     switch (raw) {
         case G4ISP_G5_WIRE_FL:  mapped = G4ISP_G4_COLOR_DEEP;  break; /* G5 FL  (0x0f) -> G4 DEEP  (0x07) */
-        case G4ISP_G5_WIRE_VV2: mapped = G4ISP_G4_COLOR_VIVID; break; /* G5 VV2 (0x10) -> G4 VIVID (0x01) */
+        case G4ISP_G5_WIRE_VV2: mapped = G4ISP_G4_COLOR_CLEAR; break; /* G5 VV2 (0x10) -> G4 CLEAR (0x06), 与 VV(0x01) 区分 */
         case G4ISP_G5_WIRE_IN:  mapped = G4ISP_G4_COLOR_LIGHT; break; /* G5 IN  (0x11) -> G4 LIGHT (0x08) */
         case G4ISP_G5_WIRE_SH:  mapped = G4ISP_G4_COLOR_CLEAR; break; /* G5 SH  (0x12) -> G4 CLEAR (0x06) */
         default: return 0;
@@ -512,8 +512,8 @@ typedef struct {
 static const g4isp_pp_recipe_t g4isp_builtin_look_recipes[G4ISP_LOOK_RECIPE_COUNT] = {
     /* [0] FL (Film): 胶片高对比冷暖分层 */
     { 3u, { 2, 1, 3, 2, -1, 1 }, -4, -1, -4, 1u, -3, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
-    /* [1] VV2 (Vivid 2): 现代通透高饱和 */
-    { 1u, { 2, 2, 3, 1, 1, 2 }, 10, 0, -1, 1u, -1, 1u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
+    /* [1] VV2 (Vivid 2): 现代通透鲜艳（提亮阴影、宽松黑阶、冷清色相、强青绿蓝饱和） */
+    { 1u, { 1, 3, 4, 3, 0, 2 }, 12, -2, 3, 0u, 3, 3u, 0u, 4u, 1u, 8u, 0, 1u, 2 },
     /* [2] IN (Instant): 拍立得褪色青绿 */
     { 2u, { -1, 2, -2, 2, -1, 2 }, -8, 2, 3, 0u, 3, 3u, 0u, 4u, 1u, 8u, 0, 1u, -3 },
     /* [3] SH (Soft Highkey): 柔和高调日系 */
@@ -524,19 +524,19 @@ static const g4isp_pp_recipe_t g4isp_builtin_look_recipes[G4ISP_LOOK_RECIPE_COUN
     { 1u, { 1, 0, 0, 0, 1, -1 }, 0, -1, 1, 1u, 1, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
     /* [6] NT (Neutral): 五代中性（低反差低饱和平顺影调） */
     { 0u, { 0, 0, 0, 0, 0, 0 }, -6, 0, 2, 0u, 2, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
-    /* [7] VV (Vivid): 五代鲜艳（高饱和与明快反差） */
-    { 1u, { 1, 1, 2, 1, 1, 1 }, 6, 0, -1, 1u, -1, 1u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
+    /* [7] VV (Vivid): 经典鲜艳（高反差厚重阴影、窄黑阶、暖红厚色调） */
+    { 0u, { 3, 1, 2, 0, 2, 1 }, 9, 1, -4, 2u, -3, 0u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
 };
 
 static g4isp_pp_recipe_t g4isp_look_recipes[G4ISP_LOOK_RECIPE_COUNT] = {
     { 3u, { 2, 1, 3, 2, -1, 1 }, -4, -1, -4, 1u, -3, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
-    { 1u, { 2, 2, 3, 1, 1, 2 }, 10, 0, -1, 1u, -1, 1u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
+    { 1u, { 1, 3, 4, 3, 0, 2 }, 12, -2, 3, 0u, 3, 3u, 0u, 4u, 1u, 8u, 0, 1u, 2 },
     { 2u, { -1, 2, -2, 2, -1, 2 }, -8, 2, 3, 0u, 3, 3u, 0u, 4u, 1u, 8u, 0, 1u, -3 },
     { 1u, { -1, 0, -2, -1, 1, -1 }, -6, -1, 5, 0u, 5, 4u, 0u, 4u, 1u, 8u, 0, 1u, -4 },
     { 1u, { 0, 0, 1, 0, 0, 0 }, 2, 0, 0, 1u, 0, 1u, 0u, 4u, 1u, 8u, 0, 1u, 0 },
     { 1u, { 1, 0, 0, 0, 1, -1 }, 0, -1, 1, 1u, 1, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
     { 0u, { 0, 0, 0, 0, 0, 0 }, -6, 0, 2, 0u, 2, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
-    { 1u, { 1, 1, 2, 1, 1, 1 }, 6, 0, -1, 1u, -1, 1u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
+    { 0u, { 3, 1, 2, 0, 2, 1 }, 9, 1, -4, 2u, -3, 0u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
 };
 
 static inline void g4isp_reset_look_recipes(void)

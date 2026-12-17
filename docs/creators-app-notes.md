@@ -67,3 +67,21 @@
 3. **相机端后续适配路线（需从真机/固件提取四代 `/usr/lib/` 动态库）**：
    - **路线 A（USB/PTP 型号欺骗）**：提取四代 `libInfraPtpExtCmd.so`、`libInfraRemote.so` 及 MTP 相关组件，定位 `GetDeviceInfo` 写入 `"ZV-E10"` 的源码位点与 GOT/符号出口，桥接改写为 `"ZV-1M2"`，先打通 USB 有线直连与白名单校验。
    - **路线 B（BLE 广播与 Wi-Fi 配对）**：提取四代 `libInfraBluetoothLowEnergy.so`，定位 `0x012D` 厂商广播包组包接口（将 `mModelCode` 设为 `"U0"` 并置位配对标志）以及 `infra_wrapper_bluetooth::detail::create_set_server_info` 载荷差异；同步排查五代 `infra_wrapper_ssh_manager`（Creators' App 内置 `libssh2.so` / `libssh_module.so` 安全通道）。
+
+---
+
+## 5. 直接替换为五代通信库的可行性调查与结论
+
+针对“是否可以用五代 ZV-1M2 的通信库直接替换四代 ZV-E10 原机通信库”的静态调查结论如下（基于五代 `appFw.so` 的 `DT_NEEDED` 与 `infra_wrapper_*` 模块边界）：
+
+1. **`appFw.so` 直接 `DT_NEEDED` 依赖极少，其余服务走独立进程/OSAL 队列**：
+   - `appFw.so` 在网络/无线域仅直接动态链接了 3 个客户端库：`libNetCommon.so`、`libGOConnectionManager.so`、`libqrencode.so`（缺口函数 `GetMacAddress`/`GetBSSID` 已在 [g4host_bridge_net.h](file:///h:/索尼zve10逆向/ZVE10-Astra-Public/src/g4host_bridge_net.h) 桥接）。
+   - 真正决定 BLE 广播/配对与 USB PTP/Wi-Fi 服务端的模块：
+     - BLE 低功耗广播与配对：`libInfraBluetoothLowEnergy.so` / `libInfraBluetooth.so`（经 `infra_wrapper_bluetooth` 发消息）
+     - USB PTP / 手机直连传输：`libInfraPtpExtCmd.so`、`libInfraRemote.so`（四代约 8.7 MB，走 `infra_wrapper_mtp` / `infra_wrapper_remote`）
+     - Wi-Fi 安全通道：`infra_wrapper_ssh_manager` / `sshd`（Creators' App APK 内自带 `libssh2.so` / `libssh_module.so`）
+2. **直接整库替换五代通信库风险极高**：
+   - 五代通信库强依赖五代专属内核驱动节点（如 HCI/BT/Wi-Fi HAL 接口）、五代专属私有 `DT_NEEDED` 共享库与升级版守护进程，且 `libInfraRemote.so` + 相关依赖体积巨大，受 `nflasha15` `/usr` 分区剩余空间约束明显，盲目整库替换极易引发守护进程起不来或依赖雪崩（未在本机提取到五代完整通信库全集，尚无法对其 `DT_NEEDED` 链逐一扫描）。
+3. **更稳妥的工程结论与所需样本**：
+   - **优先方案（定点 Hook 四代现有通信库）**：只需提取四代机内 `libInfraPtpExtCmd.so`、`libInfraRemote.so`、`libInfraBluetoothLowEnergy.so`，定位 PTP `GetDeviceInfo` 型号（`"ZV-E10" -> "ZV-1M2"`）与 BLE `0x012D` 厂商广播（`mModelCode -> "U0"` + 配对标志），体积零增加、风险最小。
+   - **如需评估逐库半移植可行性**：请同时提供五代 ZV-1M2 固件中 `/usr/lib/` 下的对应通信 `.so` 文件列表或打包文件，以便用脚本做全量 ELF `DT_NEEDED` / 未定义符号兼容性扫描后再决定是否可单库替换。

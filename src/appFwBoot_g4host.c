@@ -1435,7 +1435,7 @@ static int g5_inject_cam_pid_u8(uint16_t pid, uint8_t value)
 
 static int g5_inject_cam_pid_54b(const uint8_t pkt[G4ISP_PP_MSG_SIZE], const char *reason)
 {
-    int rc = g5_inject_cam_pid_bytes(pkt, G4ISP_PP_MSG_SIZE, 64u, "G5_CAM_TX_LOOK_PP", NULL, NULL);
+    int rc = g5_inject_cam_pid_bytes(pkt, G4ISP_PP_MSG_SIZE, G4ISP_PP_MSG_SIZE, "G5_CAM_TX_LOOK_PP", NULL, NULL);
     static volatile uint32_t s_look_pp_cnt = 0u;
     uint32_t lc = __sync_add_and_fetch(&s_look_pp_cnt, 1u);
     if (pkt != NULL && (lc <= 30u || (lc % 50u) == 0u || rc != 0)) {
