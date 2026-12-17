@@ -106,6 +106,21 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_STRID_COKEE_LIRO_OFF_HELP          0x0200ffe5u
 #define G4MENU_STRID_COKEE_HIPLUS_ON_HELP         0x0200ffe6u
 #define G4MENU_STRID_COKEE_HIPLUS_OFF_HELP        0x0200ffe7u
+#define G4MENU_STRID_LOOK_FL2                     0x0200ffe8u
+#define G4MENU_STRID_LOOK_FL3                     0x0200ffe9u
+
+/* 创意外观 FL2/FL3 扩展位点 (appFw.so ZV-1M2 直接反汇编核实) */
+#define G4MENU_APPFW_GOT_LOOK_ORDER               0x037dba70u /* 原指 0x02ebf3fc (10x uint32) */
+#define G4MENU_APPFW_GOT_LOOK_UXC_NAMES           0x037bdefcu /* 原指 0x02dda568 (10x UXC ID) */
+#define G4MENU_APPFW_GOT_LOOK_OPT_META            0x037ad878u /* 原指 0x02ebf650 (9x 0x30B) */
+#define G4MENU_APPFW_OFF_LOOK_OPT_META            0x02ebf650u
+#define G4MENU_APPFW_OFF_LOOK_WIDGET_ID           0x0197db0cu /* cmp r1, #9 -> uint32_t widget_id */
+#define G4MENU_APPFW_OFF_CHANGE_LOOK_CMP10        0x0197e77cu /* cmp r4, #0xa (0x2c0a -> 0x2c0c) */
+#define G4MENU_APPFW_OFF_CHANGE_LOOK_CMP9         0x0197e782u /* cmp r4, #9   (0x2c09 -> 0x2c0b) */
+#define G4MENU_APPFW_OFF_CHANGE_LOOK_MOV9         0x0197e7f6u /* movs r4, #9  (0x2409 -> 0x240b) */
+#define G4MENU_APPFW_OFF_MENU_BOX5_STRID          0x038db99cu /* MenuRoot Custom Look 5 title ID */
+#define G4MENU_APPFW_OFF_MENU_BOX6_STRID          0x038dba0cu /* MenuRoot Custom Look 6 title ID */
+#define G4MENU_LOOK_WIDGET_ID_FL                  0x000006a8u /* 复用原生 FL 图标槽位 */
 
 typedef struct {
     int  (*get_liro)(void);
@@ -119,12 +134,14 @@ typedef uintptr_t (*g4menu_int_formatter_format_fn_t)(uintptr_t r0, uintptr_t r1
 typedef uintptr_t (*g4menu_text_sprite_set_str_id_fn_t)(void *sprite, uint32_t str_id, uintptr_t r2, uintptr_t r3);
 typedef uintptr_t (*g4menu_text_sprite_set_str_cstr_fn_t)(void *sprite, const char *cstr);
 typedef uintptr_t (*g4menu_text_sprite_set_dict_fn_t)(void *sprite, void *dict, uintptr_t r2, uintptr_t r3);
+typedef uint32_t  (*g4menu_look_widget_id_fn_t)(void *self, uint32_t look_opt);
 typedef void (*g4menu_got_hook_cb_t)(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label);
 
 static g4menu_int_formatter_format_fn_t    g4menu_orig_int_formatter_format   = NULL;
 static g4menu_text_sprite_set_str_id_fn_t   g4menu_orig_text_sprite_set_str_id = NULL;
 static g4menu_text_sprite_set_str_cstr_fn_t g4menu_orig_text_sprite_set_str_cstr = NULL;
 static g4menu_text_sprite_set_dict_fn_t     g4menu_orig_text_sprite_set_dict   = NULL;
+static g4menu_look_widget_id_fn_t           g4menu_orig_look_widget_id         = NULL;
 static g4menu_got_hook_cb_t                 g4menu_custom_got_hook_cb          = NULL;
 
 static int               g4menu_cokee_title_enabled = 1;
@@ -134,11 +151,22 @@ static volatile uint32_t g4menu_cached_vis_val      = 1u;
 static uintptr_t         g4menu_app_base            = 0u;
 static g4menu_cokee_ops_t g4menu_cokee_ops          = { NULL, NULL, NULL, NULL, NULL };
 static int               g4menu_custom_items_installed = 0;
+static int               g4menu_fl23_ui_installed      = 0;
 
 static uint32_t g4menu_cloned_desc_liro[G4MENU_DESC_WORDS];
 static uint32_t g4menu_cloned_opts_liro[2][G4MENU_OPT_WORDS];
 static uint32_t g4menu_cloned_desc_hiplus[G4MENU_DESC_WORDS];
 static uint32_t g4menu_cloned_opts_hiplus[2][G4MENU_OPT_WORDS];
+
+static const uint32_t g4menu_fl23_look_order[12] = {
+    0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u
+};
+static const uint32_t g4menu_fl23_look_uxc_names[12] = {
+    0x0200a30du, 0x0200a309u, 0x0200a308u, 0x0200a30eu, 0x0200a2ffu, 0x0200a304u,
+    0x0200a30au, 0x0200a2feu, 0x0200a300u, 0x0200a30bu,
+    G4MENU_STRID_LOOK_FL2, G4MENU_STRID_LOOK_FL3
+};
+static uint32_t g4menu_fl23_opt_meta[9u * 12u];
 
 typedef struct {
     int       used;
@@ -202,6 +230,8 @@ static inline const char *g4menu_lookup_custom_str(uint32_t str_id)
     case G4MENU_STRID_COKEE_LIRO_OFF_HELP:  return "Disable LIRO (Fallback to PP)";
     case G4MENU_STRID_COKEE_HIPLUS_ON_HELP: return "Enable 11fps Hi+ Burst";
     case G4MENU_STRID_COKEE_HIPLUS_OFF_HELP:return "Disable Hi+ (Standard Hi)";
+    case G4MENU_STRID_LOOK_FL2:             return "FL2";
+    case G4MENU_STRID_LOOK_FL3:             return "FL3";
     default:                                return NULL;
     }
 }
@@ -214,11 +244,13 @@ static inline void g4menu_reset_state_for_test(void)
     __atomic_store_n(&g4menu_cached_vis_val, 1u, __ATOMIC_RELEASE);
     g4menu_app_base = 0u;
     g4menu_custom_items_installed = 0;
+    g4menu_fl23_ui_installed = 0;
     memset(&g4menu_cokee_ops, 0, sizeof(g4menu_cokee_ops));
     memset(g4menu_cloned_desc_liro, 0, sizeof(g4menu_cloned_desc_liro));
     memset(g4menu_cloned_opts_liro, 0, sizeof(g4menu_cloned_opts_liro));
     memset(g4menu_cloned_desc_hiplus, 0, sizeof(g4menu_cloned_desc_hiplus));
     memset(g4menu_cloned_opts_hiplus, 0, sizeof(g4menu_cloned_opts_hiplus));
+    memset(g4menu_fl23_opt_meta, 0, sizeof(g4menu_fl23_opt_meta));
     pthread_mutex_lock(&g4menu_state_mu);
     memset(g4menu_thread_states, 0, sizeof(g4menu_thread_states));
     g4menu_state_next_evict = 0u;
@@ -227,6 +259,7 @@ static inline void g4menu_reset_state_for_test(void)
     g4menu_orig_text_sprite_set_str_id = NULL;
     g4menu_orig_text_sprite_set_str_cstr = NULL;
     g4menu_orig_text_sprite_set_dict = NULL;
+    g4menu_orig_look_widget_id = NULL;
     g4menu_custom_got_hook_cb = NULL;
 }
 
@@ -588,6 +621,133 @@ static inline int g4menu_install_custom_items(uintptr_t app_base)
 #endif
 }
 
+static uint32_t g4menu_hook_look_widget_id(void *self, uint32_t look_opt)
+{
+    if (look_opt == 10u || look_opt == 11u) {
+        return G4MENU_LOOK_WIDGET_ID_FL;
+    }
+    return g4menu_orig_look_widget_id ? g4menu_orig_look_widget_id(self, look_opt) : 0x23a7u;
+}
+
+static inline int g4menu_patch_fl23_bounds_checked(uint16_t *p_cmp10, uint16_t *p_cmp9, uint16_t *p_mov9, int do_mprotect)
+{
+    if (!p_cmp10 || !p_cmp9 || !p_mov9) {
+        return -1;
+    }
+    if (*p_cmp10 != 0x2c0au || *p_cmp9 != 0x2c09u || *p_mov9 != 0x2409u) {
+        return -2;
+    }
+    if (do_mprotect) {
+        uintptr_t lo = (uintptr_t)p_cmp10 & ~(uintptr_t)4095u;
+        uintptr_t hi = ((uintptr_t)p_mov9 + 4096u) & ~(uintptr_t)4095u;
+        if (mprotect((void *)lo, hi - lo + 4096u, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            return -3;
+        }
+    }
+    *p_cmp10 = 0x2c0cu;
+    *p_cmp9  = 0x2c0bu;
+    *p_mov9  = 0x240bu;
+    if (do_mprotect) {
+        __builtin___clear_cache((char *)p_cmp10, (char *)(p_mov9 + 1));
+    }
+    return 0;
+}
+
+static inline int g4menu_install_fl23_look_ui(uintptr_t app_base)
+{
+    if (app_base == 0u) {
+        return -1;
+    }
+    if (g4menu_fl23_ui_installed != 0) {
+        return 0;
+    }
+    if (g4menu_custom_got_hook_cb != NULL) {
+        g4menu_apply_got_slot(app_base, G4MENU_APPFW_GOT_LOOK_ORDER,
+                              (void *)g4menu_fl23_look_order, "appFw.so GOT[LookOrder_02ebf3fc]");
+        g4menu_apply_got_slot(app_base, G4MENU_APPFW_GOT_LOOK_UXC_NAMES,
+                              (void *)g4menu_fl23_look_uxc_names, "appFw.so GOT[LookUxcNames_02dda568]");
+        g4menu_apply_got_slot(app_base, G4MENU_APPFW_GOT_LOOK_OPT_META,
+                              (void *)g4menu_fl23_opt_meta, "appFw.so GOT[LookOptMeta_02ebf650]");
+        g4menu_fl23_ui_installed = 1;
+        return 3;
+    }
+#if UINTPTR_MAX != 0xffffffffu
+    (void)g4menu_fl23_opt_meta;
+    (void)g4menu_fl23_look_order;
+    (void)g4menu_fl23_look_uxc_names;
+    return 0;
+#else
+    int got_cnt = 0;
+    int bounds_ok = 0;
+    int wid_ok = 0;
+    int boxes_ok = 0;
+
+    const uint32_t *src_meta = (const uint32_t *)(app_base + G4MENU_APPFW_OFF_LOOK_OPT_META);
+    if (src_meta[9] == 9u && src_meta[11] == 0x0200a307u) {
+        memcpy(g4menu_fl23_opt_meta, src_meta, sizeof(g4menu_fl23_opt_meta));
+        g4menu_fl23_opt_meta[9] = 11u;
+        g4menu_apply_got_slot(app_base, G4MENU_APPFW_GOT_LOOK_OPT_META,
+                              (void *)g4menu_fl23_opt_meta, "appFw.so GOT[LookOptMeta_02ebf650]");
+        got_cnt++;
+    } else {
+        logf_("G4_MENU_WARN: LookOptMeta (+0x%x) 签名不匹配 (max=%u str=0x%x)",
+              G4MENU_APPFW_OFF_LOOK_OPT_META, src_meta[9], src_meta[11]);
+    }
+    g4menu_apply_got_slot(app_base, G4MENU_APPFW_GOT_LOOK_ORDER,
+                          (void *)g4menu_fl23_look_order, "appFw.so GOT[LookOrder_02ebf3fc]");
+    g4menu_apply_got_slot(app_base, G4MENU_APPFW_GOT_LOOK_UXC_NAMES,
+                          (void *)g4menu_fl23_look_uxc_names, "appFw.so GOT[LookUxcNames_02dda568]");
+    got_cnt += 2;
+
+    if (g4menu_patch_fl23_bounds_checked(
+            (uint16_t *)(app_base + G4MENU_APPFW_OFF_CHANGE_LOOK_CMP10),
+            (uint16_t *)(app_base + G4MENU_APPFW_OFF_CHANGE_LOOK_CMP9),
+            (uint16_t *)(app_base + G4MENU_APPFW_OFF_CHANGE_LOOK_MOV9), 1) == 0) {
+        bounds_ok = 1;
+    } else {
+        logf_("G4_MENU_WARN: change_creative_look_option_look 上界指令不匹配，跳过放宽");
+    }
+
+#if defined(G4HOST_CORE_HOOK_H) && defined(__arm__)
+    {
+        uintptr_t wid_va = app_base + G4MENU_APPFW_OFF_LOOK_WIDGET_ID;
+        static const uint8_t exp_wid[8] = {
+            0x09u, 0x29u, 0x80u, 0xb5u, 0x00u, 0xafu, 0x04u, 0xd8u
+        };
+        if (memcmp((const void *)wid_va, exp_wid, 8u) == 0) {
+            g4menu_orig_look_widget_id = (g4menu_look_widget_id_fn_t)g4hook_make_thumb_trampoline_8(
+                wid_va, (void *)g4menu_hook_look_widget_id, "appFw:look_widget_id_0197db0c");
+            if (g4menu_orig_look_widget_id != NULL) {
+                wid_ok = 1;
+            }
+        } else {
+            logf_("G4_MENU_WARN: look_widget_id (+0x%x) 前言不匹配，跳过挂钩",
+                  G4MENU_APPFW_OFF_LOOK_WIDGET_ID);
+        }
+    }
+#endif
+
+    {
+        volatile uint32_t *b5 = (volatile uint32_t *)(app_base + G4MENU_APPFW_OFF_MENU_BOX5_STRID);
+        volatile uint32_t *b6 = (volatile uint32_t *)(app_base + G4MENU_APPFW_OFF_MENU_BOX6_STRID);
+        if (*b5 == 0x0200a302u && *b6 == 0x0200a302u) {
+            uintptr_t plo = (uintptr_t)b5 & ~(uintptr_t)4095u;
+            uintptr_t phi = (uintptr_t)b6 & ~(uintptr_t)4095u;
+            if (mprotect((void *)plo, (phi - plo) + 4096u, PROT_READ | PROT_WRITE) == 0) {
+                *b5 = G4MENU_STRID_LOOK_FL2;
+                *b6 = G4MENU_STRID_LOOK_FL3;
+                boxes_ok = 2;
+            }
+        }
+    }
+
+    g4menu_fl23_ui_installed = 1;
+    logf_("G4_MENU: FL2/FL3 创意外观扩展已挂载 (got=%d bounds=%d wid=%d boxes=%d)",
+          got_cnt, bounds_ok, wid_ok, boxes_ok);
+    return got_cnt;
+#endif
+}
+
 static inline void g4menu_install_hooks(uintptr_t app_base, uintptr_t ob5_base)
 {
     if (app_base == 0u) {
@@ -661,6 +821,7 @@ static inline void g4menu_install_hooks(uintptr_t app_base, uintptr_t ob5_base)
     if (g4menu_custom_got_hook_cb == NULL) {
         (void)g4menu_install_custom_items(app_base);
     }
+    (void)g4menu_install_fl23_look_ui(app_base);
 }
 
 static inline int g4menu_unlock_vis_entry(uintptr_t app_base, uintptr_t vis_off, uint8_t vis_val, int num_opts, uint8_t *out_prev)

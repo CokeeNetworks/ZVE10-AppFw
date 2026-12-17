@@ -71,9 +71,9 @@ def test_liro_blob_build_matches_committed_header() -> None:
         assert (addr & 1) == 1 and code_vma <= addr < hi
 
 
-def test_liro_builtin_looks_header_has_all_10_gen5_presets() -> None:
+def test_liro_builtin_looks_header_has_all_12_gen5_presets() -> None:
     looks_h = (SRC_DIR / "g4host_bridge_isp_liro_looks.h").read_text(encoding="utf-8")
-    assert "#define G4LIRO_PRESET_COUNT 10u" in looks_h
+    assert "#define G4LIRO_PRESET_COUNT 12u" in looks_h
     for name, wire in [
         ("ST", "0x00u"),
         ("VV", "0x01u"),
@@ -85,6 +85,8 @@ def test_liro_builtin_looks_header_has_all_10_gen5_presets() -> None:
         ("SH", "0x12u"),
         ("BW", "0x05u"),
         ("SE", "0x0du"),
+        ("FL2", "0x13u"),
+        ("FL3", "0x14u"),
     ]:
         assert f'"{name}", {wire}' in looks_h
 

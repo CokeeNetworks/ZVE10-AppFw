@@ -102,7 +102,7 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4ISP_4074_OFF_FADE             0x6bbu
 #define G4ISP_4074_OFF_FINENESS         0x6c4u
 #define G4ISP_4074_OFF_CLARITY          0x6cdu
-#define G4ISP_LOOK_RECIPE_COUNT         8u
+#define G4ISP_LOOK_RECIPE_COUNT         10u
 #define G4ISP_MSGID_SET_WB_MODE_CMD     95u          /* 0x5f: 设置白平衡模式 */
 #define G4ISP_MSGID_SET_WB_MODE_CMP     96u          /* 0x60: 设置白平衡完成 */
 #define G4ISP_MSGID_SET_WB_SHIFT_CMD    97u          /* 0x61: 设置白平衡偏移 */
@@ -122,6 +122,8 @@ enum G4IspG5LookWireId {
     G4ISP_G5_WIRE_VV2 = 0x10u, /* Vivid 2 (VV2) */
     G4ISP_G5_WIRE_IN  = 0x11u, /* Instant (拍立得 IN) */
     G4ISP_G5_WIRE_SH  = 0x12u, /* Soft Highkey (柔和高调 SH) */
+    G4ISP_G5_WIRE_FL2 = 0x13u, /* Film 2 (怀旧胶片 FL2, ASTRA 扩展) */
+    G4ISP_G5_WIRE_FL3 = 0x14u, /* Film 3 (冷调胶片 FL3, ASTRA 扩展) */
     G4ISP_G5_WIRE_OFF = 0xffu  /* Off */
 };
 
@@ -476,6 +478,8 @@ static inline int g4isp_normalize_color_mode_wire(uint8_t *code) {
         case G4ISP_G5_WIRE_VV2: mapped = G4ISP_G4_COLOR_CLEAR; break; /* G5 VV2 (0x10) -> G4 CLEAR (0x06), 与 VV(0x01) 区分 */
         case G4ISP_G5_WIRE_IN:  mapped = G4ISP_G4_COLOR_LIGHT; break; /* G5 IN  (0x11) -> G4 LIGHT (0x08) */
         case G4ISP_G5_WIRE_SH:  mapped = G4ISP_G4_COLOR_CLEAR; break; /* G5 SH  (0x12) -> G4 CLEAR (0x06) */
+        case G4ISP_G5_WIRE_FL2: mapped = G4ISP_G4_COLOR_DEEP;  break; /* G5 FL2 (0x13) -> G4 DEEP  (0x07), 严禁原生越界下发 */
+        case G4ISP_G5_WIRE_FL3: mapped = G4ISP_G4_COLOR_DEEP;  break; /* G5 FL3 (0x14) -> G4 DEEP  (0x07), 严禁原生越界下发 */
         default: return 0;
     }
     *code = mapped;
@@ -555,6 +559,10 @@ static const g4isp_pp_recipe_t g4isp_builtin_look_recipes[G4ISP_LOOK_RECIPE_COUN
     { G4ISP_PP_CM_PRO,           { 0, 0, 0, 0, 0, 0 },  -6,  0,  2, 0u,  2, G4ISP_PP_GAMMA_ITU709, 0u, 4u, 1u, 8u, 0, 1u, -2 },
     /* [7] VV (Vivid): 经典高反差厚重鲜艳 (MOVIE=5, STILL=5) */
     { G4ISP_PP_CM_MOVIE,         { 3, 1, 2, 0, 2, 1 },   9,  1, -4, 2u, -3, G4ISP_PP_GAMMA_STILL,  0u, 4u, 1u, 8u, 0, 1u,  1 },
+    /* [8] FL2 (Film 2): 暖调柔焦怀旧胶片兜底配方 (PRO=3, CINE2=7) */
+    { G4ISP_PP_CM_PRO,           { 1, 2, -1, 1, -1, 2 }, -8, 1,  3, 0u,  3, G4ISP_PP_GAMMA_CINE2,  0u, 4u, 1u, 8u, 0, 1u, -3 },
+    /* [9] FL3 (Film 3): 冷调高反差胶片兜底配方 (CINEMA=7, CINE1=6) */
+    { G4ISP_PP_CM_CINEMA,        { 3, 0, 4, 3, -1, 1 },  4, -2, -5, 2u, -4, G4ISP_PP_GAMMA_CINE1,  0u, 4u, 1u, 8u, 0, 1u,  0 },
 };
 
 static g4isp_pp_recipe_t g4isp_look_recipes[G4ISP_LOOK_RECIPE_COUNT] = {
@@ -566,6 +574,8 @@ static g4isp_pp_recipe_t g4isp_look_recipes[G4ISP_LOOK_RECIPE_COUNT] = {
     { G4ISP_PP_CM_MOVIE,         { 1, 0, 0, 0, 1, -1 },  0, -1,  1, 1u,  1, G4ISP_PP_GAMMA_MOVIE,  0u, 4u, 1u, 8u, 0, 1u, -2 },
     { G4ISP_PP_CM_PRO,           { 0, 0, 0, 0, 0, 0 },  -6,  0,  2, 0u,  2, G4ISP_PP_GAMMA_ITU709, 0u, 4u, 1u, 8u, 0, 1u, -2 },
     { G4ISP_PP_CM_MOVIE,         { 3, 1, 2, 0, 2, 1 },   9,  1, -4, 2u, -3, G4ISP_PP_GAMMA_STILL,  0u, 4u, 1u, 8u, 0, 1u,  1 },
+    { G4ISP_PP_CM_PRO,           { 1, 2, -1, 1, -1, 2 }, -8, 1,  3, 0u,  3, G4ISP_PP_GAMMA_CINE2,  0u, 4u, 1u, 8u, 0, 1u, -3 },
+    { G4ISP_PP_CM_CINEMA,        { 3, 0, 4, 3, -1, 1 },  4, -2, -5, 2u, -4, G4ISP_PP_GAMMA_CINE1,  0u, 4u, 1u, 8u, 0, 1u,  0 },
 };
 
 static inline void g4isp_reset_look_recipes(void)
@@ -589,6 +599,8 @@ static inline int g4isp_look_slot_from_wire(uint8_t g5_look_wire)
         case (uint8_t)G4ISP_G5_WIRE_PT:  return 5;
         case (uint8_t)G4ISP_G5_WIRE_NT:  return 6;
         case (uint8_t)G4ISP_G5_WIRE_VV:  return 7;
+        case (uint8_t)G4ISP_G5_WIRE_FL2: return 8;
+        case (uint8_t)G4ISP_G5_WIRE_FL3: return 9;
         default:                         return -1; /* BW(0x05)/SE(0x0d)/OFF(0xff) 保持四代原生黑白/棕褐通道 */
     }
 }
@@ -779,7 +791,8 @@ static inline int g4isp_load_custom_look_recipes_from_sd(const char *sd_root)
     if (!sd_root || !*sd_root) return 0;
     static const char * const k_names[G4ISP_LOOK_RECIPE_COUNT] = {
         "fl.ini", "vv2.ini", "in.ini", "sh.ini",
-        "st.ini", "pt.ini", "nt.ini", "vv.ini"
+        "st.ini", "pt.ini", "nt.ini", "vv.ini",
+        "fl2.ini", "fl3.ini"
     };
     int loaded = 0;
     for (uint32_t i = 0u; i < G4ISP_LOOK_RECIPE_COUNT; i++) {
@@ -1371,6 +1384,22 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
     return 0;
 }
 
+/* appFw.so @ 0x02b464c4u -> infra_wrapper_imaging::detail::set_color_mode_i(style_plus, look_opt, out_msg) */
+#define G4ISP_APPFW_OFF_SET_COLOR_MODE_I 0x02b464c4u
+
+typedef void (*g4isp_set_color_mode_i_fn_t)(uint32_t style_plus, uint32_t look_opt, uint8_t *out_msg);
+static g4isp_set_color_mode_i_fn_t g_orig_g4isp_set_color_mode_i = NULL;
+
+static void g4isp_hook_set_color_mode_i(uint32_t style_plus, uint32_t look_opt, uint8_t *out_msg) {
+    if (style_plus != 0x10u && out_msg != NULL && (look_opt == 10u || look_opt == 11u)) {
+        *out_msg = (look_opt == 10u) ? (uint8_t)G4ISP_G5_WIRE_FL2 : (uint8_t)G4ISP_G5_WIRE_FL3;
+        return;
+    }
+    if (g_orig_g4isp_set_color_mode_i != NULL) {
+        g_orig_g4isp_set_color_mode_i(style_plus, look_opt, out_msg);
+    }
+}
+
 /* -------------------------------------------------------------------------
  * 对外接口：ISP 桥接层初始化入口
  * ------------------------------------------------------------------------- */
@@ -1400,6 +1429,23 @@ static inline void init_bridge_isp(uintptr_t app_base, uintptr_t libobj_base) {
         } else {
             logf_("G4ISP: send_and_wait_cmp_i 指令前言不匹配，尝试安装直接绝对跳转...");
             patch_thumb_jump((void *)target_va, (void *)g4isp_hook_send_and_wait_cmp, "appFw:send_and_wait_cmp_i");
+        }
+
+        /* 无条件安装 set_color_mode_i 跳板，保证即使安全模式启动也不因已持久化的 look=10/11 断言崩溃 */
+        uintptr_t scm_va = app_base + G4ISP_APPFW_OFF_SET_COLOR_MODE_I;
+        static const unsigned char exp_set_cm[8] = {
+            0x10u, 0x28u, 0x2du, 0xe9u, 0xf0u, 0x41u, 0x00u, 0xafu
+        };
+        if (memcmp((const void *)scm_va, exp_set_cm, 8) == 0) {
+            g_orig_g4isp_set_color_mode_i = (g4isp_set_color_mode_i_fn_t)make_thumb_trampoline_8(
+                scm_va, (void *)g4isp_hook_set_color_mode_i, "appFw:set_color_mode_i");
+            if (g_orig_g4isp_set_color_mode_i != NULL) {
+                logf_("G4ISP: 成功挂钩 set_color_mode_i (0x%lx) -> 放行 FL2(10->0x13) / FL3(11->0x14)",
+                      (unsigned long)scm_va);
+            }
+        } else {
+            logf_("G4ISP_WARN: set_color_mode_i (0x%lx) 前言不匹配，跳过 FL2/FL3 wire 放行跳板",
+                  (unsigned long)scm_va);
         }
     }
 

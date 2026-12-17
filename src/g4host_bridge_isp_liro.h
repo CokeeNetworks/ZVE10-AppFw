@@ -287,6 +287,8 @@ static inline int g4liro_slot_from_g5_wire(uint8_t g5_wire)
         case 0x12u: return 7; /* SH */
         case 0x05u: return 8; /* BW */
         case 0x0du: return 9; /* SE */
+        case 0x13u: return 10; /* FL2 */
+        case 0x14u: return 11; /* FL3 */
         default:    return -1;
     }
 }
@@ -315,6 +317,8 @@ static inline int g4liro_slot_from_look_id(const char *ident)
         { "zve10m2-sh",  7 }, { "zv1m2-sh",  7 }, { "sony-sh",  7 }, { "sh",  7 },
         { "zve10m2-bw",  8 }, { "zv1m2-bw",  8 }, { "sony-bw",  8 }, { "bw",  8 },
         { "zve10m2-se",  9 }, { "zv1m2-se",  9 }, { "sony-se",  9 }, { "se",  9 },
+        { "zve10m2-fl2", 10 }, { "zv1m2-fl2", 10 }, { "fx2-fl2", 10 }, { "a7m4-fl2", 10 }, { "sony-fl2", 10 }, { "fl2", 10 },
+        { "zve10m2-fl3", 11 }, { "zv1m2-fl3", 11 }, { "fx2-fl3", 11 }, { "a7m4-fl3", 11 }, { "sony-fl3", 11 }, { "fl3", 11 },
     };
     for (size_t i = 0u; i < sizeof(k_map) / sizeof(k_map[0]); i++) {
         if (g4liro_str_eq_ci(ident, k_map[i].alias)) {

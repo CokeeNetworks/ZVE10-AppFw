@@ -93,6 +93,14 @@ static inline void g4backup_set_write_cb(g4backup_write_cb_t cb) { g4backup_writ
 #define G4BACKUP_MYMENU_ITEM_COKEE_LIRO      0x00000116u /* Cokee 克隆项: LIRO Creative Look (劫持 0x0116) */
 #define G4BACKUP_MYMENU_ITEM_COKEE_HIPLUS    0x00000123u /* Cokee 克隆项: Hi+ Burst 11fps (劫持 0x0123) */
 #define G4BACKUP_MYMENU_ITEM_SHUTTER_SPEED   0x0000015cu /* 快门速度 (0x0200a6dd) */
+#define G4BACKUP_BKID_CREATIVE_LOOK_OPT_14       0x02cf0cd4u /* BKID_APP_creative_look_option_look14 (1B) */
+#define G4BACKUP_BKID_CREATIVE_LOOK_OPT_15       0x02cf0cd6u /* BKID_APP_creative_look_option_look15 (1B) */
+#define G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_14 0x02cf0fb1u /* BKID_APP_creative_look_option_look_still14 (1B) */
+#define G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_15 0x02cf0fb3u /* BKID_APP_creative_look_option_look_still15 (1B) */
+#define G4BACKUP_BKID_CREATIVE_LOOK_OPT_MOVIE_14 0x02cf0fd1u /* BKID_APP_creative_look_option_look_movie14 (1B) */
+#define G4BACKUP_BKID_CREATIVE_LOOK_OPT_MOVIE_15 0x02cf0fd3u /* BKID_APP_creative_look_option_look_movie15 (1B) */
+#define G4BACKUP_CREATIVE_LOOK_VAL_FL2           10u         /* FL2 内层枚举值 */
+#define G4BACKUP_CREATIVE_LOOK_VAL_FL3           11u         /* FL3 内层枚举值 */
 #define G4BACKUP_BKID_MPR_EXT_RTM             0x02f90014u /* xavcsMovieMeta::Init: 1B, 0=标准RTM(0x1200/0x1400), 1=扩展(+0x7800) */
 #define G4BACKUP_BKID_MPR_RESUME_TBL_A        0x02f90016u /* capidtbl 恢复缓存表，不落盘 */
 #define G4BACKUP_BKID_MPR_RESUME_REQ          0x02f90017u /* capidtbl 恢复请求标志，不落盘 */
@@ -416,6 +424,20 @@ static inline int g4backup_get_virtual_default_locked(uint32_t id, uint8_t out_v
         if (item_id != 0u) {
             if (out_val) g4backup_put_le32(out_val, item_id);
             if (out_sz)  *out_sz = 4u;
+            return 1;
+        }
+        if (id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_14 ||
+            id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_14 ||
+            id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_MOVIE_14) {
+            if (out_val) { memset(out_val, 0, 4u); out_val[0] = (uint8_t)G4BACKUP_CREATIVE_LOOK_VAL_FL2; }
+            if (out_sz)  *out_sz = 1u;
+            return 1;
+        }
+        if (id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_15 ||
+            id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_15 ||
+            id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_MOVIE_15) {
+            if (out_val) { memset(out_val, 0, 4u); out_val[0] = (uint8_t)G4BACKUP_CREATIVE_LOOK_VAL_FL3; }
+            if (out_sz)  *out_sz = 1u;
             return 1;
         }
     }
@@ -1252,6 +1274,12 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                         else if (it->id == G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST) vname = "ntsc_pal_selector_dst";
                         else if (it->id >= G4BACKUP_BKID_MYMENU_G1_SLOT0 &&
                                  it->id <= G4BACKUP_BKID_MYMENU_G1_SLOT6) vname = "cokee_mymenu";
+                        else if (it->id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_14 ||
+                                 it->id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_15 ||
+                                 it->id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_14 ||
+                                 it->id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_15 ||
+                                 it->id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_MOVIE_14 ||
+                                 it->id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_MOVIE_15) vname = "fl2_fl3_look_default";
                         uint32_t log_v = (def_sz >= 4u)
                             ? ((uint32_t)def_buf[0] | ((uint32_t)def_buf[1] << 8) |
                                ((uint32_t)def_buf[2] << 16) | ((uint32_t)def_buf[3] << 24))

@@ -4526,6 +4526,157 @@ static void test_ble_adv_spoof_u0(void)
     g4usb_reset_ptp_spoof_for_test();
 }
 
+/* 60. FL2/FL3 创意外观扩展：set_color_mode_i、0x4039/0x4074 清洗、LIRO 12槽、g4menu 扩表、BKID 默认值 */
+static uint32_t g_mock_scm_orig_calls = 0u;
+static uint32_t g_mock_scm_last_style = 0u;
+static uint32_t g_mock_scm_last_look  = 0u;
+
+static void mock_orig_set_color_mode_i(uint32_t style_plus, uint32_t look_opt, uint8_t *out_msg)
+{
+    g_mock_scm_orig_calls++;
+    g_mock_scm_last_style = style_plus;
+    g_mock_scm_last_look  = look_opt;
+    if (out_msg != NULL) {
+        *out_msg = (style_plus == 0x10u) ? 0xffu : (uint8_t)(look_opt & 0xffu);
+    }
+}
+
+static uint32_t g_mock_wid_orig_calls = 0u;
+static uint32_t mock_orig_look_widget_id(void *self, uint32_t look_opt)
+{
+    (void)self;
+    g_mock_wid_orig_calls++;
+    return 0x000006a3u + look_opt;
+}
+
+static int mock_g4_nread_miss(uint32_t id, void *buf, uint32_t size)
+{
+    (void)id; (void)buf; (void)size;
+    return -1;
+}
+
+static void test_creative_look_fl2_fl3_expansion(void)
+{
+    /* (a) set_color_mode_i 仅放行 look=10->0x13 (FL2) 和 look=11->0x14 (FL3) */
+    g_orig_g4isp_set_color_mode_i = mock_orig_set_color_mode_i;
+    g_mock_scm_orig_calls = 0u;
+    uint8_t out_cm = 0u;
+    g4isp_hook_set_color_mode_i(14u, 10u, &out_cm);
+    TEST_ASSERT(out_cm == (uint8_t)G4ISP_G5_WIRE_FL2 && g_mock_scm_orig_calls == 0u);
+    g4isp_hook_set_color_mode_i(15u, 11u, &out_cm);
+    TEST_ASSERT(out_cm == (uint8_t)G4ISP_G5_WIRE_FL3 && g_mock_scm_orig_calls == 0u);
+    g4isp_hook_set_color_mode_i(0x10u, 10u, &out_cm);
+    TEST_ASSERT(out_cm == 0xffu && g_mock_scm_orig_calls == 1u);
+    g4isp_hook_set_color_mode_i(5u, 5u, &out_cm);
+    TEST_ASSERT(out_cm == 5u && g_mock_scm_orig_calls == 2u);
+    g_orig_g4isp_set_color_mode_i = NULL;
+
+    /* (b) Gen4 安全洗码 + PP 兜底配方绝不让 0x13/0x14 原始泄漏 */
+    uint8_t w = (uint8_t)G4ISP_G5_WIRE_FL2;
+    TEST_ASSERT(g4isp_normalize_color_mode_wire(&w) == 1 && w == (uint8_t)G4ISP_G4_COLOR_DEEP);
+    w = (uint8_t)G4ISP_G5_WIRE_FL3;
+    TEST_ASSERT(g4isp_normalize_color_mode_wire(&w) == 1 && w == (uint8_t)G4ISP_G4_COLOR_DEEP);
+    uint8_t pp[G4ISP_PP_MSG_SIZE];
+    memset(pp, 0, sizeof(pp));
+    uint8_t seq[4] = { 1u, 2u, 3u, 4u };
+    TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b((uint8_t)G4ISP_G5_WIRE_FL2, pp, seq) == 1 && pp[0x35u] == 1u);
+    memset(pp, 0, sizeof(pp));
+    TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b((uint8_t)G4ISP_G5_WIRE_FL3, pp, seq) == 1 && pp[0x35u] == 1u);
+
+    /* (c) LIRO 12 槽线码/别名映射 + SD ZVLOOK01 覆写 fl2/fl3 + 0x4074 自动归零 STD(0) */
+    g4liro_reset_presets();
+    TEST_ASSERT(G4LIRO_PRESET_COUNT == 12u);
+    TEST_ASSERT(g4liro_slot_from_g5_wire(0x13u) == 10);
+    TEST_ASSERT(g4liro_slot_from_g5_wire(0x14u) == 11);
+    TEST_ASSERT(strcmp(g4liro_name_from_g5_wire(0x13u), "FL2") == 0);
+    TEST_ASSERT(strcmp(g4liro_name_from_g5_wire(0x14u), "FL3") == 0);
+    TEST_ASSERT(g4liro_slot_from_look_id("fl2") == 10 && g4liro_slot_from_look_id("zve10m2-fl2") == 10);
+    TEST_ASSERT(g4liro_slot_from_look_id("fl3") == 11 && g4liro_slot_from_look_id("fx2-fl3") == 11);
+    for (int sl = 10; sl <= 11; sl++) {
+        for (size_t k = 1u; k < 96u; k++) {
+            TEST_ASSERT(g_g4liro_presets[sl].ec_sub0_y96[k] >= g_g4liro_presets[sl].ec_sub0_y96[k - 1u]);
+            TEST_ASSERT(g_g4liro_presets[sl].ec_sub1_y96[k] >= g_g4liro_presets[sl].ec_sub1_y96[k - 1u]);
+        }
+        TEST_ASSERT(g_g4liro_presets[sl].ec_sub0_y96[95] <= 65500u);
+        TEST_ASSERT(g_g4liro_presets[sl].ec_sub1_y96[95] <= 65500u);
+    }
+
+    test_liro_mock_mem_t *mem = (test_liro_mock_mem_t *)calloc(1u, sizeof(*mem));
+    TEST_ASSERT(mem != NULL);
+    test_liro_seed_stock_mock(mem);
+    g4liro_phys_ops_t ops = { test_liro_phys_read, test_liro_phys_write_verify };
+    g4liro_set_phys_ops(&ops, mem);
+    memset(&g_g4isp_ctx, 0, sizeof(g_g4isp_ctx));
+
+    uint8_t msg4074[0x720];
+    memset(msg4074, 0, sizeof(msg4074));
+    msg4074[G4ISP_4074_OFF_COLOR_MODE + 8u] = (uint8_t)G4ISP_G5_WIRE_FL2;
+    uint8_t raw_look = 0u;
+    int pp_app = 0, liro_act = 0;
+    g4isp_apply_creative_look_in_4074_ex(msg4074, sizeof(msg4074), 1, 1, &raw_look, &pp_app, &liro_act);
+    TEST_ASSERT(raw_look == 0x13u && liro_act == 1 && pp_app == 0);
+    TEST_ASSERT(msg4074[G4ISP_4074_OFF_COLOR_MODE + 8u] == (uint8_t)G4ISP_G4_COLOR_STD);
+
+    msg4074[G4ISP_4074_OFF_COLOR_MODE + 8u] = (uint8_t)G4ISP_G5_WIRE_FL3;
+    g4isp_apply_creative_look_in_4074_ex(msg4074, sizeof(msg4074), 1, 1, &raw_look, &pp_app, &liro_act);
+    TEST_ASSERT(raw_look == 0x14u && liro_act == 1 && pp_app == 0);
+    TEST_ASSERT(msg4074[G4ISP_4074_OFF_COLOR_MODE + 8u] == (uint8_t)G4ISP_G4_COLOR_STD);
+    TEST_ASSERT(g4liro_uninstall() == 0);
+    g4liro_set_phys_ops(NULL, NULL);
+    free(mem);
+
+    /* (d) g4menu FL2/FL3 扩表 GOT 挂载、哨兵串、图标放行与边界放宽指令检查 */
+    g4menu_reset_state_for_test();
+    g_mock_menu_got_cnt = 0u;
+    g4menu_custom_got_hook_cb = mock_menu_record_got_hook;
+    TEST_ASSERT(g4menu_install_fl23_look_ui((uintptr_t)0x55000000u) == 3);
+    TEST_ASSERT(g_mock_menu_got_cnt == 3u);
+    TEST_ASSERT(g_mock_menu_got_recs[0].got_off == G4MENU_APPFW_GOT_LOOK_ORDER);
+    TEST_ASSERT(g_mock_menu_got_recs[1].got_off == G4MENU_APPFW_GOT_LOOK_UXC_NAMES);
+    TEST_ASSERT(g_mock_menu_got_recs[2].got_off == G4MENU_APPFW_GOT_LOOK_OPT_META);
+    TEST_ASSERT(g4menu_fl23_look_order[10] == 10u && g4menu_fl23_look_order[11] == 11u);
+    TEST_ASSERT(g4menu_fl23_look_uxc_names[10] == G4MENU_STRID_LOOK_FL2);
+    TEST_ASSERT(g4menu_fl23_look_uxc_names[11] == G4MENU_STRID_LOOK_FL3);
+
+    g4menu_orig_text_sprite_set_str_id = mock_orig_set_str_id;
+    g4menu_orig_text_sprite_set_str_cstr = mock_orig_set_str_cstr;
+    g_mock_set_cstr_calls = 0;
+    void *spr = (void *)(uintptr_t)0x7777u;
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr, G4MENU_STRID_LOOK_FL2, 0u, 0u) == 0x303u);
+    TEST_ASSERT(g_mock_set_cstr_calls == 1 && strcmp(g_mock_set_cstr_last, "FL2") == 0);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr, G4MENU_STRID_LOOK_FL3, 0u, 0u) == 0x303u);
+    TEST_ASSERT(g_mock_set_cstr_calls == 2 && strcmp(g_mock_set_cstr_last, "FL3") == 0);
+
+    g4menu_orig_look_widget_id = mock_orig_look_widget_id;
+    g_mock_wid_orig_calls = 0u;
+    TEST_ASSERT(g4menu_hook_look_widget_id(NULL, 10u) == G4MENU_LOOK_WIDGET_ID_FL && g_mock_wid_orig_calls == 0u);
+    TEST_ASSERT(g4menu_hook_look_widget_id(NULL, 11u) == G4MENU_LOOK_WIDGET_ID_FL && g_mock_wid_orig_calls == 0u);
+    TEST_ASSERT(g4menu_hook_look_widget_id(NULL, 0u) == 0x6a3u && g_mock_wid_orig_calls == 1u);
+
+    uint16_t ins_cmp10 = 0x2c0au, ins_cmp9 = 0x2c09u, ins_mov9 = 0x2409u;
+    TEST_ASSERT(g4menu_patch_fl23_bounds_checked(&ins_cmp10, &ins_cmp9, &ins_mov9, 0) == 0);
+    TEST_ASSERT(ins_cmp10 == 0x2c0cu && ins_cmp9 == 0x2c0bu && ins_mov9 == 0x240bu);
+    TEST_ASSERT(g4menu_patch_fl23_bounds_checked(&ins_cmp10, &ins_cmp9, &ins_mov9, 0) == -2);
+
+    /* (e) Backup 虚拟默认预绑定 Custom Look 5 (14->FL2=10) / 6 (15->FL3=11) 及用户 KV 覆写优先 */
+    g4backup_reset_all_state_for_test();
+    g4backup_set_cokee_mymenu_default(1);
+    g4backup_orig_nread = mock_g4_nread_miss;
+    g4backup_orig_read = mock_g4_bk_read;
+    uint8_t v_opt14 = 0xffu, v_opt15 = 0xffu;
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_CREATIVE_LOOK_OPT_14, &v_opt14, 1u) == 1 && v_opt14 == 10u);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_14, &v_opt14, 1u) == 1 && v_opt14 == 10u);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_CREATIVE_LOOK_OPT_MOVIE_15, &v_opt15, 1u) == 1 && v_opt15 == 11u);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_CREATIVE_LOOK_OPT_15, &v_opt15, 1u) == 1 && v_opt15 == 11u);
+    uint8_t u_val = 5u;
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_CREATIVE_LOOK_OPT_14, &u_val) == 0);
+    v_opt14 = 0xffu;
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_CREATIVE_LOOK_OPT_14, &v_opt14, 1u) == 1 && v_opt14 == 5u);
+    g4backup_reset_all_state_for_test();
+    g4menu_reset_state_for_test();
+    g4liro_reset_presets();
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -5778,7 +5929,10 @@ int main(void)
     test_ble_adv_spoof_u0();
     printf("[PASS 59] Creators' App BLE 0x012D 广播伪装开关 (ble_spoof_u0 -> U0 + 0xC0) 校验通过\n");
 
+    test_creative_look_fl2_fl3_expansion();
+    printf("[PASS 60] FL2/FL3 创意外观扩展 (0x02b464c4 + LIRO 12槽 + g4menu + Custom Look 5/6 默认) 校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 59 项单元测试全部通过！===\n");
+    printf("=== 全部 60 项单元测试全部通过！===\n");
     return 0;
 }

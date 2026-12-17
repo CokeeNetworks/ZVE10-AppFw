@@ -734,13 +734,17 @@ def test_ntsc_pal_selector_parsing_and_report():
 
 def test_creative_look_liro_parsing_and_report():
     lines = [
+        "[R00000007-7 +1.100] G4ISP: 成功挂钩 set_color_mode_i (0x45b464c4) -> 放行 FL2(10->0x13) / FL3(11->0x14)",
         "[R00000007-7 +1.200] G4LIRO: 从 SD 包 '/mnt/sd/ASTRA/looks/02-sony-creative-11.bin' (ZVLOOK01) 覆写 9 档五代创意外观预设",
         "[R00000007-7 +2.100] G4LIRO: installed Thumb-2 LIRO (7240B @0x64724000, SHM @0x64720000, VTableA=7, VTableB=17)",
         "[R00000007-7 +2.110] G4LIRO: apply #1 reason=4074 look=FL(0x0f) bank=1 gen=1 ch=0xf flg=0xe sliders=[c=0 h=0 s=0 f=0 sat=0]",
         "[R00000007-7 +5.400] G4LIRO: mode=BYPASS #1 reason=live_4066 look=FL(0x0f) pp=1",
+        "[R00000007-7 +10.200] G4_MENU: FL2/FL3 创意外观扩展已挂载 (got=3 bounds=1 wid=1 boxes=2)",
     ]
     res = abl.analyze_lines(lines)
-    liro = res["creative_look"]["liro"]
+    clook = res["creative_look"]
+    assert clook["fl23_set_cm_hooked"] is True
+    liro = clook["liro"]
     assert liro["installed"] is True
     assert liro["apply_count"] == 1
     assert liro["bypass_count"] == 1
@@ -748,6 +752,11 @@ def test_creative_look_liro_parsing_and_report():
     assert liro["last_look"] == "FL(0x0f)"
     assert liro["last_mode"] == "BYPASS"
     assert liro["last_gen"] == 1
+    assert res["menu_sdgate"]["fl23_menu_ui_ready"] is True
+    assert res["menu_sdgate"]["fl23_menu_ui_detail"] == {"got": 3, "bounds": 1, "wid": 1, "boxes": 2}
+    text = abl.format_report(res)
+    assert "FL2/FL3 Wire Hook: set_color_mode_i hooked" in text
+    assert "fl23_ui=True" in text
     assert liro["fallback_reason"] is None
 
     text = abl.format_report(res)

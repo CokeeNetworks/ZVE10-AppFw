@@ -241,7 +241,7 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
 
     isp_src = (SRC_DIR / "g4host_bridge_isp.h").read_text(encoding="utf-8")
     assert re.search(r"G4ISP_PP_MSG_SIZE\s+54u", isp_src)
-    for tok in ("0x4066u", "0x17cu", "0x24eu", "pp_msg[0x35u] != 0u", "g4host_bridge_isp_liro.h"):
+    for tok in ("0x4066u", "0x17cu", "0x24eu", "pp_msg[0x35u] != 0u", "g4host_bridge_isp_liro.h", "0x02b464c4u"):
         assert tok in isp_src
 
     liro_shm = (SRC_DIR / "liro" / "g4isp_liro_shm.h").read_text(encoding="utf-8")
@@ -265,6 +265,8 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
         "0x02cf049au",
         "0x02cf0b71u",
         "0x02cf0b8au",
+        "0x02cf0cd4u",
+        "0x02cf0cd6u",
         "g4backup_was_store_present_at_boot",
     ):
         assert tok in backup_src
@@ -317,6 +319,12 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
         "G4MENU_ITEM_COKEE_HIPLUS_ID",
         "g4menu_install_custom_items",
         "g4menu_sync_emount_shutter_visibility",
+        "0x037dba70u",
+        "0x037bdefcu",
+        "0x037ad878u",
+        "0x0197db0cu",
+        "0x0200ffe8u",
+        "0x0200ffe9u",
     ):
         assert tok in menu_src
 

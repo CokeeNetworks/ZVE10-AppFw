@@ -215,6 +215,10 @@ RE_G4LIRO_BYPASS = re.compile(
     r"^mode=BYPASS\s+#(?P<seq>\d+)\s+reason=(?P<reason>\S+)\s+look=(?P<look>\S+)\s+pp=(?P<pp>-?\d+)"
 )
 RE_G4LIRO_SD_OVR = re.compile(r"覆写\s+(?P<cnt>\d+)\s+档")
+RE_G4ISP_SET_CM_HOOK = re.compile(r"G4ISP:\s*成功挂钩\s*set_color_mode_i\b")
+RE_G4_MENU_FL23_READY = re.compile(
+    r"G4_MENU:\s*FL2/FL3\s*创意外观扩展已挂载\s*\(got=(?P<got>\d+)\s+bounds=(?P<bounds>\d+)\s+wid=(?P<wid>\d+)\s+boxes=(?P<boxes>\d+)\)"
+)
 
 # 11. Cokee menu & SD gate patterns
 RE_SDGATE = re.compile(r"ASTRA_SDGATE:\s*(?P<msg>.+)")
@@ -573,6 +577,9 @@ def analyze_lines(
     liro_last_look: str | None = None
     liro_last_mode: str | None = None
     liro_last_gen: int | None = None
+    fl23_set_cm_hooked = False
+    fl23_menu_ui_ready = False
+    fl23_menu_ui_detail: dict[str, int] | None = None
 
     # 11. Cokee menu & SD gate state
     sdgate_events: list[dict[str, Any]] = []
@@ -1598,6 +1605,10 @@ def analyze_lines(
                 liro_fallback_reason = msg.split("-> safe bypass", 1)[0].strip()
             continue
 
+        if RE_G4ISP_SET_CM_HOOK.search(body):
+            fl23_set_cm_hooked = True
+            continue
+
         m = RE_LOOK_PP.search(body)
         if m:
             seq = int(m.group("seq"))
@@ -1669,6 +1680,17 @@ def analyze_lines(
         m = RE_G4_MENU_CUSTOM_READY.search(body)
         if m:
             g4_menu_custom_cloned_count = max(g4_menu_custom_cloned_count, int(m.group("cloned")))
+            continue
+
+        m = RE_G4_MENU_FL23_READY.search(body)
+        if m:
+            fl23_menu_ui_ready = True
+            fl23_menu_ui_detail = {
+                "got": int(m.group("got")),
+                "bounds": int(m.group("bounds")),
+                "wid": int(m.group("wid")),
+                "boxes": int(m.group("boxes")),
+            }
             continue
 
         m = RE_G4_MENU_COKEE_WR.search(body)
@@ -2137,6 +2159,7 @@ def analyze_lines(
             "fail_count": look_pp_fail_count,
             "failures": look_pp_failures,
             "last": look_pp_last,
+            "fl23_set_cm_hooked": fl23_set_cm_hooked,
             "liro": {
                 "installed": liro_installed,
                 "apply_count": liro_apply_count,
@@ -2154,6 +2177,8 @@ def analyze_lines(
             "sdgate_events": sdgate_events,
             "g4_menu_hook_ready": g4_menu_hook_ready,
             "g4_menu_custom_cloned_count": g4_menu_custom_cloned_count,
+            "fl23_menu_ui_ready": fl23_menu_ui_ready,
+            "fl23_menu_ui_detail": fl23_menu_ui_detail,
             "g4_menu_title_overrides": g4_menu_title_overrides,
             "g4_menu_shutter_unlock_count": len(g4_menu_shutter_unlocks),
             "g4_menu_shutter_unlocks": g4_menu_shutter_unlocks,
@@ -2550,7 +2575,7 @@ def format_report(report: dict[str, Any]) -> str:
         or liro.get("sd_override_count", 0) > 0
         or liro.get("fallback_reason")
     )
-    if clook["inject_count"] == 0 and not has_liro:
+    if clook["inject_count"] == 0 and not has_liro and not clook.get("fl23_set_cm_hooked"):
         out.append("  No G5_CAM_TX_LOOK_PP injections observed.")
     else:
         if clook["inject_count"] > 0:
@@ -2578,6 +2603,8 @@ def format_report(report: dict[str, Any]) -> str:
             )
             if liro.get("fallback_reason"):
                 out.append(f"  LIRO Fallback: {liro['fallback_reason']}")
+        if clook.get("fl23_set_cm_hooked"):
+            out.append("  FL2/FL3 Wire Hook: set_color_mode_i hooked (10->0x13, 11->0x14)")
 
     # 11. Cokee Menu & SD Gate
     out.append("\n[11] Cokee Menu & SD Gate")
@@ -2585,6 +2612,7 @@ def format_report(report: dict[str, Any]) -> str:
         msd["sdgate_count"] > 0
         or msd["g4_menu_hook_ready"]
         or msd["g4_menu_custom_cloned_count"] > 0
+        or msd.get("fl23_menu_ui_ready", False)
         or bool(msd["g4_menu_title_overrides"])
         or msd["g4_menu_shutter_unlock_count"] > 0
         or bool(msd["g4_menu_warnings"])
@@ -2601,6 +2629,7 @@ def format_report(report: dict[str, Any]) -> str:
             f"  ASTRA_SDGATE: {msd['sdgate_count']} (safe_mode={msd['sdgate_safe_mode']}) | "
             f"G4_MENU hook_ready={msd['g4_menu_hook_ready']} "
             f"cloned={msd['g4_menu_custom_cloned_count']}/2 "
+            f"fl23_ui={msd.get('fl23_menu_ui_ready', False)} "
             f"shutter_unlock={msd['g4_menu_shutter_unlock_count']} "
             f"warnings={len(msd['g4_menu_warnings'])}"
         )
