@@ -80,10 +80,28 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 
 /* 四代 DefObjCamera 消息 ID 与 CamUserIf COLOR_MODE / Picture Profile PID */
 #define G4ISP_PID_SET_COLOR_MODE        0x4039u      /* CamUserIf PID_SET_COLOR_MODE */
+#define G4ISP_PID_SET_CONTRAST          0x403au      /* CamUserIf PID_SET_CONTRAST (-9..+9) */
+#define G4ISP_PID_SET_SATURATION        0x403bu      /* CamUserIf PID_SET_SATURATION (-9..+9) */
+#define G4ISP_PID_SET_SHARPNESS         0x403cu      /* CamUserIf PID_SET_SHARPNESS (0..9) */
 #define G4ISP_PID_SET_PICTURE_PROFILE   0x4066u      /* CamUserIf PID_SET_PICTURE_PROFILE (54 B) */
+#define G4ISP_PID_SET_HIGHLIGHT         0x4172u      /* 五代独有 PID_SET_HIGHLIGHT (-9..+9) */
+#define G4ISP_PID_SET_SHADOW            0x4173u      /* 五代独有 PID_SET_SHADOW (-9..+9) */
+#define G4ISP_PID_SET_FADE              0x4174u      /* 五代独有 PID_SET_FADE (0..9) */
+#define G4ISP_PID_SET_FINENESS          0x4175u      /* 五代独有 PID_SET_FINENESS / Sharpness Range (1..5) */
+#define G4ISP_PID_SET_CLARITY           0x4176u      /* 五代独有 PID_SET_CLARITY (0..9) */
 #define G4ISP_PP_MSG_SIZE               54u
 #define G4ISP_4074_OFF_COLOR_MODE       0x17cu
+#define G4ISP_4074_OFF_CONTRAST         0x185u
+#define G4ISP_4074_OFF_SATURATION       0x18eu
+#define G4ISP_4074_OFF_SHARPNESS        0x197u
 #define G4ISP_4074_OFF_PP               0x24eu
+/* 五代 0x4074 未截断原包中的 5 项新增创意外观微调字段偏移 */
+#define G4ISP_4074_OFF_HIGHLIGHT        0x6a9u
+#define G4ISP_4074_OFF_SHADOW           0x6b2u
+#define G4ISP_4074_OFF_FADE             0x6bbu
+#define G4ISP_4074_OFF_FINENESS         0x6c4u
+#define G4ISP_4074_OFF_CLARITY          0x6cdu
+#define G4ISP_LOOK_RECIPE_COUNT         8u
 #define G4ISP_MSGID_SET_WB_MODE_CMD     95u          /* 0x5f: 设置白平衡模式 */
 #define G4ISP_MSGID_SET_WB_MODE_CMP     96u          /* 0x60: 设置白平衡完成 */
 #define G4ISP_MSGID_SET_WB_SHIFT_CMD    97u          /* 0x61: 设置白平衡偏移 */
@@ -91,12 +109,19 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4ISP_MSGID_SET_COLOR_MODE_CMD  135u         /* 0x87: 设置创意风格 (COLOR_MODE) */
 #define G4ISP_MSGID_SET_COLOR_MODE_CMP  136u         /* 0x88: 设置创意风格完成 */
 
-/* 五代独有创意外观 (Creative Look) PID_SET_COLOR_MODE(0x4039) 线码 (appFw.so + 0x02b464da TBB) */
+/* 五代创意外观 (Creative Look) PID_SET_COLOR_MODE(0x4039) 全部 10 档线码 (appFw.so + 0x02b464da TBB) */
 enum G4IspG5LookWireId {
-    G4ISP_G5_WIRE_FL  = 0x0fu, /* Film (胶片) */
-    G4ISP_G5_WIRE_VV2 = 0x10u, /* Vivid 2 */
-    G4ISP_G5_WIRE_IN  = 0x11u, /* Instant (拍立得) */
-    G4ISP_G5_WIRE_SH  = 0x12u  /* Soft Highkey (柔和高调) */
+    G4ISP_G5_WIRE_ST  = 0x00u, /* Standard (ST) */
+    G4ISP_G5_WIRE_VV  = 0x01u, /* Vivid (VV) */
+    G4ISP_G5_WIRE_NT  = 0x02u, /* Neutral (NT) */
+    G4ISP_G5_WIRE_PT  = 0x03u, /* Portrait (PT) */
+    G4ISP_G5_WIRE_BW  = 0x05u, /* Black & White (BW) */
+    G4ISP_G5_WIRE_SE  = 0x0du, /* Sepia (SE) */
+    G4ISP_G5_WIRE_FL  = 0x0fu, /* Film (胶片 FL) */
+    G4ISP_G5_WIRE_VV2 = 0x10u, /* Vivid 2 (VV2) */
+    G4ISP_G5_WIRE_IN  = 0x11u, /* Instant (拍立得 IN) */
+    G4ISP_G5_WIRE_SH  = 0x12u, /* Soft Highkey (柔和高调 SH) */
+    G4ISP_G5_WIRE_OFF = 0xffu  /* Off */
 };
 
 /* 四代创意风格 (Creative Style / COLOR_MODE) 0 起始线码 (libObj.so VALUEID_COLOR_*) */
@@ -142,6 +167,18 @@ typedef struct {
     uint8_t  blacklisted;
 } g4isp_vdf_cmd_state_t;
 
+typedef struct {
+    int8_t  contrast;
+    int8_t  highlight;
+    int8_t  shadow;
+    int8_t  fade;
+    int8_t  saturation;
+    int8_t  sharpness;
+    uint8_t sharpness_set;
+    int8_t  fineness;
+    int8_t  clarity;
+} g4isp_look_sliders_t;
+
 /* ISP 桥接状态上下文 */
 typedef struct {
     uintptr_t app_base;
@@ -163,6 +200,8 @@ typedef struct {
     uint32_t  lut_stub_count;
     uint8_t   active_g5_look_wire;
     uint8_t   user_pp_active;
+    uint8_t   synth_pp_active;
+    g4isp_look_sliders_t sliders;
     
     /* 当前生效色彩状态缓存 */
     uint32_t  cur_look_id;
@@ -470,7 +509,7 @@ typedef struct {
     int8_t  detail_level;      /* +0x21: -7..+7 */
 } g4isp_pp_recipe_t;
 
-static const g4isp_pp_recipe_t g4isp_builtin_look_recipes[4] = {
+static const g4isp_pp_recipe_t g4isp_builtin_look_recipes[G4ISP_LOOK_RECIPE_COUNT] = {
     /* [0] FL (Film): 胶片高对比冷暖分层 */
     { 3u, { 2, 1, 3, 2, -1, 1 }, -4, -1, -4, 1u, -3, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
     /* [1] VV2 (Vivid 2): 现代通透高饱和 */
@@ -479,13 +518,25 @@ static const g4isp_pp_recipe_t g4isp_builtin_look_recipes[4] = {
     { 2u, { -1, 2, -2, 2, -1, 2 }, -8, 2, 3, 0u, 3, 3u, 0u, 4u, 1u, 8u, 0, 1u, -3 },
     /* [3] SH (Soft Highkey): 柔和高调日系 */
     { 1u, { -1, 0, -2, -1, 1, -1 }, -6, -1, 5, 0u, 5, 4u, 0u, 4u, 1u, 8u, 0, 1u, -4 },
+    /* [4] ST (Standard): 五代标准色彩（干净通透、微调肤色/蓝天层次） */
+    { 1u, { 0, 0, 1, 0, 0, 0 }, 2, 0, 0, 1u, 0, 1u, 0u, 4u, 1u, 8u, 0, 1u, 0 },
+    /* [5] PT (Portrait): 五代人像（柔和肤色过渡与高光滚降） */
+    { 1u, { 1, 0, 0, 0, 1, -1 }, 0, -1, 1, 1u, 1, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
+    /* [6] NT (Neutral): 五代中性（低反差低饱和平顺影调） */
+    { 0u, { 0, 0, 0, 0, 0, 0 }, -6, 0, 2, 0u, 2, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
+    /* [7] VV (Vivid): 五代鲜艳（高饱和与明快反差） */
+    { 1u, { 1, 1, 2, 1, 1, 1 }, 6, 0, -1, 1u, -1, 1u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
 };
 
-static g4isp_pp_recipe_t g4isp_look_recipes[4] = {
+static g4isp_pp_recipe_t g4isp_look_recipes[G4ISP_LOOK_RECIPE_COUNT] = {
     { 3u, { 2, 1, 3, 2, -1, 1 }, -4, -1, -4, 1u, -3, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
     { 1u, { 2, 2, 3, 1, 1, 2 }, 10, 0, -1, 1u, -1, 1u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
     { 2u, { -1, 2, -2, 2, -1, 2 }, -8, 2, 3, 0u, 3, 3u, 0u, 4u, 1u, 8u, 0, 1u, -3 },
     { 1u, { -1, 0, -2, -1, 1, -1 }, -6, -1, 5, 0u, 5, 4u, 0u, 4u, 1u, 8u, 0, 1u, -4 },
+    { 1u, { 0, 0, 1, 0, 0, 0 }, 2, 0, 0, 1u, 0, 1u, 0u, 4u, 1u, 8u, 0, 1u, 0 },
+    { 1u, { 1, 0, 0, 0, 1, -1 }, 0, -1, 1, 1u, 1, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
+    { 0u, { 0, 0, 0, 0, 0, 0 }, -6, 0, 2, 0u, 2, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
+    { 1u, { 1, 1, 2, 1, 1, 1 }, 6, 0, -1, 1u, -1, 1u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
 };
 
 static inline void g4isp_reset_look_recipes(void)
@@ -493,13 +544,24 @@ static inline void g4isp_reset_look_recipes(void)
     memcpy(g4isp_look_recipes, g4isp_builtin_look_recipes, sizeof(g4isp_look_recipes));
 }
 
+static inline void g4isp_reset_look_sliders(void)
+{
+    memset(&g_g4isp_ctx.sliders, 0, sizeof(g_g4isp_ctx.sliders));
+}
+
 static inline int g4isp_look_slot_from_wire(uint8_t g5_look_wire)
 {
-    if (g5_look_wire >= (uint8_t)G4ISP_G5_WIRE_FL &&
-        g5_look_wire <= (uint8_t)G4ISP_G5_WIRE_SH) {
-        return (int)(g5_look_wire - (uint8_t)G4ISP_G5_WIRE_FL);
+    switch (g5_look_wire) {
+        case (uint8_t)G4ISP_G5_WIRE_FL:  return 0;
+        case (uint8_t)G4ISP_G5_WIRE_VV2: return 1;
+        case (uint8_t)G4ISP_G5_WIRE_IN:  return 2;
+        case (uint8_t)G4ISP_G5_WIRE_SH:  return 3;
+        case (uint8_t)G4ISP_G5_WIRE_ST:  return 4;
+        case (uint8_t)G4ISP_G5_WIRE_PT:  return 5;
+        case (uint8_t)G4ISP_G5_WIRE_NT:  return 6;
+        case (uint8_t)G4ISP_G5_WIRE_VV:  return 7;
+        default:                         return -1; /* BW(0x05)/SE(0x0d)/OFF(0xff) 保持四代原生黑白/棕褐通道 */
     }
-    return -1;
 }
 
 static inline void g4isp_init_pp_54b_defaults(uint8_t pp[G4ISP_PP_MSG_SIZE])
@@ -597,9 +659,12 @@ static inline void g4isp_parse_pp_recipe_buf(g4isp_pp_recipe_t *r, const char *b
 static inline int g4isp_load_custom_look_recipes_from_sd(const char *sd_root)
 {
     if (!sd_root || !*sd_root) return 0;
-    static const char * const k_names[4] = { "fl.ini", "vv2.ini", "in.ini", "sh.ini" };
+    static const char * const k_names[G4ISP_LOOK_RECIPE_COUNT] = {
+        "fl.ini", "vv2.ini", "in.ini", "sh.ini",
+        "st.ini", "pt.ini", "nt.ini", "vv.ini"
+    };
     int loaded = 0;
-    for (int i = 0; i < 4; i++) {
+    for (uint32_t i = 0u; i < G4ISP_LOOK_RECIPE_COUNT; i++) {
         char path[256];
         int pn = snprintf(path, sizeof(path), "%s/ASTRA/looks/%s", sd_root, k_names[i]);
         if (pn <= 0 || (size_t)pn >= sizeof(path)) continue;
@@ -611,7 +676,7 @@ static inline int g4isp_load_custom_look_recipes_from_sd(const char *sd_root)
         if (rd > 0) {
             g4isp_parse_pp_recipe_buf(&g4isp_look_recipes[i], buf, (size_t)rd);
             loaded++;
-            logf_("G4ISP: 从 SD 配方 '%s' 加载创意外观[%d] PP 参数成功", path, i);
+            logf_("G4ISP: 从 SD 配方 '%s' 加载创意外观[%u] PP 参数成功", path, (unsigned)i);
         }
     }
     return loaded;
@@ -620,6 +685,63 @@ static inline int g4isp_load_custom_look_recipes_from_sd(const char *sd_root)
 static inline void g4isp_set_active_g5_look(uint8_t g5_look_wire)
 {
     g_g4isp_ctx.active_g5_look_wire = g5_look_wire;
+}
+
+static inline int g4isp_update_live_slider(uint16_t pid, int8_t val)
+{
+    switch (pid) {
+        case G4ISP_PID_SET_CONTRAST:
+            g_g4isp_ctx.sliders.contrast = (int8_t)g4isp_clamp_i32((long)val, -9, 9);
+            return 1;
+        case G4ISP_PID_SET_SATURATION:
+            g_g4isp_ctx.sliders.saturation = (int8_t)g4isp_clamp_i32((long)val, -9, 9);
+            return 1;
+        case G4ISP_PID_SET_SHARPNESS:
+            g_g4isp_ctx.sliders.sharpness = (int8_t)g4isp_clamp_i32((long)val, 0, 9);
+            g_g4isp_ctx.sliders.sharpness_set = 1u;
+            return 1;
+        case G4ISP_PID_SET_HIGHLIGHT:
+            g_g4isp_ctx.sliders.highlight = (int8_t)g4isp_clamp_i32((long)val, -9, 9);
+            return 1;
+        case G4ISP_PID_SET_SHADOW:
+            g_g4isp_ctx.sliders.shadow = (int8_t)g4isp_clamp_i32((long)val, -9, 9);
+            return 1;
+        case G4ISP_PID_SET_FADE:
+            g_g4isp_ctx.sliders.fade = (int8_t)g4isp_clamp_i32((long)val, 0, 9);
+            return 1;
+        case G4ISP_PID_SET_FINENESS:
+            g_g4isp_ctx.sliders.fineness = (int8_t)g4isp_clamp_i32((long)val, 1, 5);
+            return 1;
+        case G4ISP_PID_SET_CLARITY:
+            g_g4isp_ctx.sliders.clarity = (int8_t)g4isp_clamp_i32((long)val, 0, 9);
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static inline void g4isp_capture_sliders_from_4074(const uint8_t *buf, uint32_t sz)
+{
+    if (!buf || sz < 0x704u) return;
+    static const struct {
+        uint32_t off;
+        uint16_t pid;
+    } k_slots[8] = {
+        { G4ISP_4074_OFF_CONTRAST,   G4ISP_PID_SET_CONTRAST   },
+        { G4ISP_4074_OFF_SATURATION, G4ISP_PID_SET_SATURATION },
+        { G4ISP_4074_OFF_SHARPNESS,  G4ISP_PID_SET_SHARPNESS  },
+        { G4ISP_4074_OFF_HIGHLIGHT,  G4ISP_PID_SET_HIGHLIGHT  },
+        { G4ISP_4074_OFF_SHADOW,     G4ISP_PID_SET_SHADOW     },
+        { G4ISP_4074_OFF_FADE,       G4ISP_PID_SET_FADE       },
+        { G4ISP_4074_OFF_FINENESS,   G4ISP_PID_SET_FINENESS   },
+        { G4ISP_4074_OFF_CLARITY,    G4ISP_PID_SET_CLARITY    },
+    };
+    for (size_t i = 0u; i < sizeof(k_slots) / sizeof(k_slots[0]); i++) {
+        uint32_t off = k_slots[i].off;
+        if (buf[off] == 5u && g4isp_rd16(&buf[off + 2u]) == k_slots[i].pid) {
+            (void)g4isp_update_live_slider(k_slots[i].pid, (int8_t)buf[off + 8u]);
+        }
+    }
 }
 
 static inline int g4isp_synthesize_creative_look_pp_54b(
@@ -635,12 +757,28 @@ static inline int g4isp_synthesize_creative_look_pp_54b(
         return 0;
     }
     const g4isp_pp_recipe_t *r = &g4isp_look_recipes[slot];
+    const g4isp_look_sliders_t s = g_g4isp_ctx.sliders;
     uint8_t saved_seq[4] = { 0u, 0u, 0u, 0u };
     if (seq != NULL) {
         memcpy(saved_seq, seq, 4u);
     } else {
         memcpy(saved_seq, &pp_msg[4], 4u);
     }
+
+    int sat        = (int)r->saturation + (int)s.saturation * 2;
+    int black_lvl  = (int)r->black_level + ((int)s.fade * 3) / 2 - (int)s.contrast / 2;
+    int bg_lvl     = (int)r->black_gamma_level + (int)s.fade / 2 + ((int)s.shadow * 7) / 9 - (int)s.contrast / 3;
+    int knee_mode  = (int)r->knee_mode;
+    int knee_mpt   = (int)r->knee_manual_point;
+    int knee_mslp  = (int)r->knee_manual_slope + (int)s.contrast / 3;
+    if (s.highlight != 0) {
+        knee_mode = 1; /* MANUAL */
+        knee_mpt  = g4isp_clamp_i32(8L + (long)s.highlight / 2L, 0, 12);
+        knee_mslp -= (int)s.highlight / 2;
+    }
+    int detail_lvl = (int)r->detail_level + (s.sharpness_set ? (((int)s.sharpness - 4) / 2) : 0) + (int)s.clarity / 2;
+    int crisp      = g4isp_clamp_i32(2L - (long)s.clarity / 3L, 0, 7);
+    int bw_bal     = (s.fineness >= 1 && s.fineness <= 5) ? g4isp_clamp_i32(7L + ((long)s.fineness - 3L) * 2L, 0, 14) : 7;
 
     g4isp_init_pp_54b_defaults(pp_msg);
     pp_msg[0] = 5u;
@@ -653,23 +791,60 @@ static inline int g4isp_synthesize_creative_look_pp_54b(
     for (int i = 0; i < 6; i++) {
         pp_msg[0x0fu + (unsigned)i] = (uint8_t)r->color_depth[i];
     }
-    pp_msg[0x15u] = (uint8_t)r->saturation;
+    pp_msg[0x15u] = (uint8_t)(int8_t)g4isp_clamp_i32((long)sat, -32, 32);
     pp_msg[0x16u] = (uint8_t)r->color_phase;
-    pp_msg[0x17u] = (uint8_t)r->black_level;
+    pp_msg[0x17u] = (uint8_t)(int8_t)g4isp_clamp_i32((long)black_lvl, -15, 15);
     pp_msg[0x18u] = r->black_gamma_range;
-    pp_msg[0x19u] = (uint8_t)r->black_gamma_level;
+    pp_msg[0x19u] = (uint8_t)(int8_t)g4isp_clamp_i32((long)bg_lvl, -7, 7);
     pp_msg[0x1au] = r->gamma;
-    pp_msg[0x1bu] = r->knee_mode;
+    pp_msg[0x1bu] = (uint8_t)g4isp_clamp_i32((long)knee_mode, 0, 1);
     pp_msg[0x1cu] = r->knee_auto_point;
     pp_msg[0x1du] = r->knee_auto_sens;
-    pp_msg[0x1eu] = r->knee_manual_point;
-    pp_msg[0x1fu] = (uint8_t)r->knee_manual_slope;
+    pp_msg[0x1eu] = (uint8_t)g4isp_clamp_i32((long)knee_mpt, 0, 12);
+    pp_msg[0x1fu] = (uint8_t)(int8_t)g4isp_clamp_i32((long)knee_mslp, -5, 5);
     pp_msg[0x20u] = r->detail_mode;
-    pp_msg[0x21u] = (uint8_t)r->detail_level;
+    pp_msg[0x21u] = (uint8_t)(int8_t)g4isp_clamp_i32((long)detail_lvl, -7, 7);
+    pp_msg[0x23u] = (uint8_t)crisp;
+    pp_msg[0x24u] = (uint8_t)bw_bal;
     pp_msg[0x35u] = 1u; /* PP Active */
 
     __sync_add_and_fetch(&g_g4isp_ctx.pp_synth_count, 1u);
     return 1;
+}
+
+static inline int g4isp_build_live_pp_msg(
+    uint8_t out_pp[G4ISP_PP_MSG_SIZE], const uint8_t hdr4[4], int enable_pp_synth, int *out_active)
+{
+    if (out_active) *out_active = 0;
+    if (!out_pp || g_g4isp_ctx.user_pp_active != 0u) {
+        return 0;
+    }
+    uint8_t seq[4] = { 0u, 0u, 0u, 0u };
+    if (hdr4 != NULL) {
+        memcpy(seq, hdr4, 4u);
+    }
+    if (enable_pp_synth != 0 && g4isp_look_slot_from_wire(g_g4isp_ctx.active_g5_look_wire) >= 0) {
+        memset(out_pp, 0, G4ISP_PP_MSG_SIZE);
+        if (g4isp_synthesize_creative_look_pp_54b(g_g4isp_ctx.active_g5_look_wire, out_pp, seq)) {
+            g_g4isp_ctx.synth_pp_active = 1u;
+            if (out_active) *out_active = 1;
+            return 1;
+        }
+        return 0;
+    }
+    if (g_g4isp_ctx.synth_pp_active != 0u) {
+        g4isp_init_pp_54b_defaults(out_pp);
+        out_pp[0] = 5u;
+        out_pp[1] = 0u;
+        out_pp[2] = (uint8_t)(G4ISP_PID_SET_PICTURE_PROFILE & 0xffu);
+        out_pp[3] = (uint8_t)(G4ISP_PID_SET_PICTURE_PROFILE >> 8);
+        memcpy(&out_pp[4], seq, 4u);
+        out_pp[0x35u] = 0u; /* 切换至 BW/SE/OFF 或关闭合成时解除 PP 激活 */
+        g_g4isp_ctx.synth_pp_active = 0u;
+        if (out_active) *out_active = 0;
+        return 1;
+    }
+    return 0;
 }
 
 static inline void g4isp_apply_creative_look_in_4074(
@@ -679,6 +854,7 @@ static inline void g4isp_apply_creative_look_in_4074(
     if (out_pp_applied) *out_pp_applied = 0;
     if (!buf || sz < 0x704u) return;
 
+    g_g4isp_ctx.user_pp_active = (buf[G4ISP_4074_OFF_PP + 0x35u] != 0u) ? 1u : 0u;
     uint8_t raw_look = buf[G4ISP_4074_OFF_COLOR_MODE + 8u];
     if (out_raw_look) *out_raw_look = raw_look;
     g4isp_set_active_g5_look(raw_look);
@@ -686,7 +862,10 @@ static inline void g4isp_apply_creative_look_in_4074(
     if (enable_pp_synth) {
         int app = g4isp_synthesize_creative_look_pp_54b(
             raw_look, &buf[G4ISP_4074_OFF_PP], &buf[4]);
+        g_g4isp_ctx.synth_pp_active = (app != 0) ? 1u : 0u;
         if (out_pp_applied) *out_pp_applied = app;
+    } else {
+        g_g4isp_ctx.synth_pp_active = 0u;
     }
 }
 
@@ -695,11 +874,17 @@ static inline int g4isp_on_live_pp_tx(uint8_t *msg_rw, uint32_t msz, int enable_
     if (!msg_rw || msz < G4ISP_PP_MSG_SIZE) return 0;
     if (msg_rw[0x35u] != 0u) {
         g_g4isp_ctx.user_pp_active = 1u;
+        g_g4isp_ctx.synth_pp_active = 0u;
         return 0;
     }
     g_g4isp_ctx.user_pp_active = 0u;
-    if (!enable_pp_synth) return 0;
-    return g4isp_synthesize_creative_look_pp_54b(g_g4isp_ctx.active_g5_look_wire, msg_rw, NULL);
+    if (!enable_pp_synth) {
+        g_g4isp_ctx.synth_pp_active = 0u;
+        return 0;
+    }
+    int app = g4isp_synthesize_creative_look_pp_54b(g_g4isp_ctx.active_g5_look_wire, msg_rw, NULL);
+    g_g4isp_ctx.synth_pp_active = (app != 0) ? 1u : 0u;
+    return app;
 }
 
 /* -------------------------------------------------------------------------

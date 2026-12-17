@@ -163,3 +163,22 @@ ZV-1M2 appFw 的闪光相关 PID（从 PID 名称表解析）：
 - Sony 英文说明也确认：`Uses the electronic shutter when Silent Mode is On. No mechanical or electronic sounds are heard.`
 - 因此把 `0x40e3` 全局强制为 1 会让所有照片都变成电子快门且没有任何快门声；不要默认全局强制。正确做法是保留“静音模式”菜单或 Cokee 菜单项作为开关。
 - `0x4099=1` 是 EFCS（电子前帘 + 机械后帘）；如果希望“电子快门但有声音/只响一次”，应研究 `0x4105 (PID_SET_SHUTTER_TYPE)` 的 4th-gen 取值，而不是全局置 `0x40e3=1`。目前 5th-gen 全量包发送 `shutter_4105=0x4105:2`，但其与 4th-gen `AUTO/MECHA/ELEC` 的对应关系仍待实机确认。
+
+## 10. Cokee 自定义页面（阶段 2：子菜单表、可见性解锁与快门 BKID 全联动）
+
+最新反汇编 `appFw.so` 已精确定位“快门/静音”子菜单树与 3 个关键菜单项的运行时可见性 BSS 开关：
+
+1. **子菜单入口表与描述项指针**：
+   - `0x038fd1b0`（12 字节步长 `{id, desc+0x10, sub}`，共 9 项 `0x0105..0x0112`）：含 `0x010d`（快门类型，desc `0x038b2f60`）与 `0x010f`（电子前帘快门，desc `0x038ed88c`）；
+   - `0x039307e8`（8 字节步长 `{id, desc+0x10}`，`0x0107..0x010b`）：含 `0x0107`（静音模式，desc `0x03931f0c`）。
+2. **描述项 `+0x00` 可见性回调对应 BSS 字节偏移**：
+   - 快门类型 (`0x010d`)：`appFw + 0x074363bc`（`0x01227d9e` -> `0x01f39ce0`）
+   - 电子前帘快门 (`0x010f`)：`appFw + 0x0743773c`（`0x01214172` -> `0x01f3cedc`）
+   - 静音模式 (`0x0107`)：`appFw + 0x07436884`（`0x01226c0a` -> `0x01f3a930`）
+   - 当 `unlock_emount=1` 且进入 `MENU`（`0x2ef` / `0x27f`）时，`g4menu_sync_emount_shutter_visibility()` 会以原生可见的“静音模式”状态字节同步点亮 `shutter_type` 与 `efcs`，防止部分模式下 My Menu 槽位因可见性为 0 而被隐藏/跳过。
+3. **快门菜单项 BKID -> 四代 CamUserIf 联动**：
+   - `0x02cf016a`（静音模式）-> `0x40e3`（`ON(2)->1` / `OFF(1)->0`）；
+   - `0x02cf00f8`（电子前帘快门）-> 现已接入 `g5_backup_write_cb` 与 `g5_effective_efcs_setting()`，支持机内 Cokee 菜单即时切换 `0x4099` 并覆盖 `astra.ini` 的 `efcs` 默认值；
+   - `0x02cf014d`（快门类型）-> 现已接入 `g5_backup_write_cb` 向四代透传 `0x4105` 并输出 `G5_MENU_SHUTTER_TYPE_WR` 实机校准日志。
+4. **阶段 3 后续路线（造新描述项如 `release_wo_lens`）**：
+   - 基于上述 `0x78` 字节描述项与 `0x038fd1b0` 查找表，阶段 3 可复制现有两态布尔开关描述项（例如静音模式），替换 `+0x00` 可见性、标题/说明 `asrid` 及 `+0x60/+0x64` 读写 `0x02cf02df` 回调，并为其分配空闲 `menu_item_id` 填入 Cokee 页面第 5 槽（`0x02cf0c89`）。

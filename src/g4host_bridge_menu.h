@@ -57,6 +57,11 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_COKEE_PAGE_TITLE                   "Cokee"
 #define G4MENU_THREAD_SLOTS                       8u
 
+/* appFw.so extern_menu_visibility BSS 字节偏移 (desc+0x00 getter 返回 struct+8) */
+#define G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE    0x074363bcu /* 0x010d 快门类型 */
+#define G4MENU_APPFW_OFF_EFCS_VIS_BYTE            0x0743773cu /* 0x010f 电子前帘快门 */
+#define G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE     0x07436884u /* 0x0107 静音模式 */
+
 typedef uintptr_t (*g4menu_int_formatter_format_fn_t)(uintptr_t r0, uintptr_t r1, uintptr_t r2, uintptr_t r3);
 typedef uintptr_t (*g4menu_text_sprite_set_str_id_fn_t)(void *sprite, uint32_t str_id, uintptr_t r2, uintptr_t r3);
 typedef uintptr_t (*g4menu_text_sprite_set_str_cstr_fn_t)(void *sprite, const char *cstr);
@@ -71,6 +76,7 @@ static g4menu_got_hook_cb_t                 g4menu_custom_got_hook_cb          =
 
 static int               g4menu_cokee_title_enabled = 1;
 static volatile uint32_t g4menu_title_rewrite_logs  = 0u;
+static volatile uint32_t g4menu_emount_vis_logs     = 0u;
 
 typedef struct {
     int       used;
@@ -118,6 +124,7 @@ static inline void g4menu_reset_state_for_test(void)
 {
     __atomic_store_n(&g4menu_cokee_title_enabled, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g4menu_title_rewrite_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4menu_emount_vis_logs, 0u, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g4menu_state_mu);
     memset(g4menu_thread_states, 0, sizeof(g4menu_thread_states));
     g4menu_state_next_evict = 0u;
@@ -344,6 +351,40 @@ static inline void g4menu_install_hooks(uintptr_t app_base, uintptr_t ob5_base)
           (void *)g4menu_orig_text_sprite_set_str_id,
           (void *)g4menu_orig_text_sprite_set_str_cstr,
           (void *)g4menu_orig_text_sprite_set_dict);
+}
+
+static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int unlock_emount)
+{
+    if (app_base == 0u || unlock_emount == 0) {
+        return;
+    }
+    volatile uint8_t *p_silent = (volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE);
+    volatile uint8_t *p_shutter = (volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE);
+    volatile uint8_t *p_efcs = (volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_EFCS_VIS_BYTE);
+
+    uint8_t silent_vis = *p_silent;
+    if (silent_vis == 0u) {
+        return; /* 菜单属性尚未完成首次初始化 */
+    }
+    uint8_t prev_shutter = *p_shutter;
+    uint8_t prev_efcs = *p_efcs;
+    int changed = 0;
+    if (prev_shutter == 0u) {
+        *p_shutter = silent_vis;
+        changed = 1;
+    }
+    if (prev_efcs == 0u) {
+        *p_efcs = silent_vis;
+        changed = 1;
+    }
+    if (changed != 0) {
+        uint32_t cnt = __atomic_add_fetch(&g4menu_emount_vis_logs, 1u, __ATOMIC_RELAXED);
+        if (cnt <= 4u) {
+            logf_("G4_MENU: 解锁 Cokee/快门菜单项可见性 (silent=%u shutter:%u->%u efcs:%u->%u)",
+                  (unsigned)silent_vis, (unsigned)prev_shutter, (unsigned)*p_shutter,
+                  (unsigned)prev_efcs, (unsigned)*p_efcs);
+        }
+    }
 }
 
 #ifdef __cplusplus

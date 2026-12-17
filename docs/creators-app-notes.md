@@ -1,0 +1,46 @@
+# Creators' App 与无线/蓝牙跨代适配分析及现状说明
+
+本文基于 ZV-E10（Gen 4, FW 2.03）`/lib` 实库与 ZV-1M2（Gen 5 ASTRA）`appFw.so` 导入表及真机启动日志的逐符号比对，记录 Creators' App 本地互联（Wi-Fi Direct / 扫码配对 / 传图 / 遥控拍摄）的跨代现状、已落地的桥接修复与后续实机核验项。
+
+---
+
+## 1. 四代宿主现成基础设施（无需从零移植）
+
+`firmware/gen4/lib/libIMDB_fw_37204.so` 与 `nflasha15/lib` 验证，四代 ZV-E10 本身已经随系统拉起以下完整无线与 PTP 协议栈（`appFw.so` 直接 `DT_NEEDED` 复用）：
+
+| 能力域 | 四代现成库 | 五代 `appFw.so` 对接匹配度 |
+| :--- | :--- | :--- |
+| Wi-Fi AP/P2P GO 状态机 | `libGOConnectionManager.so` (70 KB)、`libNetCommon.so` (122 KB) | `NetServiceWrapperForApConnection` (9/9)、`GOConnectionManager` 核心 15/17 符号直接匹配 |
+| BLE 低功耗蓝牙与配对 | `libInfraBluetoothLowEnergy.so` (264 KB)、`libInfraBluetooth.so` (90 KB) | 共用 `infra_wrapper_bluetooth`、`libInfraBluetoothLowEnergy` 服务进程（存在命令版本差异，见第 3 节） |
+| 手机传图与遥控控制 | `libInfraRemote.so` (8.7 MB)、`libInfraPtpExtCmd.so`、`libInfraNetConnectionManager.so` | 复用四代 HTTP/PTP/Content 服务端（Imaging Edge Mobile / Creators' App 本地基础传输通路） |
+| 二维码生成 | `libqrencode.so` (27 KB) | 3/3 符号直接匹配（`QRcode_encodeString` / `free` / `clearCache`） |
+
+---
+
+## 2. 本次核查出的缺口与已落地修复（`src/g4host_bridge_net.h`）
+
+在 `appFw.so` 全部 68 个网络/蓝牙/远程相关 `SHN_UNDEF` 符号中，四代 `/lib` 仅缺失 **11 个**符号，原先全部被 `src/libObjShim.S` 机械桩死为 `return 0`：
+
+1. **高危断点（已修复）**：`GOConnectionManager` 缺少两个信息查询接口：
+   - `_ZN4GCM_19GOConnectionManager13GetMacAddressEPcj`（`appFw.so` GOT `0x0377ac88`）：原先返回 `0` 但完全不写入调用方 `buf`，导致 MAC 字符串为空；
+   - `_ZN4GCM_19GOConnectionManager8GetBSSIDEv`（`appFw.so` GOT `0x0377ae48`）：原先直接返回 `0`（`NULL` 指针），在 Wi-Fi Direct / Creators' App 二维码配对握手拼接 BSSID 时会直接失效或触发空指针解引用。
+   - **修复方案（`src/g4host_bridge_net.h`）**：在 `astra_thread` 中调用 `g4net_install_hooks(app_base)` 接管上述两个 GOT 槽位，优先通过四代 `GOConnectionManager::GetInterfaceName()` 与 Linux `SIOCGIFHWADDR` / `/sys/class/net/<iface>/address` 读取活跃接口（`p2p0`/`wlan0`/`ap0`）的真实 MAC（大写 `"XX:XX:XX:XX:XX:XX"`），并在异常未初始化时兜底返回合法本地管理 MAC（`"02:00:00:00:00:00"`），保证 `GetBSSID()` 永不返回 `NULL`。
+
+2. **五代云端专属模块（`libInfraCCPF` + `network::CertificateManager`，9+2=11 桩）**：
+   - 包含 `DefInfraCCPFStatic::{Get,Delete}CameraRegisterInformation` 与 `CertificateManager` 共 9 个方法；
+   - 该模块属于索尼五代“相机直连 Creators' Cloud 云端上传（相机绑定云账号与 HTTPS 客户端证书）”，四代机身不包含对应后台守护进程与证书分区；
+   - **影响范围**：保留在 `libObjShim.S` 中安全返回 `0` 即可，不影响手机 App **本地直连**（扫码配对、遥控拍摄、选中照片传回手机）；云端直传相机端流程无法在无后台守护进程的四代底盘上启用。
+
+---
+
+## 3. 待实机专项排查的已知断点（下一步路线图）
+
+1. **BLE 配对服务信息下发失败（真机日志已实锤）**：
+   - 在 `stuck_frame(1).log` 第 835-836 行已记录开机期告警：
+     - `sequence_bluetooth_set_support_info::run()(32) set_server_info_type_support_info NG`
+     - `sequence_set_bluetooth_remote_control_mode ... set_server_info(REMOCON_START/STOP) NG`
+   - **根因方向**：五代 `infra_wrapper_bluetooth::detail::create_set_server_info` 下发给四代 `libInfraBluetoothLowEnergy.so` 的服务器信息结构体/枚举号比四代新增了字段或类型码；需针对 `infra_wrapper_bluetooth::detail::create_msg_qid` 队列补齐跨代载荷日志与适配，才能打通 BLE 无感唤醒与蓝牙遥控。
+2. **Creators' App Wi-Fi Direct 本地扫码连机实测清单**：
+   - 在 SD 卡 `/ASTRA/astra.ini` 中可临时设置 `hide_iem_nag=0`（默认 `1` 仅屏蔽未装 App 提示弹窗），然后进入“连接至智能手机”触发 Wi-Fi Direct + 二维码：
+   - 核对日志中 `G4_NET: GOConnectionManager::GetMacAddress` 与 `GetBSSID` 是否已填入真实 `p2p0`/`wlan0` MAC；
+   - 抓包/查看 `appFw` seq 日志确认手机端能否通过 SSDP/PTP-IP 发现相机并完成 Creators' App 或 Imaging Edge Mobile 本地取景与传图。

@@ -64,6 +64,7 @@ static void hook_got_slot(uintptr_t fbase, uintptr_t got_off, void *new_fn, cons
 #include "g4host_bridge_usb.h"
 #include "g4host_bridge_backup.h"
 #include "g4host_bridge_menu.h"
+#include "g4host_bridge_net.h"
 #define G4HOST_TOOL_DECLS
 #include "g4host_bridge_isp.h"
 #include "g4host_astra_config.h"
@@ -3514,6 +3515,236 @@ static void test_oobe_on_fresh_kv_policy_and_boot_store_presence(void)
     (void)unlink(ini_path);
 }
 
+/* 52. OOBE 0x02cf0b92 新建 KV 虚拟默认值与落盘切换校验 */
+static void test_oobe_02cf0b92_date_time_status(void)
+{
+    const char *kv_path = "/tmp/test_oobe_02cf0b92.kv";
+    (void)unlink(kv_path);
+
+    /* (a) 首次无 g5_backup.kv 且启用 oobe_fresh_default：读 0x02cf0b92 返回 2 (DATE_TIME_NOT_SET)，且未落盘 */
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+    g4backup_set_oobe_fresh_default(1);
+    TEST_ASSERT(g4backup_was_store_present_at_boot() == 0);
+    TEST_ASSERT(g4backup_has_persisted_key(G4BACKUP_BKID_DATE_TIME_SET_STATUS) == 0);
+
+    uint32_t dt_val = 0xffffffffu;
+    TEST_ASSERT(g4backup_hook_read_4byte(G4BACKUP_BKID_DATE_TIME_SET_STATUS, &dt_val) == 4);
+    TEST_ASSERT(dt_val == 2u);
+    uint8_t dt_byte = 0xffu;
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_DATE_TIME_SET_STATUS, &dt_byte, 1u) == 1);
+    TEST_ASSERT(dt_byte == 2u);
+
+    /* (b) OOBE 向导完成后写入 0 并落盘：优先读取已落盘值 0，不再触发虚拟默认值 */
+    uint8_t done_val = 0u;
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_DATE_TIME_SET_STATUS, &done_val) == 0);
+    TEST_ASSERT(g4backup_has_persisted_key(G4BACKUP_BKID_DATE_TIME_SET_STATUS) == 1);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_DATE_TIME_SET_STATUS, &dt_byte, 1u) == 1);
+    TEST_ASSERT(dt_byte == 0u);
+    TEST_ASSERT(g4backup_flush_if_dirty() >= 0);
+
+    /* (c) 若 KV 文件启动前已存在但缺少该 key：不应返回 2，保持未设置(-1)以避免误弹向导 */
+    const char *kv_existing = "/tmp/test_oobe_02cf0b92_existing.kv";
+    (void)unlink(kv_existing);
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_existing);
+    uint8_t dummy = 1u;
+    TEST_ASSERT(g4backup_hook_write_vsize(0x02cfu, 0x02cf0123u, &dummy, 1u) == 0);
+    TEST_ASSERT(g4backup_flush_if_dirty() >= 0);
+
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_existing);
+    g4backup_set_oobe_fresh_default(1);
+    TEST_ASSERT(g4backup_was_store_present_at_boot() == 1);
+    TEST_ASSERT(g4backup_hook_read_4byte(G4BACKUP_BKID_DATE_TIME_SET_STATUS, &dt_val) == -1);
+
+    g4backup_reset_all_state_for_test();
+    (void)unlink(kv_path);
+    (void)unlink(kv_existing);
+}
+
+static void test_write_cam_pid_slot9(uint8_t *buf, uint32_t off, uint16_t pid, int8_t val)
+{
+    buf[off + 0u] = 5u;
+    buf[off + 1u] = 0u;
+    buf[off + 2u] = (uint8_t)(pid & 0xffu);
+    buf[off + 3u] = (uint8_t)(pid >> 8);
+    buf[off + 4u] = 0u;
+    buf[off + 5u] = 0u;
+    buf[off + 6u] = 0u;
+    buf[off + 7u] = 0u;
+    buf[off + 8u] = (uint8_t)val;
+}
+
+/* 53. 五代创意外观全部 8 彩色滤镜、8 滑块捕获与实时 0x4066 Picture Profile 合成校验 */
+static void test_creative_look_all_looks_sliders_and_live_pp(void)
+{
+    memset(&g_g4isp_ctx, 0, sizeof(g_g4isp_ctx));
+    g4isp_reset_look_recipes();
+    g4isp_reset_look_sliders();
+
+    const uint8_t seq[4] = { 0x11u, 0x22u, 0x33u, 0x44u };
+    const uint8_t active_looks[8] = {
+        (uint8_t)G4ISP_G5_WIRE_FL,
+        (uint8_t)G4ISP_G5_WIRE_VV2,
+        (uint8_t)G4ISP_G5_WIRE_IN,
+        (uint8_t)G4ISP_G5_WIRE_SH,
+        (uint8_t)G4ISP_G5_WIRE_ST,
+        (uint8_t)G4ISP_G5_WIRE_PT,
+        (uint8_t)G4ISP_G5_WIRE_NT,
+        (uint8_t)G4ISP_G5_WIRE_VV
+    };
+    uint8_t pp[G4ISP_PP_MSG_SIZE];
+    for (size_t i = 0u; i < 8u; i++) {
+        memset(pp, 0, sizeof(pp));
+        TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b(active_looks[i], pp, seq) == 1);
+        TEST_ASSERT(pp[0x35u] == 1u);
+        TEST_ASSERT(memcmp(&pp[4], seq, 4u) == 0);
+    }
+
+    /* BW/SE/OFF 不覆盖 PP，保持四代原生黑白/棕褐或关闭通路 */
+    memset(pp, 0, sizeof(pp));
+    TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b((uint8_t)G4ISP_G5_WIRE_BW, pp, seq) == 0);
+    TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b((uint8_t)G4ISP_G5_WIRE_SE, pp, seq) == 0);
+    TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b((uint8_t)G4ISP_G5_WIRE_OFF, pp, seq) == 0);
+
+    /* 从未截断 0x4074 (0x704 B) 捕获 8 枚创意外观滑块并验证基线对比差异 */
+    uint8_t base_pp[G4ISP_PP_MSG_SIZE];
+    memset(base_pp, 0, sizeof(base_pp));
+    TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b((uint8_t)G4ISP_G5_WIRE_ST, base_pp, seq) == 1);
+
+    uint8_t p4074[0x704u];
+    memset(p4074, 0, sizeof(p4074));
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_COLOR_MODE, (uint16_t)G4ISP_PID_SET_COLOR_MODE, (int8_t)G4ISP_G5_WIRE_FL);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_CONTRAST,   (uint16_t)G4ISP_PID_SET_CONTRAST,   4);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_SATURATION, (uint16_t)G4ISP_PID_SET_SATURATION, 6);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_SHARPNESS,  (uint16_t)G4ISP_PID_SET_SHARPNESS,  8);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_HIGHLIGHT,  (uint16_t)G4ISP_PID_SET_HIGHLIGHT,  -6);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_SHADOW,     (uint16_t)G4ISP_PID_SET_SHADOW,     6);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_FADE,       (uint16_t)G4ISP_PID_SET_FADE,       6);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_FINENESS,   (uint16_t)G4ISP_PID_SET_FINENESS,   5);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_CLARITY,    (uint16_t)G4ISP_PID_SET_CLARITY,    6);
+
+    g4isp_capture_sliders_from_4074(p4074, (uint32_t)sizeof(p4074));
+    TEST_ASSERT(g_g4isp_ctx.sliders.contrast == 4);
+    TEST_ASSERT(g_g4isp_ctx.sliders.saturation == 6);
+    TEST_ASSERT(g_g4isp_ctx.sliders.sharpness == 8 && g_g4isp_ctx.sliders.sharpness_set == 1u);
+    TEST_ASSERT(g_g4isp_ctx.sliders.highlight == -6);
+    TEST_ASSERT(g_g4isp_ctx.sliders.shadow == 6);
+    TEST_ASSERT(g_g4isp_ctx.sliders.fade == 6);
+    TEST_ASSERT(g_g4isp_ctx.sliders.fineness == 5);
+    TEST_ASSERT(g_g4isp_ctx.sliders.clarity == 6);
+
+    g4isp_set_active_g5_look((uint8_t)G4ISP_G5_WIRE_ST);
+    uint8_t live_pp[G4ISP_PP_MSG_SIZE];
+    int active = 0;
+    TEST_ASSERT(g4isp_build_live_pp_msg(live_pp, seq, 1, &active) == 1);
+    TEST_ASSERT(active == 1 && live_pp[0x35u] == 1u);
+    TEST_ASSERT((int8_t)live_pp[0x15u] > (int8_t)base_pp[0x15u]); /* saturation */
+    TEST_ASSERT((int8_t)live_pp[0x17u] > (int8_t)base_pp[0x17u]); /* fade -> black_level */
+    TEST_ASSERT(live_pp[0x1bu] == 1u);                            /* highlight -> knee manual */
+    TEST_ASSERT((int8_t)live_pp[0x21u] > (int8_t)base_pp[0x21u]); /* sharpness/clarity -> detail */
+
+    /* 实时单滑块更新 */
+    TEST_ASSERT(g4isp_update_live_slider((uint16_t)G4ISP_PID_SET_FADE, 9) == 1);
+    TEST_ASSERT(g_g4isp_ctx.sliders.fade == 9);
+
+    /* 切到 BW 后：首包生成关闭合成 PP (pp[0x35]=0)，第二包无需重复注入 */
+    g4isp_set_active_g5_look((uint8_t)G4ISP_G5_WIRE_BW);
+    TEST_ASSERT(g4isp_build_live_pp_msg(live_pp, seq, 1, &active) == 1);
+    TEST_ASSERT(active == 0 && live_pp[0x35u] == 0u);
+    TEST_ASSERT(g4isp_build_live_pp_msg(live_pp, seq, 1, &active) == 0);
+
+    /* 若用户启用原生 PP1..10，则 build_live_pp_msg 无条件让路 */
+    g_g4isp_ctx.user_pp_active = 1u;
+    g4isp_set_active_g5_look((uint8_t)G4ISP_G5_WIRE_FL);
+    TEST_ASSERT(g4isp_build_live_pp_msg(live_pp, seq, 1, &active) == 0);
+
+    g4isp_reset_look_sliders();
+    memset(&g_g4isp_ctx, 0, sizeof(g_g4isp_ctx));
+}
+
+static uint32_t g_test_net_got_hits = 0u;
+static uintptr_t g_test_net_got_offs[4] = { 0u, 0u, 0u, 0u };
+static int g_test_net_mac_ok = 1;
+static const char *g_test_net_mac_str = "12:34:56:ab:cd:ef";
+
+static void test_net_got_cb(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label)
+{
+    (void)mod_base;
+    (void)new_fn;
+    (void)label;
+    if (g_test_net_got_hits < 4u) {
+        g_test_net_got_offs[g_test_net_got_hits] = got_off;
+    }
+    g_test_net_got_hits++;
+}
+
+static int test_net_mac_provider(void *gcm_this, char out_mac[18])
+{
+    (void)gcm_this;
+    if (!g_test_net_mac_ok) return 0;
+    snprintf(out_mac, 18u, "%s", g_test_net_mac_str);
+    return 1;
+}
+
+/* 54. Cokee 菜单阶段 2 E-mount 快门可见性解锁与 Creators App MAC/BSSID 桥接校验 */
+static void test_cokee_menu_stage2_and_creators_net(void)
+{
+    /* (a) 菜单阶段 2：silent_mode 可见且 unlock_emount=1 时，同步放行 shutter_type 与 efcs */
+    size_t vis_sz = (size_t)(G4MENU_APPFW_OFF_EFCS_VIS_BYTE + 16u);
+    uint8_t *fake_app_vis = (uint8_t *)calloc(1u, vis_sz);
+    TEST_ASSERT(fake_app_vis != NULL);
+    fake_app_vis[G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE] = 1u;
+
+    g4menu_reset_state_for_test();
+    g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 0);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 0u);
+
+    g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 1);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 1u);
+    free(fake_app_vis);
+
+    /* (b) Creators' App GOConnectionManager::GetMacAddress / GetBSSID 桥接校验 */
+    g4net_reset_state_for_test();
+    char fmt_buf[18];
+    const uint8_t raw_mac[6] = { 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
+    g4net_format_mac_bytes(raw_mac, fmt_buf);
+    TEST_ASSERT(strcmp(fmt_buf, "AA:BB:CC:DD:EE:FF") == 0);
+
+    TEST_ASSERT(g4net_parse_mac_str("aa-bb-cc-dd-ee-ff\n", fmt_buf) == 1);
+    TEST_ASSERT(strcmp(fmt_buf, "AA:BB:CC:DD:EE:FF") == 0);
+    TEST_ASSERT(g4net_parse_mac_str("00:00:00:00:00:00", fmt_buf) == 0);
+
+    g_test_net_got_hits = 0u;
+    g4net_custom_got_hook_cb = test_net_got_cb;
+    g4net_install_hooks((uintptr_t)0x10000000u);
+    TEST_ASSERT(g_test_net_got_hits == 2u);
+    TEST_ASSERT(g_test_net_got_offs[0] == G4NET_APPFW_GOT_GCM_GET_MAC);
+    TEST_ASSERT(g_test_net_got_offs[1] == G4NET_APPFW_GOT_GCM_GET_BSSID);
+
+    g_test_net_mac_ok = 1;
+    g_test_net_mac_str = "12:34:56:ab:cd:ef";
+    g4net_custom_mac_provider = test_net_mac_provider;
+
+    char mac_out[32];
+    memset(mac_out, 0, sizeof(mac_out));
+    TEST_ASSERT(g4net_hook_gcm_get_mac_address((void *)1, mac_out, (uint32_t)sizeof(mac_out)) == 0);
+    TEST_ASSERT(strcmp(mac_out, "12:34:56:AB:CD:EF") == 0);
+    const char *bssid = g4net_hook_gcm_get_bssid((void *)1);
+    TEST_ASSERT(bssid != NULL && strcmp(bssid, "12:34:56:AB:CD:EF") == 0);
+
+    /* 当底层 MAC 查询失败时，GetBSSID 仍返回合法 17 字节非空 MAC，绝不返回 NULL */
+    g_test_net_mac_ok = 0;
+    const char *fb_bssid = g4net_hook_gcm_get_bssid((void *)1);
+    TEST_ASSERT(fb_bssid != NULL && strlen(fb_bssid) == 17u);
+    TEST_ASSERT(g4net_parse_mac_str(fb_bssid, fmt_buf) == 1);
+
+    g4net_reset_state_for_test();
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -4742,7 +4973,16 @@ int main(void)
     test_oobe_on_fresh_kv_policy_and_boot_store_presence();
     printf("[PASS 51] 无 g5_backup.kv 首次开机放行 OOBE 向导策略与 oobe_on_fresh_kv 配置校验通过\n");
 
+    test_oobe_02cf0b92_date_time_status();
+    printf("[PASS 52] OOBE 0x02cf0b92 新建 KV 虚拟默认值与落盘切换校验通过\n");
+
+    test_creative_look_all_looks_sliders_and_live_pp();
+    printf("[PASS 53] 五代创意外观 8 滤镜、8 滑块与实时 0x4066 合成校验通过\n");
+
+    test_cokee_menu_stage2_and_creators_net();
+    printf("[PASS 54] Cokee 菜单阶段 2 E-mount 快门解锁与 Creators App MAC/BSSID 桥接校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 51 项单元测试全部通过！===\n");
+    printf("=== 全部 54 项单元测试全部通过！===\n");
     return 0;
 }

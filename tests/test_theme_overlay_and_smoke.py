@@ -281,8 +281,26 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
     for tok in (
         "_ZN2ux6gfxeng10TextSprite9setStringEPLB",
         "_ZN2ux6gfxeng10TextSprite9setStringFI",
+        "0x074363bcu",
+        "0x0743773cu",
+        "0x07436884u",
+        "g4menu_sync_emount_shutter_visibility",
     ):
         assert tok in menu_src
+
+    net_src = (SRC_DIR / "g4host_bridge_net.h").read_text(encoding="utf-8")
+    net_stripped = _strip_c_comments(net_src)
+    assert "__thread" not in net_stripped
+    assert "RTLD_DEFAULT" not in net_stripped
+    for tok in (
+        "0x0377ac88u",
+        "0x0377ae48u",
+        "g4net_hook_gcm_get_mac_address",
+        "g4net_hook_gcm_get_bssid",
+        "g4net_install_hooks",
+    ):
+        assert tok in net_src
+    assert '#include "g4host_bridge_net.h"' in host_src
 
 
 def test_smoke_zero_flash_or_backup_bin_writes_in_c_sources() -> None:

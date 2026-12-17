@@ -78,6 +78,7 @@ static inline void g4backup_set_write_cb(g4backup_write_cb_t cb) { g4backup_writ
 #define G4BACKUP_BKID_MYMENU_G1_SLOT1        0x02cf0c86u /* BKID_APP_mymenu_group1_setting_list1 (4B item_id) */
 #define G4BACKUP_BKID_MYMENU_G1_SLOT2        0x02cf0c87u /* BKID_APP_mymenu_group1_setting_list2 (4B item_id) */
 #define G4BACKUP_BKID_MYMENU_G1_SLOT3        0x02cf0c88u /* BKID_APP_mymenu_group1_setting_list3 (4B item_id) */
+#define G4BACKUP_BKID_DATE_TIME_SET_STATUS   0x02cf0b92u /* BKID_APP_date_time_set_status: 0=MANUALLY, 1=FORCIBLY, 2=NOT_SET, 3=UNKNOWN */
 #define G4BACKUP_MYMENU_ITEM_SILENT_MODE     0x00000107u /* 静音模式 (0x0200a500) */
 #define G4BACKUP_MYMENU_ITEM_SHUTTER_TYPE    0x0000010du /* 快门类型 (0x0200a96a: 自动/机械/电子快门) */
 #define G4BACKUP_MYMENU_ITEM_EFCS            0x0000010fu /* 电子前帘快门 (0x0200886b) */
@@ -342,6 +343,7 @@ static int g4backup_enable_hist_default = 1;
 static int g4backup_enable_hdmi_clean_default = 0;
 static int g4backup_enable_hide_iem_nag_default = 1;
 static int g4backup_enable_cokee_mymenu_default = 1;
+static int g4backup_enable_oobe_fresh_default = 0;
 
 static inline void g4backup_put_le32(uint8_t out_val[4], uint32_t v)
 {
@@ -374,6 +376,15 @@ static inline int g4backup_get_virtual_default_locked(uint32_t id, uint8_t out_v
     if (g4backup_enable_hide_iem_nag_default != 0 &&
         (id == G4BACKUP_BKID_IEM_INSTALL_INVALID || id == G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID)) {
         if (out_val) { memset(out_val, 0, 4u); out_val[0] = 1u; }
+        if (out_sz)  *out_sz = 1u;
+        return 1;
+    }
+    if (g4backup_enable_oobe_fresh_default != 0 &&
+        g4backup_store_present_at_boot == 0 &&
+        id == G4BACKUP_BKID_DATE_TIME_SET_STATUS) {
+        /* 无 g5_backup.kv 时置 DATE_TIME_NOT_SET(2)，触发 scr0039_boot_controller 进入五代 OOBE；
+         * OOBE 完成后 appFw 写入 0x02cf0b92 到 KV，本虚拟默认值自动让位。 */
+        if (out_val) { memset(out_val, 0, 4u); out_val[0] = 2u; }
         if (out_sz)  *out_sz = 1u;
         return 1;
     }
@@ -436,6 +447,26 @@ static inline void g4backup_set_cokee_mymenu_default(int enable)
     pthread_mutex_lock(&g4backup_lock);
     g4backup_enable_cokee_mymenu_default = enable ? 1 : 0;
     pthread_mutex_unlock(&g4backup_lock);
+}
+
+static inline void g4backup_set_oobe_fresh_default(int enable)
+{
+    pthread_mutex_lock(&g4backup_lock);
+    g4backup_enable_oobe_fresh_default = enable ? 1 : 0;
+    pthread_mutex_unlock(&g4backup_lock);
+}
+
+static inline int g4backup_load_locked(void);
+
+static inline int g4backup_has_persisted_key(uint32_t id)
+{
+    pthread_mutex_lock(&g4backup_lock);
+    if (!g4backup_loaded) {
+        (void)g4backup_load_locked();
+    }
+    int found = (g4backup_kv_find_locked(0u, id) != NULL) ? 1 : 0;
+    pthread_mutex_unlock(&g4backup_lock);
+    return found;
 }
 
 static inline int g4backup_kv_upsert_locked(uint32_t attr, uint32_t id, uint16_t size, const void *data)
@@ -662,6 +693,7 @@ static inline void g4backup_reset_all_state_for_test(void)
     g4backup_enable_hdmi_clean_default = 0;
     g4backup_enable_hide_iem_nag_default = 1;
     g4backup_enable_cokee_mymenu_default = 1;
+    g4backup_enable_oobe_fresh_default = 0;
     g4backup_debounce_ms = 500u;
     g4backup_max_defer_ms = 2000u;
     g4backup_first_dirty_mono_ms = 0u;
@@ -1197,6 +1229,7 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                         else if (it->id == G4BACKUP_BKID_HDMI_INFO_DISPLAY) vname = "hdmi_clean_output";
                         else if (it->id == G4BACKUP_BKID_IEM_INSTALL_INVALID ||
                                  it->id == G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID) vname = "hide_iem_nag";
+                        else if (it->id == G4BACKUP_BKID_DATE_TIME_SET_STATUS) vname = "oobe_date_time_not_set";
                         else if (it->id >= G4BACKUP_BKID_MYMENU_G1_SLOT0 &&
                                  it->id <= G4BACKUP_BKID_MYMENU_G1_SLOT3) vname = "cokee_mymenu";
                         uint32_t log_v = (def_sz >= 4u)
