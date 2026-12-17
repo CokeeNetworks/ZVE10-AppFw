@@ -1050,6 +1050,8 @@ static void *real_heartbeat_thread(void *unused)
                 logf_("ASTRA_SDGATE: HB 重试 SD 开关仍不可用，保持安全模式");
             }
         }
+        g4usb_try_install_ptp_model_spoof_hooks();
+        g4usb_try_install_ble_adv_spoof_hook();
         if (__atomic_load_n(&g4astra_sd_synced, __ATOMIC_ACQUIRE) == 0 &&
             access("/mnt/sd", R_OK | X_OK) == 0) {
             struct stat st_sd, st_mnt;
@@ -1063,6 +1065,8 @@ static void *real_heartbeat_thread(void *unused)
                     } else {
                         g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
                         g4usb_set_uvc_streaming_enabled(g4astra_cfg_get_uvc_streaming());
+                        g4usb_set_usb_spoof_zv1m2(g4astra_cfg_get_usb_spoof_zv1m2());
+                        g4usb_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0());
                         g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
                         g4backup_set_disp_histogram_default(g4astra_cfg_get_disp_histogram());
                         g4backup_set_hdmi_clean_default(g4astra_cfg_get_hdmi_clean_output());

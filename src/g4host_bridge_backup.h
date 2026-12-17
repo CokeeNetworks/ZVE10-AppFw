@@ -67,6 +67,7 @@ static inline void g4backup_set_write_cb(g4backup_write_cb_t cb) { g4backup_writ
 #define G4BACKUP_SUBSYS_G5               0x02cfu
 #define G4BACKUP_SUBSYS_G5_MPR           0x02f9u
 #define G4BACKUP_BKID_RELEASE_WO_LENS         0x02cf02dfu /* BKID_APP_setting_release_wo_lens: 0=ENABLE, 1=DISABLE (1 B) */
+#define G4BACKUP_BKID_SETTING_ANTI_FLICKER_SHOOT 0x02cf02e3u /* BKID_APP_setting_anti_flicker_shoot: 0=OFF, 1=ON (1 B) */
 #define G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST   0x02cf0004u /* lib::backup_get_ntsc_pal_selector_dst: 0=NTSC_TO_PAL_OFF, 1=NTSC_TO_PAL_ON (1 B) */
 #define G4BACKUP_BKID_SETTING_NTSC_PAL_SELECTOR 0x02cf0c40u /* BKID_APP_setting_ntsc_pal_selector */
 #define G4BACKUP_BKID_MENU_SILENT_SHUTTER_MODE 0x02cf016au /* BKID_APP_extern_menu_silent_shutter_mode: INVALID=0/OFF=1/ON=2 (1 B) */
@@ -80,10 +81,17 @@ static inline void g4backup_set_write_cb(g4backup_write_cb_t cb) { g4backup_writ
 #define G4BACKUP_BKID_MYMENU_G1_SLOT1        0x02cf0c86u /* BKID_APP_mymenu_group1_setting_list1 (4B item_id) */
 #define G4BACKUP_BKID_MYMENU_G1_SLOT2        0x02cf0c87u /* BKID_APP_mymenu_group1_setting_list2 (4B item_id) */
 #define G4BACKUP_BKID_MYMENU_G1_SLOT3        0x02cf0c88u /* BKID_APP_mymenu_group1_setting_list3 (4B item_id) */
+#define G4BACKUP_BKID_MYMENU_G1_SLOT4        0x02cf0c89u /* BKID_APP_mymenu_group1_setting_list4 (4B item_id) */
+#define G4BACKUP_BKID_MYMENU_G1_SLOT5        0x02cf0c8au /* BKID_APP_mymenu_group1_setting_list5 (4B item_id) */
+#define G4BACKUP_BKID_MYMENU_G1_SLOT6        0x02cf0c8bu /* BKID_APP_mymenu_group1_setting_list6 (4B item_id) */
 #define G4BACKUP_BKID_DATE_TIME_SET_STATUS   0x02cf0b92u /* BKID_APP_date_time_set_status: 0=MANUALLY, 1=FORCIBLY, 2=NOT_SET, 3=UNKNOWN */
 #define G4BACKUP_MYMENU_ITEM_SILENT_MODE     0x00000107u /* 静音模式 (0x0200a500) */
 #define G4BACKUP_MYMENU_ITEM_SHUTTER_TYPE    0x0000010du /* 快门类型 (0x0200a96a: 自动/机械/电子快门) */
 #define G4BACKUP_MYMENU_ITEM_EFCS            0x0000010fu /* 电子前帘快门 (0x0200886b) */
+#define G4BACKUP_MYMENU_ITEM_RELEASE_WO_LENS 0x00000110u /* 无镜头释放快门 (0x02008398, 原生隐藏项解锁) */
+#define G4BACKUP_MYMENU_ITEM_ANTI_FLICKER    0x00000114u /* 防闪烁拍摄 (0x0200a35b, 原生隐藏项解锁) */
+#define G4BACKUP_MYMENU_ITEM_COKEE_LIRO      0x00000116u /* Cokee 克隆项: LIRO Creative Look (劫持 0x0116) */
+#define G4BACKUP_MYMENU_ITEM_COKEE_HIPLUS    0x00000123u /* Cokee 克隆项: Hi+ Burst 11fps (劫持 0x0123) */
 #define G4BACKUP_MYMENU_ITEM_SHUTTER_SPEED   0x0000015cu /* 快门速度 (0x0200a6dd) */
 #define G4BACKUP_BKID_MPR_EXT_RTM             0x02f90014u /* xavcsMovieMeta::Init: 1B, 0=标准RTM(0x1200/0x1400), 1=扩展(+0x7800) */
 #define G4BACKUP_BKID_MPR_RESUME_TBL_A        0x02f90016u /* capidtbl 恢复缓存表，不落盘 */
@@ -401,7 +409,10 @@ static inline int g4backup_get_virtual_default_locked(uint32_t id, uint8_t out_v
         if (id == G4BACKUP_BKID_MYMENU_G1_SLOT0)      item_id = G4BACKUP_MYMENU_ITEM_SILENT_MODE;
         else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT1) item_id = G4BACKUP_MYMENU_ITEM_SHUTTER_TYPE;
         else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT2) item_id = G4BACKUP_MYMENU_ITEM_EFCS;
-        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT3) item_id = G4BACKUP_MYMENU_ITEM_SHUTTER_SPEED;
+        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT3) item_id = G4BACKUP_MYMENU_ITEM_RELEASE_WO_LENS;
+        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT4) item_id = G4BACKUP_MYMENU_ITEM_ANTI_FLICKER;
+        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT5) item_id = G4BACKUP_MYMENU_ITEM_COKEE_LIRO;
+        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT6) item_id = G4BACKUP_MYMENU_ITEM_COKEE_HIPLUS;
         if (item_id != 0u) {
             if (out_val) g4backup_put_le32(out_val, item_id);
             if (out_sz)  *out_sz = 4u;
@@ -1240,7 +1251,7 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                         else if (it->id == G4BACKUP_BKID_DATE_TIME_SET_STATUS) vname = "oobe_date_time_not_set";
                         else if (it->id == G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST) vname = "ntsc_pal_selector_dst";
                         else if (it->id >= G4BACKUP_BKID_MYMENU_G1_SLOT0 &&
-                                 it->id <= G4BACKUP_BKID_MYMENU_G1_SLOT3) vname = "cokee_mymenu";
+                                 it->id <= G4BACKUP_BKID_MYMENU_G1_SLOT6) vname = "cokee_mymenu";
                         uint32_t log_v = (def_sz >= 4u)
                             ? ((uint32_t)def_buf[0] | ((uint32_t)def_buf[1] << 8) |
                                ((uint32_t)def_buf[2] << 16) | ((uint32_t)def_buf[3] << 24))

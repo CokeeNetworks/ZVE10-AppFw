@@ -64,6 +64,8 @@ typedef struct {
     int      creative_look_liro;
     int      anti_flicker;
     int      uvc_streaming;
+    int      usb_spoof_zv1m2;
+    int      ble_spoof_u0;
     int      hdmi_clean_output;
     int      hide_iem_nag;
     int      oobe_on_fresh_kv;
@@ -97,6 +99,8 @@ static g4astra_cfg_t   g4astra_cfg = {
     1,       /* creative_look_liro */
     0,       /* anti_flicker */
     1,       /* uvc_streaming */
+    1,       /* usb_spoof_zv1m2 */
+    1,       /* ble_spoof_u0 */
     0,       /* hdmi_clean_output */
     1,       /* hide_iem_nag */
     1,       /* oobe_on_fresh_kv */
@@ -105,6 +109,11 @@ static g4astra_cfg_t   g4astra_cfg = {
     0u       /* synced_from_sd */
 };
 static volatile int g4astra_sd_synced = 0;
+#ifdef STATE_DIR
+static char         g4astra_cfg_internal_path[256] = STATE_DIR "/astra.ini";
+#else
+static char         g4astra_cfg_internal_path[256] = "/setting/astra/astra.ini";
+#endif
 
 /* =========================================================================
  * SD 卡危险功能开关（safe gate）
@@ -190,6 +199,8 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->creative_look_liro     = 1;
     cfg->anti_flicker           = 0;
     cfg->uvc_streaming          = 1;
+    cfg->usb_spoof_zv1m2        = 1;
+    cfg->ble_spoof_u0           = 1;
     cfg->hdmi_clean_output      = 0;
     cfg->hide_iem_nag           = 1;
     cfg->oobe_on_fresh_kv       = 1;
@@ -355,6 +366,10 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->anti_flicker = g4astra_parse_bool(val, cfg->anti_flicker);
     } else if (g4astra_ascii_strieq(key, "uvc_streaming")) {
         cfg->uvc_streaming = g4astra_parse_bool(val, cfg->uvc_streaming);
+    } else if (g4astra_ascii_strieq(key, "usb_spoof_zv1m2")) {
+        cfg->usb_spoof_zv1m2 = g4astra_parse_bool(val, cfg->usb_spoof_zv1m2);
+    } else if (g4astra_ascii_strieq(key, "ble_spoof_u0")) {
+        cfg->ble_spoof_u0 = g4astra_parse_bool(val, cfg->ble_spoof_u0);
     } else if (g4astra_ascii_strieq(key, "hdmi_clean_output")) {
         cfg->hdmi_clean_output = g4astra_parse_bool(val, cfg->hdmi_clean_output);
     } else if (g4astra_ascii_strieq(key, "hide_iem_nag")) {
@@ -485,9 +500,21 @@ static inline int g4astra_cfg_load_file(g4astra_cfg_t *cfg, const char *path)
     return 0;
 }
 
+static inline void g4astra_cfg_set_internal_path(const char *internal_path)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    if (internal_path && internal_path[0] != '\0' && strlen(internal_path) < sizeof(g4astra_cfg_internal_path)) {
+        strcpy(g4astra_cfg_internal_path, internal_path);
+    }
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
 static inline void g4astra_cfg_init(const char *internal_path)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
+    if (internal_path && internal_path[0] != '\0' && strlen(internal_path) < sizeof(g4astra_cfg_internal_path)) {
+        strcpy(g4astra_cfg_internal_path, internal_path);
+    }
     g4astra_cfg_set_defaults(&g4astra_cfg);
     if (internal_path && g4astra_cfg_load_file(&g4astra_cfg, internal_path) == 0) {
         g4astra_cfg.loaded_from_internal = 1u;
@@ -495,7 +522,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d usb_spoof=%d ble_spoof=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.silent_shutter, snap.cont_hi_plus, snap.force_photo, snap.no_fallback,
@@ -506,7 +533,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
           snap.selfie_osd_xor, snap.selfie_tp_xor,
           snap.unlock_emount, snap.lens_comp_auto, snap.model_wait_ms,
           snap.allow_in_camera_format, snap.creative_look_pp, snap.creative_look_liro,
-          snap.anti_flicker, snap.uvc_streaming, snap.hdmi_clean_output,
+          snap.anti_flicker, snap.uvc_streaming, snap.usb_spoof_zv1m2, snap.ble_spoof_u0, snap.hdmi_clean_output,
           snap.hide_iem_nag, snap.oobe_on_fresh_kv, snap.verbose_diag);
 }
 
@@ -521,7 +548,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         pthread_mutex_unlock(&g4astra_cfg_lock);
     }
 
-    char txt[4096];
+    char txt[4608];
     int n = snprintf(
         txt, sizeof(txt),
         "# Sony ZV-E10 ASTRA Hot-Config (SD: /ASTRA/astra.ini)\n"
@@ -573,6 +600,10 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "anti_flicker=%d\n"
         "# 1=Enable USB UVC/UAC streaming wrapper bridge (Category 0x21 + BusPower handoff), 0=Bypass\n"
         "uvc_streaming=%d\n"
+        "# 1=Spoof USB PTP/MTP Model as ZV-1M2 for Creators' App, 0=Native ZV-E10\n"
+        "usb_spoof_zv1m2=%d\n"
+        "# 1=Spoof BLE 0x012D adv mModelCode=U0 + PairingSupported|Enabled(0xC0) for Creators' App, 0=Native Gen4\n"
+        "ble_spoof_u0=%d\n"
         "# 1=Default Clean HDMI output (BKID 0x02cf049a=0 HDMI Info Display OFF), 0=Factory default\n"
         "hdmi_clean_output=%d\n"
         "# 1=Suppress Creators'/Imaging Edge Mobile install nag (BKID 0x02cf0b71/0b8a=1), 0=Factory default\n"
@@ -588,7 +619,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         c.selfie_osd_xor, c.selfie_tp_xor,
         c.unlock_emount, c.lens_comp_auto, c.model_wait_ms,
         c.allow_in_camera_format, c.creative_look_pp, c.creative_look_liro, c.anti_flicker,
-        c.uvc_streaming, c.hdmi_clean_output, c.hide_iem_nag, c.oobe_on_fresh_kv, c.verbose_diag);
+        c.uvc_streaming, c.usb_spoof_zv1m2, c.ble_spoof_u0, c.hdmi_clean_output, c.hide_iem_nag, c.oobe_on_fresh_kv, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
 }
@@ -980,6 +1011,36 @@ static inline int g4astra_cfg_get_uvc_streaming(void)
     return v;
 }
 
+static inline int g4astra_cfg_get_usb_spoof_zv1m2(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.usb_spoof_zv1m2;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline void g4astra_cfg_set_usb_spoof_zv1m2(int enabled)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg.usb_spoof_zv1m2 = enabled ? 1 : 0;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+static inline int g4astra_cfg_get_ble_spoof_u0(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.ble_spoof_u0;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline void g4astra_cfg_set_ble_spoof_u0(int enabled)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg.ble_spoof_u0 = enabled ? 1 : 0;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
 static inline int g4astra_cfg_get_hdmi_clean_output(void)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
@@ -1009,6 +1070,124 @@ static inline void g4astra_cfg_set_oobe_on_fresh_kv(int enabled)
     pthread_mutex_lock(&g4astra_cfg_lock);
     g4astra_cfg.oobe_on_fresh_kv = enabled ? 1 : 0;
     pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+static inline void g4astra_cfg_set_creative_look_liro(int enabled)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg.creative_look_liro = enabled ? 1 : 0;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+static inline void g4astra_cfg_set_cont_hi_plus(int enabled)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg.cont_hi_plus = enabled ? 1 : 0;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+static inline void g4astra_cfg_set_anti_flicker(int enabled)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg.anti_flicker = enabled ? 1 : 0;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+/* 原子覆写或追加单一布尔配置项到机身 internal astra.ini，供机内 Cokee 菜单即时持久化 */
+static inline int g4astra_cfg_persist_key_to_internal(const char *key, int val)
+{
+    if (!key || key[0] == '\0') return -1;
+    char path[256];
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    snprintf(path, sizeof(path), "%s", g4astra_cfg_internal_path);
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    if (path[0] == '\0') return -1;
+
+    char *in_buf = (char *)malloc(G4ASTRA_CFG_MAX_INI_BYTES);
+    char *out_buf = (char *)malloc(G4ASTRA_CFG_MAX_INI_BYTES);
+    if (!in_buf || !out_buf) {
+        free(in_buf);
+        free(out_buf);
+        return -1;
+    }
+
+    size_t in_len = 0u;
+    int has_in = (g4astra_read_file_bounded(path, in_buf, G4ASTRA_CFG_MAX_INI_BYTES, &in_len) == 0);
+    size_t out_len = 0u;
+    size_t klen = strlen(key);
+    int replaced = 0;
+
+    if (has_in && in_len > 0u) {
+        size_t pos = 0u;
+        while (pos < in_len) {
+            size_t eol = pos;
+            while (eol < in_len && in_buf[eol] != '\n') {
+                eol++;
+            }
+            size_t line_len = eol - pos;
+            int has_nl = (eol < in_len && in_buf[eol] == '\n');
+
+            char line_tmp[512];
+            size_t copy_len = (line_len < sizeof(line_tmp) - 1u) ? line_len : (sizeof(line_tmp) - 1u);
+            memcpy(line_tmp, in_buf + pos, copy_len);
+            line_tmp[copy_len] = '\0';
+            char *trim = g4astra_trim_inplace(line_tmp);
+
+            int match = 0;
+            if (trim[0] != '#' && trim[0] != ';' && trim[0] != '[') {
+                char *eq = strchr(trim, '=');
+                if (eq != NULL) {
+                    *eq = '\0';
+                    char *k_trim = g4astra_trim_inplace(trim);
+                    if (strlen(k_trim) == klen && g4astra_ascii_strieq(k_trim, key)) {
+                        match = 1;
+                    }
+                }
+            }
+
+            if (match) {
+                char rep[160];
+                int rn = snprintf(rep, sizeof(rep), "%s=%d\n", key, val ? 1 : 0);
+                if (rn <= 0 || out_len + (size_t)rn >= G4ASTRA_CFG_MAX_INI_BYTES) {
+                    free(in_buf); free(out_buf);
+                    return -1;
+                }
+                memcpy(out_buf + out_len, rep, (size_t)rn);
+                out_len += (size_t)rn;
+                replaced = 1;
+            } else {
+                size_t chunk = line_len + (has_nl ? 1u : 0u);
+                if (out_len + chunk + 64u >= G4ASTRA_CFG_MAX_INI_BYTES) {
+                    free(in_buf); free(out_buf);
+                    return -1;
+                }
+                if (chunk > 0u) {
+                    memcpy(out_buf + out_len, in_buf + pos, chunk);
+                    out_len += chunk;
+                }
+                if (!has_nl && !replaced) {
+                    out_buf[out_len++] = '\n';
+                }
+            }
+            pos = eol + (has_nl ? 1u : 0u);
+        }
+    }
+
+    if (!replaced) {
+        char app_line[160];
+        int an = snprintf(app_line, sizeof(app_line), "%s=%d\n", key, val ? 1 : 0);
+        if (an <= 0 || out_len + (size_t)an >= G4ASTRA_CFG_MAX_INI_BYTES) {
+            free(in_buf); free(out_buf);
+            return -1;
+        }
+        memcpy(out_buf + out_len, app_line, (size_t)an);
+        out_len += (size_t)an;
+    }
+
+    int rc = g4astra_write_atomic_buf(path, out_buf, out_len);
+    free(in_buf);
+    free(out_buf);
+    return rc;
 }
 
 #ifdef __cplusplus

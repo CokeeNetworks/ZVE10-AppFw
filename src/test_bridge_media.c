@@ -3293,15 +3293,19 @@ static void test_audio_toctou_shotmark_lock_and_cokee_menu(void)
     g4backup_set_store_path(kv_path);
     g4backup_set_cokee_mymenu_default(1);
 
-    static const uint32_t mm_ids[4] = {
+    static const uint32_t mm_ids[7] = {
         G4BACKUP_BKID_MYMENU_G1_SLOT0, G4BACKUP_BKID_MYMENU_G1_SLOT1,
-        G4BACKUP_BKID_MYMENU_G1_SLOT2, G4BACKUP_BKID_MYMENU_G1_SLOT3
+        G4BACKUP_BKID_MYMENU_G1_SLOT2, G4BACKUP_BKID_MYMENU_G1_SLOT3,
+        G4BACKUP_BKID_MYMENU_G1_SLOT4, G4BACKUP_BKID_MYMENU_G1_SLOT5,
+        G4BACKUP_BKID_MYMENU_G1_SLOT6
     };
-    static const uint32_t mm_exp[4] = {
-        G4BACKUP_MYMENU_ITEM_SILENT_MODE, G4BACKUP_MYMENU_ITEM_SHUTTER_TYPE,
-        G4BACKUP_MYMENU_ITEM_EFCS, G4BACKUP_MYMENU_ITEM_SHUTTER_SPEED
+    static const uint32_t mm_exp[7] = {
+        G4BACKUP_MYMENU_ITEM_SILENT_MODE,     G4BACKUP_MYMENU_ITEM_SHUTTER_TYPE,
+        G4BACKUP_MYMENU_ITEM_EFCS,            G4BACKUP_MYMENU_ITEM_RELEASE_WO_LENS,
+        G4BACKUP_MYMENU_ITEM_ANTI_FLICKER,    G4BACKUP_MYMENU_ITEM_COKEE_LIRO,
+        G4BACKUP_MYMENU_ITEM_COKEE_HIPLUS
     };
-    for (size_t i = 0; i < 4u; i++) {
+    for (size_t i = 0; i < 7u; i++) {
         uint32_t v = 0u;
         TEST_ASSERT(g4backup_hook_nread(mm_ids[i], &v, 4u) == 4 && v == mm_exp[i]);
         v = 0u;
@@ -3333,8 +3337,11 @@ static void test_audio_toctou_shotmark_lock_and_cokee_menu(void)
     TEST_ASSERT(save_vals[0] == G4BACKUP_MYMENU_ITEM_SILENT_MODE);
     TEST_ASSERT(save_vals[1] == G4BACKUP_MYMENU_ITEM_SHUTTER_TYPE);
     TEST_ASSERT(save_vals[2] == G4BACKUP_MYMENU_ITEM_EFCS);
-    TEST_ASSERT(save_vals[3] == G4BACKUP_MYMENU_ITEM_SHUTTER_SPEED);
-    TEST_ASSERT(save_vals[4] == 0x00000807u);
+    TEST_ASSERT(save_vals[3] == G4BACKUP_MYMENU_ITEM_RELEASE_WO_LENS);
+    TEST_ASSERT(save_vals[4] == G4BACKUP_MYMENU_ITEM_ANTI_FLICKER);
+    TEST_ASSERT(save_vals[5] == G4BACKUP_MYMENU_ITEM_COKEE_LIRO);
+    TEST_ASSERT(save_vals[6] == G4BACKUP_MYMENU_ITEM_COKEE_HIPLUS);
+    TEST_ASSERT(save_vals[7] == 0x00000807u);
 
     /* 用户自定义写入覆盖默认 */
     g4backup_set_debounce_ms(0u);
@@ -3729,20 +3736,34 @@ static int test_net_mac_provider(void *gcm_this, char out_mac[18])
 /* 54. Cokee 菜单阶段 2 E-mount 快门可见性解锁与 Creators App MAC/BSSID 桥接校验 */
 static void test_cokee_menu_stage2_and_creators_net(void)
 {
-    /* (a) 菜单阶段 2：silent_mode 可见且 unlock_emount=1 时，同步放行 shutter_type 与 efcs */
-    size_t vis_sz = (size_t)(G4MENU_APPFW_OFF_EFCS_VIS_BYTE + 16u);
+    /* (a) 菜单阶段 2/3：silent_mode 可见且 unlock_emount=1 时，同步放行 4 项原生 E 卡口及选项可见性 */
+    size_t vis_sz = (size_t)(G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE + 16u);
     uint8_t *fake_app_vis = (uint8_t *)calloc(1u, vis_sz);
     TEST_ASSERT(fake_app_vis != NULL);
-    fake_app_vis[G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE] = 1u;
+    fake_app_vis[G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE] = 2u;
 
     g4menu_reset_state_for_test();
     g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 0);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 0u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE] == 0u);
+    TEST_ASSERT(g4menu_cokee_always_visible() == 2u);
 
     g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 1);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 1u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE + 1u] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE + 2u] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE + 3u] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE + 1u] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE + 2u] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE + 1u] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE + 2u] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE + 1u] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE + 2u] == 2u);
     free(fake_app_vis);
 
     /* (b) Creators' App GOConnectionManager::GetMacAddress / GetBSSID 桥接校验 */
@@ -4102,6 +4123,407 @@ static void test_creative_look_liro_engine(void)
     g4liro_set_phys_ops(NULL, NULL);
     memset(&g_g4isp_ctx, 0, sizeof(g_g4isp_ctx));
     free(mem);
+}
+
+/* 57. Cokee 菜单阶段 3 描述项克隆、哨兵文本拦截、LIRO/Hi+ 回调与 astra.ini 原子持久化校验 */
+static int s_mock_cokee_liro_en = 1;
+static int s_mock_cokee_hiplus_en = 0;
+static uint32_t s_mock_cokee_notify_calls = 0u;
+static uint32_t s_mock_cokee_last_nid = 0u;
+
+static int  mock_cokee_get_liro(void) { return s_mock_cokee_liro_en; }
+static void mock_cokee_set_liro(int en) { s_mock_cokee_liro_en = en ? 1 : 0; }
+static int  mock_cokee_get_hiplus(void) { return s_mock_cokee_hiplus_en; }
+static void mock_cokee_set_hiplus(int en) { s_mock_cokee_hiplus_en = en ? 1 : 0; }
+static void mock_cokee_notify(uint32_t pid) { s_mock_cokee_notify_calls++; s_mock_cokee_last_nid = pid; }
+
+static void test_cokee_menu_stage3_cloning(void)
+{
+    g4menu_reset_state_for_test();
+    g4menu_orig_text_sprite_set_str_id   = mock_orig_set_str_id;
+    g4menu_orig_text_sprite_set_str_cstr = mock_orig_set_str_cstr;
+    g_mock_set_id_calls = g_mock_set_cstr_calls = 0;
+    void *spr = (void *)(uintptr_t)0x4444u;
+
+    /* (a) 哨兵字符串 ID 0x0200ffe0..ffe7 拦截转译，非哨兵与关闭时透传 */
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr, G4MENU_STRID_COKEE_LIRO_TITLE, 0u, 0u) == 0x303u);
+    TEST_ASSERT(g_mock_set_cstr_calls == 1 && strcmp(g_mock_set_cstr_last, "LIRO Creative Look") == 0);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr, G4MENU_STRID_COKEE_HIPLUS_TITLE, 0u, 0u) == 0x303u);
+    TEST_ASSERT(g_mock_set_cstr_calls == 2 && strcmp(g_mock_set_cstr_last, "Hi+ Burst (11fps)") == 0);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr, G4MENU_STRID_COKEE_HIPLUS_OFF_HELP, 0u, 0u) == 0x303u);
+    TEST_ASSERT(g_mock_set_cstr_calls == 3 && strcmp(g_mock_set_cstr_last, "Disable Hi+ (Standard Hi)") == 0);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr, 0x0200a024u, 0u, 0u) == 0x202u);
+    TEST_ASSERT(g_mock_set_id_calls == 1 && g_mock_set_cstr_calls == 3);
+
+    g4menu_set_cokee_title_enabled(0);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr, G4MENU_STRID_COKEE_LIRO_TITLE, 0u, 0u) == 0x202u);
+    TEST_ASSERT(g_mock_set_id_calls == 2 && g_mock_set_cstr_calls == 3);
+    g4menu_set_cokee_title_enabled(1);
+
+    /* (b) 描述项与 2x0x70 B 选项克隆签名校验与字段覆写 */
+    uint32_t orig_desc[G4MENU_DESC_WORDS];
+    uint32_t orig_opts[2][G4MENU_OPT_WORDS];
+    for (uint32_t i = 0u; i < G4MENU_DESC_WORDS; i++) orig_desc[i] = 0x1000u + i;
+    for (uint32_t k = 0u; k < 2u; k++) {
+        for (uint32_t i = 0u; i < G4MENU_OPT_WORDS; i++) orig_opts[k][i] = 0x2000u + k * 0x100u + i;
+    }
+    orig_desc[0x38u / 4u] = 3u; /* 错选项数必须被拒绝 */
+    orig_desc[0x44u / 4u] = G4MENU_NID_LIRO;
+    TEST_ASSERT(g4menu_build_cloned_2opt_desc_u32(
+        orig_desc, &orig_opts[0][0], G4MENU_NID_LIRO,
+        G4MENU_STRID_COKEE_LIRO_TITLE, G4MENU_STRID_COKEE_LIRO_HELP,
+        G4MENU_OPT_LIRO_ON, G4MENU_STRID_COKEE_LIRO_ON_HELP,
+        G4MENU_OPT_LIRO_OFF, G4MENU_STRID_COKEE_LIRO_OFF_HELP,
+        0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 0x55555555u, 0x66666666u,
+        g4menu_cloned_desc_liro, g4menu_cloned_opts_liro) == -1);
+
+    orig_desc[0x38u / 4u] = 2u;
+    orig_desc[0x44u / 4u] = G4MENU_NID_HIPLUS; /* nid 不匹配必须拒绝 */
+    TEST_ASSERT(g4menu_build_cloned_2opt_desc_u32(
+        orig_desc, &orig_opts[0][0], G4MENU_NID_LIRO,
+        G4MENU_STRID_COKEE_LIRO_TITLE, G4MENU_STRID_COKEE_LIRO_HELP,
+        G4MENU_OPT_LIRO_ON, G4MENU_STRID_COKEE_LIRO_ON_HELP,
+        G4MENU_OPT_LIRO_OFF, G4MENU_STRID_COKEE_LIRO_OFF_HELP,
+        0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 0x55555555u, 0x66666666u,
+        g4menu_cloned_desc_liro, g4menu_cloned_opts_liro) == -1);
+
+    orig_desc[0x44u / 4u] = G4MENU_NID_LIRO;
+    TEST_ASSERT(g4menu_build_cloned_2opt_desc_u32(
+        orig_desc, &orig_opts[0][0], G4MENU_NID_LIRO,
+        G4MENU_STRID_COKEE_LIRO_TITLE, G4MENU_STRID_COKEE_LIRO_HELP,
+        G4MENU_OPT_LIRO_ON, G4MENU_STRID_COKEE_LIRO_ON_HELP,
+        G4MENU_OPT_LIRO_OFF, G4MENU_STRID_COKEE_LIRO_OFF_HELP,
+        0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 0x55555555u, 0x66666666u,
+        g4menu_cloned_desc_liro, g4menu_cloned_opts_liro) == 0);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x00u / 4u] == G4MENU_STRID_COKEE_LIRO_TITLE);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x0cu / 4u] == G4MENU_STRID_COKEE_LIRO_HELP);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x3cu / 4u] == 0x66666666u);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x40u / 4u] == 0xffffffffu);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x4cu / 4u] == 0x11111111u);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x50u / 4u] == 0x33333333u);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x54u / 4u] == 0x44444444u);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x58u / 4u] == 0x55555555u);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x68u / 4u] == 0x22222222u);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x70u / 4u] == orig_desc[0x70u / 4u]);
+    TEST_ASSERT(g4menu_cloned_opts_liro[0][0] == G4MENU_OPT_LIRO_ON && g4menu_cloned_opts_liro[0][1] == G4MENU_STRID_OPT_ON);
+    TEST_ASSERT(g4menu_cloned_opts_liro[1][0] == G4MENU_OPT_LIRO_OFF && g4menu_cloned_opts_liro[1][1] == G4MENU_STRID_OPT_OFF);
+    TEST_ASSERT(g4menu_cloned_opts_liro[0][0x5cu / 4u] == 0x22222222u && g4menu_cloned_opts_liro[1][0x5cu / 4u] == 0x22222222u);
+
+    /* (c) Cokee ops 回调与 notify_prop 通知验证 */
+    s_mock_cokee_liro_en = 1;
+    s_mock_cokee_hiplus_en = 0;
+    s_mock_cokee_notify_calls = 0u;
+    s_mock_cokee_last_nid = 0u;
+    const g4menu_cokee_ops_t cops = {
+        mock_cokee_get_liro, mock_cokee_set_liro,
+        mock_cokee_get_hiplus, mock_cokee_set_hiplus, mock_cokee_notify
+    };
+    g4menu_set_cokee_ops(&cops);
+    g4menu_cokee_noop_seq();
+    TEST_ASSERT(g4menu_cokee_always_visible() == 1u);
+    TEST_ASSERT(g4menu_cokee_liro_get() == G4MENU_OPT_LIRO_ON);
+    g4menu_cokee_liro_set(G4MENU_OPT_LIRO_OFF);
+    TEST_ASSERT(s_mock_cokee_liro_en == 0 && g4menu_cokee_liro_get() == G4MENU_OPT_LIRO_OFF);
+    TEST_ASSERT(s_mock_cokee_notify_calls == 1u && s_mock_cokee_last_nid == G4MENU_NID_LIRO);
+
+    TEST_ASSERT(g4menu_cokee_hiplus_get() == G4MENU_OPT_HIPLUS_OFF);
+    g4menu_cokee_hiplus_set(G4MENU_OPT_HIPLUS_ON);
+    TEST_ASSERT(s_mock_cokee_hiplus_en == 1 && g4menu_cokee_hiplus_get() == G4MENU_OPT_HIPLUS_ON);
+    TEST_ASSERT(s_mock_cokee_notify_calls == 2u && s_mock_cokee_last_nid == G4MENU_NID_HIPLUS);
+
+    /* (d) internal astra.ini 原子持久更新与重载 */
+    const char *ini_p = "/tmp/test_cokee_stage3.ini";
+    (void)unlink(ini_p);
+    g4astra_cfg_set_internal_path(ini_p);
+    TEST_ASSERT(g4astra_cfg_persist_key_to_internal("creative_look_liro", 0) == 0);
+    TEST_ASSERT(g4astra_cfg_persist_key_to_internal("cont_hi_plus", 1) == 0);
+    TEST_ASSERT(g4astra_cfg_persist_key_to_internal("creative_look_liro", 1) == 0);
+    g4astra_cfg_t loaded;
+    g4astra_cfg_set_defaults(&loaded);
+    TEST_ASSERT(g4astra_cfg_load_file(&loaded, ini_p) == 0);
+    TEST_ASSERT(loaded.creative_look_liro == 1 && loaded.cont_hi_plus == 1);
+    (void)unlink(ini_p);
+
+    /* (e) g4isp_prepare_liro_runtime_toggle 在无 /dev/mem 环境下也能安全退化到 PP 通道 */
+    memset(&g_g4isp_ctx, 0, sizeof(g_g4isp_ctx));
+    g4isp_set_active_g5_look(G4ISP_G5_WIRE_FL);
+    uint8_t out_cm = 0xffu;
+    int clr_pp = -1;
+    TEST_ASSERT(g4isp_prepare_liro_runtime_toggle(0, &out_cm, &clr_pp) == 1);
+    TEST_ASSERT(clr_pp == 0 && out_cm == G4ISP_G4_COLOR_NIGHT);
+    g4menu_reset_state_for_test();
+}
+
+/* 58. Creators' App USB PTP/MTP 机型上报伪装 ("ZV-E10" -> "ZV-1M2") 与 lazy dlopen 挂钩校验 */
+static struct {
+    uintptr_t mod_base;
+    uintptr_t got_off;
+    void     *new_fn;
+} g_mock_ptp_got_recs[16];
+static size_t      g_mock_ptp_got_cnt = 0u;
+static int         g_mock_ptp_put_calls = 0;
+static char        g_mock_ptp_put_last[32];
+static int         g_mock_mrpw_calls = 0;
+static int         g_mock_mtp_rb_calls = 0;
+static int         g_mock_ptpctrl_br_calls = 0;
+static int         g_mock_ptpctrl_ret_zve10 = 1;
+
+static void mock_ptp_record_got_hook(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label)
+{
+    (void)label;
+    if (g_mock_ptp_got_cnt < 16u) {
+        g_mock_ptp_got_recs[g_mock_ptp_got_cnt].mod_base = mod_base;
+        g_mock_ptp_got_recs[g_mock_ptp_got_cnt].got_off  = got_off;
+        g_mock_ptp_got_recs[g_mock_ptp_got_cnt].new_fn   = new_fn;
+        g_mock_ptp_got_cnt++;
+    }
+}
+
+static uint8_t *mock_orig_ptp_put_str(uint8_t *dst, const char *src)
+{
+    g_mock_ptp_put_calls++;
+    snprintf(g_mock_ptp_put_last, sizeof(g_mock_ptp_put_last), "%s", src ? src : "(null)");
+    return dst + (src ? (strlen(src) + 1u) * 2u : 0u);
+}
+
+static int mock_orig_mrpw_read_backup(unsigned long id, void *buf, int max_len)
+{
+    g_mock_mrpw_calls++;
+    if (id == 0x00112233ul && buf != NULL && max_len >= 5) {
+        memcpy(buf, "ORIG", 5u);
+        return 0;
+    }
+    return -1;
+}
+
+static int mock_orig_mtp_read_backup(unsigned long id, void *buf, int max_len)
+{
+    g_mock_mtp_rb_calls++;
+    if (id == 0x00445566ul && buf != NULL && max_len >= 4) {
+        memcpy(buf, "MTP", 4u);
+        return 0;
+    }
+    return -1;
+}
+
+static int mock_orig_ptpctrl_backup_read(unsigned long id, void *buf)
+{
+    g_mock_ptpctrl_br_calls++;
+    if (id == (unsigned long)G4USB_BKID_MODEL_NAME && buf != NULL) {
+        memcpy(buf, g_mock_ptpctrl_ret_zve10 ? "ZV-E10" : "ILCE-7M4",
+               g_mock_ptpctrl_ret_zve10 ? 7u : 9u);
+        return 0;
+    }
+    if (id == 0x00001234ul && buf != NULL) {
+        memcpy(buf, "OTHER", 6u);
+        return 0;
+    }
+    return -1;
+}
+
+static void test_usb_ptp_model_spoof_zv1m2(void)
+{
+    /* (a) usb_spoof_zv1m2 配置默认=1 及 INI 解析切换 */
+    g4astra_cfg_t cfg;
+    g4astra_cfg_set_defaults(&cfg);
+    TEST_ASSERT(cfg.usb_spoof_zv1m2 == 1);
+    const char *ini_txt = "[astra]\nusb_spoof_zv1m2=0\n";
+    g4astra_cfg_parse_buf(&cfg, ini_txt, strlen(ini_txt));
+    TEST_ASSERT(cfg.usb_spoof_zv1m2 == 0);
+    g4astra_cfg_parse_buf(&cfg, "usb_spoof_zv1m2=1\n", 18u);
+    TEST_ASSERT(cfg.usb_spoof_zv1m2 == 1);
+
+    /* (b) 全部 6 个已核实 GOT 偏移挂载及幂等性 */
+    g4usb_reset_ptp_spoof_for_test();
+    g_mock_ptp_got_cnt = 0u;
+    g4usb_ptp_got_hook_cb = mock_ptp_record_got_hook;
+    g4usb_orig_ptp_put_str = mock_orig_ptp_put_str;
+    g4usb_orig_mrpw_read_backup = mock_orig_mrpw_read_backup;
+    g4usb_orig_mtp_read_backup = mock_orig_mtp_read_backup;
+    g4usb_orig_ptpctrl_backup_read = mock_orig_ptpctrl_backup_read;
+
+    g4usb_install_ondemand_dlopen_hook((uintptr_t)0x11110000u);
+    g4usb_install_ondemand_dlopen_hook((uintptr_t)0x11110000u);
+    g4usb_ptp_install_for_bases((uintptr_t)0x22220000u, (uintptr_t)0x33330000u, (uintptr_t)0x44440000u);
+    g4usb_ptp_install_for_bases((uintptr_t)0x22220000u, (uintptr_t)0x33330000u, (uintptr_t)0x44440000u);
+    TEST_ASSERT(g_mock_ptp_got_cnt == 6u);
+    TEST_ASSERT(g_mock_ptp_got_recs[0].got_off == G4USB_ONDEMAND_GOT_DLOPEN);
+    TEST_ASSERT(g_mock_ptp_got_recs[1].got_off == G4USB_REMOTE_GOT_PTP_PUT_STR);
+    TEST_ASSERT(g_mock_ptp_got_recs[2].got_off == G4USB_REMOTE_GOT_MRPW_READ_BACKUP);
+    TEST_ASSERT(g_mock_ptp_got_recs[3].got_off == G4USB_MTP_GOT_PTP_PUT_STR);
+    TEST_ASSERT(g_mock_ptp_got_recs[4].got_off == G4USB_MTP_GOT_READ_BACKUP);
+    TEST_ASSERT(g_mock_ptp_got_recs[5].got_off == G4USB_PTPCTRL_GOT_BACKUP_READ);
+
+    /* (c) ptp_put_str: 仅当开启且入参为 "ZV-E10" 时替换为 "ZV-1M2" */
+    uint8_t dummy_dst[64];
+    g_mock_ptp_put_calls = 0;
+    memset(g_mock_ptp_put_last, 0, sizeof(g_mock_ptp_put_last));
+    g4usb_set_usb_spoof_zv1m2(1);
+    uint8_t *endp = g4usb_hook_ptp_put_str(dummy_dst, "ZV-E10");
+    TEST_ASSERT(endp == dummy_dst + 14u);
+    TEST_ASSERT(g_mock_ptp_put_calls == 1 && strcmp(g_mock_ptp_put_last, "ZV-1M2") == 0);
+    (void)g4usb_hook_ptp_put_str(dummy_dst, "Sony Corporation");
+    TEST_ASSERT(g_mock_ptp_put_calls == 2 && strcmp(g_mock_ptp_put_last, "Sony Corporation") == 0);
+    g4usb_set_usb_spoof_zv1m2(0);
+    (void)g4usb_hook_ptp_put_str(dummy_dst, "ZV-E10");
+    TEST_ASSERT(g_mock_ptp_put_calls == 3 && strcmp(g_mock_ptp_put_last, "ZV-E10") == 0);
+
+    /* (d) MrpwDeviceManager::ReadBackup 与 mtp::read_backup 精准过滤 0x003e0005 */
+    char mbuf[32];
+    g_mock_mrpw_calls = g_mock_mtp_rb_calls = 0;
+    g4usb_set_usb_spoof_zv1m2(1);
+    memset(mbuf, 0, sizeof(mbuf));
+    TEST_ASSERT(g4usb_hook_mrpw_read_backup(G4USB_BKID_MODEL_NAME, mbuf, 32) == 0);
+    TEST_ASSERT(strcmp(mbuf, "ZV-1M2") == 0 && g_mock_mrpw_calls == 0);
+    memset(mbuf, 0, sizeof(mbuf));
+    TEST_ASSERT(g4usb_hook_mrpw_read_backup(0x00112233ul, mbuf, 32) == 0);
+    TEST_ASSERT(strcmp(mbuf, "ORIG") == 0 && g_mock_mrpw_calls == 1);
+    TEST_ASSERT(g4usb_hook_mrpw_read_backup(G4USB_BKID_MODEL_NAME, mbuf, 4) == -1 && g_mock_mrpw_calls == 2);
+
+    memset(mbuf, 0, sizeof(mbuf));
+    TEST_ASSERT(g4usb_hook_mtp_read_backup(G4USB_BKID_MODEL_NAME, mbuf, 32) == 0);
+    TEST_ASSERT(strcmp(mbuf, "ZV-1M2") == 0 && g_mock_mtp_rb_calls == 0);
+    memset(mbuf, 0, sizeof(mbuf));
+    TEST_ASSERT(g4usb_hook_mtp_read_backup(0x00445566ul, mbuf, 32) == 0);
+    TEST_ASSERT(strcmp(mbuf, "MTP") == 0 && g_mock_mtp_rb_calls == 1);
+
+    /* (e) PtpControl::Backup_read 后置覆写与开关关闭透传 */
+    g_mock_ptpctrl_br_calls = 0;
+    g_mock_ptpctrl_ret_zve10 = 1;
+    memset(mbuf, 0, sizeof(mbuf));
+    TEST_ASSERT(g4usb_hook_ptpctrl_backup_read(G4USB_BKID_MODEL_NAME, mbuf) == 0);
+    TEST_ASSERT(strcmp(mbuf, "ZV-1M2") == 0 && g_mock_ptpctrl_br_calls == 1);
+
+    g_mock_ptpctrl_ret_zve10 = 0;
+    memset(mbuf, 0, sizeof(mbuf));
+    TEST_ASSERT(g4usb_hook_ptpctrl_backup_read(G4USB_BKID_MODEL_NAME, mbuf) == 0);
+    TEST_ASSERT(strcmp(mbuf, "ILCE-7M4") == 0 && g_mock_ptpctrl_br_calls == 2);
+
+    g4usb_set_usb_spoof_zv1m2(0);
+    g_mock_ptpctrl_ret_zve10 = 1;
+    memset(mbuf, 0, sizeof(mbuf));
+    TEST_ASSERT(g4usb_hook_ptpctrl_backup_read(G4USB_BKID_MODEL_NAME, mbuf) == 0);
+    TEST_ASSERT(strcmp(mbuf, "ZV-E10") == 0 && g_mock_ptpctrl_br_calls == 3);
+    g4usb_reset_ptp_spoof_for_test();
+}
+
+/* 59. Creators' App BLE 0x012D 广播伪装 (mModelCode -> "U0", Tag 2 |= 0xC0, SetPairingEnable) */
+static int     g_mock_ble_adv_calls = 0;
+static uint8_t g_mock_ble_adv_buf[32];
+static uint8_t g_mock_ble_adv_len = 0u;
+static bool    g_mock_ble_adv_scan_rsp = false;
+static int     g_mock_ble_pair_calls = 0;
+static bool    g_mock_ble_pair_last = false;
+
+static int mock_orig_ble_set_adv_data(void *this_ptr, uint8_t *data, uint8_t len, bool is_scan_rsp)
+{
+    (void)this_ptr;
+    g_mock_ble_adv_calls++;
+    memset(g_mock_ble_adv_buf, 0, sizeof(g_mock_ble_adv_buf));
+    if (data != NULL && len > 0u) {
+        size_t cp = (len <= 32u) ? (size_t)len : 32u;
+        memcpy(g_mock_ble_adv_buf, data, cp);
+    }
+    g_mock_ble_adv_len = len;
+    g_mock_ble_adv_scan_rsp = is_scan_rsp;
+    return 0;
+}
+
+static void mock_ble_set_pairing_enable(void *this_ptr, bool enable)
+{
+    (void)this_ptr;
+    g_mock_ble_pair_calls++;
+    g_mock_ble_pair_last = enable;
+}
+
+static void test_ble_adv_spoof_u0(void)
+{
+    /* (a) ble_spoof_u0 默认=1 及 INI 解析切换 */
+    g4astra_cfg_t cfg;
+    g4astra_cfg_set_defaults(&cfg);
+    TEST_ASSERT(cfg.ble_spoof_u0 == 1);
+    g4astra_cfg_parse_buf(&cfg, "[astra]\nble_spoof_u0=0\n", 23u);
+    TEST_ASSERT(cfg.ble_spoof_u0 == 0);
+    g4astra_cfg_parse_buf(&cfg, "ble_spoof_u0=1\n", 15u);
+    TEST_ASSERT(cfg.ble_spoof_u0 == 1);
+
+    /* (b) GOT[0x00042394] 安装与幂等性 */
+    g4usb_reset_ptp_spoof_for_test();
+    g_mock_ptp_got_cnt = 0u;
+    g4usb_ptp_got_hook_cb = mock_ptp_record_got_hook;
+    g4usb_orig_ble_set_adv_data = mock_orig_ble_set_adv_data;
+    g4usb_ble_set_pairing_enable = mock_ble_set_pairing_enable;
+
+    g4usb_ble_install_for_base((uintptr_t)0x66000000u);
+    g4usb_ble_install_for_base((uintptr_t)0x66000000u);
+    TEST_ASSERT(g_mock_ptp_got_cnt == 1u);
+    TEST_ASSERT(g_mock_ptp_got_recs[0].mod_base == (uintptr_t)0x66000000u);
+    TEST_ASSERT(g_mock_ptp_got_recs[0].got_off == G4USB_BLE_GOT_SET_ADV_DATA);
+
+    /* (c) 22B 含 Tag 2 广播包 -> buf[6..7]="U0", Tag 2 |= 0xC0, 同步 SetPairingEnable(true), 不改原缓存 */
+    uint8_t fake_this[16];
+    memset(fake_this, 0, sizeof(fake_this));
+    uint8_t pkt22[22] = {
+        0x2du, 0x01u, 0x03u, 0x00u, 0x64u, 0x00u, 'T', '2',
+        0x21u, 0x10u, 0x00u, 0x22u, 0x00u, 0x00u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+    };
+    g_mock_ble_adv_calls = 0;
+    g_mock_ble_pair_calls = 0;
+    g_mock_ble_pair_last = false;
+    g4usb_set_ble_spoof_u0(1);
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt22, 22u, false) == 0);
+    TEST_ASSERT(g_mock_ble_adv_calls == 1);
+    TEST_ASSERT(g_mock_ble_adv_len == 22u && g_mock_ble_adv_scan_rsp == false);
+    TEST_ASSERT(g_mock_ble_adv_buf[6] == 'U' && g_mock_ble_adv_buf[7] == '0');
+    TEST_ASSERT(g_mock_ble_adv_buf[11] == 0x22u && g_mock_ble_adv_buf[12] == 0xC0u);
+    TEST_ASSERT(pkt22[6] == 'T' && pkt22[7] == '2' && pkt22[12] == 0x00u);
+    TEST_ASSERT(g_mock_ble_pair_calls == 1 && g_mock_ble_pair_last == true);
+
+    /* (d) 原 Tag 2 已置 bit6 (0x40) 时仅补 bit7 (0x80) 且不重复调用 SetPairingEnable */
+    uint8_t pkt_paired[22] = {
+        0x2du, 0x01u, 0x03u, 0x00u, 0x64u, 0x00u, 'T', '2',
+        0x21u, 0x10u, 0x00u, 0x22u, 0x45u, 0x00u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+    };
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt_paired, 22u, false) == 0);
+    TEST_ASSERT(g_mock_ble_adv_calls == 2);
+    TEST_ASSERT(g_mock_ble_adv_buf[12] == 0xC5u);
+    TEST_ASSERT(g_mock_ble_pair_calls == 1);
+
+    /* (e) 11B 紧凑 Sony 广播（无 Tag 2）-> 末尾追加 0x22,0xC0,0x00 并将 len 扩展至 14 */
+    uint8_t pkt11[11] = {
+        0x2du, 0x01u, 0x03u, 0x00u, 0x64u, 0x00u, 'K', '1',
+        0x21u, 0x01u, 0x00u
+    };
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt11, 11u, false) == 0);
+    TEST_ASSERT(g_mock_ble_adv_calls == 3);
+    TEST_ASSERT(g_mock_ble_adv_len == 14u);
+    TEST_ASSERT(g_mock_ble_adv_buf[6] == 'U' && g_mock_ble_adv_buf[7] == '0');
+    TEST_ASSERT(g_mock_ble_adv_buf[11] == 0x22u && g_mock_ble_adv_buf[12] == 0xC0u && g_mock_ble_adv_buf[13] == 0x00u);
+    TEST_ASSERT(g_mock_ble_pair_calls == 2);
+
+    /* (f) 22B 零填充无 Tag 2 广播 -> 在 buf[11..13] 补写 0x22,0xC0,0x00 并保持 len == 22 */
+    uint8_t pkt22_notag2[22] = {
+        0x2du, 0x01u, 0x03u, 0x00u, 0x64u, 0x00u, 'K', '1',
+        0x21u, 0x01u, 0x00u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
+    };
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt22_notag2, 22u, false) == 0);
+    TEST_ASSERT(g_mock_ble_adv_len == 22u);
+    TEST_ASSERT(g_mock_ble_adv_buf[11] == 0x22u && g_mock_ble_adv_buf[12] == 0xC0u);
+    TEST_ASSERT(g_mock_ble_pair_calls == 3);
+
+    /* (g) is_scan_rsp == true、非 Sony 头部、以及 ble_spoof_u0 == 0 均完全原样透传 */
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt22, 22u, true) == 0);
+    TEST_ASSERT(g_mock_ble_adv_scan_rsp == true && g_mock_ble_adv_buf[6] == 'T' && g_mock_ble_pair_calls == 3);
+
+    uint8_t non_sony[10] = { 0x4cu, 0x00u, 0x02u, 0x15u, 1u, 2u, 3u, 4u, 5u, 6u };
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, non_sony, 10u, false) == 0);
+    TEST_ASSERT(g_mock_ble_adv_buf[0] == 0x4cu && g_mock_ble_adv_buf[6] == 3u && g_mock_ble_pair_calls == 3);
+
+    g4usb_set_ble_spoof_u0(0);
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt22, 22u, false) == 0);
+    TEST_ASSERT(g_mock_ble_adv_buf[6] == 'T' && g_mock_ble_adv_buf[7] == '2' && g_mock_ble_adv_buf[12] == 0x00u);
+    TEST_ASSERT(g_mock_ble_pair_calls == 3);
+    g4usb_reset_ptp_spoof_for_test();
 }
 
 int main(void)
@@ -5347,7 +5769,16 @@ int main(void)
     test_creative_look_liro_engine();
     printf("[PASS 56] BIONZ X 4 管线 LIRO ISP 色彩引擎 / SD ZVLOOK01 v2 覆写与 PP 让路校验通过\n");
 
+    test_cokee_menu_stage3_cloning();
+    printf("[PASS 57] Cokee 菜单阶段 3 描述项克隆、哨兵文本拦截、LIRO/Hi+ 回调与 INI 持久化通过\n");
+
+    test_usb_ptp_model_spoof_zv1m2();
+    printf("[PASS 58] Creators' App USB PTP/MTP 机型伪装开关 (usb_spoof_zv1m2 -> ZV-1M2) 与 6 处 GOT 校验通过\n");
+
+    test_ble_adv_spoof_u0();
+    printf("[PASS 59] Creators' App BLE 0x012D 广播伪装开关 (ble_spoof_u0 -> U0 + 0xC0) 校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 56 项单元测试全部通过！===\n");
+    printf("=== 全部 59 项单元测试全部通过！===\n");
     return 0;
 }

@@ -221,16 +221,30 @@ RE_SDGATE = re.compile(r"ASTRA_SDGATE:\s*(?P<msg>.+)")
 RE_G4_MENU_UNLOCK_SHUTTER = re.compile(
     r"G4_MENU:\s*解锁\s*Cokee/快门菜单项可见性\s*"
     r"\(silent=(?P<silent>\d+)\s+shutter:(?P<shutter_from>\d+)->(?P<shutter_to>\d+)\s+"
-    r"efcs:(?P<efcs_from>\d+)->(?P<efcs_to>\d+)\)"
+    r"efcs:(?P<efcs_from>\d+)->(?P<efcs_to>\d+)"
+    r"(?:\s+rwl:(?P<rwl_from>\d+)->(?P<rwl_to>\d+)\s+af:(?P<af_from>\d+)->(?P<af_to>\d+))?\)"
 )
 RE_G4_MENU_HOOK_READY = re.compile(r"G4_MENU:\s*Cokee\s*自定义菜单标题钩子挂载完成")
 RE_G4_MENU_TITLE_OVERRIDE = re.compile(r"G4_MENU:\s*MyMenu\s*第\s*1\s*页标题覆写\s*->\s*'(?P<title>[^']*)'")
+RE_G4_MENU_CUSTOM_READY = re.compile(
+    r"G4_MENU:\s*Cokee\s*阶段3\s*自定义克隆菜单项就绪\s*\(cloned=(?P<cloned>\d+)/2\b"
+)
+RE_G4_MENU_COKEE_WR = re.compile(
+    r"G4_MENU_COKEE_WR:\s*item=(?P<item>0x[0-9a-fA-F]+)\s+\((?P<name>[^)]+)\)\s+"
+    r"opt=(?P<opt>0x[0-9a-fA-F]+)\s*->\s*enabled=(?P<enabled>\d+)"
+)
 RE_G4_MENU_WARN = re.compile(r"G4_MENU_WARN:\s*(?P<msg>.+)")
 RE_MENU_EFCS_WR = re.compile(
     r"G5_MENU_EFCS_WR:\s*bkid=(?P<bkid>0x[0-9a-fA-F]+)\s+val=(?P<val>\d+)\s*->\s*0x4099=(?P<target>\d+)"
 )
 RE_MENU_SHUTTER_TYPE_WR = re.compile(
     r"G5_MENU_SHUTTER_TYPE_WR:\s*bkid=(?P<bkid>0x[0-9a-fA-F]+)\s+val=(?P<val>\d+)\s*->\s*0x4105=(?P<target>\d+)"
+)
+RE_MENU_RWL_WR = re.compile(
+    r"G5_MENU_RWL_WR:\s*bkid=(?P<bkid>0x[0-9a-fA-F]+)\s+val=(?P<val>\d+)"
+)
+RE_MENU_AF_WR = re.compile(
+    r"G5_MENU_AF_WR:\s*bkid=(?P<bkid>0x[0-9a-fA-F]+)\s+val=(?P<val>\d+)\s*->\s*0x4116=(?P<target>\d+)"
 )
 
 # 12. Creators' App / GOConnectionManager net bridge patterns
@@ -248,6 +262,18 @@ RE_G4_NET_GET_BSSID = re.compile(
     r"(?:\s*\(#(?P<seq>\d+)\))?"
 )
 RE_G4_NET_WARN = re.compile(r"G4_NET_WARN:\s*(?P<msg>.+)")
+RE_G4USB_PTP_SPOOF_MOUNT = re.compile(
+    r"G4USB_PTP_SPOOF:\s*已(?:挂载|挂钩)\s*(?P<lib>lib\S+\.so)\b"
+)
+RE_G4USB_PTP_SPOOF_HIT = re.compile(
+    r"G4USB_PTP_SPOOF:\s*(?P<api>[^'\s]+).*?->\s*'(?P<dst>[^']+)'"
+)
+RE_G4BLE_ADV_SPOOF_MOUNT = re.compile(
+    r"G4BLE_ADV_SPOOF:\s*已(?:挂载|挂钩)\s*(?P<lib>lib\S+\.so)\b"
+)
+RE_G4BLE_ADV_SPOOF_HIT = re.compile(
+    r"G4BLE_ADV_SPOOF:\s*pvtCoreDmSetConfigAdvData\b.*?model=(?P<orig>[0-9a-fA-F]{4})->U0"
+)
 
 # Real-device AVBBC 0x210 (video encoder) & 0x220 (video decoder) command maps
 AVBBC_0X210_CMD_NAMES: dict[int, str] = {
@@ -552,11 +578,15 @@ def analyze_lines(
     sdgate_events: list[dict[str, Any]] = []
     sdgate_safe_mode = False
     g4_menu_hook_ready = False
+    g4_menu_custom_cloned_count = 0
     g4_menu_title_overrides: list[str] = []
     g4_menu_shutter_unlocks: list[dict[str, Any]] = []
     g4_menu_warnings: list[dict[str, Any]] = []
     efcs_writes: list[dict[str, Any]] = []
     shutter_type_writes: list[dict[str, Any]] = []
+    rwl_writes: list[dict[str, Any]] = []
+    af_writes: list[dict[str, Any]] = []
+    cokee_custom_writes: list[dict[str, Any]] = []
 
     # 12. Creators' App net bridge state
     net_bridge_ready = False
@@ -573,6 +603,12 @@ def analyze_lines(
     net_resolved_macs_set: set[str] = set()
     net_warnings: list[dict[str, Any]] = []
     net_events: list[dict[str, Any]] = []
+    ptp_spoof_hooks: list[str] = []
+    ptp_spoof_hooks_set: set[str] = set()
+    ptp_spoof_hits = 0
+    ble_spoof_hooks: list[str] = []
+    ble_spoof_hooks_set: set[str] = set()
+    ble_spoof_hits = 0
 
     # 13. NTSC/PAL selector state
     ntsc_pal_count = 0
@@ -1608,7 +1644,7 @@ def analyze_lines(
 
         m = RE_G4_MENU_UNLOCK_SHUTTER.search(body)
         if m:
-            g4_menu_shutter_unlocks.append({
+            rec_u: dict[str, Any] = {
                 "line": lineno,
                 "ts": ts,
                 "silent": int(m.group("silent")),
@@ -1616,11 +1652,35 @@ def analyze_lines(
                 "shutter_to": int(m.group("shutter_to")),
                 "efcs_from": int(m.group("efcs_from")),
                 "efcs_to": int(m.group("efcs_to")),
-            })
+            }
+            if m.group("rwl_from") is not None:
+                rec_u["rwl_from"] = int(m.group("rwl_from"))
+                rec_u["rwl_to"] = int(m.group("rwl_to"))
+            if m.group("af_from") is not None:
+                rec_u["af_from"] = int(m.group("af_from"))
+                rec_u["af_to"] = int(m.group("af_to"))
+            g4_menu_shutter_unlocks.append(rec_u)
             continue
 
         if RE_G4_MENU_HOOK_READY.search(body):
             g4_menu_hook_ready = True
+            continue
+
+        m = RE_G4_MENU_CUSTOM_READY.search(body)
+        if m:
+            g4_menu_custom_cloned_count = max(g4_menu_custom_cloned_count, int(m.group("cloned")))
+            continue
+
+        m = RE_G4_MENU_COKEE_WR.search(body)
+        if m:
+            cokee_custom_writes.append({
+                "line": lineno,
+                "ts": ts,
+                "item": m.group("item").lower(),
+                "name": m.group("name"),
+                "opt": m.group("opt").lower(),
+                "enabled": int(m.group("enabled")),
+            })
             continue
 
         m = RE_G4_MENU_TITLE_OVERRIDE.search(body)
@@ -1652,6 +1712,27 @@ def analyze_lines(
                 "bkid": m.group("bkid").lower(),
                 "val": int(m.group("val")),
                 "pid_0x4105": int(m.group("target")),
+            })
+            continue
+
+        m = RE_MENU_RWL_WR.search(body)
+        if m:
+            rwl_writes.append({
+                "line": lineno,
+                "ts": ts,
+                "bkid": m.group("bkid").lower(),
+                "val": int(m.group("val")),
+            })
+            continue
+
+        m = RE_MENU_AF_WR.search(body)
+        if m:
+            af_writes.append({
+                "line": lineno,
+                "ts": ts,
+                "bkid": m.group("bkid").lower(),
+                "val": int(m.group("val")),
+                "pid_0x4116": int(m.group("target")),
             })
             continue
 
@@ -1710,6 +1791,30 @@ def analyze_lines(
         m = RE_G4_NET_WARN.search(body)
         if m:
             net_warnings.append({"line": lineno, "ts": ts, "message": m.group("msg").strip()})
+            continue
+
+        m = RE_G4USB_PTP_SPOOF_MOUNT.search(body)
+        if m:
+            lib = m.group("lib")
+            if lib not in ptp_spoof_hooks_set:
+                ptp_spoof_hooks_set.add(lib)
+                ptp_spoof_hooks.append(lib)
+            continue
+
+        if RE_G4USB_PTP_SPOOF_HIT.search(body):
+            ptp_spoof_hits += 1
+            continue
+
+        m = RE_G4BLE_ADV_SPOOF_MOUNT.search(body)
+        if m:
+            lib = m.group("lib")
+            if lib not in ble_spoof_hooks_set:
+                ble_spoof_hooks_set.add(lib)
+                ble_spoof_hooks.append(lib)
+            continue
+
+        if RE_G4BLE_ADV_SPOOF_HIT.search(body):
+            ble_spoof_hits += 1
             continue
 
     # Finalize WBI summary
@@ -2048,6 +2153,7 @@ def analyze_lines(
             "sdgate_safe_mode": sdgate_safe_mode,
             "sdgate_events": sdgate_events,
             "g4_menu_hook_ready": g4_menu_hook_ready,
+            "g4_menu_custom_cloned_count": g4_menu_custom_cloned_count,
             "g4_menu_title_overrides": g4_menu_title_overrides,
             "g4_menu_shutter_unlock_count": len(g4_menu_shutter_unlocks),
             "g4_menu_shutter_unlocks": g4_menu_shutter_unlocks,
@@ -2056,6 +2162,12 @@ def analyze_lines(
             "efcs_writes": efcs_writes,
             "shutter_type_write_count": len(shutter_type_writes),
             "shutter_type_writes": shutter_type_writes,
+            "rwl_write_count": len(rwl_writes),
+            "rwl_writes": rwl_writes,
+            "af_write_count": len(af_writes),
+            "af_writes": af_writes,
+            "cokee_custom_write_count": len(cokee_custom_writes),
+            "cokee_custom_writes": cokee_custom_writes,
         },
         "net_bridge": {
             "bridge_ready": net_bridge_ready,
@@ -2082,6 +2194,10 @@ def analyze_lines(
             ),
             "warnings": net_warnings,
             "events": net_events,
+            "ptp_spoof_hooks": ptp_spoof_hooks,
+            "ptp_spoof_hits": ptp_spoof_hits,
+            "ble_spoof_hooks": ble_spoof_hooks,
+            "ble_spoof_hits": ble_spoof_hits,
         },
         "ntsc_pal": {
             "count": ntsc_pal_count,
@@ -2468,11 +2584,15 @@ def format_report(report: dict[str, Any]) -> str:
     has_menu_sd = (
         msd["sdgate_count"] > 0
         or msd["g4_menu_hook_ready"]
+        or msd["g4_menu_custom_cloned_count"] > 0
         or bool(msd["g4_menu_title_overrides"])
         or msd["g4_menu_shutter_unlock_count"] > 0
         or bool(msd["g4_menu_warnings"])
         or msd["efcs_write_count"] > 0
         or msd["shutter_type_write_count"] > 0
+        or msd["rwl_write_count"] > 0
+        or msd["af_write_count"] > 0
+        or msd["cokee_custom_write_count"] > 0
     )
     if not has_menu_sd:
         out.append("  No Cokee menu or SD gate events observed.")
@@ -2480,18 +2600,25 @@ def format_report(report: dict[str, Any]) -> str:
         out.append(
             f"  ASTRA_SDGATE: {msd['sdgate_count']} (safe_mode={msd['sdgate_safe_mode']}) | "
             f"G4_MENU hook_ready={msd['g4_menu_hook_ready']} "
+            f"cloned={msd['g4_menu_custom_cloned_count']}/2 "
             f"shutter_unlock={msd['g4_menu_shutter_unlock_count']} "
             f"warnings={len(msd['g4_menu_warnings'])}"
         )
         out.append(
             f"  Shutter writes: EFCS={msd['efcs_write_count']} | "
-            f"ShutterType={msd['shutter_type_write_count']}"
+            f"ShutterType={msd['shutter_type_write_count']} | "
+            f"RWL={msd['rwl_write_count']} | AF={msd['af_write_count']} | "
+            f"CokeeCustom={msd['cokee_custom_write_count']}"
         )
         for u in msd["g4_menu_shutter_unlocks"][:5]:
+            extra = (
+                f" rwl:{u['rwl_from']}->{u['rwl_to']} af:{u['af_from']}->{u['af_to']}"
+                if "rwl_from" in u else ""
+            )
             out.append(
                 f"    - UNLOCK L{u['line']} (+{u['ts']}s) silent={u['silent']} "
                 f"shutter:{u['shutter_from']}->{u['shutter_to']} "
-                f"efcs:{u['efcs_from']}->{u['efcs_to']}"
+                f"efcs:{u['efcs_from']}->{u['efcs_to']}{extra}"
             )
         for e in msd["efcs_writes"][:5]:
             out.append(
@@ -2503,6 +2630,11 @@ def format_report(report: dict[str, Any]) -> str:
                 f"    - SHUTTER_TYPE_WR L{s['line']} (+{s['ts']}s) bkid={s['bkid']} "
                 f"val={s['val']} -> 0x4105={s['pid_0x4105']}"
             )
+        for c in msd["cokee_custom_writes"][:5]:
+            out.append(
+                f"    - COKEE_WR L{c['line']} (+{c['ts']}s) item={c['item']} ({c['name']}) "
+                f"opt={c['opt']} -> enabled={c['enabled']}"
+            )
         for w in msd["g4_menu_warnings"][:5]:
             out.append(f"    - MENU_WARN L{w['line']} (+{w['ts']}s) {w['message']}")
 
@@ -2512,6 +2644,10 @@ def format_report(report: dict[str, Any]) -> str:
         net["bridge_ready"]
         or net["get_mac_count"] > 0
         or net["get_bssid_count"] > 0
+        or bool(net["ptp_spoof_hooks"])
+        or net["ptp_spoof_hits"] > 0
+        or bool(net["ble_spoof_hooks"])
+        or net["ble_spoof_hits"] > 0
         or bool(net["warnings"])
     )
     if not has_net:
@@ -2527,6 +2663,16 @@ def format_report(report: dict[str, Any]) -> str:
             f"GetBSSID: {net['get_bssid_count']} (resolved={net['get_bssid_resolved_count']}, "
             f"fallback={net['get_bssid_fallback_count']}, last={net['get_bssid_last']!r})"
         )
+        if net["ptp_spoof_hooks"] or net["ptp_spoof_hits"] > 0:
+            hooks_txt = ", ".join(net["ptp_spoof_hooks"]) if net["ptp_spoof_hooks"] else "none"
+            out.append(
+                f"  USB PTP/MTP Spoof (ZV-1M2): hooks=[{hooks_txt}] | hits={net['ptp_spoof_hits']}"
+            )
+        if net["ble_spoof_hooks"] or net["ble_spoof_hits"] > 0:
+            bhooks_txt = ", ".join(net["ble_spoof_hooks"]) if net["ble_spoof_hooks"] else "none"
+            out.append(
+                f"  BLE 0x012D Adv Spoof (U0): hooks=[{bhooks_txt}] | hits={net['ble_spoof_hits']}"
+            )
         if net["resolved_macs"]:
             out.append(f"  Resolved MACs: {', '.join(net['resolved_macs'])}")
         for w in net["warnings"][:5]:

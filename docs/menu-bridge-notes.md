@@ -182,3 +182,40 @@ ZV-1M2 appFw 的闪光相关 PID（从 PID 名称表解析）：
    - `0x02cf014d`（快门类型）-> 现已接入 `g5_backup_write_cb` 向四代透传 `0x4105` 并输出 `G5_MENU_SHUTTER_TYPE_WR` 实机校准日志。
 4. **阶段 3 后续路线（造新描述项如 `release_wo_lens`）**：
    - 基于上述 `0x78` 字节描述项与 `0x038fd1b0` 查找表，阶段 3 可复制现有两态布尔开关描述项（例如静音模式），替换 `+0x00` 可见性、标题/说明 `asrid` 及 `+0x60/+0x64` 读写 `0x02cf02df` 回调，并为其分配空闲 `menu_item_id` 填入 Cokee 页面第 5 槽（`0x02cf0c89`）。
+
+## 11. Cokee 自定义页面（阶段 3：描述项精确结构、隐藏原生项解锁与自定义克隆项，已实现）
+
+通过对 ZV-1M2 `appFw.so` 的完整反汇编验证，修正并完成了阶段 3 全部闭环：
+
+1. **描述项 (`desc`, `0x78` B) 与选项 (`opt`, `0x70` B) 精确结构**：
+   - `desc + 0x00`：`title_asrid`（`0x0200xxxx`）；`+0x0c`：`help_asrid`；
+   - `desc + 0x38`：`num_options`；`+0x3c`：`options` 指针数组（每项 `0x70` B）；`+0x40`：icon (`0xffffffff`)；`+0x44`：`notify_prop_id`；`+0x48`：`seq_id`；
+   - `desc + 0x4c`：`uint32_t (*is_enabled)(void)`（复用 `app_base + 0x011fb769` 恒返回 `1`）；
+   - `desc + 0x50`：`uint32_t (*get_value)(void)`（返回当前选项 ID）；
+   - `desc + 0x54`：`void (*set_value)(uint32_t opt_id)`（写入设置后调用 `app_base + 0x01c1f70d(notify_prop_id)` 刷新 UI）；
+   - `desc + 0x58`：`void (*exec_seq)(void)`；
+   - `desc + 0x68`：`uint32_t (*get_visibility)(void)`（读取菜单 UI 可见性 BSS 结构体 `+8` 字节；选项可见性在 `opt + 0x5c`，读 BSS `+9/+10/+11`）。
+2. **修正阶段 2 UI 可见性 BSS 字节偏移（新增 0x0110 与 0x0114）**：
+   - `0x0107` 静音模式：`0x074359d8`（struct `0x074359d0 + 8`）
+   - `0x010d` 快门类型：`0x07435a48`（含 `+1..+3` 3 个选项字节）
+   - `0x010f` 电子前帘快门：`0x07435a68`（含 `+1..+2` 2 个选项字节）
+   - `0x0110` **无镜头释放快门**：`0x07435a78`（含 `+1..+2`；对应 BKID `0x02cf02df`，同步接入 `G5_MENU_RWL_WR`）
+   - `0x0114` **防闪烁拍摄**：`0x07435a98`（含 `+1..+2`；对应 BKID `0x02cf02e3`，同步接入 `G5_MENU_AF_WR -> 0x4116`）
+   - （早期 `0x074363bc`/`0x0743773c`/`0x07436884` 为外设 model 字节，现已统一替换为真正决定菜单绘制/准入的 `desc+0x68` BSS 字节。）
+3. **克隆两项自定义 ON/OFF 开关（劫持 ZV-1M2 MenuRoot 中两项恒不启用槽位）**：
+   - **`0x0116`**（原 `launch_high_res_ss_set`，MenuRoot 槽位 `@0x039052d4`，原 desc `@0x038fb224`，opts `@0x038d7a94`，`nid=0x04c6`）→ **`"LIRO Creative Look"`**（即时切换 `creative_look_liro`，自动联动四代 PP 回退/接管并原子持久化至 `/setting/astra/astra.ini`）；
+   - **`0x0123`**（原 `setting_tc_make`，MenuRoot 槽位 `@0x03905430`，原 desc `@0x038e54c0`，opts `@0x0391f8c0`，`nid=0x04d0`）→ **`"Hi+ Burst (11fps)"`**（即时切换 `cont_hi_plus` 并原子持久化至 `/setting/astra/astra.ini`）。
+   - 自定义名称与说明使用哨兵 `0x0200ffe0..0x0200ffe7` 经由 `TextSprite::setString(uint32_t)` GOT 钩子注入英文文本，选项“开/关”标签直接复用原生多语言 `0x0200a024` / `0x0200a00f`。
+4. **Cokee 页面第 1 页全 7 槽位默认清单 (`0x02cf0c85..0x02cf0c8b`)**：
+   - 槽 0：`0x0107` 静音模式
+   - 槽 1：`0x010d` 快门类型
+   - 槽 2：`0x010f` 电子前帘快门
+   - 槽 3：`0x0110` 无镜头释放快门（原生解锁）
+   - 槽 4：`0x0114` 防闪烁拍摄（原生解锁 + `0x4116`）
+   - 槽 5：`0x0116` LIRO Creative Look（阶段 3 克隆项）
+   - 槽 6：`0x0123` Hi+ Burst (11fps)（阶段 3 克隆项）
+5. **真机测试检查项**：
+   - 确保 SD 卡 `/ASTRA/cfg/risky_on` 存在；进入 My Menu 第 1 页，确认标题为 `"Cokee"` 且 7 个槽位完整显示；
+   - 测试切换 `无镜头释放快门` / `防闪烁拍摄` 确认可进入且写日志出现 `G5_MENU_RWL_WR` / `G5_MENU_AF_WR`；
+   - 测试切换 `LIRO Creative Look`（关->四代 PP/开->硬件 LIRO）与 `Hi+ Burst (11fps)`，确认日志出现 `G4_MENU_COKEE_WR` 且重启后配置仍保持生效；
+   - 拔掉 SD 卡（安全模式）确认可正常安全启动。

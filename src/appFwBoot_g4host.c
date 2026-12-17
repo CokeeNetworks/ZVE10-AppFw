@@ -1332,15 +1332,8 @@ static inline int g5_probe_is_key_exposure_nid(uint16_t nid)
 }
 #endif /* ASTRA_ENABLE_IPC_PROBE */
 
-static inline uint32_t g5_probe_u32le(const uint8_t *p)
-{
-    return g5_ipc_u32le(p);
-}
-
-static inline uint16_t g5_probe_u16le(const uint8_t *p)
-{
-    return g5_ipc_u16le(p);
-}
+static inline uint32_t g5_probe_u32le(const uint8_t *p) { return g5_ipc_u32le(p); }
+static inline uint16_t g5_probe_u16le(const uint8_t *p) { return g5_ipc_u16le(p); }
 
 static inline int g4backup_read_effective_release_wo_lens(uint8_t *out_val, int *out_from_kv);
 static inline int g4backup_read_effective_bkid_u8(uint32_t id, uint8_t *out_val, int *out_from_kv, uint8_t default_val);
@@ -1464,16 +1457,24 @@ static void g5_sync_live_creative_look_pp(const char *reason, int force_clear)
     }
 }
 
+static void g5_cokee_set_liro(int en)
+{
+    g4astra_cfg_set_creative_look_liro(en);
+    (void)g4astra_cfg_persist_key_to_internal("creative_look_liro", en);
+    uint8_t cm = 0u;
+    int clr_pp = 0;
+    if (g4isp_prepare_liro_runtime_toggle(en, &cm, &clr_pp) > 0) (void)g5_inject_cam_pid_u8(G4ISP_PID_SET_COLOR_MODE, cm);
+    g5_sync_live_creative_look_pp(en ? "cokee_liro_on" : "cokee_liro_off", clr_pp);
+}
+
+static void g5_cokee_set_hiplus(int en) { g4astra_cfg_set_cont_hi_plus(en); (void)g4astra_cfg_persist_key_to_internal("cont_hi_plus", en); }
+
 static void g5_backup_write_cb(uint32_t id, uint16_t size, const uint8_t *data)
 {
-    if (size < 1u || data == NULL) {
-        return;
-    }
+    if (size < 1u || data == NULL) return;
     if (id == G4BACKUP_BKID_MENU_SILENT_SHUTTER_MODE) {
-        /* 静音模式菜单：EXTERN_VAL_SILENT_SHUTTER_MODE_INVALID=0/OFF=1/ON=2。
-         * 只有 ON(2) 才向四代发送 0x40e3=1；OFF(1)/INVALID(0) 发送 0x40e3=0。 */
-        uint8_t on = (data[0] == 2u) ? 1u : 0u;
-        (void)g5_inject_cam_pid_u8(0x40e3u, on);
+        /* 静音模式菜单：OFF=1/INVALID=0 -> 0x40e3=0; ON=2 -> 0x40e3=1。 */
+        (void)g5_inject_cam_pid_u8(0x40e3u, (data[0] == 2u) ? 1u : 0u);
     } else if (id == G4BACKUP_BKID_MENU_FRONT_E_SHUTTER_MODE) {
         /* 电子前帘快门菜单 (0x02cf00f8)：ON(2) -> 0x4099=1；OFF(1)/0 -> 0x4099=0。 */
         uint8_t on = (data[0] == 2u) ? 1u : 0u;
@@ -1481,9 +1482,15 @@ static void g5_backup_write_cb(uint32_t id, uint16_t size, const uint8_t *data)
         (void)g5_inject_cam_pid_u8(0x4099u, on);
     } else if (id == G4BACKUP_BKID_MENU_SHUTTER_TYPE) {
         /* 快门类型菜单 (0x02cf014d)：下发 0x4105 并打印原始值供实机校准枚举 */
-        logf_("G5_MENU_SHUTTER_TYPE_WR: bkid=0x%08x val=%u -> 0x4105=%u",
-              id, (unsigned)data[0], (unsigned)data[0]);
+        logf_("G5_MENU_SHUTTER_TYPE_WR: bkid=0x%08x val=%u -> 0x4105=%u", id, (unsigned)data[0], (unsigned)data[0]);
         (void)g5_inject_cam_pid_u8(0x4105u, data[0]);
+    } else if (id == G4BACKUP_BKID_RELEASE_WO_LENS) {
+        logf_("G5_MENU_RWL_WR: bkid=0x%08x val=%u", id, (unsigned)data[0]);
+    } else if (id == G4BACKUP_BKID_SETTING_ANTI_FLICKER_SHOOT) {
+        uint8_t on = (data[0] != 0u) ? 1u : 0u;
+        g4astra_cfg_set_anti_flicker((int)on);
+        logf_("G5_MENU_AF_WR: bkid=0x%08x val=%u -> 0x4116=%u", id, (unsigned)data[0], (unsigned)on);
+        (void)g5_inject_cam_pid_u8(0x4116u, on);
     }
 }
 
@@ -1507,12 +1514,9 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
         }
         int drop_color_msg = 0, pp_syn_val = 0, liro_act = 0;
         int color_handled = (qid == 0x00030001u)
-            ? g4isp_on_live_cam_color_tx(
-                  msg_rw, msz, pid,
-                  g4astra_cfg_get_creative_look_liro(),
-                  g4astra_cfg_get_creative_look_pp(),
-                  &drop_color_msg, &sync_look_pp_after, &sync_look_reason,
-                  &pp_syn_val, &liro_act)
+            ? g4isp_on_live_cam_color_tx(msg_rw, msz, pid, g4astra_cfg_get_creative_look_liro(),
+                g4astra_cfg_get_creative_look_pp(), &drop_color_msg, &sync_look_pp_after, &sync_look_reason,
+                &pp_syn_val, &liro_act)
             : 0;
         if (drop_color_msg != 0) {
             if (g_probe_osal_free_msg != NULL) {
@@ -1543,11 +1547,8 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             if (g5_rewrite_pid_4074_g5_to_g4_inplace(msg_rw, msz, want_efcs, want_silent, &info)) {
                 uint8_t raw_look = 0u;
                 int pp_applied = 0, liro_applied = 0;
-                g4isp_apply_creative_look_in_4074_ex(
-                    msg_rw, msz,
-                    g4astra_cfg_get_creative_look_liro(),
-                    g4astra_cfg_get_creative_look_pp(),
-                    &raw_look, &pp_applied, &liro_applied);
+                g4isp_apply_creative_look_in_4074_ex(msg_rw, msz, g4astra_cfg_get_creative_look_liro(),
+                    g4astra_cfg_get_creative_look_pp(), &raw_look, &pp_applied, &liro_applied);
                 if (g4astra_cfg_get_lens_comp_auto() != 0 &&
                     g5_apply_pid_4074_lens_comp_inplace(msg_rw, msz, 1)) {
                     info.val_40a1 = msg_rw[0x369u];
@@ -3350,6 +3351,7 @@ static void *astra_thread(void *unused)
         g4backup_set_write_cb(g5_backup_write_cb);
         g_astra_menu_app_base = app_base;
         g_astra_menu_ob5_base = v30_ob5_base;
+        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL }; g4menu_set_cokee_ops(&cops); }
         if (g4astra_sd_gate_enabled()) {
             g4menu_install_hooks(app_base, v30_ob5_base);
             g_astra_menu_hooks_installed = 1;
@@ -3376,6 +3378,8 @@ static void *astra_thread(void *unused)
         g_g4usb_pre_msc_flush_cb = g4backup_flush_if_dirty;
         g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
         g4usb_set_uvc_streaming_enabled(g4astra_cfg_get_uvc_streaming());
+        g4usb_set_usb_spoof_zv1m2(g4astra_cfg_get_usb_spoof_zv1m2());
+        g4usb_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0());
         init_bridge_usb(app_base, usb_base);
 
         /* OSAL IPC 跨代收发只读诊断探针 (观测 0x00030001 / 0x00020002 / 0x0059000e / 0x0061003c) */

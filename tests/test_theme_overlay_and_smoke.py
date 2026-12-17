@@ -190,6 +190,8 @@ def test_smoke_astra_config_keys_and_template_budget() -> None:
         "creative_look_liro",
         "anti_flicker",
         "uvc_streaming",
+        "usb_spoof_zv1m2",
+        "ble_spoof_u0",
         "hdmi_clean_output",
         "hide_iem_nag",
         "oobe_on_fresh_kv",
@@ -220,7 +222,17 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
         assert tok in media_fsys
 
     usb_src = (SRC_DIR / "g4host_bridge_usb.h").read_text(encoding="utf-8")
-    for tok in ("0x02b1f430u", "0x02b1f4c0u", "0x02b1f508u", "0x020f0008u", "0x08010001u"):
+    usb_stripped = _strip_c_comments(usb_src)
+    assert "__thread" not in usb_stripped
+    assert "RTLD_DEFAULT" not in usb_stripped
+    for tok in (
+        "0x02b1f430u", "0x02b1f4c0u", "0x02b1f508u", "0x020f0008u", "0x08010001u",
+        "0x00011560u", "0x0084a250u", "0x0084f854u", "0x00028ddcu", "0x00028e6cu", "0x0001b38cu",
+        "0x00042394u",
+        "g4usb_hook_ptp_put_str", "g4usb_hook_mrpw_read_backup",
+        "g4usb_hook_mtp_read_backup", "g4usb_hook_ptpctrl_backup_read",
+        "g4usb_hook_ble_set_adv_data", "g4usb_try_install_ble_adv_spoof_hook",
+    ):
         assert tok in usb_src
 
     optics_src = (SRC_DIR / "g4host_bridge_optics.h").read_text(encoding="utf-8")
@@ -296,9 +308,14 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
     for tok in (
         "_ZN2ux6gfxeng10TextSprite9setStringEPLB",
         "_ZN2ux6gfxeng10TextSprite9setStringFI",
-        "0x074363bcu",
-        "0x0743773cu",
-        "0x07436884u",
+        "0x074359d8u",
+        "0x07435a48u",
+        "0x07435a68u",
+        "0x07435a78u",
+        "0x07435a98u",
+        "G4MENU_ITEM_COKEE_LIRO_ID",
+        "G4MENU_ITEM_COKEE_HIPLUS_ID",
+        "g4menu_install_custom_items",
         "g4menu_sync_emount_shutter_visibility",
     ):
         assert tok in menu_src

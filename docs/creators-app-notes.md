@@ -54,7 +54,7 @@
 
 1. **蓝牙列表扫描不到相机（BLE `mModelCode` 硬过滤）**：
    - `BluetoothLeUtil.startLeScanWithLowPower` 只扫描索尼厂商 ID **`0x012D`**；
-   - `BluetoothLeDevice.<init>` 解析 `ManufacturerData` 载荷：`bytes[0..1] = 0x012D`（`mIsSony`）、`bytes[2..3] = 0x0003`（`mIsSonyCamera`）、`bytes[5..7]` 为 2 字节 ASCII **`mModelCode`**，配对能力位为 `PairingSupported (0x80)` 与 `PairingEnabled (0x40)`；
+   - `BluetoothLeDevice.<init>` 解析 `ManufacturerData` 载荷：`bytes[0..1] = 0x012D`（`mIsSony`）、`bytes[2..3] = 0x0003`（`mIsSonyCamera`）、`bytes[6..7]` 为 2 字节 ASCII **`mModelCode`**（`BluetoothLeDevice.<init>` 与 `libInfraBluetoothLowEnergy.so` `pvtCoreDmSetConfigAdvData` 反汇编均核实为偏移 6..7），配对能力位位于 TLV `Tag 2` (`0x22`)，包括 `PairingSupported (0x80)` 与 `PairingEnabled (0x40)`；
    - `ScanDeviceListController.isReadyToBond()` 严格要求：
      `PairingSupported && PairingEnabled && (mModelCode == "U0" || mModelCode == "U1")`。
    - 四代 ZV-E10 原生 BLE 栈不广播 `"U0"`/`"U1"`（五代配对代际码），且当前五代测得 `set_server_info_type_support_info NG`，因此手机 BLE 扫描阶段直接丢弃或隐藏该设备。
@@ -85,3 +85,36 @@
 3. **更稳妥的工程结论与所需样本**：
    - **优先方案（定点 Hook 四代现有通信库）**：只需提取四代机内 `libInfraPtpExtCmd.so`、`libInfraRemote.so`、`libInfraBluetoothLowEnergy.so`，定位 PTP `GetDeviceInfo` 型号（`"ZV-E10" -> "ZV-1M2"`）与 BLE `0x012D` 厂商广播（`mModelCode -> "U0"` + 配对标志），体积零增加、风险最小。
    - **如需评估逐库半移植可行性**：请同时提供五代 ZV-1M2 固件中 `/usr/lib/` 下的对应通信 `.so` 文件列表或打包文件，以便用脚本做全量 ELF `DT_NEEDED` / 未定义符号兼容性扫描后再决定是否可单库替换。
+
+---
+
+## 6. 已实现：USB PTP/MTP 机型伪装开关 (`usb_spoof_zv1m2=1`)
+
+基于对四代 FW 2.03 通信库 `PT_GNU_RELRO=False`、`DT_SYMBOLIC=None`、`DT_BIND_NOW=None` 及懒加载链路的纯静态分析，已在 [g4host_astra_config.h](file:///h:/索尼zve10逆向/ZVE10-Astra-Public/src/g4host_astra_config.h) 与 [g4host_bridge_usb.h](file:///h:/索尼zve10逆向/ZVE10-Astra-Public/src/g4host_bridge_usb.h) 落地路线 A（默认开启 `usb_spoof_zv1m2=1`）：
+
+1. **懒加载捕捉**：`libInfraRemote.so`、`libInfraMtpServer.so` 与 `libInfraPtpControl.so` 均由 `libOnDemandLoader.so` 在切换 USB 模式时按需 `dlopen`。除在 `init_bridge_usb`、Gadget 状态变更（`actionGConfigureFunc` / `actionGStartGadget` / `StartGadget`）与心跳线程补装外，直接接管 `libOnDemandLoader.so GOT[0x00011560]`（`dlopen`）在目标库加载瞬间挂钩。
+2. **零副作用定向 GOT 替换（不改 `0x003e0005` 本身，不影响 Exif 与机内显示）**：
+   - `libInfraRemote.so`（PC Remote）：`GOT[0x0084a250]` (`ptp_put_str`) + `GOT[0x0084f854]` (`_ZN17MrpwDeviceManager10ReadBackupEmPvi`)；
+   - `libInfraMtpServer.so`（MTP）：`GOT[0x00028ddc]` (`ptp_put_str`) + `GOT[0x00028e6c]` (`read_backup`)；
+   - `libInfraPtpControl.so`（PTP/IP）：`GOT[0x0001b38c]` (`Backup_read`，过滤 `0x003e0005` 返回 `"ZV-E10"` 时覆写为 `"ZV-1M2"`）。
+3. **热配置切换与真机实测步骤**：
+   - 在 `/ASTRA/astra.ini` 中设置 `usb_spoof_zv1m2=1`（开启伪装，默认）或 `usb_spoof_zv1m2=0`（恢复原生 `"ZV-E10"`）；
+   - 将相机 USB 连接模式设为“电脑遥控 / MTP”，用 USB-C 数据线直连手机（OTG）打开 **Creators' App**；
+   - 导出 `/ASTRA/logs/boot.log` 核对 `G4USB_PTP_SPOOF: 已挂钩 libOnDemandLoader.so GOT[dlopen]`、`已挂载 libInfraRemote.so` 及 `-> 'ZV-1M2'` 命中日志。
+
+---
+
+## 7. 已实现：BLE `0x012D` 厂商广播伪装开关 (`ble_spoof_u0=1`)
+
+基于 [ble-adv-and-server-info-disasm.md](file:///h:/索尼zve10逆向/ZVE10-Astra-Public/docs/research/ble-adv-and-server-info-disasm.md) 对 `libInfraBluetoothLowEnergy.so`（无 `PT_GNU_RELRO` / `DT_SYMBOLIC` / `DT_BIND_NOW`，经 `libOnDemandLoader.so` 按需加载）的静态反汇编与 `Creators' App_3.4.1.apk` 字节码互证，已在 [g4host_astra_config.h](file:///h:/索尼zve10逆向/ZVE10-Astra-Public/src/g4host_astra_config.h) 与 [g4host_bridge_usb.h](file:///h:/索尼zve10逆向/ZVE10-Astra-Public/src/g4host_bridge_usb.h) 落地 BLE 广播伪装（默认开启 `ble_spoof_u0=1`）：
+
+1. **懒加载捕捉与唯一出口**：复用已挂钩的 `libOnDemandLoader.so GOT[0x00011560]` (`dlopen`) 与心跳重试机制，在 `libInfraBluetoothLowEnergy.so` 加载后接管 `GOT[0x00042394]`（`_ZN29InfraBluetoothLowEnergyCommon25pvtCoreDmSetConfigAdvDataEPhhb`）。
+2. **零副作用栈副本改写**：
+   - 仅对 `isScanRsp == false` 且 `0x2D 0x01 0x03 0x00` 索尼厂商广播包生效（Scan Response 原样透传，不影响设备蓝牙名）；
+   - 将原包拷贝至 32B 栈局部缓冲区，改写 `buf[6..7] = 'U', '0'`（不修改 `this + 0x08` 原状态与 `libbackup.so` `0x013e0012`/`0x013e0013`）；
+   - 按 Sony TLV 从偏移 `8` 遍历，命中 `Tag 2` (`0x22`) 时对载荷首字节执行 `|= 0xC0`（同时置位 `PairingSupported 0x80` 与 `PairingEnabled 0x40`）；若原包未带 `Tag 2` 则在末尾安全补写 `0x22 0xC0 0x00`；
+   - 若原包未含 `0x40` 且解析到 `_ZN29InfraBluetoothLowEnergyCommon16SetPairingEnableEb`，同步置位 `m_isPairingEnable = true` 以防配对握手被协议栈拒绝。
+3. **热配置切换与真机实测步骤**：
+   - 在 `/ASTRA/astra.ini` 中设置 `ble_spoof_u0=1`（默认开启）或 `ble_spoof_u0=0`（恢复四代原生广播）；
+   - 手机打开 **Creators' App -> 添加相机（蓝牙扫描）**，相机开启蓝牙与配对模式；
+   - 导出 `/ASTRA/logs/boot.log` 核对 `G4BLE_ADV_SPOOF: 已挂载 libInfraBluetoothLowEnergy.so` 与 `G4BLE_ADV_SPOOF: pvtCoreDmSetConfigAdvData ... ->U0` 命中记录。

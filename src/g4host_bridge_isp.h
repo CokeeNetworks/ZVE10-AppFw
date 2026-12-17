@@ -976,6 +976,30 @@ static inline g4liro_adjust_t g4isp_cur_liro_adjust(void)
     return a;
 }
 
+/* Cokee 菜单实时开关 LIRO 引擎：更新硬件/BYPASS 状态并计算需下发的四代 0x4039 与 PP 清除标识 */
+static inline int g4isp_prepare_liro_runtime_toggle(int enabled, uint8_t *out_g4_cm, int *out_force_clear_pp)
+{
+    uint8_t cm = g_g4isp_ctx.active_g5_look_wire;
+    int lrc = g4liro_apply_look(
+        cm, g4isp_cur_liro_adjust(), g_g4isp_ctx.user_pp_active, enabled ? 1 : 0,
+        enabled ? "cokee_liro_on" : "cokee_liro_off");
+    if (enabled != 0) {
+        if (lrc > 0) {
+            if (out_g4_cm) *out_g4_cm = (uint8_t)G4ISP_G4_COLOR_STD;
+            if (out_force_clear_pp) *out_force_clear_pp = 1;
+            return 1;
+        }
+        if (lrc == 0) {
+            if (out_force_clear_pp) *out_force_clear_pp = 1;
+            return 0;
+        }
+    }
+    (void)g4isp_normalize_color_mode_wire(&cm);
+    if (out_g4_cm) *out_g4_cm = cm;
+    if (out_force_clear_pp) *out_force_clear_pp = 0;
+    return (g_g4isp_ctx.user_pp_active == 0u) ? 1 : 0;
+}
+
 static inline void g4isp_apply_creative_look_in_4074_ex(
     uint8_t *buf, uint32_t sz, int enable_liro, int enable_pp_synth,
     uint8_t *out_raw_look, int *out_pp_applied, int *out_liro_active)
