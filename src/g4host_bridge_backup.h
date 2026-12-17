@@ -810,6 +810,12 @@ static inline int g4backup_is_oobe_wizard_screen(uint32_t scr_id)
     if (scr_id == 0x10du || scr_id == 0x194u || scr_id == 0x1aau || scr_id == 0x1adu) {
         return 1;
     }
+    /* 实测 OOBE(初次设定)屏: 0x2bd=语言选择 -> 0x2bc=使用 Creators' App 初始设置
+     * (wbi_prev2.log: shutdown_factor=0x0a 时 PCM_OPEN 0x2bb->0x2bd->0x2bc)。
+     * 0x2bb 是正常开机也经过的屏，不能算向导屏。 */
+    if (scr_id == 0x2bcu || scr_id == 0x2bdu) {
+        return 1;
+    }
     return (scr_id > 0u && scr_id < 0x2b0u) ? 1 : 0;
 }
 
