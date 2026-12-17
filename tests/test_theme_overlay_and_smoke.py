@@ -271,6 +271,18 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
 
     build_py = (ROOT / "tools" / "build" / "build_appfwboot.py").read_text(encoding="utf-8")
     assert "-Wno-unused-function" not in build_py
+    assert "PT_TLS" in build_py
+    assert "__tls_get_addr" in build_py
+
+    menu_src = (SRC_DIR / "g4host_bridge_menu.h").read_text(encoding="utf-8")
+    menu_stripped = _strip_c_comments(menu_src)
+    assert "__thread" not in menu_stripped
+    assert "RTLD_DEFAULT" not in menu_stripped
+    for tok in (
+        "_ZN2ux6gfxeng10TextSprite9setStringEPLB",
+        "_ZN2ux6gfxeng10TextSprite9setStringFI",
+    ):
+        assert tok in menu_src
 
 
 def test_smoke_zero_flash_or_backup_bin_writes_in_c_sources() -> None:

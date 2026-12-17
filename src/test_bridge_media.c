@@ -2983,30 +2983,41 @@ static int      g_mock_set_cstr_calls = 0;
 static char     g_mock_set_cstr_last[64];
 static int      g_mock_set_dict_calls = 0;
 
-static void mock_orig_int_fmt(int val, const void *fmt, void *out_str)
+static uintptr_t g_mock_fmt_last_r3   = 0u;
+static uintptr_t g_mock_id_last_r3    = 0u;
+static uintptr_t g_mock_dict_last_r3  = 0u;
+
+static uintptr_t mock_orig_int_fmt(uintptr_t r0, uintptr_t r1, uintptr_t r2, uintptr_t r3)
 {
-    (void)val; (void)fmt; (void)out_str;
+    (void)r0; (void)r1; (void)r2;
     g_mock_fmt_calls++;
+    g_mock_fmt_last_r3 = r3;
+    return 0x101u;
 }
 
-static void mock_orig_set_str_id(void *sprite, uint32_t str_id)
+static uintptr_t mock_orig_set_str_id(void *sprite, uint32_t str_id, uintptr_t r2, uintptr_t r3)
 {
-    (void)sprite;
+    (void)sprite; (void)r2;
     g_mock_set_id_calls++;
     g_mock_set_id_last = str_id;
+    g_mock_id_last_r3 = r3;
+    return 0x202u;
 }
 
-static void mock_orig_set_str_cstr(void *sprite, const char *cstr)
+static uintptr_t mock_orig_set_str_cstr(void *sprite, const char *cstr)
 {
     (void)sprite;
     g_mock_set_cstr_calls++;
     snprintf(g_mock_set_cstr_last, sizeof(g_mock_set_cstr_last), "%s", cstr ? cstr : "");
+    return 0x303u;
 }
 
-static void mock_orig_set_dict(void *sprite, void *dict)
+static uintptr_t mock_orig_set_dict(void *sprite, void *dict, uintptr_t r2, uintptr_t r3)
 {
-    (void)sprite; (void)dict;
+    (void)sprite; (void)dict; (void)r2;
     g_mock_set_dict_calls++;
+    g_mock_dict_last_r3 = r3;
+    return 0x404u;
 }
 
 static void test_audio_info_stride_adapter_and_fsys_combine(void)
@@ -3326,7 +3337,7 @@ static void test_audio_toctou_shotmark_lock_and_cokee_menu(void)
     g4menu_orig_text_sprite_set_str_cstr = mock_orig_set_str_cstr;
     g4menu_orig_text_sprite_set_dict   = mock_orig_set_dict;
     g_mock_menu_got_cnt = 0u;
-    g4menu_install_hooks(0x10000000u);
+    g4menu_install_hooks(0x10000000u, 0x30000000u);
     TEST_ASSERT(g_mock_menu_got_cnt == 3u);
     TEST_ASSERT(g_mock_menu_got_recs[0].got_off == G4MENU_APPFW_GOT_INT_FORMATTER_FORMAT);
     TEST_ASSERT(g_mock_menu_got_recs[1].got_off == G4MENU_APPFW_GOT_TEXT_SPRITE_SET_STR_ID);
@@ -3334,39 +3345,44 @@ static void test_audio_toctou_shotmark_lock_and_cokee_menu(void)
 
     void *spr1 = (void *)(uintptr_t)0x1111u;
     void *spr2 = (void *)(uintptr_t)0x2222u;
-    /* 顺序 A: IntFormatter::format(1) -> TextSprite::setString(0x0200624e) */
+    /* 顺序 A (static 签名 r0=page): IntFormatter::format(1) -> TextSprite::setString(0x0200624e) */
     g_mock_fmt_calls = g_mock_set_id_calls = g_mock_set_cstr_calls = g_mock_set_dict_calls = 0;
+    g_mock_fmt_last_r3 = g_mock_id_last_r3 = g_mock_dict_last_r3 = 0u;
     memset(g_mock_set_cstr_last, 0, sizeof(g_mock_set_cstr_last));
-    g4menu_wrap_int_formatter_format(1, (void *)1, (void *)2);
-    g4menu_wrap_text_sprite_set_string_id(spr1, G4MENU_STRID_MYMENU_PAGE_FMT);
+    TEST_ASSERT(g4menu_wrap_int_formatter_format(1u, (uintptr_t)1u, (uintptr_t)2u, 0xaaaa1111u) == 0x101u);
+    TEST_ASSERT(g_mock_fmt_last_r3 == 0xaaaa1111u);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr1, G4MENU_STRID_MYMENU_PAGE_FMT, 0u, 0xbbbb2222u) == 0x303u);
     TEST_ASSERT(g_mock_fmt_calls == 1 && g_mock_set_id_calls == 0);
     TEST_ASSERT(g_mock_set_cstr_calls == 1 && strcmp(g_mock_set_cstr_last, "Cokee") == 0);
 
-    /* 第 2 页必须保留原样 */
-    g4menu_wrap_int_formatter_format(2, (void *)1, (void *)2);
-    g4menu_wrap_text_sprite_set_string_id(spr2, G4MENU_STRID_MYMENU_PAGE_FMT);
+    /* 第 2 页必须保留原样，且 r3 与返回值透传 */
+    TEST_ASSERT(g4menu_wrap_int_formatter_format(2u, (uintptr_t)1u, (uintptr_t)2u, 0u) == 0x101u);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr2, G4MENU_STRID_MYMENU_PAGE_FMT, 0u, 0xcccc3333u) == 0x202u);
+    TEST_ASSERT(g_mock_id_last_r3 == 0xcccc3333u);
     TEST_ASSERT(g_mock_set_cstr_calls == 1 && g_mock_set_id_calls == 1 && g_mock_set_id_last == G4MENU_STRID_MYMENU_PAGE_FMT);
 
-    /* 顺序 B: setString(0x0200624e) -> IntFormatter::format(1) -> setDictionary */
-    g4menu_wrap_text_sprite_set_string_id(spr1, G4MENU_STRID_MYMENU_PAGE_FMT);
+    /* 顺序 B (非 static 成员签名 r0=this, r1=page=1): setString(0x0200624e) -> IntFormatter::format(this, 1, fmt, out) -> setDictionary */
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr1, G4MENU_STRID_MYMENU_PAGE_FMT, 0u, 0u) == 0x202u);
     TEST_ASSERT(g_mock_set_id_calls == 2 && g_mock_set_cstr_calls == 1);
-    g4menu_wrap_int_formatter_format(1, (void *)1, (void *)2);
-    g4menu_wrap_text_sprite_set_dict(spr1, (void *)0x3333u);
+    TEST_ASSERT(g4menu_wrap_int_formatter_format(0x20000u, 1u, (uintptr_t)0x30000u, 0x40000u) == 0x101u);
+    TEST_ASSERT(g_mock_fmt_last_r3 == 0x40000u);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_dict(spr1, (void *)0x3333u, 0u, 0xdddd4444u) == 0x404u);
+    TEST_ASSERT(g_mock_dict_last_r3 == 0xdddd4444u);
     TEST_ASSERT(g_mock_set_dict_calls == 1 && g_mock_set_cstr_calls == 2 && strcmp(g_mock_set_cstr_last, "Cokee") == 0);
 
     /* 顺序 B 第 3 页不改名 */
-    g4menu_wrap_text_sprite_set_string_id(spr2, G4MENU_STRID_MYMENU_PAGE_FMT);
-    g4menu_wrap_int_formatter_format(3, (void *)1, (void *)2);
-    g4menu_wrap_text_sprite_set_dict(spr2, (void *)0x3333u);
+    g4menu_wrap_text_sprite_set_string_id(spr2, G4MENU_STRID_MYMENU_PAGE_FMT, 0u, 0u);
+    g4menu_wrap_int_formatter_format(0x20000u, 3u, (uintptr_t)0x30000u, 0x40000u);
+    g4menu_wrap_text_sprite_set_dict(spr2, (void *)0x3333u, 0u, 0u);
     TEST_ASSERT(g_mock_set_cstr_calls == 2);
 
     /* 无关字符串与关闭开关 */
-    g4menu_wrap_int_formatter_format(1, (void *)1, (void *)2);
-    g4menu_wrap_text_sprite_set_string_id(spr1, 0x0200a96au);
+    g4menu_wrap_int_formatter_format(1u, (uintptr_t)1u, (uintptr_t)2u, 0u);
+    g4menu_wrap_text_sprite_set_string_id(spr1, 0x0200a96au, 0u, 0u);
     TEST_ASSERT(g_mock_set_cstr_calls == 2 && g_mock_set_id_last == 0x0200a96au);
     g4menu_set_cokee_title_enabled(0);
-    g4menu_wrap_int_formatter_format(1, (void *)1, (void *)2);
-    g4menu_wrap_text_sprite_set_string_id(spr1, G4MENU_STRID_MYMENU_PAGE_FMT);
+    g4menu_wrap_int_formatter_format(1u, (uintptr_t)1u, (uintptr_t)2u, 0u);
+    g4menu_wrap_text_sprite_set_string_id(spr1, G4MENU_STRID_MYMENU_PAGE_FMT, 0u, 0u);
     TEST_ASSERT(g_mock_set_cstr_calls == 2 && g_mock_set_id_last == G4MENU_STRID_MYMENU_PAGE_FMT);
     g4menu_reset_state_for_test();
 }

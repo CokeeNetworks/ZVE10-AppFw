@@ -3192,20 +3192,6 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
             }
             g4media_orig_mpr_pb_pause_release = (g4media_mpr_in_only_fn_t)sym;
         }
-        if (!g4media_orig_mpr_set_essence_mark_in_rec) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr19SetEssenceMarkInRecERKNS_23essenceMarkInRecInParamE");
-            if (!sym && g4media_custom_got_hook_cb == NULL) {
-                sym = *(void **)(app_base + 0x0377affcu);
-            }
-            g4media_orig_mpr_set_essence_mark_in_rec = (g4media_mpr_in_only_fn_t)sym;
-        }
-        if (!g4media_orig_mpr_set_essence_mark_in_play) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr20SetEssenceMarkInPlayERKNS_24essenceMarkInPlayInParamE");
-            if (!sym && g4media_custom_got_hook_cb == NULL) {
-                sym = *(void **)(app_base + 0x0377b0f4u);
-            }
-            g4media_orig_mpr_set_essence_mark_in_play = (g4media_mpr_in_only_fn_t)sym;
-        }
         g4media_apply_got_slot(app_base, 0x0377b3bcu, (void *)g4media_wrap_mpr_pb_start, "appFw.so GOT[mpr::PbStart]");
         g4media_apply_got_slot(app_base, 0x0377af70u, (void *)g4media_wrap_mpr_pb_stop, "appFw.so GOT[mpr::PbStop]");
         g4media_apply_got_slot(app_base, 0x0377b2b8u, (void *)g4media_wrap_mpr_audio_dec_start, "appFw.so GOT[mpr::AudioDecStart]");
@@ -3215,10 +3201,8 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
         g4media_apply_got_slot(app_base, 0x0377b0a0u, (void *)g4media_wrap_mpr_rec_stop, "appFw.so GOT[mpr::RecStop]");
         g4media_apply_got_slot(app_base, 0x0377b3ccu, (void *)g4media_wrap_mpr_pb_pause, "appFw.so GOT[mpr::PbPause]");
         g4media_apply_got_slot(app_base, 0x0377b1e8u, (void *)g4media_wrap_mpr_pb_pause_release, "appFw.so GOT[mpr::PbPauseRelease]");
-        g4media_apply_got_slot(app_base, 0x0377affcu, (void *)g4media_wrap_mpr_set_essence_mark_in_rec, "appFw.so GOT[mpr::SetEssenceMarkInRec]");
-        g4media_apply_got_slot(app_base, 0x0377b0f4u, (void *)g4media_wrap_mpr_set_essence_mark_in_play, "appFw.so GOT[mpr::SetEssenceMarkInPlay]");
 
-        /* 媒体管理闭环 (F2): 严格从 libmp5.so 解析真实导出，禁止回落至 libObjShim.S 空桩 */
+        /* 媒体管理闭环与 ShotMark (F2): 严格从 libmp5.so 解析真实导出，禁止回落至 libObjShim.S 空桩或四代符号 */
         void *h_mp5 = dlopen("libmp5.so", RTLD_NOLOAD | RTLD_LAZY);
         if (!h_mp5) {
             Dl_info dli;
@@ -3228,6 +3212,14 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
             }
         }
         if (h_mp5) {
+            if (!g4media_orig_mpr_set_essence_mark_in_rec) {
+                g4media_orig_mpr_set_essence_mark_in_rec = (g4media_mpr_in_only_fn_t)dlsym(
+                    h_mp5, "_ZN3mpr19SetEssenceMarkInRecERKNS_23essenceMarkInRecInParamE");
+            }
+            if (!g4media_orig_mpr_set_essence_mark_in_play) {
+                g4media_orig_mpr_set_essence_mark_in_play = (g4media_mpr_in_only_fn_t)dlsym(
+                    h_mp5, "_ZN3mpr20SetEssenceMarkInPlayERKNS_24essenceMarkInPlayInParamE");
+            }
             if (!g4media_orig_mpr_delete) {
                 g4media_orig_mpr_delete = (g4media_mpr_mgmt5_fn_t)dlsym(h_mp5, "_ZN3mpr6DeleteEjjRKNS_12ContentsListEPbNS_12DeleteTargetE");
             }
@@ -3247,6 +3239,12 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
                 g4media_orig_mpr_flush_db = (g4media_mpr_flush_db_fn_t)dlsym(h_mp5, "_ZN3mpr4file7flushDBEj");
             }
             dlclose(h_mp5);
+        }
+        if (g4media_orig_mpr_set_essence_mark_in_rec || g4media_custom_got_hook_cb) {
+            g4media_apply_got_slot(app_base, 0x0377affcu, (void *)g4media_wrap_mpr_set_essence_mark_in_rec, "appFw.so GOT[mpr::SetEssenceMarkInRec]");
+        }
+        if (g4media_orig_mpr_set_essence_mark_in_play || g4media_custom_got_hook_cb) {
+            g4media_apply_got_slot(app_base, 0x0377b0f4u, (void *)g4media_wrap_mpr_set_essence_mark_in_play, "appFw.so GOT[mpr::SetEssenceMarkInPlay]");
         }
         if (g4media_orig_mpr_delete || g4media_custom_got_hook_cb) {
             g4media_apply_got_slot(app_base, 0x0377ac44u, (void *)g4media_wrap_mpr_delete, "appFw.so GOT[mpr::Delete]");

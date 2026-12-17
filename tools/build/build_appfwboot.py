@@ -78,6 +78,7 @@ def compile_and_verify(out_name: str, stack_mb: int, extra_defs: list[str], git_
             if s.name and s["st_shndx"] != "SHN_UNDEF" and s["st_info"]["bind"] == "STB_GLOBAL"
         )
         undef = sorted(s.name for s in dyn.iter_symbols() if s.name and s["st_shndx"] == "SHN_UNDEF")
+        has_tls = any(seg["p_type"] == "PT_TLS" for seg in e.iter_segments())
         vers = set()
         vr = e.get_section_by_name(".gnu.version_r")
         if vr:
@@ -90,6 +91,8 @@ def compile_and_verify(out_name: str, stack_mb: int, extra_defs: list[str], git_
     print(f"[+] {out.name} 版本需求:", sorted(vers))
     expected_exports = {"Application_System_Init", "testcmd_scn_init", "testcmd_scn_exit"}
     assert set(exports) == expected_exports, f"导出表异常: {exports}"
+    assert not has_tls, f"{out.name} 禁止包含 PT_TLS 段 (会导致旧版 glibc/im.elf 加载失败)"
+    assert "__tls_get_addr" not in undef, f"{out.name} 禁止依赖 __tls_get_addr"
     assert not bad, f"存在高于 glibc 2.11 的版本需求: {bad}"
     return out
 

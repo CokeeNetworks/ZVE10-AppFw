@@ -3235,7 +3235,7 @@ static void *astra_thread(void *unused)
         g4backup_set_hide_iem_nag_default(g4astra_cfg_get_hide_iem_nag());
         g4backup_install_hooks(app_base, v30_mp5_base);
         g4backup_set_write_cb(g5_backup_write_cb);
-        g4menu_install_hooks(app_base);
+        g4menu_install_hooks(app_base, v30_ob5_base);
         if (g5_should_allow_fresh_kv_oobe()) {
             logf_("BOOT_OOBE: 启动时 g5_backup.kv 不存在且 oobe_on_fresh_kv=1，本次进入五代开机向导 (OOBE) 模式（放行向导屏，禁用 BOOT_BYPASS / BOOT_MENU_FALLBACK / WIZARD_BYPASS）");
         }

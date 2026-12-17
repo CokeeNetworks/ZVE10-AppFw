@@ -10,10 +10,11 @@
  *      0x0200624e ("我的菜单${v1}") 与 IntFormatter::format(page_no, ...)、
  *      TextSprite::setString(0x0200624e) / TextSprite::setDictionary(...) 绘制。
  *   2. 本模块挂钩 appFw.so GOT 中的 IntFormatter::format、TextSprite::setString(uint32_t)
- *      与 TextSprite::setDictionary，以线程局部状态机同时兼容两种调用顺序：
+ *      与 TextSprite::setDictionary，以互斥保护的按线程状态表同时兼容两种调用顺序：
  *      - 仅当格式化数字 == 1 且字符串 ID == 0x0200624e 时，改调
  *        TextSprite::setString(const char *) 写入 "Cokee"；
- *      - 第 2~6 页 ("我的菜单2"~"我的菜单6") 与其他字符串完全透传原逻辑。
+ *      - 第 2~6 页 ("我的菜单2"~"我的菜单6") 与其他字符串完全透传原逻辑；
+ *      - 严格从 libOb5.so 解析五代同名冲突改名后的符号，严禁落回四代 libObj.so。
  * ========================================================================= */
 
 #ifndef _GNU_SOURCE
@@ -25,6 +26,7 @@
 #include <string.h>
 #include <errno.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/mman.h>
 
 #ifdef __cplusplus
@@ -43,13 +45,22 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_APPFW_GOT_TEXT_SPRITE_SET_STR_ID   0x0377af14u /* _ZN2ux6gfxeng10TextSprite9setStringEj */
 #define G4MENU_APPFW_GOT_TEXT_SPRITE_SET_DICT     0x0377b354u /* _ZN2ux6gfxeng10TextSprite13setDictionaryEPN5libra10DictionaryE */
 
+/* libOb5.so 已在 manifests/rename_plan.json 中同 Hash 改名的符号优先查找 */
+#define G4MENU_SYM_TEXT_SPRITE_SET_STR_CSTR_G5    "_ZN2ux6gfxeng10TextSprite9setStringEPLB"
+#define G4MENU_SYM_TEXT_SPRITE_SET_STR_CSTR       "_ZN2ux6gfxeng10TextSprite9setStringEPKc"
+#define G4MENU_SYM_TEXT_SPRITE_SET_STR_ID_G5      "_ZN2ux6gfxeng10TextSprite9setStringFI"
+#define G4MENU_SYM_TEXT_SPRITE_SET_STR_ID         "_ZN2ux6gfxeng10TextSprite9setStringEj"
+#define G4MENU_SYM_INT_FORMATTER_FORMAT           "_ZN5libra12IntFormatter6formatEiPKNS_6StringERS1_"
+#define G4MENU_SYM_TEXT_SPRITE_SET_DICT           "_ZN2ux6gfxeng10TextSprite13setDictionaryEPN5libra10DictionaryE"
+
 #define G4MENU_STRID_MYMENU_PAGE_FMT              0x0200624eu /* 我的菜单${v1} */
 #define G4MENU_COKEE_PAGE_TITLE                   "Cokee"
+#define G4MENU_THREAD_SLOTS                       8u
 
-typedef void (*g4menu_int_formatter_format_fn_t)(int val, const void *fmt, void *out_str);
-typedef void (*g4menu_text_sprite_set_str_id_fn_t)(void *sprite, uint32_t str_id);
-typedef void (*g4menu_text_sprite_set_str_cstr_fn_t)(void *sprite, const char *cstr);
-typedef void (*g4menu_text_sprite_set_dict_fn_t)(void *sprite, void *dict);
+typedef uintptr_t (*g4menu_int_formatter_format_fn_t)(uintptr_t r0, uintptr_t r1, uintptr_t r2, uintptr_t r3);
+typedef uintptr_t (*g4menu_text_sprite_set_str_id_fn_t)(void *sprite, uint32_t str_id, uintptr_t r2, uintptr_t r3);
+typedef uintptr_t (*g4menu_text_sprite_set_str_cstr_fn_t)(void *sprite, const char *cstr);
+typedef uintptr_t (*g4menu_text_sprite_set_dict_fn_t)(void *sprite, void *dict, uintptr_t r2, uintptr_t r3);
 typedef void (*g4menu_got_hook_cb_t)(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label);
 
 static g4menu_int_formatter_format_fn_t    g4menu_orig_int_formatter_format   = NULL;
@@ -61,8 +72,42 @@ static g4menu_got_hook_cb_t                 g4menu_custom_got_hook_cb          =
 static int               g4menu_cokee_title_enabled = 1;
 static volatile uint32_t g4menu_title_rewrite_logs  = 0u;
 
-static __thread int   g4menu_tls_last_fmt_int        = -1;
-static __thread void *g4menu_tls_pending_mymenu_sprite = NULL;
+typedef struct {
+    int       used;
+    pthread_t tid;
+    int       last_fmt_int;
+    void     *pending_sprite;
+} g4menu_thread_state_t;
+
+static pthread_mutex_t       g4menu_state_mu = PTHREAD_MUTEX_INITIALIZER;
+static g4menu_thread_state_t g4menu_thread_states[G4MENU_THREAD_SLOTS];
+static size_t                g4menu_state_next_evict = 0u;
+
+static inline g4menu_thread_state_t *g4menu_state_slot_locked(pthread_t tid, int create)
+{
+    size_t free_idx = G4MENU_THREAD_SLOTS;
+    for (size_t i = 0u; i < G4MENU_THREAD_SLOTS; i++) {
+        if (g4menu_thread_states[i].used) {
+            if (pthread_equal(g4menu_thread_states[i].tid, tid)) {
+                return &g4menu_thread_states[i];
+            }
+        } else if (free_idx == G4MENU_THREAD_SLOTS) {
+            free_idx = i;
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    size_t idx = (free_idx < G4MENU_THREAD_SLOTS) ? free_idx : g4menu_state_next_evict;
+    if (free_idx >= G4MENU_THREAD_SLOTS) {
+        g4menu_state_next_evict = (g4menu_state_next_evict + 1u) % G4MENU_THREAD_SLOTS;
+    }
+    g4menu_thread_states[idx].used = 1;
+    g4menu_thread_states[idx].tid = tid;
+    g4menu_thread_states[idx].last_fmt_int = -1;
+    g4menu_thread_states[idx].pending_sprite = NULL;
+    return &g4menu_thread_states[idx];
+}
 
 static inline void g4menu_set_cokee_title_enabled(int enable)
 {
@@ -73,8 +118,10 @@ static inline void g4menu_reset_state_for_test(void)
 {
     __atomic_store_n(&g4menu_cokee_title_enabled, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g4menu_title_rewrite_logs, 0u, __ATOMIC_RELEASE);
-    g4menu_tls_last_fmt_int = -1;
-    g4menu_tls_pending_mymenu_sprite = NULL;
+    pthread_mutex_lock(&g4menu_state_mu);
+    memset(g4menu_thread_states, 0, sizeof(g4menu_thread_states));
+    g4menu_state_next_evict = 0u;
+    pthread_mutex_unlock(&g4menu_state_mu);
     g4menu_orig_int_formatter_format = NULL;
     g4menu_orig_text_sprite_set_str_id = NULL;
     g4menu_orig_text_sprite_set_str_cstr = NULL;
@@ -91,61 +138,107 @@ static inline void g4menu_log_cokee_rewrite_once(const char *order_tag)
     }
 }
 
-static void g4menu_wrap_int_formatter_format(int val, const void *fmt, void *out_str)
+static uintptr_t g4menu_wrap_int_formatter_format(uintptr_t r0, uintptr_t r1, uintptr_t r2, uintptr_t r3)
 {
-    g4menu_tls_last_fmt_int = val;
-    if (g4menu_orig_int_formatter_format != NULL) {
-        g4menu_orig_int_formatter_format(val, fmt, out_str);
+    int page_val = -1;
+    if (r0 >= 1u && r0 <= 6u) {
+        page_val = (int)r0;
+    } else if (r0 > 0x10000u && r1 >= 1u && r1 <= 6u) {
+        page_val = (int)r1;
     }
+
+    pthread_t self = pthread_self();
+    pthread_mutex_lock(&g4menu_state_mu);
+    g4menu_thread_state_t *st = g4menu_state_slot_locked(self, 1);
+    if (st != NULL) {
+        st->last_fmt_int = page_val;
+    }
+    pthread_mutex_unlock(&g4menu_state_mu);
+
+    if (g4menu_orig_int_formatter_format != NULL) {
+        return g4menu_orig_int_formatter_format(r0, r1, r2, r3);
+    }
+    return 0u;
 }
 
-static void g4menu_wrap_text_sprite_set_string_id(void *sprite, uint32_t str_id)
+static uintptr_t g4menu_wrap_text_sprite_set_string_id(void *sprite, uint32_t str_id, uintptr_t r2, uintptr_t r3)
 {
     int enabled = __atomic_load_n(&g4menu_cokee_title_enabled, __ATOMIC_ACQUIRE);
-    if (enabled && sprite != NULL && str_id == G4MENU_STRID_MYMENU_PAGE_FMT &&
-        g4menu_orig_text_sprite_set_str_cstr != NULL) {
-        int fmt_val = g4menu_tls_last_fmt_int;
-        if (fmt_val == 1) {
-            g4menu_tls_last_fmt_int = -1;
-            g4menu_tls_pending_mymenu_sprite = NULL;
-            g4menu_orig_text_sprite_set_str_cstr(sprite, G4MENU_COKEE_PAGE_TITLE);
-            g4menu_log_cokee_rewrite_once("fmt_first");
-            return;
-        }
-        if (fmt_val >= 2 && fmt_val <= 6) {
-            g4menu_tls_last_fmt_int = -1;
-            g4menu_tls_pending_mymenu_sprite = NULL;
+    int rewrite_now = 0;
+
+    if (sprite != NULL) {
+        pthread_t self = pthread_self();
+        pthread_mutex_lock(&g4menu_state_mu);
+        if (enabled && str_id == G4MENU_STRID_MYMENU_PAGE_FMT &&
+            g4menu_orig_text_sprite_set_str_cstr != NULL) {
+            g4menu_thread_state_t *st = g4menu_state_slot_locked(self, 1);
+            if (st != NULL) {
+                int fmt_val = st->last_fmt_int;
+                if (fmt_val == 1) {
+                    st->last_fmt_int = -1;
+                    st->pending_sprite = NULL;
+                    rewrite_now = 1;
+                } else if (fmt_val >= 2 && fmt_val <= 6) {
+                    st->last_fmt_int = -1;
+                    st->pending_sprite = NULL;
+                } else {
+                    /* setString 先于 IntFormatter 调用，暂存 sprite 等待 setDictionary 命中后覆写 */
+                    st->pending_sprite = sprite;
+                }
+            }
         } else {
-            /* setString 先于 IntFormatter 调用，暂存 sprite 等待 setDictionary 命中后覆写 */
-            g4menu_tls_pending_mymenu_sprite = sprite;
+            g4menu_thread_state_t *st = g4menu_state_slot_locked(self, 0);
+            if (st != NULL && st->pending_sprite == sprite &&
+                str_id != G4MENU_STRID_MYMENU_PAGE_FMT) {
+                st->pending_sprite = NULL;
+            }
         }
-    } else if (sprite != NULL && sprite == g4menu_tls_pending_mymenu_sprite &&
-               str_id != G4MENU_STRID_MYMENU_PAGE_FMT) {
-        g4menu_tls_pending_mymenu_sprite = NULL;
+        pthread_mutex_unlock(&g4menu_state_mu);
+    }
+
+    if (rewrite_now) {
+        uintptr_t rc = g4menu_orig_text_sprite_set_str_cstr(sprite, G4MENU_COKEE_PAGE_TITLE);
+        g4menu_log_cokee_rewrite_once("fmt_first");
+        return rc;
     }
 
     if (g4menu_orig_text_sprite_set_str_id != NULL) {
-        g4menu_orig_text_sprite_set_str_id(sprite, str_id);
+        return g4menu_orig_text_sprite_set_str_id(sprite, str_id, r2, r3);
     }
+    return 0u;
 }
 
-static void g4menu_wrap_text_sprite_set_dict(void *sprite, void *dict)
+static uintptr_t g4menu_wrap_text_sprite_set_dict(void *sprite, void *dict, uintptr_t r2, uintptr_t r3)
 {
+    uintptr_t rc = 0u;
     if (g4menu_orig_text_sprite_set_dict != NULL) {
-        g4menu_orig_text_sprite_set_dict(sprite, dict);
+        rc = g4menu_orig_text_sprite_set_dict(sprite, dict, r2, r3);
     }
     int enabled = __atomic_load_n(&g4menu_cokee_title_enabled, __ATOMIC_ACQUIRE);
-    if (enabled && sprite != NULL && sprite == g4menu_tls_pending_mymenu_sprite) {
-        int fmt_val = g4menu_tls_last_fmt_int;
-        g4menu_tls_pending_mymenu_sprite = NULL;
-        if (fmt_val == 1 && g4menu_orig_text_sprite_set_str_cstr != NULL) {
-            g4menu_tls_last_fmt_int = -1;
-            g4menu_orig_text_sprite_set_str_cstr(sprite, G4MENU_COKEE_PAGE_TITLE);
-            g4menu_log_cokee_rewrite_once("dict_after");
-        } else if (fmt_val >= 2 && fmt_val <= 6) {
-            g4menu_tls_last_fmt_int = -1;
+    int rewrite_now = 0;
+
+    if (enabled && sprite != NULL) {
+        pthread_t self = pthread_self();
+        pthread_mutex_lock(&g4menu_state_mu);
+        g4menu_thread_state_t *st = g4menu_state_slot_locked(self, 0);
+        if (st != NULL && st->pending_sprite == sprite) {
+            int fmt_val = st->last_fmt_int;
+            st->pending_sprite = NULL;
+            if (fmt_val == 1 && g4menu_orig_text_sprite_set_str_cstr != NULL) {
+                st->last_fmt_int = -1;
+                rewrite_now = 1;
+            } else if (fmt_val >= 2 && fmt_val <= 6) {
+                st->last_fmt_int = -1;
+            }
         }
+        pthread_mutex_unlock(&g4menu_state_mu);
     }
+
+    if (rewrite_now) {
+        (void)g4menu_orig_text_sprite_set_str_cstr(sprite, G4MENU_COKEE_PAGE_TITLE);
+        g4menu_log_cokee_rewrite_once("dict_after");
+    }
+    return rc;
 }
 
 static inline void g4menu_apply_got_slot(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label)
@@ -167,22 +260,22 @@ static inline void g4menu_apply_got_slot(uintptr_t mod_base, uintptr_t got_off, 
     *(void **)slot = new_fn;
 }
 
-static inline void *g4menu_resolve_sym(void *h_ob5, uintptr_t app_base, uintptr_t got_off, const char *sym_name)
+static inline void *g4menu_resolve_sym(void *h_ob5, const char *primary_sym, const char *fallback_sym)
 {
     void *fn = NULL;
-    if (h_ob5 != NULL && sym_name != NULL) {
-        fn = dlsym(h_ob5, sym_name);
+    if (h_ob5 == NULL) {
+        return NULL;
     }
-    if (fn == NULL && sym_name != NULL) {
-        fn = dlsym(RTLD_DEFAULT, sym_name);
+    if (primary_sym != NULL) {
+        fn = dlsym(h_ob5, primary_sym);
     }
-    if (fn == NULL && app_base != 0u && g4menu_custom_got_hook_cb == NULL) {
-        fn = *(void **)(app_base + got_off);
+    if (fn == NULL && fallback_sym != NULL && fallback_sym != primary_sym) {
+        fn = dlsym(h_ob5, fallback_sym);
     }
     return fn;
 }
 
-static inline void g4menu_install_hooks(uintptr_t app_base)
+static inline void g4menu_install_hooks(uintptr_t app_base, uintptr_t ob5_base)
 {
     if (app_base == 0u) {
         return;
@@ -190,32 +283,49 @@ static inline void g4menu_install_hooks(uintptr_t app_base)
 
     void *h_ob5 = NULL;
     if (g4menu_custom_got_hook_cb == NULL) {
-        h_ob5 = dlopen("libOb5.so", RTLD_NOLOAD | RTLD_LAZY);
+        if (ob5_base != 0u) {
+            Dl_info dli;
+            memset(&dli, 0, sizeof(dli));
+            if (dladdr((const void *)ob5_base, &dli) && dli.dli_fname) {
+                h_ob5 = dlopen(dli.dli_fname, RTLD_NOLOAD | RTLD_LAZY);
+            }
+        }
+        if (h_ob5 == NULL) {
+            h_ob5 = dlopen("libOb5.so", RTLD_NOLOAD | RTLD_LAZY);
+        }
     }
 
     if (!g4menu_orig_text_sprite_set_str_cstr) {
         g4menu_orig_text_sprite_set_str_cstr = (g4menu_text_sprite_set_str_cstr_fn_t)g4menu_resolve_sym(
-            h_ob5, app_base, G4MENU_APPFW_GOT_TEXT_SPRITE_SET_STR_CSTR,
-            "_ZN2ux6gfxeng10TextSprite9setStringEPKc");
+            h_ob5, G4MENU_SYM_TEXT_SPRITE_SET_STR_CSTR_G5, G4MENU_SYM_TEXT_SPRITE_SET_STR_CSTR);
     }
     if (!g4menu_orig_int_formatter_format) {
         g4menu_orig_int_formatter_format = (g4menu_int_formatter_format_fn_t)g4menu_resolve_sym(
-            h_ob5, app_base, G4MENU_APPFW_GOT_INT_FORMATTER_FORMAT,
-            "_ZN5libra12IntFormatter6formatEiPKNS_6StringERS1_");
+            h_ob5, G4MENU_SYM_INT_FORMATTER_FORMAT, NULL);
     }
     if (!g4menu_orig_text_sprite_set_str_id) {
         g4menu_orig_text_sprite_set_str_id = (g4menu_text_sprite_set_str_id_fn_t)g4menu_resolve_sym(
-            h_ob5, app_base, G4MENU_APPFW_GOT_TEXT_SPRITE_SET_STR_ID,
-            "_ZN2ux6gfxeng10TextSprite9setStringEj");
+            h_ob5, G4MENU_SYM_TEXT_SPRITE_SET_STR_ID_G5, G4MENU_SYM_TEXT_SPRITE_SET_STR_ID);
     }
     if (!g4menu_orig_text_sprite_set_dict) {
         g4menu_orig_text_sprite_set_dict = (g4menu_text_sprite_set_dict_fn_t)g4menu_resolve_sym(
-            h_ob5, app_base, G4MENU_APPFW_GOT_TEXT_SPRITE_SET_DICT,
-            "_ZN2ux6gfxeng10TextSprite13setDictionaryEPN5libra10DictionaryE");
+            h_ob5, G4MENU_SYM_TEXT_SPRITE_SET_DICT, NULL);
     }
 
     if (h_ob5 != NULL) {
         dlclose(h_ob5);
+    }
+
+    if (g4menu_custom_got_hook_cb == NULL &&
+        (!g4menu_orig_int_formatter_format || !g4menu_orig_text_sprite_set_str_id ||
+         !g4menu_orig_text_sprite_set_str_cstr || !g4menu_orig_text_sprite_set_dict)) {
+        logf_("G4_MENU_WARN: libOb5 符号解析不完整，跳过 Cokee 菜单标题挂钩 (app=%p ob5=%p fmt=%p setId=%p setStr=%p setDict=%p)",
+              (void *)app_base, (void *)ob5_base,
+              (void *)g4menu_orig_int_formatter_format,
+              (void *)g4menu_orig_text_sprite_set_str_id,
+              (void *)g4menu_orig_text_sprite_set_str_cstr,
+              (void *)g4menu_orig_text_sprite_set_dict);
+        return;
     }
 
     g4menu_apply_got_slot(app_base, G4MENU_APPFW_GOT_INT_FORMATTER_FORMAT,
@@ -228,8 +338,8 @@ static inline void g4menu_install_hooks(uintptr_t app_base)
                           (void *)g4menu_wrap_text_sprite_set_dict,
                           "appFw.so GOT[TextSprite::setDictionary]");
 
-    logf_("G4_MENU: Cokee 自定义菜单标题钩子挂载完成 (app=%p fmt=%p setId=%p setStr=%p setDict=%p)",
-          (void *)app_base,
+    logf_("G4_MENU: Cokee 自定义菜单标题钩子挂载完成 (app=%p ob5=%p fmt=%p setId=%p setStr=%p setDict=%p)",
+          (void *)app_base, (void *)ob5_base,
           (void *)g4menu_orig_int_formatter_format,
           (void *)g4menu_orig_text_sprite_set_str_id,
           (void *)g4menu_orig_text_sprite_set_str_cstr,
