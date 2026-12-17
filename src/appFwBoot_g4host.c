@@ -1076,8 +1076,7 @@ static int g5_should_allow_fresh_kv_oobe(void)
     if (cached >= 0) {
         return cached;
     }
-    int allow = (g4astra_sd_gate_enabled() != 0 &&
-                 g4astra_cfg_get_oobe_on_fresh_kv() != 0 &&
+    int allow = (g4astra_cfg_get_oobe_on_fresh_kv() != 0 &&
                  g4backup_was_store_present_at_boot() == 0) ? 1 : 0;
     int expected = -1;
     if (__atomic_compare_exchange_n(&g_oobe_allow_latched, &expected, allow,
