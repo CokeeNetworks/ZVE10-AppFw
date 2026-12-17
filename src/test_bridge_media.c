@@ -2363,29 +2363,32 @@ static void test_creative_look_pp_synthesis_and_sd_recipes(void)
     const uint8_t *pp = &p4074[G4ISP_4074_OFF_PP];
     TEST_ASSERT(pp[0] == 5u && pp[2] == 0x66u && pp[3] == 0x40u);
     TEST_ASSERT(memcmp(&pp[4], &p4074[4], 4u) == 0);
-    TEST_ASSERT(pp[0x08u] == 3u && (int8_t)pp[0x15u] == -4 && pp[0x1au] == 2u && pp[0x35u] == 1u);
+    TEST_ASSERT(pp[0x08u] == (uint8_t)G4ISP_PP_CM_CINEMA && (int8_t)pp[0x15u] == -4 &&
+                pp[0x1au] == (uint8_t)G4ISP_PP_GAMMA_CINE1 && pp[0x35u] == 1u);
 
     /* 2. 用户手动开启原生 PP1..10 (pp[0x35] != 0) 时必须无条件让路，绝不覆盖用户曲线 */
     uint8_t user_pp[G4ISP_PP_MSG_SIZE];
     g4isp_init_pp_54b_defaults(user_pp);
-    user_pp[0x1au] = 8u; /* e.g. S-Log3 gamma */
+    user_pp[0x1au] = 8u; /* e.g. CINE3 gamma */
     user_pp[0x35u] = 8u; /* PP8 Active */
     g4isp_set_active_g5_look((uint8_t)G4ISP_G5_WIRE_IN);
     TEST_ASSERT(g4isp_on_live_pp_tx(user_pp, sizeof(user_pp), 1) == 0);
     TEST_ASSERT(user_pp[0x1au] == 8u && user_pp[0x35u] == 8u);
 
-    /* 关闭原生 PP 后，恢复活跃 Creative Look (IN) 合成 */
+    /* 关闭原生 PP 后，恢复活跃 Creative Look (IN: PRO=3, CINE2=7) 合成 */
     user_pp[0x35u] = 0u;
     TEST_ASSERT(g4isp_on_live_pp_tx(user_pp, sizeof(user_pp), 1) == 1);
-    TEST_ASSERT(user_pp[0x1au] == 3u && (int8_t)user_pp[0x17u] == 3 && user_pp[0x35u] == 1u);
+    TEST_ASSERT(user_pp[0x08u] == (uint8_t)G4ISP_PP_CM_PRO &&
+                user_pp[0x1au] == (uint8_t)G4ISP_PP_GAMMA_CINE2 &&
+                (int8_t)user_pp[0x17u] == 3 && user_pp[0x35u] == 1u);
 
-    /* 3. SD 卡自定义胶片配方 ASTRA/looks/fl.ini 解析与钳位 */
+    /* 3. SD 卡自定义胶片配方 ASTRA/looks/fl.ini 解析（含数字/字符串枚举/非法值保护） */
     const char *sd_root = "/tmp/test_astra_look_sd_f4";
     (void)mkdir(sd_root, 0755);
     (void)mkdir("/tmp/test_astra_look_sd_f4/ASTRA", 0755);
     (void)mkdir("/tmp/test_astra_look_sd_f4/ASTRA/looks", 0755);
     static const char custom_fl[] =
-        "gamma=6\nblack_level=-12\nsaturation=99\ndepth_r=-7\ncolor_phase=-99\n";
+        "color_mode=22\ngamma=14\nblack_level=-12\nsaturation=99\ndepth_r=-7\ncolor_phase=-99\n";
     TEST_ASSERT(g4astra_write_atomic_buf("/tmp/test_astra_look_sd_f4/ASTRA/looks/fl.ini",
                                          custom_fl, sizeof(custom_fl) - 1u) == 0);
     TEST_ASSERT(g4isp_load_custom_look_recipes_from_sd(sd_root) == 1);
@@ -2393,8 +2396,19 @@ static void test_creative_look_pp_synthesis_and_sd_recipes(void)
     p4074[G4ISP_4074_OFF_COLOR_MODE + 8u] = (uint8_t)G4ISP_G5_WIRE_FL;
     g4isp_apply_creative_look_in_4074(p4074, sizeof(p4074), 1, &raw_look, &pp_applied);
     TEST_ASSERT(pp_applied == 1);
-    TEST_ASSERT(pp[0x1au] == 6u && (int8_t)pp[0x17u] == -12);
+    TEST_ASSERT(pp[0x08u] == (uint8_t)G4ISP_PP_CM_BT2020 && pp[0x1au] == (uint8_t)G4ISP_PP_GAMMA_HLG2);
+    TEST_ASSERT((int8_t)pp[0x17u] == -12);
     TEST_ASSERT((int8_t)pp[0x15u] == 32 && (int8_t)pp[0x0fu] == -7 && (int8_t)pp[0x16u] == -7);
+
+    /* 字符串枚举与非法线码(1)消毒校验 */
+    static const char named_fl[] = "color_mode=CINEMA\ngamma=CINE4\n";
+    g4isp_parse_pp_recipe_buf(&g4isp_look_recipes[0], named_fl, sizeof(named_fl) - 1u);
+    TEST_ASSERT(g4isp_look_recipes[0].color_mode == (uint8_t)G4ISP_PP_CM_CINEMA &&
+                g4isp_look_recipes[0].gamma == (uint8_t)G4ISP_PP_GAMMA_CINE4);
+    static const char bad_cm_fl[] = "color_mode=1\ngamma=2\n";
+    g4isp_parse_pp_recipe_buf(&g4isp_look_recipes[0], bad_cm_fl, sizeof(bad_cm_fl) - 1u);
+    TEST_ASSERT(g4isp_look_recipes[0].color_mode == (uint8_t)G4ISP_PP_CM_STILL &&
+                g4isp_look_recipes[0].gamma == (uint8_t)G4ISP_PP_GAMMA_STILL);
 
     (void)unlink("/tmp/test_astra_look_sd_f4/ASTRA/looks/fl.ini");
     g4isp_reset_look_recipes();
@@ -3599,6 +3613,8 @@ static void test_creative_look_all_looks_sliders_and_live_pp(void)
         memset(pp, 0, sizeof(pp));
         TEST_ASSERT(g4isp_synthesize_creative_look_pp_54b(active_looks[i], pp, seq) == 1);
         TEST_ASSERT(pp[0x35u] == 1u);
+        TEST_ASSERT((pp[0x08u] >= 3u && pp[0x08u] <= 11u) || pp[0x08u] == 21u || pp[0x08u] == 22u);
+        TEST_ASSERT(pp[0x1au] >= 3u && pp[0x1au] <= 16u);
         TEST_ASSERT(memcmp(&pp[4], seq, 4u) == 0);
     }
 

@@ -13,6 +13,11 @@ Parses real-device boot and runtime logs and extracts structured health reports 
      session duration, missing AVBBC receipt, rapid PbStart->PbPause freeze frames)
   8. Backup KV health (loaded entries, flush count & write/flush intervals,
      0x02f9 / 0x02cf read/write hit rates, warnings)
+  9. OOBE wizard (BOOT_OOBE, G5_OOBE_SCR0039 dt_status, oobe_date_time_not_set)
+ 10. Gen5 Creative Look PP (G5_CAM_TX_LOOK_PP inject/fail counts & latest params)
+ 11. Cokee menu & SD gate (ASTRA_SDGATE, G4_MENU shutter unlock, EFCS/shutter-type writes)
+ 12. Creators' App net bridge (G4_NET GetMacAddress/GetBSSID resolved vs fallback MAC)
+ 13. NTSC/PAL selector (ntsc_pal_selector_dst virtual default override)
 
 Usage:
   python3 tools/diag/analyze_boot_log.py path/to/boot.log
@@ -179,6 +184,59 @@ RE_CRASH_LINE = re.compile(
 )
 RE_CRASH_REG = re.compile(r"\[REG\]\s*(?P<regs>R0=.*)")
 RE_CRASH_IMMUNITY = re.compile(r"\[CRASH\]\s+(?P<note>(?:IMMUNITY|ASTRA_SIGTRAP_BYPASSED):.*)")
+
+# 9. OOBE wizard & virtual default patterns
+RE_BOOT_OOBE = re.compile(r"(?P<tag>BOOT_OOBE(?:_DIAG)?):\s*(?P<msg>.+)")
+RE_G5_OOBE_SCR0039 = re.compile(r"G5_OOBE_SCR0039\b[:\s]*(?P<msg>.*)")
+RE_OOBE_DT_STATUS = re.compile(r"dt_status(?:@0x[0-9a-fA-F]+)?=(?P<dt_status>\d+)")
+RE_OOBE_SCR = re.compile(r"(?:scr=|放行向导屏\s+|rep_boot\()(?P<scr>0x[0-9a-fA-F]+)")
+RE_BACKUP_VIRTUAL_DEFAULT = re.compile(
+    r"G4_BACKUP:\s*默认覆写\s+BKID\s+(?P<bkid>0x[0-9a-fA-F]+)\s+"
+    r"\((?P<vname>[A-Za-z0-9_]+)\)\s*->\s*(?P<val>0x[0-9a-fA-F]+|\d+)"
+)
+RE_OOBE_DT_NOT_SET = re.compile(r"\boobe_date_time_not_set\b")
+RE_NTSC_PAL_MENTION = re.compile(r"\bntsc_pal_selector_dst\b")
+
+# 10. Gen5 Creative Look PP pattern
+RE_LOOK_PP = re.compile(
+    r"G5_CAM_TX_LOOK_PP\s+#(?P<seq>\d+):\s*reason=(?P<reason>\S+)\s+"
+    r"look=(?P<look>0x[0-9a-fA-F]+)\s+active=(?P<active>\d+)"
+    r"(?:\s+cm=(?P<cm>\d+))?(?:\s+gamma=(?P<gamma>\d+))?"
+    r"\s+sat=(?P<sat>-?\d+)\s+bl=(?P<bl>-?\d+)\s+detail=(?P<detail>-?\d+)\s+rc=(?P<rc>-?\d+)"
+)
+
+# 11. Cokee menu & SD gate patterns
+RE_SDGATE = re.compile(r"ASTRA_SDGATE:\s*(?P<msg>.+)")
+RE_G4_MENU_UNLOCK_SHUTTER = re.compile(
+    r"G4_MENU:\s*解锁\s*Cokee/快门菜单项可见性\s*"
+    r"\(silent=(?P<silent>\d+)\s+shutter:(?P<shutter_from>\d+)->(?P<shutter_to>\d+)\s+"
+    r"efcs:(?P<efcs_from>\d+)->(?P<efcs_to>\d+)\)"
+)
+RE_G4_MENU_HOOK_READY = re.compile(r"G4_MENU:\s*Cokee\s*自定义菜单标题钩子挂载完成")
+RE_G4_MENU_TITLE_OVERRIDE = re.compile(r"G4_MENU:\s*MyMenu\s*第\s*1\s*页标题覆写\s*->\s*'(?P<title>[^']*)'")
+RE_G4_MENU_WARN = re.compile(r"G4_MENU_WARN:\s*(?P<msg>.+)")
+RE_MENU_EFCS_WR = re.compile(
+    r"G5_MENU_EFCS_WR:\s*bkid=(?P<bkid>0x[0-9a-fA-F]+)\s+val=(?P<val>\d+)\s*->\s*0x4099=(?P<target>\d+)"
+)
+RE_MENU_SHUTTER_TYPE_WR = re.compile(
+    r"G5_MENU_SHUTTER_TYPE_WR:\s*bkid=(?P<bkid>0x[0-9a-fA-F]+)\s+val=(?P<val>\d+)\s*->\s*0x4105=(?P<target>\d+)"
+)
+
+# 12. Creators' App / GOConnectionManager net bridge patterns
+G4NET_FALLBACK_MAC = "02:00:00:00:00:00"
+RE_G4_NET_READY = re.compile(
+    r"G4_NET:\s*Creators'\s*App\s*/\s*GOConnectionManager\s+MAC\+BSSID\s+桥接就绪"
+    r"(?:\s*\(app=(?P<app>\S+)\s+ifname_fn=(?P<ifname_fn>[^)]+)\))?"
+)
+RE_G4_NET_GET_MAC = re.compile(
+    r"G4_NET:\s*GOConnectionManager::GetMacAddress\s*->\s*'(?P<mac>[^']*)'"
+    r"(?:\s*\(len=(?P<len>\d+)\s+#(?P<seq>\d+)\))?"
+)
+RE_G4_NET_GET_BSSID = re.compile(
+    r"G4_NET:\s*GOConnectionManager::GetBSSID\s*->\s*'(?P<mac>[^']*)'"
+    r"(?:\s*\(#(?P<seq>\d+)\))?"
+)
+RE_G4_NET_WARN = re.compile(r"G4_NET_WARN:\s*(?P<msg>.+)")
 
 # Real-device AVBBC 0x210 (video encoder) & 0x220 (video decoder) command maps
 AVBBC_0X210_CMD_NAMES: dict[int, str] = {
@@ -452,6 +510,56 @@ def analyze_lines(
     kv_nread_multi_total_vhits = 0
     kv_overlay_info: dict[str, int] | None = None
     kv_warnings: list[dict[str, Any]] = []
+
+    # 9. OOBE wizard state
+    oobe_boot_count = 0
+    oobe_mode_entered = False
+    oobe_pcm_allowed_screens: list[str] = []
+    oobe_scr0039_count = 0
+    oobe_scr0039_dt_statuses: list[int] = []
+    oobe_last_dt_status: int | None = None
+    oobe_dt_not_set_count = 0
+    oobe_events: list[dict[str, Any]] = []
+
+    # 10. Gen5 Creative Look PP state
+    look_pp_inject_count = 0
+    look_pp_max_seq = 0
+    look_pp_ok_count = 0
+    look_pp_fail_count = 0
+    look_pp_failures: list[dict[str, Any]] = []
+    look_pp_last: dict[str, Any] | None = None
+
+    # 11. Cokee menu & SD gate state
+    sdgate_events: list[dict[str, Any]] = []
+    sdgate_safe_mode = False
+    g4_menu_hook_ready = False
+    g4_menu_title_overrides: list[str] = []
+    g4_menu_shutter_unlocks: list[dict[str, Any]] = []
+    g4_menu_warnings: list[dict[str, Any]] = []
+    efcs_writes: list[dict[str, Any]] = []
+    shutter_type_writes: list[dict[str, Any]] = []
+
+    # 12. Creators' App net bridge state
+    net_bridge_ready = False
+    net_ifname_fn: str | None = None
+    net_get_mac_count = 0
+    net_get_mac_resolved_count = 0
+    net_get_mac_fallback_count = 0
+    net_get_mac_last: str | None = None
+    net_get_bssid_count = 0
+    net_get_bssid_resolved_count = 0
+    net_get_bssid_fallback_count = 0
+    net_get_bssid_last: str | None = None
+    net_resolved_macs: list[str] = []
+    net_resolved_macs_set: set[str] = set()
+    net_warnings: list[dict[str, Any]] = []
+    net_events: list[dict[str, Any]] = []
+
+    # 13. NTSC/PAL selector state
+    ntsc_pal_count = 0
+    ntsc_pal_last_bkid: str | None = None
+    ntsc_pal_last_val: str | None = None
+    ntsc_pal_events: list[dict[str, Any]] = []
 
     def _start_rec_session(line_no: int, cur_ts: float | None) -> dict[str, Any]:
         nonlocal active_rec_session
@@ -1308,6 +1416,262 @@ def analyze_lines(
             crashes[-1]["note"] = m.group("note")
             continue
 
+        # --- 9. OOBE Wizard & 13. NTSC/PAL Selector ---
+        m = RE_BOOT_OOBE.search(body)
+        if m:
+            tag = m.group("tag")
+            msg = m.group("msg").strip()
+            oobe_boot_count += 1
+            if tag == "BOOT_OOBE" and ("进入五代开机向导" in msg or "放行" in msg):
+                oobe_mode_entered = True
+            m_scr = RE_OOBE_SCR.search(msg)
+            scr_val = m_scr.group("scr").lower() if m_scr else None
+            if "pcm_open_screen" in msg and scr_val:
+                oobe_pcm_allowed_screens.append(scr_val)
+            m_dt = RE_OOBE_DT_STATUS.search(msg)
+            dt_val = int(m_dt.group("dt_status")) if m_dt else None
+            if dt_val is not None:
+                oobe_scr0039_dt_statuses.append(dt_val)
+                oobe_last_dt_status = dt_val
+            if "scr0039" in msg.lower() or tag == "BOOT_OOBE_DIAG":
+                oobe_scr0039_count += 1
+            oobe_events.append({
+                "line": lineno,
+                "ts": ts,
+                "kind": tag,
+                "dt_status": dt_val,
+                "scr": scr_val,
+                "message": msg,
+            })
+            continue
+
+        m = RE_G5_OOBE_SCR0039.search(body)
+        if m:
+            msg = m.group("msg").strip()
+            oobe_scr0039_count += 1
+            m_dt = RE_OOBE_DT_STATUS.search(msg)
+            dt_val = int(m_dt.group("dt_status")) if m_dt else None
+            if dt_val is not None:
+                oobe_scr0039_dt_statuses.append(dt_val)
+                oobe_last_dt_status = dt_val
+            m_scr = RE_OOBE_SCR.search(msg)
+            scr_val = m_scr.group("scr").lower() if m_scr else None
+            oobe_events.append({
+                "line": lineno,
+                "ts": ts,
+                "kind": "G5_OOBE_SCR0039",
+                "dt_status": dt_val,
+                "scr": scr_val,
+                "message": msg,
+            })
+            continue
+
+        m = RE_BACKUP_VIRTUAL_DEFAULT.search(body)
+        if m:
+            vname = m.group("vname")
+            bkid = m.group("bkid").lower()
+            val = m.group("val").lower()
+            if vname == "oobe_date_time_not_set":
+                oobe_dt_not_set_count += 1
+                oobe_events.append({
+                    "line": lineno,
+                    "ts": ts,
+                    "kind": "oobe_date_time_not_set",
+                    "bkid": bkid,
+                    "val": val,
+                    "dt_status": None,
+                    "scr": None,
+                    "message": body.strip(),
+                })
+            elif vname == "ntsc_pal_selector_dst":
+                ntsc_pal_count += 1
+                ntsc_pal_last_bkid = bkid
+                ntsc_pal_last_val = val
+                ntsc_pal_events.append({
+                    "line": lineno,
+                    "ts": ts,
+                    "bkid": bkid,
+                    "val": val,
+                    "message": body.strip(),
+                })
+            continue
+
+        if RE_OOBE_DT_NOT_SET.search(body):
+            oobe_dt_not_set_count += 1
+            oobe_events.append({
+                "line": lineno,
+                "ts": ts,
+                "kind": "oobe_date_time_not_set",
+                "bkid": None,
+                "val": None,
+                "dt_status": None,
+                "scr": None,
+                "message": body.strip(),
+            })
+            continue
+
+        if RE_NTSC_PAL_MENTION.search(body):
+            ntsc_pal_count += 1
+            ntsc_pal_events.append({
+                "line": lineno,
+                "ts": ts,
+                "bkid": None,
+                "val": None,
+                "message": body.strip(),
+            })
+            continue
+
+        # --- 10. Gen5 Creative Look PP ---
+        m = RE_LOOK_PP.search(body)
+        if m:
+            seq = int(m.group("seq"))
+            rc_val = int(m.group("rc"))
+            look_pp_inject_count += 1
+            if seq > look_pp_max_seq:
+                look_pp_max_seq = seq
+            rec = {
+                "seq": seq,
+                "reason": m.group("reason"),
+                "look": m.group("look").lower(),
+                "active": int(m.group("active")),
+                "cm": int(m.group("cm")) if m.group("cm") is not None else None,
+                "gamma": int(m.group("gamma")) if m.group("gamma") is not None else None,
+                "sat": int(m.group("sat")),
+                "bl": int(m.group("bl")),
+                "detail": int(m.group("detail")),
+                "rc": rc_val,
+                "line": lineno,
+                "ts": ts,
+            }
+            look_pp_last = rec
+            if rc_val == 0:
+                look_pp_ok_count += 1
+            else:
+                look_pp_fail_count += 1
+                look_pp_failures.append(rec)
+            continue
+
+        # --- 11. Cokee Menu & SD Gate ---
+        m = RE_SDGATE.search(body)
+        if m:
+            msg = m.group("msg").strip()
+            is_safe = "安全模式" in msg
+            if is_safe:
+                sdgate_safe_mode = True
+            sdgate_events.append({
+                "line": lineno,
+                "ts": ts,
+                "safe_mode": is_safe,
+                "message": msg,
+            })
+            continue
+
+        m = RE_G4_MENU_UNLOCK_SHUTTER.search(body)
+        if m:
+            g4_menu_shutter_unlocks.append({
+                "line": lineno,
+                "ts": ts,
+                "silent": int(m.group("silent")),
+                "shutter_from": int(m.group("shutter_from")),
+                "shutter_to": int(m.group("shutter_to")),
+                "efcs_from": int(m.group("efcs_from")),
+                "efcs_to": int(m.group("efcs_to")),
+            })
+            continue
+
+        if RE_G4_MENU_HOOK_READY.search(body):
+            g4_menu_hook_ready = True
+            continue
+
+        m = RE_G4_MENU_TITLE_OVERRIDE.search(body)
+        if m:
+            g4_menu_title_overrides.append(m.group("title"))
+            continue
+
+        m = RE_G4_MENU_WARN.search(body)
+        if m:
+            g4_menu_warnings.append({"line": lineno, "ts": ts, "message": m.group("msg").strip()})
+            continue
+
+        m = RE_MENU_EFCS_WR.search(body)
+        if m:
+            efcs_writes.append({
+                "line": lineno,
+                "ts": ts,
+                "bkid": m.group("bkid").lower(),
+                "val": int(m.group("val")),
+                "pid_0x4099": int(m.group("target")),
+            })
+            continue
+
+        m = RE_MENU_SHUTTER_TYPE_WR.search(body)
+        if m:
+            shutter_type_writes.append({
+                "line": lineno,
+                "ts": ts,
+                "bkid": m.group("bkid").lower(),
+                "val": int(m.group("val")),
+                "pid_0x4105": int(m.group("target")),
+            })
+            continue
+
+        # --- 12. Creators' App Net Bridge ---
+        m = RE_G4_NET_READY.search(body)
+        if m:
+            net_bridge_ready = True
+            if m.group("ifname_fn") is not None:
+                net_ifname_fn = m.group("ifname_fn").strip()
+            continue
+
+        m = RE_G4_NET_GET_MAC.search(body)
+        if m:
+            mac = m.group("mac").strip()
+            is_fb = mac.lower() == G4NET_FALLBACK_MAC
+            net_get_mac_count += 1
+            net_get_mac_last = mac
+            if is_fb:
+                net_get_mac_fallback_count += 1
+            elif mac:
+                net_get_mac_resolved_count += 1
+                if mac not in net_resolved_macs_set:
+                    net_resolved_macs_set.add(mac)
+                    net_resolved_macs.append(mac)
+            net_events.append({
+                "line": lineno,
+                "ts": ts,
+                "api": "GetMacAddress",
+                "mac": mac,
+                "fallback": is_fb,
+            })
+            continue
+
+        m = RE_G4_NET_GET_BSSID.search(body)
+        if m:
+            mac = m.group("mac").strip()
+            is_fb = mac.lower() == G4NET_FALLBACK_MAC
+            net_get_bssid_count += 1
+            net_get_bssid_last = mac
+            if is_fb:
+                net_get_bssid_fallback_count += 1
+            elif mac:
+                net_get_bssid_resolved_count += 1
+                if mac not in net_resolved_macs_set:
+                    net_resolved_macs_set.add(mac)
+                    net_resolved_macs.append(mac)
+            net_events.append({
+                "line": lineno,
+                "ts": ts,
+                "api": "GetBSSID",
+                "mac": mac,
+                "fallback": is_fb,
+            })
+            continue
+
+        m = RE_G4_NET_WARN.search(body)
+        if m:
+            net_warnings.append({"line": lineno, "ts": ts, "message": m.group("msg").strip()})
+            continue
+
     # Finalize WBI summary
     wbi_stalls: list[dict[str, Any]] = []
     for stage_name, (ln, st_ts) in wbi_stage_open.items():
@@ -1610,6 +1974,72 @@ def analyze_lines(
             "write_errors": kv_total_write_errors,
             "warnings": kv_warnings,
         },
+        "oobe": {
+            "boot_oobe_count": oobe_boot_count,
+            "mode_entered": oobe_mode_entered,
+            "pcm_open_allowed_screens": oobe_pcm_allowed_screens,
+            "scr0039_count": oobe_scr0039_count,
+            "scr0039_dt_statuses": oobe_scr0039_dt_statuses,
+            "last_dt_status": oobe_last_dt_status,
+            "date_time_not_set_count": oobe_dt_not_set_count,
+            "date_time_not_set_applied": oobe_dt_not_set_count > 0,
+            "events": oobe_events,
+        },
+        "creative_look": {
+            "inject_count": look_pp_inject_count,
+            "max_seq": look_pp_max_seq,
+            "ok_count": look_pp_ok_count,
+            "fail_count": look_pp_fail_count,
+            "failures": look_pp_failures,
+            "last": look_pp_last,
+        },
+        "menu_sdgate": {
+            "sdgate_count": len(sdgate_events),
+            "sdgate_safe_mode": sdgate_safe_mode,
+            "sdgate_events": sdgate_events,
+            "g4_menu_hook_ready": g4_menu_hook_ready,
+            "g4_menu_title_overrides": g4_menu_title_overrides,
+            "g4_menu_shutter_unlock_count": len(g4_menu_shutter_unlocks),
+            "g4_menu_shutter_unlocks": g4_menu_shutter_unlocks,
+            "g4_menu_warnings": g4_menu_warnings,
+            "efcs_write_count": len(efcs_writes),
+            "efcs_writes": efcs_writes,
+            "shutter_type_write_count": len(shutter_type_writes),
+            "shutter_type_writes": shutter_type_writes,
+        },
+        "net_bridge": {
+            "bridge_ready": net_bridge_ready,
+            "ifname_fn": net_ifname_fn,
+            "get_mac_count": net_get_mac_count,
+            "get_mac_resolved_count": net_get_mac_resolved_count,
+            "get_mac_fallback_count": net_get_mac_fallback_count,
+            "get_mac_last": net_get_mac_last,
+            "get_bssid_count": net_get_bssid_count,
+            "get_bssid_resolved_count": net_get_bssid_resolved_count,
+            "get_bssid_fallback_count": net_get_bssid_fallback_count,
+            "get_bssid_last": net_get_bssid_last,
+            "resolved_macs": net_resolved_macs,
+            "used_fallback_mac": (net_get_mac_fallback_count + net_get_bssid_fallback_count) > 0,
+            "status": (
+                "resolved" if (net_get_mac_resolved_count + net_get_bssid_resolved_count) > 0
+                and (net_get_mac_fallback_count + net_get_bssid_fallback_count) == 0
+                else "fallback_only" if (net_get_mac_fallback_count + net_get_bssid_fallback_count) > 0
+                and (net_get_mac_resolved_count + net_get_bssid_resolved_count) == 0
+                else "mixed" if (net_get_mac_resolved_count + net_get_bssid_resolved_count) > 0
+                and (net_get_mac_fallback_count + net_get_bssid_fallback_count) > 0
+                else "ready_idle" if net_bridge_ready
+                else "none"
+            ),
+            "warnings": net_warnings,
+            "events": net_events,
+        },
+        "ntsc_pal": {
+            "count": ntsc_pal_count,
+            "applied": ntsc_pal_count > 0,
+            "last_bkid": ntsc_pal_last_bkid,
+            "last_val": ntsc_pal_last_val,
+            "events": ntsc_pal_events,
+        },
     }
 
 
@@ -1650,6 +2080,11 @@ def format_report(report: dict[str, Any]) -> str:
     rec = report["recording"]
     pb = report["playback"]
     kv = report["backup_kv"]
+    oobe = report["oobe"]
+    clook = report["creative_look"]
+    msd = report["menu_sdgate"]
+    net = report["net_bridge"]
+    ntsc = report["ntsc_pal"]
 
     out: list[str] = []
     out.append(f"=== Boot Log Diagnostic Report: {meta.get('file', '<stdin>')} ===")
@@ -1919,6 +2354,126 @@ def format_report(report: dict[str, Any]) -> str:
             )
         for w in kv["warnings"][:10]:
             out.append(f"    - WARN L{w['line']} (+{w['ts']}s) {w['message']}")
+
+    # 9. OOBE Wizard
+    out.append("\n[9] OOBE Wizard")
+    has_oobe = (
+        oobe["boot_oobe_count"] > 0
+        or oobe["scr0039_count"] > 0
+        or oobe["date_time_not_set_count"] > 0
+    )
+    if not has_oobe:
+        out.append("  No OOBE wizard events observed.")
+    else:
+        out.append(
+            f"  BOOT_OOBE={oobe['boot_oobe_count']} (mode_entered={oobe['mode_entered']}) | "
+            f"SCR0039={oobe['scr0039_count']} (dt_status={oobe['scr0039_dt_statuses'] or 'none'}, "
+            f"last={oobe['last_dt_status']}) | "
+            f"oobe_date_time_not_set={oobe['date_time_not_set_count']}"
+        )
+        if oobe["pcm_open_allowed_screens"]:
+            out.append(f"  Allowed OOBE screens: {', '.join(oobe['pcm_open_allowed_screens'])}")
+
+    # 10. Creative Look PP
+    out.append("\n[10] Creative Look PP")
+    if clook["inject_count"] == 0:
+        out.append("  No G5_CAM_TX_LOOK_PP injections observed.")
+    else:
+        last = clook["last"]
+        out.append(
+            f"  Injections: {clook['inject_count']} (max_seq=#{clook['max_seq']}) | "
+            f"ok={clook['ok_count']} | fail(rc!=0)={clook['fail_count']}"
+        )
+        if last is not None:
+            out.append(
+                f"  Last (#{last['seq']} {last['reason']}): look={last['look']} "
+                f"active={last['active']} sat={last['sat']} bl={last['bl']} "
+                f"detail={last['detail']} rc={last['rc']}"
+            )
+        for ev in clook["failures"][:10]:
+            out.append(
+                f"    - FAIL #{ev['seq']} L{ev['line']} (+{ev['ts']}s) "
+                f"reason={ev['reason']} look={ev['look']} active={ev['active']} rc={ev['rc']}"
+            )
+
+    # 11. Cokee Menu & SD Gate
+    out.append("\n[11] Cokee Menu & SD Gate")
+    has_menu_sd = (
+        msd["sdgate_count"] > 0
+        or msd["g4_menu_hook_ready"]
+        or bool(msd["g4_menu_title_overrides"])
+        or msd["g4_menu_shutter_unlock_count"] > 0
+        or bool(msd["g4_menu_warnings"])
+        or msd["efcs_write_count"] > 0
+        or msd["shutter_type_write_count"] > 0
+    )
+    if not has_menu_sd:
+        out.append("  No Cokee menu or SD gate events observed.")
+    else:
+        out.append(
+            f"  ASTRA_SDGATE: {msd['sdgate_count']} (safe_mode={msd['sdgate_safe_mode']}) | "
+            f"G4_MENU hook_ready={msd['g4_menu_hook_ready']} "
+            f"shutter_unlock={msd['g4_menu_shutter_unlock_count']} "
+            f"warnings={len(msd['g4_menu_warnings'])}"
+        )
+        out.append(
+            f"  Shutter writes: EFCS={msd['efcs_write_count']} | "
+            f"ShutterType={msd['shutter_type_write_count']}"
+        )
+        for u in msd["g4_menu_shutter_unlocks"][:5]:
+            out.append(
+                f"    - UNLOCK L{u['line']} (+{u['ts']}s) silent={u['silent']} "
+                f"shutter:{u['shutter_from']}->{u['shutter_to']} "
+                f"efcs:{u['efcs_from']}->{u['efcs_to']}"
+            )
+        for e in msd["efcs_writes"][:5]:
+            out.append(
+                f"    - EFCS_WR L{e['line']} (+{e['ts']}s) bkid={e['bkid']} "
+                f"val={e['val']} -> 0x4099={e['pid_0x4099']}"
+            )
+        for s in msd["shutter_type_writes"][:5]:
+            out.append(
+                f"    - SHUTTER_TYPE_WR L{s['line']} (+{s['ts']}s) bkid={s['bkid']} "
+                f"val={s['val']} -> 0x4105={s['pid_0x4105']}"
+            )
+        for w in msd["g4_menu_warnings"][:5]:
+            out.append(f"    - MENU_WARN L{w['line']} (+{w['ts']}s) {w['message']}")
+
+    # 12. Creators' App Net Bridge
+    out.append("\n[12] Creators' App Net Bridge")
+    has_net = (
+        net["bridge_ready"]
+        or net["get_mac_count"] > 0
+        or net["get_bssid_count"] > 0
+        or bool(net["warnings"])
+    )
+    if not has_net:
+        out.append("  No Creators' App net bridge events observed.")
+    else:
+        out.append(
+            f"  Bridge ready: {net['bridge_ready']} (ifname_fn={net['ifname_fn']}) | "
+            f"Status: {net['status']} | fallback_used={net['used_fallback_mac']}"
+        )
+        out.append(
+            f"  GetMacAddress: {net['get_mac_count']} (resolved={net['get_mac_resolved_count']}, "
+            f"fallback={net['get_mac_fallback_count']}, last={net['get_mac_last']!r}) | "
+            f"GetBSSID: {net['get_bssid_count']} (resolved={net['get_bssid_resolved_count']}, "
+            f"fallback={net['get_bssid_fallback_count']}, last={net['get_bssid_last']!r})"
+        )
+        if net["resolved_macs"]:
+            out.append(f"  Resolved MACs: {', '.join(net['resolved_macs'])}")
+        for w in net["warnings"][:5]:
+            out.append(f"    - NET_WARN L{w['line']} (+{w['ts']}s) {w['message']}")
+
+    # 13. NTSC/PAL Selector
+    out.append("\n[13] NTSC/PAL Selector")
+    if not ntsc["applied"]:
+        out.append("  No ntsc_pal_selector_dst override observed.")
+    else:
+        out.append(
+            f"  Applied: {ntsc['applied']} (count={ntsc['count']}, "
+            f"bkid={ntsc['last_bkid']}, val={ntsc['last_val']})"
+        )
 
     return "\n".join(out)
 

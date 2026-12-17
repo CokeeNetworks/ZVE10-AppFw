@@ -491,15 +491,43 @@ static inline int g4isp_normalize_color_mode_wire(uint8_t *code) {
  * F4: 五代 Creative Look (FL/VV2/IN/SH) -> 四代 PID 0x4066 54B 硬件 ISP 合成
  * ------------------------------------------------------------------------- */
 
+/* appFw.so + 0x02b3de44 (PP_COLOR_MODE) 与 + 0x02b3db90 (PP_GAMMA_TYPE) 实测线码表 */
+#define G4ISP_PP_CM_PRO           3u
+#define G4ISP_PP_CM_ITU709_MATRIX 4u
+#define G4ISP_PP_CM_MOVIE         5u
+#define G4ISP_PP_CM_STILL         6u
+#define G4ISP_PP_CM_CINEMA        7u
+#define G4ISP_PP_CM_BW            8u
+#define G4ISP_PP_CM_SGAMUT        9u
+#define G4ISP_PP_CM_SGAMUT3       10u
+#define G4ISP_PP_CM_SGAMUT3_CINE  11u
+#define G4ISP_PP_CM_709           21u
+#define G4ISP_PP_CM_BT2020        22u
+
+#define G4ISP_PP_GAMMA_ITU709     3u
+#define G4ISP_PP_GAMMA_MOVIE      4u
+#define G4ISP_PP_GAMMA_STILL      5u
+#define G4ISP_PP_GAMMA_CINE1      6u
+#define G4ISP_PP_GAMMA_CINE2      7u
+#define G4ISP_PP_GAMMA_CINE3      8u
+#define G4ISP_PP_GAMMA_CINE4      9u
+#define G4ISP_PP_GAMMA_SLOG2      10u
+#define G4ISP_PP_GAMMA_ITU709_800 11u
+#define G4ISP_PP_GAMMA_SLOG3      12u
+#define G4ISP_PP_GAMMA_HLG1       13u
+#define G4ISP_PP_GAMMA_HLG2       14u
+#define G4ISP_PP_GAMMA_HLG3       15u
+#define G4ISP_PP_GAMMA_HLG        16u
+
 typedef struct {
-    uint8_t color_mode;        /* +0x08: 0..8 */
+    uint8_t color_mode;        /* +0x08: 3..11, 21, 22 (appFw 实测合法 PP_COLOR_MODE 线码) */
     int8_t  color_depth[6];    /* +0x0f..+0x14: R/G/B/C/M/Y (-7..+7) */
     int8_t  saturation;        /* +0x15: -32..+32 */
     int8_t  color_phase;       /* +0x16: -7..+7 */
     int8_t  black_level;       /* +0x17: -15..+15 */
     uint8_t black_gamma_range; /* +0x18: 0=WIDE, 1=MIDDLE, 2=NARROW */
     int8_t  black_gamma_level; /* +0x19: -7..+7 */
-    uint8_t gamma;             /* +0x1a: 0..9 */
+    uint8_t gamma;             /* +0x1a: 3..16 (appFw 实测合法 PP_GAMMA_TYPE 线码) */
     uint8_t knee_mode;         /* +0x1b: 0=AUTO, 1=MANUAL */
     uint8_t knee_auto_point;   /* +0x1c: 0..4 */
     uint8_t knee_auto_sens;    /* +0x1d: 0..2 */
@@ -510,33 +538,33 @@ typedef struct {
 } g4isp_pp_recipe_t;
 
 static const g4isp_pp_recipe_t g4isp_builtin_look_recipes[G4ISP_LOOK_RECIPE_COUNT] = {
-    /* [0] FL (Film): 胶片高对比冷暖分层 */
-    { 3u, { 2, 1, 3, 2, -1, 1 }, -4, -1, -4, 1u, -3, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
-    /* [1] VV2 (Vivid 2): 现代通透鲜艳（提亮阴影、宽松黑阶、冷清色相、强青绿蓝饱和） */
-    { 1u, { 1, 3, 4, 3, 0, 2 }, 12, -2, 3, 0u, 3, 3u, 0u, 4u, 1u, 8u, 0, 1u, 2 },
-    /* [2] IN (Instant): 拍立得褪色青绿 */
-    { 2u, { -1, 2, -2, 2, -1, 2 }, -8, 2, 3, 0u, 3, 3u, 0u, 4u, 1u, 8u, 0, 1u, -3 },
-    /* [3] SH (Soft Highkey): 柔和高调日系 */
-    { 1u, { -1, 0, -2, -1, 1, -1 }, -6, -1, 5, 0u, 5, 4u, 0u, 4u, 1u, 8u, 0, 1u, -4 },
-    /* [4] ST (Standard): 五代标准色彩（干净通透、微调肤色/蓝天层次） */
-    { 1u, { 0, 0, 1, 0, 0, 0 }, 2, 0, 0, 1u, 0, 1u, 0u, 4u, 1u, 8u, 0, 1u, 0 },
-    /* [5] PT (Portrait): 五代人像（柔和肤色过渡与高光滚降） */
-    { 1u, { 1, 0, 0, 0, 1, -1 }, 0, -1, 1, 1u, 1, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
-    /* [6] NT (Neutral): 五代中性（低反差低饱和平顺影调） */
-    { 0u, { 0, 0, 0, 0, 0, 0 }, -6, 0, 2, 0u, 2, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
-    /* [7] VV (Vivid): 经典鲜艳（高反差厚重阴影、窄黑阶、暖红厚色调） */
-    { 0u, { 3, 1, 2, 0, 2, 1 }, 9, 1, -4, 2u, -3, 0u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
+    /* [0] FL (Film): 胶片高对比冷暖分层 (CINEMA=7, CINE1=6) */
+    { G4ISP_PP_CM_CINEMA,        { 2, 1, 3, 2, -1, 1 }, -4, -1, -4, 1u, -3, G4ISP_PP_GAMMA_CINE1,  0u, 4u, 1u, 8u, 0, 1u, -2 },
+    /* [1] VV2 (Vivid 2): 现代通透鲜艳 (ITU709_MATRIX=4, CINE4=9) */
+    { G4ISP_PP_CM_ITU709_MATRIX, { 1, 3, 4, 3, 0, 2 },  12, -2,  3, 0u,  3, G4ISP_PP_GAMMA_CINE4,  0u, 4u, 1u, 8u, 0, 1u,  2 },
+    /* [2] IN (Instant): 拍立得褪色青绿 (PRO=3, CINE2=7) */
+    { G4ISP_PP_CM_PRO,           { -1, 2, -2, 2, -1, 2 }, -8, 2, 3, 0u,  3, G4ISP_PP_GAMMA_CINE2,  0u, 4u, 1u, 8u, 0, 1u, -3 },
+    /* [3] SH (Soft Highkey): 柔和高调日系 (STILL=6, CINE4=9) */
+    { G4ISP_PP_CM_STILL,         { -1, 0, -2, -1, 1, -1 }, -6, -1, 5, 0u, 5, G4ISP_PP_GAMMA_CINE4,  0u, 4u, 1u, 8u, 0, 1u, -4 },
+    /* [4] ST (Standard): 五代标准色彩 (STILL=6, STILL=5) */
+    { G4ISP_PP_CM_STILL,         { 0, 0, 1, 0, 0, 0 },   2,  0,  0, 1u,  0, G4ISP_PP_GAMMA_STILL,  0u, 4u, 1u, 8u, 0, 1u,  0 },
+    /* [5] PT (Portrait): 五代人像 (MOVIE=5, MOVIE=4) */
+    { G4ISP_PP_CM_MOVIE,         { 1, 0, 0, 0, 1, -1 },  0, -1,  1, 1u,  1, G4ISP_PP_GAMMA_MOVIE,  0u, 4u, 1u, 8u, 0, 1u, -2 },
+    /* [6] NT (Neutral): 五代中性 (PRO=3, ITU709=3) */
+    { G4ISP_PP_CM_PRO,           { 0, 0, 0, 0, 0, 0 },  -6,  0,  2, 0u,  2, G4ISP_PP_GAMMA_ITU709, 0u, 4u, 1u, 8u, 0, 1u, -2 },
+    /* [7] VV (Vivid): 经典高反差厚重鲜艳 (MOVIE=5, STILL=5) */
+    { G4ISP_PP_CM_MOVIE,         { 3, 1, 2, 0, 2, 1 },   9,  1, -4, 2u, -3, G4ISP_PP_GAMMA_STILL,  0u, 4u, 1u, 8u, 0, 1u,  1 },
 };
 
 static g4isp_pp_recipe_t g4isp_look_recipes[G4ISP_LOOK_RECIPE_COUNT] = {
-    { 3u, { 2, 1, 3, 2, -1, 1 }, -4, -1, -4, 1u, -3, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
-    { 1u, { 1, 3, 4, 3, 0, 2 }, 12, -2, 3, 0u, 3, 3u, 0u, 4u, 1u, 8u, 0, 1u, 2 },
-    { 2u, { -1, 2, -2, 2, -1, 2 }, -8, 2, 3, 0u, 3, 3u, 0u, 4u, 1u, 8u, 0, 1u, -3 },
-    { 1u, { -1, 0, -2, -1, 1, -1 }, -6, -1, 5, 0u, 5, 4u, 0u, 4u, 1u, 8u, 0, 1u, -4 },
-    { 1u, { 0, 0, 1, 0, 0, 0 }, 2, 0, 0, 1u, 0, 1u, 0u, 4u, 1u, 8u, 0, 1u, 0 },
-    { 1u, { 1, 0, 0, 0, 1, -1 }, 0, -1, 1, 1u, 1, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
-    { 0u, { 0, 0, 0, 0, 0, 0 }, -6, 0, 2, 0u, 2, 2u, 0u, 4u, 1u, 8u, 0, 1u, -2 },
-    { 0u, { 3, 1, 2, 0, 2, 1 }, 9, 1, -4, 2u, -3, 0u, 0u, 4u, 1u, 8u, 0, 1u, 1 },
+    { G4ISP_PP_CM_CINEMA,        { 2, 1, 3, 2, -1, 1 }, -4, -1, -4, 1u, -3, G4ISP_PP_GAMMA_CINE1,  0u, 4u, 1u, 8u, 0, 1u, -2 },
+    { G4ISP_PP_CM_ITU709_MATRIX, { 1, 3, 4, 3, 0, 2 },  12, -2,  3, 0u,  3, G4ISP_PP_GAMMA_CINE4,  0u, 4u, 1u, 8u, 0, 1u,  2 },
+    { G4ISP_PP_CM_PRO,           { -1, 2, -2, 2, -1, 2 }, -8, 2, 3, 0u,  3, G4ISP_PP_GAMMA_CINE2,  0u, 4u, 1u, 8u, 0, 1u, -3 },
+    { G4ISP_PP_CM_STILL,         { -1, 0, -2, -1, 1, -1 }, -6, -1, 5, 0u, 5, G4ISP_PP_GAMMA_CINE4,  0u, 4u, 1u, 8u, 0, 1u, -4 },
+    { G4ISP_PP_CM_STILL,         { 0, 0, 1, 0, 0, 0 },   2,  0,  0, 1u,  0, G4ISP_PP_GAMMA_STILL,  0u, 4u, 1u, 8u, 0, 1u,  0 },
+    { G4ISP_PP_CM_MOVIE,         { 1, 0, 0, 0, 1, -1 },  0, -1,  1, 1u,  1, G4ISP_PP_GAMMA_MOVIE,  0u, 4u, 1u, 8u, 0, 1u, -2 },
+    { G4ISP_PP_CM_PRO,           { 0, 0, 0, 0, 0, 0 },  -6,  0,  2, 0u,  2, G4ISP_PP_GAMMA_ITU709, 0u, 4u, 1u, 8u, 0, 1u, -2 },
+    { G4ISP_PP_CM_MOVIE,         { 3, 1, 2, 0, 2, 1 },   9,  1, -4, 2u, -3, G4ISP_PP_GAMMA_STILL,  0u, 4u, 1u, 8u, 0, 1u,  1 },
 };
 
 static inline void g4isp_reset_look_recipes(void)
@@ -596,6 +624,88 @@ static inline int g4isp_eq_ci(const char *a, const char *b)
     return (*a == '\0' && *b == '\0');
 }
 
+static inline uint8_t g4isp_sanitize_pp_color_mode(long v)
+{
+    if ((v >= 3L && v <= 11L) || v == 21L || v == 22L) {
+        return (uint8_t)v;
+    }
+    return G4ISP_PP_CM_STILL;
+}
+
+static inline uint8_t g4isp_sanitize_pp_gamma(long v)
+{
+    if (v >= 3L && v <= 16L) {
+        return (uint8_t)v;
+    }
+    return G4ISP_PP_GAMMA_STILL;
+}
+
+static inline int g4isp_parse_pp_color_mode_value(const char *v, uint8_t *out)
+{
+    if (!v || !*v || !out) return 0;
+    char *endp = NULL;
+    long pv = strtol(v, &endp, 10);
+    if (endp != v && *endp == '\0') {
+        *out = g4isp_sanitize_pp_color_mode(pv);
+        return 1;
+    }
+    static const struct { const char *name; uint8_t code; } k_cm[] = {
+        { "PRO",          G4ISP_PP_CM_PRO           },
+        { "ITU709_MATRIX",G4ISP_PP_CM_ITU709_MATRIX },
+        { "ITU709",       G4ISP_PP_CM_ITU709_MATRIX },
+        { "MOVIE",        G4ISP_PP_CM_MOVIE         },
+        { "STILL",        G4ISP_PP_CM_STILL         },
+        { "CINEMA",       G4ISP_PP_CM_CINEMA        },
+        { "BW",           G4ISP_PP_CM_BW            },
+        { "SGAMUT",       G4ISP_PP_CM_SGAMUT        },
+        { "SGAMUT3",      G4ISP_PP_CM_SGAMUT3       },
+        { "SGAMUT3_CINE", G4ISP_PP_CM_SGAMUT3_CINE  },
+        { "709",          G4ISP_PP_CM_709           },
+        { "BT2020",       G4ISP_PP_CM_BT2020        },
+    };
+    for (size_t i = 0u; i < sizeof(k_cm) / sizeof(k_cm[0]); i++) {
+        if (g4isp_eq_ci(v, k_cm[i].name)) {
+            *out = k_cm[i].code;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline int g4isp_parse_pp_gamma_value(const char *v, uint8_t *out)
+{
+    if (!v || !*v || !out) return 0;
+    char *endp = NULL;
+    long pv = strtol(v, &endp, 10);
+    if (endp != v && *endp == '\0') {
+        *out = g4isp_sanitize_pp_gamma(pv);
+        return 1;
+    }
+    static const struct { const char *name; uint8_t code; } k_gm[] = {
+        { "ITU709",     G4ISP_PP_GAMMA_ITU709     },
+        { "MOVIE",      G4ISP_PP_GAMMA_MOVIE      },
+        { "STILL",      G4ISP_PP_GAMMA_STILL      },
+        { "CINE1",      G4ISP_PP_GAMMA_CINE1      },
+        { "CINE2",      G4ISP_PP_GAMMA_CINE2      },
+        { "CINE3",      G4ISP_PP_GAMMA_CINE3      },
+        { "CINE4",      G4ISP_PP_GAMMA_CINE4      },
+        { "SLOG2",      G4ISP_PP_GAMMA_SLOG2      },
+        { "ITU709_800", G4ISP_PP_GAMMA_ITU709_800 },
+        { "SLOG3",      G4ISP_PP_GAMMA_SLOG3      },
+        { "HLG1",       G4ISP_PP_GAMMA_HLG1       },
+        { "HLG2",       G4ISP_PP_GAMMA_HLG2       },
+        { "HLG3",       G4ISP_PP_GAMMA_HLG3       },
+        { "HLG",        G4ISP_PP_GAMMA_HLG        },
+    };
+    for (size_t i = 0u; i < sizeof(k_gm) / sizeof(k_gm[0]); i++) {
+        if (g4isp_eq_ci(v, k_gm[i].name)) {
+            *out = k_gm[i].code;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static inline void g4isp_parse_pp_recipe_buf(g4isp_pp_recipe_t *r, const char *buf, size_t len)
 {
     if (!r || !buf || len == 0u) return;
@@ -629,17 +739,24 @@ static inline void g4isp_parse_pp_recipe_buf(g4isp_pp_recipe_t *r, const char *b
         while (vl > 0u && (v[vl - 1u] == ' ' || v[vl - 1u] == '\t')) v[--vl] = '\0';
         if (*k == '\0' || *v == '\0') continue;
 
+        if (g4isp_eq_ci(k, "color_mode")) {
+            (void)g4isp_parse_pp_color_mode_value(v, &r->color_mode);
+            continue;
+        }
+        if (g4isp_eq_ci(k, "gamma")) {
+            (void)g4isp_parse_pp_gamma_value(v, &r->gamma);
+            continue;
+        }
+
         char *endp = NULL;
         long pv = strtol(v, &endp, 10);
         if (endp == v || *endp != '\0') continue;
 
-        if (g4isp_eq_ci(k, "color_mode")) r->color_mode = (uint8_t)g4isp_clamp_i32(pv, 0, 8);
-        else if (g4isp_eq_ci(k, "saturation")) r->saturation = (int8_t)g4isp_clamp_i32(pv, -32, 32);
+        if (g4isp_eq_ci(k, "saturation")) r->saturation = (int8_t)g4isp_clamp_i32(pv, -32, 32);
         else if (g4isp_eq_ci(k, "color_phase")) r->color_phase = (int8_t)g4isp_clamp_i32(pv, -7, 7);
         else if (g4isp_eq_ci(k, "black_level")) r->black_level = (int8_t)g4isp_clamp_i32(pv, -15, 15);
         else if (g4isp_eq_ci(k, "black_gamma_range")) r->black_gamma_range = (uint8_t)g4isp_clamp_i32(pv, 0, 2);
         else if (g4isp_eq_ci(k, "black_gamma_level")) r->black_gamma_level = (int8_t)g4isp_clamp_i32(pv, -7, 7);
-        else if (g4isp_eq_ci(k, "gamma")) r->gamma = (uint8_t)g4isp_clamp_i32(pv, 0, 9);
         else if (g4isp_eq_ci(k, "knee_mode")) r->knee_mode = (uint8_t)g4isp_clamp_i32(pv, 0, 1);
         else if (g4isp_eq_ci(k, "knee_auto_point")) r->knee_auto_point = (uint8_t)g4isp_clamp_i32(pv, 0, 4);
         else if (g4isp_eq_ci(k, "knee_auto_sens")) r->knee_auto_sens = (uint8_t)g4isp_clamp_i32(pv, 0, 2);
@@ -787,7 +904,7 @@ static inline int g4isp_synthesize_creative_look_pp_54b(
     pp_msg[3] = (uint8_t)(G4ISP_PID_SET_PICTURE_PROFILE >> 8);
     memcpy(&pp_msg[4], saved_seq, 4u);
 
-    pp_msg[0x08u] = r->color_mode;
+    pp_msg[0x08u] = g4isp_sanitize_pp_color_mode((long)r->color_mode);
     for (int i = 0; i < 6; i++) {
         pp_msg[0x0fu + (unsigned)i] = (uint8_t)r->color_depth[i];
     }
@@ -796,7 +913,7 @@ static inline int g4isp_synthesize_creative_look_pp_54b(
     pp_msg[0x17u] = (uint8_t)(int8_t)g4isp_clamp_i32((long)black_lvl, -15, 15);
     pp_msg[0x18u] = r->black_gamma_range;
     pp_msg[0x19u] = (uint8_t)(int8_t)g4isp_clamp_i32((long)bg_lvl, -7, 7);
-    pp_msg[0x1au] = r->gamma;
+    pp_msg[0x1au] = g4isp_sanitize_pp_gamma((long)r->gamma);
     pp_msg[0x1bu] = (uint8_t)g4isp_clamp_i32((long)knee_mode, 0, 1);
     pp_msg[0x1cu] = r->knee_auto_point;
     pp_msg[0x1du] = r->knee_auto_sens;

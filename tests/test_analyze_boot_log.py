@@ -535,4 +535,156 @@ def test_cli_clean_log_fail_on_issue_returns_zero(tmp_path: Path, capsys):
     assert set(data.keys()) >= {
         "meta", "wbi", "sdf", "mpr_avbbc", "touch", "crashes",
         "recording", "playback", "backup_kv",
+        "oobe", "creative_look", "menu_sdgate", "net_bridge", "ntsc_pal",
     }
+
+
+def test_oobe_wizard_parsing_and_report():
+    lines = [
+        "[R00000007-1 +1.010] G4_BACKUP: 默认覆写 BKID 0x02cf0b92 (oobe_date_time_not_set) -> 0x2 (KV 无用户记录)",
+        "[R00000007-1 +1.020] BOOT_OOBE: 启动时 g5_backup.kv 不存在且 oobe_on_fresh_kv=1，本次进入五代开机向导 (OOBE) 模式（放行向导屏，禁用 BOOT_BYPASS / BOOT_MENU_FALLBACK / WIZARD_BYPASS）",
+        "[R00000007-1 +2.100] BOOT_OOBE: scr0039_open 放行五代开机向导 scr=0x10023，不触发 BOOT_BYPASS (reason: fresh_kv && oobe_on_fresh_kv=1, boot_mode=0, dt_status=2)",
+        "[R00000007-1 +2.150] BOOT_OOBE: pcm_open_screen 放行向导屏 0x10023，不触发 BOOT_MENU_FALLBACK (reason: fresh_kv && oobe_on_fresh_kv=1)",
+        "[R00000007-1 +2.200] G5_OOBE_SCR0039: scr=0x10023 dt_status=2",
+        "[R00000007-1 +2.250] BOOT_OOBE_DIAG: fresh_kv=1 仍直接进入 rep_boot(0x10001) (dt_status@0x3a81234=0)",
+    ]
+    res = abl.analyze_lines(lines)
+    oobe = res["oobe"]
+    assert oobe["boot_oobe_count"] == 4
+    assert oobe["mode_entered"] is True
+    assert oobe["pcm_open_allowed_screens"] == ["0x10023"]
+    assert oobe["scr0039_count"] == 3
+    assert oobe["scr0039_dt_statuses"] == [2, 2, 0]
+    assert oobe["last_dt_status"] == 0
+    assert oobe["date_time_not_set_count"] == 1
+    assert oobe["date_time_not_set_applied"] is True
+
+    text = abl.format_report(res)
+    assert "[9] OOBE Wizard" in text
+    assert "BOOT_OOBE=4 (mode_entered=True)" in text
+    assert "dt_status=[2, 2, 0]" in text
+    assert "oobe_date_time_not_set=1" in text
+
+
+def test_creative_look_pp_parsing_and_report():
+    lines = [
+        "[R00000007-2 +5.000] G5_CAM_TX_LOOK_PP #1: reason=live_slider_g5 look=0x03 active=1 cm=2 gamma=4 sat=3 bl=-2 detail=1 rc=0",
+        "[R00000007-2 +5.100] G5_CAM_TX_LOOK_PP #2: reason=boot_sync look=0x03 active=1 cm=2 gamma=4 sat=3 bl=-2 detail=1 rc=-1",
+        "[R00000007-2 +5.500] G5_CAM_TX_LOOK_PP #50: reason=live_slider_g5 look=0x0b active=1 cm=5 gamma=7 sat=-4 bl=6 detail=-3 rc=0",
+    ]
+    res = abl.analyze_lines(lines)
+    clook = res["creative_look"]
+    assert clook["inject_count"] == 3
+    assert clook["max_seq"] == 50
+    assert clook["ok_count"] == 2
+    assert clook["fail_count"] == 1
+    assert len(clook["failures"]) == 1
+    assert clook["failures"][0]["seq"] == 2
+    assert clook["failures"][0]["rc"] == -1
+    assert clook["last"]["seq"] == 50
+    assert clook["last"]["look"] == "0x0b"
+    assert clook["last"]["active"] == 1
+    assert clook["last"]["sat"] == -4
+    assert clook["last"]["bl"] == 6
+    assert clook["last"]["detail"] == -3
+    assert clook["last"]["rc"] == 0
+
+    text = abl.format_report(res)
+    assert "[10] Creative Look PP" in text
+    assert "Injections: 3 (max_seq=#50) | ok=2 | fail(rc!=0)=1" in text
+    assert "look=0x0b active=1 sat=-4 bl=6 detail=-3 rc=0" in text
+    assert "FAIL #2" in text
+
+
+def test_cokee_menu_and_sdgate_parsing_and_report():
+    lines = [
+        "[R00000007-3 +0.500] ASTRA_SDGATE: 安全模式（SD 开关未开）忽略历史失败计数=2，复位计数继续启动五代",
+        "[R00000007-3 +1.000] ASTRA_SDGATE: 安全模式：跳过 Cokee 菜单标题钩子（SD 开关未开），待心跳期 SD 可读时再试",
+        "[R00000007-3 +11.000] G4_MENU: Cokee 自定义菜单标题钩子挂载完成 (app=0x1000 ob5=0x2000 fmt=0x1 setId=0x2 setStr=0x3 setDict=0x4)",
+        "[R00000007-3 +11.100] G4_MENU: MyMenu 第 1 页标题覆写 -> 'Cokee' (setString #1)",
+        "[R00000007-3 +12.000] G4_MENU: 解锁 Cokee/快门菜单项可见性 (silent=1 shutter:0->1 efcs:0->1)",
+        "[R00000007-3 +12.500] G5_MENU_EFCS_WR: bkid=0x02cf00f8 val=2 -> 0x4099=1",
+        "[R00000007-3 +12.600] G5_MENU_SHUTTER_TYPE_WR: bkid=0x02cf014d val=1 -> 0x4105=1",
+        "[R00000007-3 +12.700] G4_MENU_WARN: mprotect GOT appFw.so (0x1234) 失败 errno=13",
+    ]
+    res = abl.analyze_lines(lines)
+    msd = res["menu_sdgate"]
+    assert msd["sdgate_count"] == 2
+    assert msd["sdgate_safe_mode"] is True
+    assert msd["g4_menu_hook_ready"] is True
+    assert msd["g4_menu_title_overrides"] == ["Cokee"]
+    assert msd["g4_menu_shutter_unlock_count"] == 1
+    assert msd["g4_menu_shutter_unlocks"][0]["silent"] == 1
+    assert msd["g4_menu_shutter_unlocks"][0]["shutter_from"] == 0
+    assert msd["g4_menu_shutter_unlocks"][0]["shutter_to"] == 1
+    assert msd["g4_menu_shutter_unlocks"][0]["efcs_to"] == 1
+    assert msd["efcs_write_count"] == 1
+    assert msd["efcs_writes"][0]["bkid"] == "0x02cf00f8"
+    assert msd["efcs_writes"][0]["pid_0x4099"] == 1
+    assert msd["shutter_type_write_count"] == 1
+    assert msd["shutter_type_writes"][0]["bkid"] == "0x02cf014d"
+    assert msd["shutter_type_writes"][0]["pid_0x4105"] == 1
+    assert len(msd["g4_menu_warnings"]) == 1
+
+    text = abl.format_report(res)
+    assert "[11] Cokee Menu & SD Gate" in text
+    assert "ASTRA_SDGATE: 2 (safe_mode=True)" in text
+    assert "shutter_unlock=1" in text
+    assert "EFCS=1 | ShutterType=1" in text
+    assert "EFCS_WR" in text
+    assert "SHUTTER_TYPE_WR" in text
+
+
+def test_creators_app_net_bridge_resolved_and_fallback():
+    resolved_lines = [
+        "[R00000007-4 +3.000] G4_NET: Creators' App / GOConnectionManager MAC+BSSID 桥接就绪 (app=0x1000 ifname_fn=0x5555)",
+        "[R00000007-4 +15.000] G4_NET: GOConnectionManager::GetMacAddress -> 'AA:BB:CC:DD:EE:FF' (len=18 #1)",
+        "[R00000007-4 +15.010] G4_NET: GOConnectionManager::GetBSSID -> 'AA:BB:CC:DD:EE:FF' (#1)",
+    ]
+    res_ok = abl.analyze_lines(resolved_lines)
+    net_ok = res_ok["net_bridge"]
+    assert net_ok["bridge_ready"] is True
+    assert net_ok["ifname_fn"] == "0x5555"
+    assert net_ok["status"] == "resolved"
+    assert net_ok["used_fallback_mac"] is False
+    assert net_ok["get_mac_resolved_count"] == 1
+    assert net_ok["get_mac_fallback_count"] == 0
+    assert net_ok["get_bssid_resolved_count"] == 1
+    assert net_ok["get_bssid_fallback_count"] == 0
+    assert net_ok["resolved_macs"] == ["AA:BB:CC:DD:EE:FF"]
+
+    fallback_lines = [
+        "[R00000007-5 +3.000] G4_NET: Creators' App / GOConnectionManager MAC+BSSID 桥接就绪 (app=0x1000 ifname_fn=(nil))",
+        "[R00000007-5 +15.000] G4_NET: GOConnectionManager::GetMacAddress -> '02:00:00:00:00:00' (len=18 #1)",
+        "[R00000007-5 +15.010] G4_NET: GOConnectionManager::GetBSSID -> '02:00:00:00:00:00' (#1)",
+        "[R00000007-5 +15.020] G4_NET_WARN: mprotect GOT appFw.so (0x9999) 失败 errno=13",
+    ]
+    res_fb = abl.analyze_lines(fallback_lines)
+    net_fb = res_fb["net_bridge"]
+    assert net_fb["status"] == "fallback_only"
+    assert net_fb["used_fallback_mac"] is True
+    assert net_fb["get_mac_fallback_count"] == 1
+    assert net_fb["get_bssid_fallback_count"] == 1
+    assert net_fb["resolved_macs"] == []
+    assert len(net_fb["warnings"]) == 1
+
+    text = abl.format_report(res_fb)
+    assert "[12] Creators' App Net Bridge" in text
+    assert "Status: fallback_only | fallback_used=True" in text
+    assert "NET_WARN" in text
+
+
+def test_ntsc_pal_selector_parsing_and_report():
+    lines = [
+        "[R00000007-6 +1.050] G4_BACKUP: 默认覆写 BKID 0x02cf0004 (ntsc_pal_selector_dst) -> 0x1 (KV 无用户记录)",
+    ]
+    res = abl.analyze_lines(lines)
+    ntsc = res["ntsc_pal"]
+    assert ntsc["applied"] is True
+    assert ntsc["count"] == 1
+    assert ntsc["last_bkid"] == "0x02cf0004"
+    assert ntsc["last_val"] == "0x1"
+
+    text = abl.format_report(res)
+    assert "[13] NTSC/PAL Selector" in text
+    assert "Applied: True (count=1, bkid=0x02cf0004, val=0x1)" in text
