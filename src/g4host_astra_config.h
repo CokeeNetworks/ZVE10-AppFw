@@ -61,6 +61,7 @@ typedef struct {
     int      model_wait_ms;
     int      allow_in_camera_format;
     int      creative_look_pp;
+    int      creative_look_liro;
     int      anti_flicker;
     int      uvc_streaming;
     int      hdmi_clean_output;
@@ -93,6 +94,7 @@ static g4astra_cfg_t   g4astra_cfg = {
     6000,    /* model_wait_ms */
     1,       /* allow_in_camera_format */
     1,       /* creative_look_pp */
+    1,       /* creative_look_liro */
     0,       /* anti_flicker */
     1,       /* uvc_streaming */
     0,       /* hdmi_clean_output */
@@ -185,6 +187,7 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->model_wait_ms          = 6000;
     cfg->allow_in_camera_format = 1;
     cfg->creative_look_pp       = 1;
+    cfg->creative_look_liro     = 1;
     cfg->anti_flicker           = 0;
     cfg->uvc_streaming          = 1;
     cfg->hdmi_clean_output      = 0;
@@ -346,6 +349,8 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->allow_in_camera_format = g4astra_parse_bool(val, cfg->allow_in_camera_format);
     } else if (g4astra_ascii_strieq(key, "creative_look_pp")) {
         cfg->creative_look_pp = g4astra_parse_bool(val, cfg->creative_look_pp);
+    } else if (g4astra_ascii_strieq(key, "creative_look_liro")) {
+        cfg->creative_look_liro = g4astra_parse_bool(val, cfg->creative_look_liro);
     } else if (g4astra_ascii_strieq(key, "anti_flicker")) {
         cfg->anti_flicker = g4astra_parse_bool(val, cfg->anti_flicker);
     } else if (g4astra_ascii_strieq(key, "uvc_streaming")) {
@@ -490,7 +495,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d flk=%d uvc=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.silent_shutter, snap.cont_hi_plus, snap.force_photo, snap.no_fallback,
@@ -500,7 +505,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
           snap.vlog_hw_keys, (unsigned)snap.mode_key_code,
           snap.selfie_osd_xor, snap.selfie_tp_xor,
           snap.unlock_emount, snap.lens_comp_auto, snap.model_wait_ms,
-          snap.allow_in_camera_format, snap.creative_look_pp,
+          snap.allow_in_camera_format, snap.creative_look_pp, snap.creative_look_liro,
           snap.anti_flicker, snap.uvc_streaming, snap.hdmi_clean_output,
           snap.hide_iem_nag, snap.oobe_on_fresh_kv, snap.verbose_diag);
 }
@@ -562,6 +567,8 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "allow_in_camera_format=%d\n"
         "# 1=Synthesize Gen5 FL/VV2/IN/SH Creative Look via Gen4 0x4066 Picture Profile, 0=COLOR_MODE only\n"
         "creative_look_pp=%d\n"
+        "# 1=Drive real-device BIONZ X 4-pipeline Creative Look via /dev/mem LIRO hook (0x64720000), 0=Fallback to PP/COLOR_MODE\n"
+        "creative_look_liro=%d\n"
         "# 1=Force anti-flicker shooting ON (PID 0x4116=1) in 0x4074, 0=Respect Gen5/KV\n"
         "anti_flicker=%d\n"
         "# 1=Enable USB UVC/UAC streaming wrapper bridge (Category 0x21 + BusPower handoff), 0=Bypass\n"
@@ -580,7 +587,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         c.vlog_hw_keys, (unsigned)c.mode_key_code,
         c.selfie_osd_xor, c.selfie_tp_xor,
         c.unlock_emount, c.lens_comp_auto, c.model_wait_ms,
-        c.allow_in_camera_format, c.creative_look_pp, c.anti_flicker,
+        c.allow_in_camera_format, c.creative_look_pp, c.creative_look_liro, c.anti_flicker,
         c.uvc_streaming, c.hdmi_clean_output, c.hide_iem_nag, c.oobe_on_fresh_kv, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
@@ -945,6 +952,14 @@ static inline int g4astra_cfg_get_creative_look_pp(void)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.creative_look_pp;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_creative_look_liro(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.creative_look_liro;
     pthread_mutex_unlock(&g4astra_cfg_lock);
     return v;
 }

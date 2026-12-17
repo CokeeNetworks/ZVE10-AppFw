@@ -1071,6 +1071,9 @@ static void *real_heartbeat_thread(void *unused)
                         g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
                         g4media_set_allow_in_camera_format(g4astra_cfg_get_allow_in_camera_format());
                         (void)g4isp_load_custom_look_recipes_from_sd("/mnt/sd");
+                        if (g4liro_load_sd_overrides("/mnt/sd") > 0) {
+                            (void)g4liro_resync_if_active("sd_override");
+                        }
                     }
                 }
             }

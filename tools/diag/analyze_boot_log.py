@@ -197,13 +197,24 @@ RE_BACKUP_VIRTUAL_DEFAULT = re.compile(
 RE_OOBE_DT_NOT_SET = re.compile(r"\boobe_date_time_not_set\b")
 RE_NTSC_PAL_MENTION = re.compile(r"\bntsc_pal_selector_dst\b")
 
-# 10. Gen5 Creative Look PP pattern
+# 10. Gen5 Creative Look PP & BIONZ X LIRO patterns
 RE_LOOK_PP = re.compile(
     r"G5_CAM_TX_LOOK_PP\s+#(?P<seq>\d+):\s*reason=(?P<reason>\S+)\s+"
     r"look=(?P<look>0x[0-9a-fA-F]+)\s+active=(?P<active>\d+)"
     r"(?:\s+cm=(?P<cm>\d+))?(?:\s+gamma=(?P<gamma>\d+))?"
     r"\s+sat=(?P<sat>-?\d+)\s+bl=(?P<bl>-?\d+)\s+detail=(?P<detail>-?\d+)\s+rc=(?P<rc>-?\d+)"
 )
+RE_G4LIRO_LINE = re.compile(r"G4LIRO:\s*(?P<msg>.+)")
+RE_G4LIRO_INSTALLED = re.compile(r"^(?:installed|reattached)\b")
+RE_G4LIRO_APPLY = re.compile(
+    r"^apply\s+#(?P<seq>\d+)\s+reason=(?P<reason>\S+)\s+look=(?P<look>\S+)\s+"
+    r"bank=(?P<bank>\d+)\s+gen=(?P<gen>\d+)\s+ch=(?P<ch>0x[0-9a-fA-F]+)\s+"
+    r"flg=(?P<flg>0x[0-9a-fA-F]+)"
+)
+RE_G4LIRO_BYPASS = re.compile(
+    r"^mode=BYPASS\s+#(?P<seq>\d+)\s+reason=(?P<reason>\S+)\s+look=(?P<look>\S+)\s+pp=(?P<pp>-?\d+)"
+)
+RE_G4LIRO_SD_OVR = re.compile(r"覆写\s+(?P<cnt>\d+)\s+档")
 
 # 11. Cokee menu & SD gate patterns
 RE_SDGATE = re.compile(r"ASTRA_SDGATE:\s*(?P<msg>.+)")
@@ -521,13 +532,21 @@ def analyze_lines(
     oobe_dt_not_set_count = 0
     oobe_events: list[dict[str, Any]] = []
 
-    # 10. Gen5 Creative Look PP state
+    # 10. Gen5 Creative Look PP & LIRO state
     look_pp_inject_count = 0
     look_pp_max_seq = 0
     look_pp_ok_count = 0
     look_pp_fail_count = 0
     look_pp_failures: list[dict[str, Any]] = []
     look_pp_last: dict[str, Any] | None = None
+    liro_installed = False
+    liro_apply_count = 0
+    liro_bypass_count = 0
+    liro_sd_override_count = 0
+    liro_fallback_reason: str | None = None
+    liro_last_look: str | None = None
+    liro_last_mode: str | None = None
+    liro_last_gen: int | None = None
 
     # 11. Cokee menu & SD gate state
     sdgate_events: list[dict[str, Any]] = []
@@ -1521,7 +1540,28 @@ def analyze_lines(
             })
             continue
 
-        # --- 10. Gen5 Creative Look PP ---
+        # --- 10. Gen5 Creative Look PP & LIRO ---
+        m = RE_G4LIRO_LINE.search(body)
+        if m:
+            msg = m.group("msg").strip()
+            if RE_G4LIRO_INSTALLED.search(msg):
+                liro_installed = True
+            elif (am := RE_G4LIRO_APPLY.search(msg)):
+                liro_installed = True
+                liro_apply_count += 1
+                liro_last_look = am.group("look")
+                liro_last_mode = "ACTIVE"
+                liro_last_gen = int(am.group("gen"))
+            elif (bm := RE_G4LIRO_BYPASS.search(msg)):
+                liro_bypass_count += 1
+                liro_last_look = bm.group("look")
+                liro_last_mode = "BYPASS"
+            elif (sm := RE_G4LIRO_SD_OVR.search(msg)):
+                liro_sd_override_count += int(sm.group("cnt"))
+            elif "-> safe bypass" in msg:
+                liro_fallback_reason = msg.split("-> safe bypass", 1)[0].strip()
+            continue
+
         m = RE_LOOK_PP.search(body)
         if m:
             seq = int(m.group("seq"))
@@ -1992,6 +2032,16 @@ def analyze_lines(
             "fail_count": look_pp_fail_count,
             "failures": look_pp_failures,
             "last": look_pp_last,
+            "liro": {
+                "installed": liro_installed,
+                "apply_count": liro_apply_count,
+                "bypass_count": liro_bypass_count,
+                "sd_override_count": liro_sd_override_count,
+                "fallback_reason": liro_fallback_reason,
+                "last_look": liro_last_look,
+                "last_mode": liro_last_mode,
+                "last_gen": liro_last_gen,
+            },
         },
         "menu_sdgate": {
             "sdgate_count": len(sdgate_events),
@@ -2376,25 +2426,42 @@ def format_report(report: dict[str, Any]) -> str:
 
     # 10. Creative Look PP
     out.append("\n[10] Creative Look PP")
-    if clook["inject_count"] == 0:
+    liro = clook.get("liro", {})
+    has_liro = bool(
+        liro.get("installed")
+        or liro.get("apply_count", 0) > 0
+        or liro.get("bypass_count", 0) > 0
+        or liro.get("sd_override_count", 0) > 0
+        or liro.get("fallback_reason")
+    )
+    if clook["inject_count"] == 0 and not has_liro:
         out.append("  No G5_CAM_TX_LOOK_PP injections observed.")
     else:
-        last = clook["last"]
-        out.append(
-            f"  Injections: {clook['inject_count']} (max_seq=#{clook['max_seq']}) | "
-            f"ok={clook['ok_count']} | fail(rc!=0)={clook['fail_count']}"
-        )
-        if last is not None:
+        if clook["inject_count"] > 0:
+            last = clook["last"]
             out.append(
-                f"  Last (#{last['seq']} {last['reason']}): look={last['look']} "
-                f"active={last['active']} sat={last['sat']} bl={last['bl']} "
-                f"detail={last['detail']} rc={last['rc']}"
+                f"  Injections: {clook['inject_count']} (max_seq=#{clook['max_seq']}) | "
+                f"ok={clook['ok_count']} | fail(rc!=0)={clook['fail_count']}"
             )
-        for ev in clook["failures"][:10]:
+            if last is not None:
+                out.append(
+                    f"  Last (#{last['seq']} {last['reason']}): look={last['look']} "
+                    f"active={last['active']} sat={last['sat']} bl={last['bl']} "
+                    f"detail={last['detail']} rc={last['rc']}"
+                )
+            for ev in clook["failures"][:10]:
+                out.append(
+                    f"    - FAIL #{ev['seq']} L{ev['line']} (+{ev['ts']}s) "
+                    f"reason={ev['reason']} look={ev['look']} active={ev['active']} rc={ev['rc']}"
+                )
+        if has_liro:
             out.append(
-                f"    - FAIL #{ev['seq']} L{ev['line']} (+{ev['ts']}s) "
-                f"reason={ev['reason']} look={ev['look']} active={ev['active']} rc={ev['rc']}"
+                f"  LIRO: installed={liro['installed']} | apply={liro['apply_count']} | "
+                f"bypass={liro['bypass_count']} | sd_override={liro['sd_override_count']} | "
+                f"last_mode={liro['last_mode']} look={liro['last_look']} gen={liro['last_gen']}"
             )
+            if liro.get("fallback_reason"):
+                out.append(f"  LIRO Fallback: {liro['fallback_reason']}")
 
     # 11. Cokee Menu & SD Gate
     out.append("\n[11] Cokee Menu & SD Gate")

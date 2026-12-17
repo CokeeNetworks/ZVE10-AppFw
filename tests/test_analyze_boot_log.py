@@ -688,3 +688,26 @@ def test_ntsc_pal_selector_parsing_and_report():
     text = abl.format_report(res)
     assert "[13] NTSC/PAL Selector" in text
     assert "Applied: True (count=1, bkid=0x02cf0004, val=0x1)" in text
+
+
+def test_creative_look_liro_parsing_and_report():
+    lines = [
+        "[R00000007-7 +1.200] G4LIRO: 从 SD 包 '/mnt/sd/ASTRA/looks/02-sony-creative-11.bin' (ZVLOOK01) 覆写 9 档五代创意外观预设",
+        "[R00000007-7 +2.100] G4LIRO: installed Thumb-2 LIRO (7240B @0x64724000, SHM @0x64720000, VTableA=7, VTableB=17)",
+        "[R00000007-7 +2.110] G4LIRO: apply #1 reason=4074 look=FL(0x0f) bank=1 gen=1 ch=0xf flg=0xe sliders=[c=0 h=0 s=0 f=0 sat=0]",
+        "[R00000007-7 +5.400] G4LIRO: mode=BYPASS #1 reason=live_4066 look=FL(0x0f) pp=1",
+    ]
+    res = abl.analyze_lines(lines)
+    liro = res["creative_look"]["liro"]
+    assert liro["installed"] is True
+    assert liro["apply_count"] == 1
+    assert liro["bypass_count"] == 1
+    assert liro["sd_override_count"] == 9
+    assert liro["last_look"] == "FL(0x0f)"
+    assert liro["last_mode"] == "BYPASS"
+    assert liro["last_gen"] == 1
+    assert liro["fallback_reason"] is None
+
+    text = abl.format_report(res)
+    assert "[10] Creative Look PP" in text
+    assert "LIRO: installed=True | apply=1 | bypass=1 | sd_override=9 | last_mode=BYPASS look=FL(0x0f) gen=1" in text

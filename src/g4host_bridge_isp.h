@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include "g4host_bridge_isp_liro.h"
 
 #ifndef ASTRA_ENABLE_IPC_PROBE
 #define ASTRA_ENABLE_IPC_PROBE 1
@@ -964,17 +965,55 @@ static inline int g4isp_build_live_pp_msg(
     return 0;
 }
 
-static inline void g4isp_apply_creative_look_in_4074(
-    uint8_t *buf, uint32_t sz, int enable_pp_synth, uint8_t *out_raw_look, int *out_pp_applied)
+static inline g4liro_adjust_t g4isp_cur_liro_adjust(void)
+{
+    g4liro_adjust_t a;
+    a.contrast   = g_g4isp_ctx.sliders.contrast;
+    a.highlight  = g_g4isp_ctx.sliders.highlight;
+    a.shadow     = g_g4isp_ctx.sliders.shadow;
+    a.fade       = g_g4isp_ctx.sliders.fade;
+    a.saturation = g_g4isp_ctx.sliders.saturation;
+    return a;
+}
+
+static inline void g4isp_apply_creative_look_in_4074_ex(
+    uint8_t *buf, uint32_t sz, int enable_liro, int enable_pp_synth,
+    uint8_t *out_raw_look, int *out_pp_applied, int *out_liro_active)
 {
     if (out_raw_look) *out_raw_look = 0u;
     if (out_pp_applied) *out_pp_applied = 0;
+    if (out_liro_active) *out_liro_active = 0;
     if (!buf || sz < 0x704u) return;
 
     g_g4isp_ctx.user_pp_active = (buf[G4ISP_4074_OFF_PP + 0x35u] != 0u) ? 1u : 0u;
     uint8_t raw_look = buf[G4ISP_4074_OFF_COLOR_MODE + 8u];
     if (out_raw_look) *out_raw_look = raw_look;
     g4isp_set_active_g5_look(raw_look);
+
+    if (enable_liro != 0) {
+        int lrc = g4liro_apply_look(
+            raw_look, g4isp_cur_liro_adjust(), g_g4isp_ctx.user_pp_active, 1, "4074");
+        if (lrc > 0) {
+            /* LIRO 已在硬件 4 管线接管真实五代色调：四代侧归零为 STD(0) 且清零 Contrast/Sat 避免双重叠加 */
+            buf[G4ISP_4074_OFF_COLOR_MODE + 8u] = (uint8_t)G4ISP_G4_COLOR_STD;
+            if (buf[G4ISP_4074_OFF_CONTRAST] == 5u &&
+                g4isp_rd16(&buf[G4ISP_4074_OFF_CONTRAST + 2u]) == G4ISP_PID_SET_CONTRAST) {
+                buf[G4ISP_4074_OFF_CONTRAST + 8u] = 0u;
+            }
+            if (buf[G4ISP_4074_OFF_SATURATION] == 5u &&
+                g4isp_rd16(&buf[G4ISP_4074_OFF_SATURATION + 2u]) == G4ISP_PID_SET_SATURATION) {
+                buf[G4ISP_4074_OFF_SATURATION + 8u] = 0u;
+            }
+            g_g4isp_ctx.synth_pp_active = 0u;
+            if (out_liro_active) *out_liro_active = 1;
+            return;
+        }
+        if (lrc == 0) {
+            g_g4isp_ctx.synth_pp_active = 0u;
+            return;
+        }
+    }
+
     (void)g4isp_normalize_color_mode_wire(&buf[G4ISP_4074_OFF_COLOR_MODE + 8u]);
     if (enable_pp_synth) {
         int app = g4isp_synthesize_creative_look_pp_54b(
@@ -984,6 +1023,13 @@ static inline void g4isp_apply_creative_look_in_4074(
     } else {
         g_g4isp_ctx.synth_pp_active = 0u;
     }
+}
+
+static inline void g4isp_apply_creative_look_in_4074(
+    uint8_t *buf, uint32_t sz, int enable_pp_synth, uint8_t *out_raw_look, int *out_pp_applied)
+{
+    g4isp_apply_creative_look_in_4074_ex(
+        buf, sz, 0, enable_pp_synth, out_raw_look, out_pp_applied, NULL);
 }
 
 static inline int g4isp_on_live_pp_tx(uint8_t *msg_rw, uint32_t msz, int enable_pp_synth)
@@ -1002,6 +1048,105 @@ static inline int g4isp_on_live_pp_tx(uint8_t *msg_rw, uint32_t msz, int enable_
     int app = g4isp_synthesize_creative_look_pp_54b(g_g4isp_ctx.active_g5_look_wire, msg_rw, NULL);
     g_g4isp_ctx.synth_pp_active = (app != 0) ? 1u : 0u;
     return app;
+}
+
+static inline int g4isp_on_live_cam_color_tx(
+    uint8_t *msg_rw, uint32_t msz, uint16_t pid, int enable_liro, int enable_pp_synth,
+    int *out_drop_msg, int *out_sync_pp_after, const char **out_sync_reason,
+    int *out_pp_syn, int *out_liro_active)
+{
+    if (out_drop_msg) *out_drop_msg = 0;
+    if (out_sync_pp_after) *out_sync_pp_after = 0;
+    if (out_sync_reason) *out_sync_reason = NULL;
+    if (out_pp_syn) *out_pp_syn = 0;
+    if (out_liro_active) *out_liro_active = 0;
+    if (!msg_rw || msg_rw[0] != 5u) return 0;
+
+    if (pid == G4ISP_PID_SET_COLOR_MODE && (msz == 0u || msz >= 9u)) {
+        g4isp_set_active_g5_look(msg_rw[8]);
+        if (enable_liro != 0) {
+            int lrc = g4liro_apply_look(
+                msg_rw[8], g4isp_cur_liro_adjust(), g_g4isp_ctx.user_pp_active, 1, "live_4039");
+            if (lrc > 0) {
+                msg_rw[8] = (uint8_t)G4ISP_G4_COLOR_STD;
+                if (out_liro_active) *out_liro_active = 1;
+                if (g_g4isp_ctx.synth_pp_active != 0u) {
+                    if (out_sync_pp_after) *out_sync_pp_after = -1;
+                    if (out_sync_reason) *out_sync_reason = "liro_clear_pp";
+                }
+                return 1;
+            }
+            if (lrc == 0) {
+                if (g_g4isp_ctx.synth_pp_active != 0u) {
+                    if (out_sync_pp_after) *out_sync_pp_after = -1;
+                    if (out_sync_reason) *out_sync_reason = "liro_clear_pp";
+                }
+                return 1;
+            }
+        }
+        (void)g4isp_normalize_color_mode_wire(&msg_rw[8]);
+        if (out_sync_pp_after) *out_sync_pp_after = 1;
+        if (out_sync_reason) *out_sync_reason = "live_4039";
+        return 1;
+    }
+
+    if ((pid == G4ISP_PID_SET_CONTRAST || pid == G4ISP_PID_SET_SATURATION ||
+         pid == G4ISP_PID_SET_SHARPNESS) && (msz == 0u || msz >= 9u)) {
+        (void)g4isp_update_live_slider(pid, (int8_t)msg_rw[8]);
+        if (enable_liro != 0 && g4liro_is_active_now()) {
+            if (pid == G4ISP_PID_SET_CONTRAST || pid == G4ISP_PID_SET_SATURATION) {
+                msg_rw[8] = 0u;
+                (void)g4liro_apply_look(
+                    g_g4isp_ctx.active_g5_look_wire, g4isp_cur_liro_adjust(),
+                    g_g4isp_ctx.user_pp_active, 1,
+                    (pid == G4ISP_PID_SET_CONTRAST) ? "live_contrast" : "live_sat");
+            }
+            if (out_liro_active) *out_liro_active = 1;
+            return 1;
+        }
+        if (g_g4isp_ctx.synth_pp_active != 0u) {
+            if (out_sync_pp_after) *out_sync_pp_after = 1;
+            if (out_sync_reason) *out_sync_reason = "live_slider_g4";
+        }
+        return 1;
+    }
+
+    if ((pid == G4ISP_PID_SET_HIGHLIGHT || pid == G4ISP_PID_SET_SHADOW ||
+         pid == G4ISP_PID_SET_FADE || pid == G4ISP_PID_SET_FINENESS ||
+         pid == G4ISP_PID_SET_CLARITY) && (msz == 0u || msz >= 9u)) {
+        (void)g4isp_update_live_slider(pid, (int8_t)msg_rw[8]);
+        if (out_drop_msg) *out_drop_msg = 1;
+        if (enable_liro != 0) {
+            int lrc = g4liro_apply_look(
+                g_g4isp_ctx.active_g5_look_wire, g4isp_cur_liro_adjust(),
+                g_g4isp_ctx.user_pp_active, 1, "live_slider_g5");
+            if (lrc > 0 && out_liro_active) *out_liro_active = 1;
+            if (lrc >= 0) return 1;
+        }
+        if (out_sync_pp_after) *out_sync_pp_after = 1;
+        if (out_sync_reason) *out_sync_reason = "live_slider_g5";
+        return 1;
+    }
+
+    if (pid == G4ISP_PID_SET_PICTURE_PROFILE && (msz == 0u || msz >= G4ISP_PP_MSG_SIZE)) {
+        uint32_t pp_sz = (msz == 0u) ? G4ISP_PP_MSG_SIZE : msz;
+        g_g4isp_ctx.user_pp_active = (msg_rw[0x35u] != 0u) ? 1u : 0u;
+        if (enable_liro != 0) {
+            int lrc = g4liro_apply_look(
+                g_g4isp_ctx.active_g5_look_wire, g4isp_cur_liro_adjust(),
+                g_g4isp_ctx.user_pp_active, 1, "live_4066");
+            if (lrc >= 0) {
+                g_g4isp_ctx.synth_pp_active = 0u;
+                if (lrc > 0 && out_liro_active) *out_liro_active = 1;
+                return 2;
+            }
+        }
+        int pp_syn = g4isp_on_live_pp_tx(msg_rw, pp_sz, enable_pp_synth);
+        if (out_pp_syn) *out_pp_syn = pp_syn;
+        return 2;
+    }
+
+    return 0;
 }
 
 /* -------------------------------------------------------------------------

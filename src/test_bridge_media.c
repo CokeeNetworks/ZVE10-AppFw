@@ -1362,7 +1362,7 @@ static void test_astra_ini_config_and_sd_sync(void)
                 cfg.vlog_hw_keys == 1 && cfg.mode_key_code == 0x01c0u &&
                 cfg.unlock_emount == 1 && cfg.lens_comp_auto == 0 &&
                 cfg.model_wait_ms == 6000 && cfg.allow_in_camera_format == 1 &&
-                cfg.creative_look_pp == 1 && cfg.anti_flicker == 0 &&
+                cfg.creative_look_pp == 1 && cfg.creative_look_liro == 1 && cfg.anti_flicker == 0 &&
                 cfg.uvc_streaming == 1 && cfg.hdmi_clean_output == 0 &&
                 cfg.hide_iem_nag == 1 && cfg.oobe_on_fresh_kv == 1);
 
@@ -1387,6 +1387,7 @@ static void test_astra_ini_config_and_sd_sync(void)
         "model_wait_ms = 99999 ; clamped to 30000\r\n"
         "allow_in_camera_format = 0\r\n"
         "creative_look_pp = 0\r\n"
+        "creative_look_liro = 0\r\n"
         "anti_flicker = 1\r\n"
         "uvc_streaming = 0\r\n"
         "hdmi_clean_output = 1\r\n"
@@ -1413,6 +1414,7 @@ static void test_astra_ini_config_and_sd_sync(void)
     TEST_ASSERT(cfg.model_wait_ms == 30000);
     TEST_ASSERT(cfg.allow_in_camera_format == 0);
     TEST_ASSERT(cfg.creative_look_pp == 0);
+    TEST_ASSERT(cfg.creative_look_liro == 0);
     TEST_ASSERT(cfg.anti_flicker == 1);
     TEST_ASSERT(cfg.uvc_streaming == 0);
     TEST_ASSERT(cfg.hdmi_clean_output == 1);
@@ -3812,6 +3814,296 @@ static void test_ntsc_pal_selector_dst_virtual_default(void)
     (void)unlink(kv_path);
 }
 
+typedef struct {
+    uint32_t chroma_prologue;
+    uint32_t vt_a[8];
+    uint32_t vt_b[24];
+    uint32_t ec_dir[ZVP_COLOR_EC_DIR_SLOTS];
+    uint8_t  shm_buf[ZVP_COLOR_SHM_SIZE];
+    uint8_t  code_buf[ZVP_COLOR_CODE_SIZE];
+    uint32_t write_count;
+} test_liro_mock_mem_t;
+
+static int test_liro_map_slice(
+    test_liro_mock_mem_t *m, uint32_t paddr, size_t len, uint8_t **out_ptr)
+{
+    uint32_t vma = paddr + ZVP_COLOR_PA_OFFSET;
+    uint32_t end = vma + (uint32_t)len;
+    uint32_t cc_va = ZVP_COLOR_CHROMA_CORR_FN_VA & ~1u;
+    if (vma >= cc_va && end <= cc_va + 4u) {
+        *out_ptr = (uint8_t *)&m->chroma_prologue + (vma - cc_va);
+        return 1;
+    }
+    if (vma >= ZVP_COLOR_VTABLE_A_VA && end <= ZVP_COLOR_VTABLE_A_VA + sizeof(m->vt_a)) {
+        *out_ptr = (uint8_t *)m->vt_a + (vma - ZVP_COLOR_VTABLE_A_VA);
+        return 1;
+    }
+    if (vma >= ZVP_COLOR_VTABLE_B_VA && end <= ZVP_COLOR_VTABLE_B_VA + sizeof(m->vt_b)) {
+        *out_ptr = (uint8_t *)m->vt_b + (vma - ZVP_COLOR_VTABLE_B_VA);
+        return 1;
+    }
+    if (vma >= ZVP_COLOR_EC_DIR_VA && end <= ZVP_COLOR_EC_DIR_VA + sizeof(m->ec_dir)) {
+        *out_ptr = (uint8_t *)m->ec_dir + (vma - ZVP_COLOR_EC_DIR_VA);
+        return 1;
+    }
+    if (vma >= ZVP_COLOR_SHM_VMA && end <= ZVP_COLOR_SHM_VMA + sizeof(m->shm_buf)) {
+        *out_ptr = m->shm_buf + (vma - ZVP_COLOR_SHM_VMA);
+        return 1;
+    }
+    if (vma >= ZVP_COLOR_CODE_VMA && end <= ZVP_COLOR_CODE_VMA + sizeof(m->code_buf)) {
+        *out_ptr = m->code_buf + (vma - ZVP_COLOR_CODE_VMA);
+        return 1;
+    }
+    return 0;
+}
+
+static int test_liro_phys_read(void *ud, uint32_t paddr, void *out, size_t len)
+{
+    test_liro_mock_mem_t *m = (test_liro_mock_mem_t *)ud;
+    uint8_t *ptr = NULL;
+    if (!m || !out || !test_liro_map_slice(m, paddr, len, &ptr)) return -14;
+    memcpy(out, ptr, len);
+    return 0;
+}
+
+static int test_liro_phys_write_verify(void *ud, uint32_t paddr, const void *data, size_t len)
+{
+    test_liro_mock_mem_t *m = (test_liro_mock_mem_t *)ud;
+    uint8_t *ptr = NULL;
+    if (!m || !data || !test_liro_map_slice(m, paddr, len, &ptr)) return -14;
+    memcpy(ptr, data, len);
+    m->write_count++;
+    return 0;
+}
+
+static void test_liro_seed_stock_mock(test_liro_mock_mem_t *m)
+{
+    memset(m, 0, sizeof(*m));
+    m->chroma_prologue = ZVP_COLOR_CHROMA_CORR_PROLOGUE;
+    for (uint32_t i = 0u; i < ZVP_COLOR_CAP_ACTIVE_SLOTS; i++) {
+        uint32_t idx = (g_zvp_stock_cap_slot_vas[i] - ZVP_COLOR_VTABLE_A_VA) / 4u;
+        m->vt_a[idx] = g_zvp_stock_cap_orig_fn[i];
+    }
+    for (uint32_t i = 0u; i < ZVP_COLOR_LIVE_ACTIVE_SLOTS; i++) {
+        uint32_t idx = (g_zvp_stock_live_slot_vas[i] - ZVP_COLOR_VTABLE_B_VA) / 4u;
+        m->vt_b[idx] = g_zvp_stock_live_slot_orig_fn[i];
+    }
+    memcpy(m->ec_dir, g_zvp_stock_ec_dir_orig, sizeof(m->ec_dir));
+}
+
+static void test_wr_le16(uint8_t *p, int16_t v)
+{
+    uint16_t u = (uint16_t)v;
+    p[0] = (uint8_t)(u & 0xffu);
+    p[1] = (uint8_t)((u >> 8) & 0xffu);
+}
+
+static void test_wr_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void test_creative_look_liro_engine(void)
+{
+    test_liro_mock_mem_t *mem = (test_liro_mock_mem_t *)calloc(1u, sizeof(*mem));
+    TEST_ASSERT(mem != NULL);
+    g4liro_phys_ops_t ops = { test_liro_phys_read, test_liro_phys_write_verify };
+
+    /* 1. 固件签名不匹配必须拒绝挂载且零写入 */
+    test_liro_seed_stock_mock(mem);
+    mem->chroma_prologue = 0xdeadbeefu;
+    g4liro_reset_presets();
+    g4liro_set_phys_ops(&ops, mem);
+    g4liro_adjust_t zero_adj = { 0, 0, 0, 0, 0 };
+    TEST_ASSERT(g4liro_apply_look((uint8_t)G4ISP_G5_WIRE_FL, zero_adj, 0, 1, "bad_sig") < 0);
+    TEST_ASSERT(mem->write_count == 0u);
+
+    /* 2. 合法 FW 2.03 签名下首次激活应挂载 Thumb-2 Blob / SHM / VTable A+B */
+    test_liro_seed_stock_mock(mem);
+    g4liro_set_phys_ops(&ops, mem);
+    memset(&g_g4isp_ctx, 0, sizeof(g_g4isp_ctx));
+    TEST_ASSERT(g4liro_apply_look((uint8_t)G4ISP_G5_WIRE_FL, zero_adj, 0, 1, "boot_fl") == 1);
+    const zvp_color_shm_t *shm = (const zvp_color_shm_t *)mem->shm_buf;
+    TEST_ASSERT(shm->magic == ZVP_COLOR_MAGIC);
+    TEST_ASSERT(shm->proto_ver == ZVP_COLOR_PROTO_VER);
+    TEST_ASSERT(shm->mode == ZVP_COLOR_MODE_ACTIVE);
+    TEST_ASSERT(shm->generation == 1u);
+    TEST_ASSERT(memcmp(mem->code_buf, g_g4liro_color_hook_blob, G4LIRO_COLOR_BLOB_SIZE) == 0);
+
+    zvp_color_header_t hdr;
+    TEST_ASSERT(g4liro_parse_blob_header(&hdr) == 0);
+    for (uint32_t i = 0u; i < ZVP_COLOR_CAP_ACTIVE_SLOTS; i++) {
+        uint32_t idx = (g_zvp_stock_cap_slot_vas[i] - ZVP_COLOR_VTABLE_A_VA) / 4u;
+        TEST_ASSERT(mem->vt_a[idx] == hdr.cap_thunks[i]);
+    }
+    for (uint32_t i = 0u; i < ZVP_COLOR_LIVE_ACTIVE_SLOTS; i++) {
+        uint32_t idx = (g_zvp_stock_live_slot_vas[i] - ZVP_COLOR_VTABLE_B_VA) / 4u;
+        TEST_ASSERT(mem->vt_b[idx] == hdr.live_thunks[g_zvp_stock_live_slot_hook_idx[i]]);
+    }
+
+    /* 3. 幂等重挂载（模拟进程重启后复用已存在 SHM/Hook） */
+    g4liro_set_phys_ops(&ops, mem);
+    TEST_ASSERT(g4liro_apply_look((uint8_t)G4ISP_G5_WIRE_VV2, zero_adj, 0, 1, "reattach_vv2") == 1);
+    TEST_ASSERT(shm->generation == 2u);
+
+    /* 4. 全部 10 档五代创意外观 (ST/VV/VV2/NT/PT/FL/IN/SH/BW/SE) 乒乓发布与单调性校验 */
+    static const uint8_t k_10_wires[10] = {
+        (uint8_t)G4ISP_G5_WIRE_ST, (uint8_t)G4ISP_G5_WIRE_VV, (uint8_t)G4ISP_G5_WIRE_VV2,
+        (uint8_t)G4ISP_G5_WIRE_NT, (uint8_t)G4ISP_G5_WIRE_PT, (uint8_t)G4ISP_G5_WIRE_FL,
+        (uint8_t)G4ISP_G5_WIRE_IN, (uint8_t)G4ISP_G5_WIRE_SH, (uint8_t)G4ISP_G5_WIRE_BW,
+        (uint8_t)G4ISP_G5_WIRE_SE
+    };
+    uint32_t prev_gen = shm->generation;
+    for (size_t i = 0u; i < 10u; i++) {
+        TEST_ASSERT(g4liro_apply_look(k_10_wires[i], zero_adj, 0, 1, "all10") == 1);
+        TEST_ASSERT(shm->generation == prev_gen + 1u);
+        prev_gen = shm->generation;
+        const zvp_color_bank_t *b = &shm->banks[shm->active_bank & 1u];
+        TEST_ASSERT((b->flags & ZVP_COLOR_FLAG_RTOS_PP_PE_GUARD) != 0u);
+        TEST_ASSERT(b->ec_rec_sub0.bit_depth == 12u && b->ec_rec_sub1.bit_depth == 12u);
+        for (uint32_t k = 1u; k < 96u; k++) {
+            TEST_ASSERT(b->ec_rec_sub0.y[k] >= b->ec_rec_sub0.y[k - 1u] && b->ec_rec_sub0.y[k] <= 65500u);
+            TEST_ASSERT(b->ec_rec_sub1.y[k] >= b->ec_rec_sub1.y[k - 1u] && b->ec_rec_sub1.y[k] <= 65500u);
+        }
+    }
+
+    /* 5. 滑块实时运算校验（Contrast / Negative Highlight / Shadow / Fade / Saturation） */
+    g4liro_adjust_t heavy_adj = { 4, -7, 6, 5, -3 };
+    TEST_ASSERT(g4liro_apply_look((uint8_t)G4ISP_G5_WIRE_FL, heavy_adj, 0, 1, "sliders") == 1);
+    const zvp_color_bank_t *hb = &shm->banks[shm->active_bank & 1u];
+    TEST_ASSERT(hb->ec_rec_sub0.y[0] >= 3500u); /* fade=5 lifted shadow black level */
+    for (uint32_t k = 1u; k < 96u; k++) {
+        TEST_ASSERT(hb->ec_rec_sub0.y[k] >= hb->ec_rec_sub0.y[k - 1u] && hb->ec_rec_sub0.y[k] <= 65500u);
+    }
+
+    /* 6. 0x4074 & 实时 CamUserIf 消息与原生 PP 让路闭环 */
+    uint8_t p4074[0x704u];
+    memset(p4074, 0, sizeof(p4074));
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_COLOR_MODE, (uint16_t)G4ISP_PID_SET_COLOR_MODE, (int8_t)G4ISP_G5_WIRE_VV2);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_CONTRAST,   (uint16_t)G4ISP_PID_SET_CONTRAST,   5);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_SATURATION, (uint16_t)G4ISP_PID_SET_SATURATION, -4);
+    test_write_cam_pid_slot9(p4074, G4ISP_4074_OFF_SHARPNESS,  (uint16_t)G4ISP_PID_SET_SHARPNESS,  7);
+    g4isp_capture_sliders_from_4074(p4074, (uint32_t)sizeof(p4074));
+    uint8_t out_look = 0u;
+    int pp_app = -1, liro_act = 0;
+    g4isp_apply_creative_look_in_4074_ex(p4074, (uint32_t)sizeof(p4074), 1, 1, &out_look, &pp_app, &liro_act);
+    TEST_ASSERT(out_look == (uint8_t)G4ISP_G5_WIRE_VV2 && pp_app == 0 && liro_act == 1);
+    TEST_ASSERT(p4074[G4ISP_4074_OFF_COLOR_MODE + 8u] == (uint8_t)G4ISP_G4_COLOR_STD);
+    TEST_ASSERT(p4074[G4ISP_4074_OFF_CONTRAST + 8u] == 0u);
+    TEST_ASSERT(p4074[G4ISP_4074_OFF_SATURATION + 8u] == 0u);
+    TEST_ASSERT(p4074[G4ISP_4074_OFF_SHARPNESS + 8u] == 7u); /* 锐度保留给四代原生 Detail */
+    TEST_ASSERT(p4074[G4ISP_4074_OFF_PP + 0x35u] == 0u);     /* 绝不侵占原生 PP */
+
+    /* 开启原生 PP (0x4066 active=1) -> LIRO 立即切换至 BYPASS；关闭后恢复 ACTIVE */
+    uint8_t live_pp[G4ISP_PP_MSG_SIZE];
+    memset(live_pp, 0, sizeof(live_pp));
+    live_pp[0] = 5u;
+    live_pp[2] = (uint8_t)(G4ISP_PID_SET_PICTURE_PROFILE & 0xffu);
+    live_pp[3] = (uint8_t)(G4ISP_PID_SET_PICTURE_PROFILE >> 8);
+    live_pp[0x35u] = 1u;
+    int drop = 0, sync_after = 0, pp_syn = 0;
+    const char *sync_reason = NULL;
+    TEST_ASSERT(g4isp_on_live_cam_color_tx(
+        live_pp, G4ISP_PP_MSG_SIZE, G4ISP_PID_SET_PICTURE_PROFILE, 1, 1,
+        &drop, &sync_after, &sync_reason, &pp_syn, &liro_act) == 2);
+    TEST_ASSERT(shm->mode == ZVP_COLOR_MODE_BYPASS && liro_act == 0 && g_g4isp_ctx.user_pp_active == 1u);
+
+    live_pp[0x35u] = 0u;
+    TEST_ASSERT(g4isp_on_live_cam_color_tx(
+        live_pp, G4ISP_PP_MSG_SIZE, G4ISP_PID_SET_PICTURE_PROFILE, 1, 1,
+        &drop, &sync_after, &sync_reason, &pp_syn, &liro_act) == 2);
+    TEST_ASSERT(shm->mode == ZVP_COLOR_MODE_ACTIVE && liro_act == 1 && g_g4isp_ctx.user_pp_active == 0u);
+
+    /* OFF (0xff) 应切至 BYPASS */
+    uint8_t msg4039[12];
+    memset(msg4039, 0, sizeof(msg4039));
+    msg4039[0] = 5u;
+    msg4039[2] = (uint8_t)(G4ISP_PID_SET_COLOR_MODE & 0xffu);
+    msg4039[3] = (uint8_t)(G4ISP_PID_SET_COLOR_MODE >> 8);
+    msg4039[8] = (uint8_t)G4ISP_G5_WIRE_OFF;
+    TEST_ASSERT(g4isp_on_live_cam_color_tx(
+        msg4039, sizeof(msg4039), G4ISP_PID_SET_COLOR_MODE, 1, 1,
+        &drop, &sync_after, &sync_reason, &pp_syn, &liro_act) == 1);
+    TEST_ASSERT(shm->mode == ZVP_COLOR_MODE_BYPASS && liro_act == 0);
+
+    /* 7. 构造最小合成 ZVLOOK01 v2 包并验证 SD 覆写 + CRC 篡改拦截 */
+    {
+        const char *sd_root = "/tmp/test_liro_sd_f8";
+        (void)mkdir(sd_root, 0755);
+        (void)mkdir("/tmp/test_liro_sd_f8/ASTRA", 0755);
+        (void)mkdir("/tmp/test_liro_sd_f8/ASTRA/looks", 0755);
+        const char *zv_path = "/tmp/test_liro_sd_f8/ASTRA/looks/02-sony-creative-11.bin";
+        (void)unlink(zv_path);
+
+        size_t zv_sz = G4LIRO_ZVLOOK_HDR_SIZE + G4LIRO_ZVLOOK_ENTRY_V2 + 4u;
+        uint8_t *zv = (uint8_t *)calloc(1u, zv_sz);
+        TEST_ASSERT(zv != NULL);
+        memcpy(zv, "ZVLOOK01", 8u);
+        test_wr_le32(zv + 8u, 2u);
+        test_wr_le32(zv + 12u, 1u);
+        test_wr_le32(zv + 16u, G4LIRO_ZVLOOK_ENTRY_V2);
+        uint8_t *ent = zv + G4LIRO_ZVLOOK_HDR_SIZE;
+        memcpy(ent, "sony-fl", 7u);
+        memcpy(ent + 32u, "FL-Dino", 7u);
+        test_wr_le32(ent + 100u, 1u);
+        test_wr_le16(ent + 112u, 1111); /* mat[0] */
+        test_wr_le16(ent + 112u + 8u, 1024);
+        test_wr_le16(ent + 112u + 16u, 1024);
+        for (uint32_t k = 0u; k < 96u; k++) {
+            test_wr_le32(ent + 148u + k * 4u, (k * 1023u) / 95u);
+        }
+        test_wr_le32(ent + 532u, 0x00010203u);
+        test_wr_le16(ent + 2152u, 25);   /* coef24 base[0] */
+        test_wr_le16(ent + 2152u + 16u, -10); /* d1[0] */
+        test_wr_le16(ent + 2152u + 32u, -20); /* d2[0] */
+        test_wr_le32(ent + G4LIRO_ZVLOOK_ENTRY_V2 - 4u, g4liro_crc32(ent, G4LIRO_ZVLOOK_ENTRY_V2 - 4u));
+        test_wr_le32(zv + zv_sz - 4u, g4liro_crc32(zv, zv_sz - 4u));
+
+        int fd = open(zv_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        TEST_ASSERT(fd >= 0);
+        TEST_ASSERT(write(fd, zv, zv_sz) == (ssize_t)zv_sz);
+        close(fd);
+
+        TEST_ASSERT(g4liro_load_sd_overrides(sd_root) == 1);
+        TEST_ASSERT(g_g4liro_presets[5].photo_mat[0] == 1111);
+        TEST_ASSERT(g_g4liro_presets[5].dyn_d1[0] == -10);
+        TEST_ASSERT(g_g4liro_presets[5].ec_sub0_y96[95] <= 65500u && g_g4liro_presets[5].ec_sub1_y96[95] <= 65500u);
+
+        /* 损坏外层 CRC32 时拒绝加载且保留有效状态 */
+        zv[10] ^= 0xffu;
+        fd = open(zv_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        TEST_ASSERT(fd >= 0);
+        TEST_ASSERT(write(fd, zv, zv_sz) == (ssize_t)zv_sz);
+        close(fd);
+        TEST_ASSERT(g4liro_load_sd_overrides(sd_root) == 0);
+        TEST_ASSERT(g_g4liro_presets[5].photo_mat[0] == 1111);
+
+        free(zv);
+        (void)unlink(zv_path);
+    }
+
+    /* 8. 干净卸载恢复原厂 VTable / EC_Dir 与 shm->magic = 0 */
+    TEST_ASSERT(g4liro_uninstall() == 0);
+    TEST_ASSERT(shm->magic == 0u);
+    for (uint32_t i = 0u; i < ZVP_COLOR_CAP_ACTIVE_SLOTS; i++) {
+        uint32_t idx = (g_zvp_stock_cap_slot_vas[i] - ZVP_COLOR_VTABLE_A_VA) / 4u;
+        TEST_ASSERT(mem->vt_a[idx] == g_zvp_stock_cap_orig_fn[i]);
+    }
+    for (uint32_t i = 0u; i < ZVP_COLOR_LIVE_ACTIVE_SLOTS; i++) {
+        uint32_t idx = (g_zvp_stock_live_slot_vas[i] - ZVP_COLOR_VTABLE_B_VA) / 4u;
+        TEST_ASSERT(mem->vt_b[idx] == g_zvp_stock_live_slot_orig_fn[i]);
+    }
+    TEST_ASSERT(memcmp(mem->ec_dir, g_zvp_stock_ec_dir_orig, sizeof(mem->ec_dir)) == 0);
+
+    g4liro_reset_presets();
+    g4liro_set_phys_ops(NULL, NULL);
+    memset(&g_g4isp_ctx, 0, sizeof(g_g4isp_ctx));
+    free(mem);
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -5052,7 +5344,10 @@ int main(void)
     test_ntsc_pal_selector_dst_virtual_default();
     printf("[PASS 55] NTSC/PAL 选择器 0x02cf0004 默认放行与 0x010704fd 四代透传校验通过\n");
 
+    test_creative_look_liro_engine();
+    printf("[PASS 56] BIONZ X 4 管线 LIRO ISP 色彩引擎 / SD ZVLOOK01 v2 覆写与 PP 让路校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 55 项单元测试全部通过！===\n");
+    printf("=== 全部 56 项单元测试全部通过！===\n");
     return 0;
 }

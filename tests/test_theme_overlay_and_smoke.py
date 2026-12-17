@@ -187,6 +187,7 @@ def test_smoke_astra_config_keys_and_template_budget() -> None:
         "model_wait_ms",
         "allow_in_camera_format",
         "creative_look_pp",
+        "creative_look_liro",
         "anti_flicker",
         "uvc_streaming",
         "hdmi_clean_output",
@@ -228,8 +229,21 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
 
     isp_src = (SRC_DIR / "g4host_bridge_isp.h").read_text(encoding="utf-8")
     assert re.search(r"G4ISP_PP_MSG_SIZE\s+54u", isp_src)
-    for tok in ("0x4066u", "0x17cu", "0x24eu", "pp_msg[0x35u] != 0u"):
+    for tok in ("0x4066u", "0x17cu", "0x24eu", "pp_msg[0x35u] != 0u", "g4host_bridge_isp_liro.h"):
         assert tok in isp_src
+
+    liro_shm = (SRC_DIR / "liro" / "g4isp_liro_shm.h").read_text(encoding="utf-8")
+    for tok in (
+        "0x64720000U",
+        "0x64724000U",
+        "0x645F0864U",
+        "0x645F0884U",
+        "0x645F5C28U",
+        "0x63B024B5U",
+        "0x6448E5CCU",
+        "0x6448E528U",
+    ):
+        assert tok in liro_shm
 
     backup_src = (SRC_DIR / "g4host_bridge_backup.h").read_text(encoding="utf-8")
     for tok in (
