@@ -3,6 +3,18 @@
 
 ---
 
+## 0. 三分支管理与发版规程 (`main` / `testing` / `dev`)
+
+```text
+dev（正在开发 · 日常提交） ─(单测+门禁通过)─▶ testing（待真机实测 · 发测候选） ─(真机验收通过)─▶ main（已实测稳定版 + Tag）
+```
+
+- **`main`**：仅保留已通过真机实测的稳定版本（当前代码基线 `v0.6.0-verified` / `f9b76a5`），面向稳定版构建与普通开发者默认克隆。
+- **`testing`**：已通过全部宿主机 C/Python 单测与 `PT_TLS`/`__tls_get_addr`/`GLIBC_2.4` ELF 门禁、待真机测试验收的候选分支。
+- **`dev`**：日常开发、实验改动与外部 AI 补丁集成主分支；功能收敛并过测后合并到 `testing` 发测，真机通过后再合入 `main`。
+
+---
+
 ## 1. 核心命令速查表 (Quick Reference)
 
 所有 Python 操作均统一通过 `uv` 工具链执行。在终端进入项目根目录 `ZVE10-AppFw`（或 `ZVE10-Astra-Public`）后执行：
@@ -66,11 +78,11 @@ ZVE10-AppFw\
 │   ├── appFwBoot_g4host.c            # 核心协调器 (<5,500 行) 与 16 MB 专属栈加载器
 │   ├── g4host_target_qemu.h / _real.h# QEMU 与真机平台适配层
 │   ├── g4host_core_hook.h            # 单页 W^X 跳板池、Thumb-2 校验器与 dl_iterate_phdr 缓存
-│   ├── g4host_astra_config.h         # 25 项 /ASTRA/astra.ini 热配置解析与 SD 同步/导日志
+│   ├── g4host_astra_config.h         # 26 项 /ASTRA/astra.ini 热配置解析与 SD 同步/导日志
 │   ├── g4host_bridge_ipc.h           # 0x4074 / 0x4049 / 0x401b / 0x400e / 0x1006 / 0x2040 / 0x204e 改写器
-│   ├── g4host_bridge_{isp,optics,input,media,fsys,dmm,avbbc,backup,usb}.h
+│   ├── g4host_bridge_{isp,optics,input,menu,media,fsys,dmm,avbbc,backup,usb}.h
 │   ├── libObjShim.S                  # 五代新增符号空桩 (93 函数 + 2 数据符号)
-│   └── test_bridge_media.c           # 47 项宿主机 C 单元测试套件
+│   └── test_bridge_media.c           # 51 项宿主机 C 单元测试套件
 ├── tools\
 │   ├── build\                        # prepare_inputs, elf_samehash_rename, build_appfwboot, build_prod_image, verify_prod_image, apply_theme_overlay
 │   ├── diag\                         # analyze_boot_log.py 真机日志诊断脚本
@@ -89,7 +101,7 @@ ZVE10-AppFw\
 
 ## 5. SD 卡热配置 (`/ASTRA/astra.ini`) 与自动日志导出
 
-相机插入 SD 卡并开机后，会自动在卡内创建/同步 `/ASTRA/astra.ini`（同步至机身 `/setting/astra/astra.ini`）并导出 `/log/astra/*` 至 `/ASTRA/logs/`。常用开关（完整 25 项见 `src/g4host_astra_config.h`）：
+相机插入 SD 卡并开机后，会自动在卡内创建/同步 `/ASTRA/astra.ini`（同步至机身 `/setting/astra/astra.ini`）并导出 `/log/astra/*` 至 `/ASTRA/logs/`。常用开关（完整 26 项见 `src/g4host_astra_config.h`）：
 
 | 配置键 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -104,6 +116,7 @@ ZVE10-AppFw\
 | `allow_in_camera_format` | `1` | `1`=允许桥接机内格式化 (`Fsys_FormatV2`，仅放行 A 盘并带安全护栏) |
 | `hdmi_clean_output` | `0` | `1`=默认干净 HDMI 输出 (`BKID 0x02cf049a=0`) |
 | `hide_iem_nag` | `1` | `1`=抑制 Creators' / Imaging Edge Mobile 提示弹窗 |
+| `oobe_on_fresh_kv` | `1` | `1`=启动时 `/setting/astra/g5_backup.kv` 不存在则显示五代开机向导（OOBE，禁用自动跳过并在向导屏置位 UI 就绪）；`0`=始终按原逻辑自动跳过向导 |
 | `auto_export_logs` | `1` | `1`=开机同步 SD 卡时自动拷出 `version.txt`/`boot*.log`/`crash*` 到 `/ASTRA/logs/` |
 
 > **注**：WBI 热启动镜像写入（`make_wbi`）已排期延后至录像等核心闭环完成后再统一联调，日常测试请勿手动触发。

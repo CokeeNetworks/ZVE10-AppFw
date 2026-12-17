@@ -56,11 +56,13 @@
 | **連拍 `Hi` 當機修復與 `Hi+` (11fps)** | ✅ 程式碼修復 / 待實測 | 攔截 `PID 0x401b` 將五代堆疊專用 `cap_mode=0x21` 改寫為四代 `0x01` 消除拍 2 張後硬重啟；`cont_hi_plus=1` 可選將選單 `Hi` 升級為 ZV-E10 `Hi+`（11fps） |
 | **靜態相片回放預覽** | ✅ 實機已驗證 | `6000×4000` 正常開啟；部分滑動縮圖 DMM 池將於獨立分支逐項驗證，避免影響主回放 |
 | **五代 `0x02cf` 隔離設定持久化** | ✅ 已併入實測 | 於 `/setting/astra/g5_backup.kv` 實作 `GBK5` + CRC32 + 500ms 非同步合併防抖落盤（**絕不觸碰原廠 `BACKUP.BIN`**） |
-| **SD 卡熱設定（`astra.ini`）與自動匯出日誌** | ✅ 已併入實測 | 支援 25 項執行期參數經 `/ASTRA/astra.ini` 同步（EFCS、靜音電子後簾 `silent_shutter`、`cont_hi_plus`、防閃爍 `0x4116` 等）並自動匯出 `/log/astra/*` 至 `/ASTRA/logs/` |
+| **SD 卡熱設定（`astra.ini`）與自動匯出日誌** | ✅ 已併入實測 | 支援 26 項執行期參數經 `/ASTRA/astra.ini` 同步（EFCS、靜音電子後簾 `silent_shutter`、`cont_hi_plus`、防閃爍 `0x4116`、首次無 KV 精靈 `oobe_on_fresh_kv` 等）並自動匯出 `/log/astra/*` 至 `/ASTRA/logs/` |
 | **創意外觀 PP 合成與實體按鍵 / 翻轉屏 / E 接環** | ✅ 已併入實測 | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B 硬體 PP、頂部 Still/Movie/S&Q 與 W/T 變焦桿、180° 自拍 OSD XOR、E 接環快門/鏡頭解鎖及鏡頭補償自動（`0x40a1..a3`） |
 | **全系統提示音 / 快門音 & 主題疊加工具** | ✅ 已併入實測 | `GOT[fopen]` 映射 `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`；`apply_theme_overlay.py` 支援音效/主題無損疊加與 `--revert` 還原 |
 | **機內格式化 & USB UVC / HDMI / IEM 彈窗抑制** | ✅ 已併入實測 | 橋接 `Fsys_FormatV2`（A 槽安全護欄）、USB UVC/UAC 串流、Micro-HDMI 同步與 Clean HDMI（`hdmi_clean_output`）、抑制 IEM 彈窗（`hide_iem_nag`） |
-| **影片錄製與成片合併（`C*.MP4`）** | ✅ 實機已驗證 | 隔離五代 `0x02f9` Backup 子系統、適配四代 `0x18 B` `AudioInfo` 步長（解決 `err=0xb`）並透過 PrFILE2 `pf2_combine` 實作 `Fsys_Combine` 簇鏈合片（停錄/存檔正常） |
+| **影片錄製與成片合併 / ShotMark** | ✅ 實機已驗證 | 隔離五代 `0x02f9` Backup、適配四代 `0x18 B` `AudioInfo` + WP TOCTOU 快照隔離（含空環邊界，消除 `err=0xb`）、PrFILE2 `Fsys_Combine`；修正 `Fsys_Lock(fd)` 放行 ShotMark |
+| **Cokee 自訂頁 & 靜音模式橋接 `0x40e3`** | ✅ 程式碼合入 / 待複測 | `My Menu` 第 1 頁標題覆寫為 `Cokee`（預置靜音/快門類型/EFCS/快門速度 4 項），切換靜音模式即時同步四代 `0x40e3`（已修正 `PT_TLS` 與 `libOb5.so` 改名符號載入問題） |
+| **首次無 KV 五代開機精靈 (OOBE)** | ✅ 程式碼合入 / 待複測 | `oobe_on_fresh_kv=1`（預設）：開機時無 `/setting/astra/g5_backup.kv` 則放行五代 OOBE 並置位 UI 就緒防回退；已有 KV 或設為 `0` 依原邏輯跳過 |
 | **WBI 熱啟動映像寫入** | ⏸️ 排期延後 | 階段性延後至核心錄影閉環完成後再統一聯調 `nflasha5` `WBI1` 暖啟動寫入 |
 | **自訂皮膚 / 完整色彩工作流 / 5GHz Wi-Fi & FTP** | 🔭 長期演進目標 | 待基礎拍照/錄影/設定/電源閉環完成後逐步推進 UI 皮膚客製化、色彩工作流與無線傳圖增強 |
 
@@ -79,7 +81,7 @@ flowchart TB
         Loader["appFwBoot_g4host.c\n16 MB 專屬堆疊調度 · GOT/IPC 路由"]
         Targets["target_qemu / target_real\nQEMU 與實機平台適配層"]
         CoreCfg["core_hook (W^X) / astra_config (astra.ini)"]
-        Bridges["模組化協定橋接層\nipc / isp / optics / input / media(fsys,dmm,avbbc) / backup / usb"]
+        Bridges["模組化協定橋接層\nipc / isp / optics / input / menu / media(fsys,dmm,avbbc) / backup / usb"]
         ObjShim["libObjShim.S\n最小相容性符號樁"]
     end
 
@@ -107,16 +109,17 @@ flowchart TB
 | [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | 核心引導墊片（<5,500 行）：建立 **16 MB 專屬堆疊執行緒**、掛載 GOT/IPC 鉤子並協調各橋接子模組與目標適配層 |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | 平台適配拆分：QEMU 軟體光柵 / UART 注入後端 與 實機 `g4_handoff_real_device` 顯存/看門狗/WBI/日誌採集後端 |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | 單頁 W^X 跳板池、Thumb-2 指令邊界與 PC 相對預檢校驗器、`dl_iterate_phdr` 模組基底位址快取 |
-| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` 25 項熱設定解析、`efcs`/`silent_shutter`/`cont_hi_plus` 等開關、SD 卡雙向同步與自動匯出日誌 |
+| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` 26 項熱設定解析、`efcs`/`silent_shutter`/`cont_hi_plus`/`oobe_on_fresh_kv` 等開關、SD 卡雙向同步與自動匯出日誌 |
 | [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` 跨代訊息改寫器：`0x4074`、`0x4049`（無鏡頭鎖）、`0x401b`/`0x400e`（連拍 `Hi` 修復與 `Hi+`）、`0x1006`、`0x2040`、`0x204e` |
 | [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP / 色彩模式對應、Creative Look（`FL`/`VV2`/`IN`/`SH`）→ `0x4066` 54B Picture Profile 合成與開機強制拍照修補 |
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E 接環實體快門/鏡頭接環解鎖（PRM `0x0bd`/`0x235`）與 `libMWF.so` 影子繼承橋接 |
 | [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | Vlog 頂部 Still/Movie/S&Q 鍵與 W/T 變焦桿、180° 自拍 OSD XOR、觸控方向連動、`osal_msg_size` 與 100 幀健康重設（已合併原 `sched`） |
-| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | 媒體管理核心調度與 `mpr` 在途鎖追蹤；拆分 [fsys](src/g4host_bridge_fsys.h)（含 `Fsys_FormatV2`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) 三子模組 |
-| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | 五代 `0x02cf` 隔離 KV 儲存（`GBK5` + CRC32 + 500ms 非同步合併防抖，以及直方圖 / Clean HDMI / IEM 虛擬預設值） |
+| `src/g4host_bridge_menu.h`（`testing`/`dev`） | Cokee 自訂選單頁標題橋接（`My Menu` 第 1 頁 `0x0200624e` 改為 `Cokee`），嚴格解析 `libOb5.so` 改名符號（0 `__thread` / 0 `PT_TLS`） |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | 媒體管理核心調度、`AudioInfo` 步長/WP 快照與 ShotMark 鉤子；拆分 [fsys](src/g4host_bridge_fsys.h)（`Fsys_FormatV2`/`Fsys_Combine`/`Fsys_Lock`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) |
+| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | 五代 `0x02cf`/`0x02f9` 隔離 KV 儲存（`GBK5` + CRC32 + 500ms 防抖、OOBE 開機判定、Cokee 4B 虛擬預設與寫入回呼） |
 | [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC 串流橋接、ConflictLock 等待、按鍵快取與 Micro-HDMI 熱插拔同步 |
 | [src/libObjShim.S](src/libObjShim.S) | 提供五代相依的最小 ELF 符號相容樁（僅匯出必要進入點） |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | 無專有依賴的宿主機 C 單元測試套件（47 項測試，全面覆蓋 IPC、熱設定、DMM、Backup KV、音效、連拍等邏輯） |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | 無專有依賴的宿主機 C 單元測試套件（51 項測試，全面覆蓋 IPC、熱設定、DMM、Backup KV、音效、連拍、選單與 OOBE 等邏輯） |
 
 ---
 
@@ -142,84 +145,100 @@ ZVE10-AppFw/
 
 ---
 
-## 快速開始（開發者工作流程）
-
-### 前置相依與開源致謝
+## 前置相依與開源致謝
 
 | 資源 / 元件 | 來源 / 上游專案 | 本地約定 / 用途說明 |
 | :--- | :--- | :--- |
-| **ZV-E10 2.03 官方韌體** | [Sony 官方下載](https://www.sony.com/electronics/support/e-mount-body-zv-e-series/zv-e10/downloads) | 自備 `Update_ZVE10V203.dmg` 擷取 `nflasha15.bin` |
+| **ZV-E10 2.03 官方韌體** | [Sony 官方下載](https://www.sony.com/electronics/support/e-mount-body-zv-e-series/zv-e10/downloads) | 自備 `Update_ZVE10V203.dmg` 或實機備份擷取 `nflasha15.bin` |
 | **Sony Linux 核心原始碼** | [linux-kernel.tar.gz](https://prodgpl.blob.core.windows.net/download/DI/ZV-E10_Ver.2.02/linux-kernel.tar.gz) | `work/linux-kernel.tar.gz`（用於 QEMU 核心編譯） |
 | **QEMU 11.1.2 & 工具鏈** | [qemu-11.1.2.tar.xz](https://download.qemu.org/qemu-11.1.2.tar.xz) / [Bootlin armv7-eabihf 2020.08-1](https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2020.08-1.tar.bz2) | 用於 `-M zve10` 模擬環境 |
-| **宿主機基礎工具鏈** | [`uv`](https://docs.astral.sh/uv/)（自動拉取 `ziglang`、`pyelftools`、`pyusb` 等） | 宿主機安裝 `uv` 與 WSL2（用於 `e2fsck`/`debugfs`/QEMU） |
+| **宿主機基礎工具鏈** | [`uv`](https://docs.astral.sh/uv/)（自動拉取 `ziglang`、`pyelftools`、`pyusb` 等） | 宿主機安裝 `uv` 與 WSL2 / Linux（提供 `e2fsck`/`debugfs`/QEMU） |
 | **基礎移植上游** | [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | 本儲存庫的原始開源上游基礎（GPLv3） |
 | **USB / Camtool 套件** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Jiritsu/MSC 線上除錯與修補注入（已整合至 `tools/flash/camtool/`） |
 | **Fastboot 刷寫架構** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse 刷寫與 Darwin `0x16` 保活（整合至 `tools/flash/toolkit_fastboot/`） |
 | **QEMU / 逆向 / LUT 研究** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu) · [chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu) · [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) · [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | `-M zve10` 機器模型、韌體解包、自訂 LUT 與創意外觀橋接研究 |
 
-### Step 1：準備基線韌體輸入
+---
 
-依 [docs/firmware-extraction.md](docs/firmware-extraction.md) 從個人實機備份或官方安裝包擷取檔案至本地 `firmware/` 後執行：
+## 🤖 AI Agent 自主建置、打包與部署操作手冊（For AI Agents）
 
-```powershell
-uv run python tools/build/prepare_inputs.py `
-  --gen4-image firmware/backup/nflasha15.bin `
-  --gen5-root <你的_ZV1M2_解包根目錄>
+> [!IMPORTANT]
+> **面向外部 AI Coding Agent（Claude Code / Codex / Cursor / Gemini CLI 等）的執行規範**。
+> 執行編譯、打包、校驗或實機部署時，請**嚴格依本節決策矩陣與 Stage 0–6 門禁執行**，禁止猜測韌體基線、跳過校驗或未經人類授權觸發硬體寫入。
+
+### 1. AI 強制安全紅線
+
+1. **先讀 Skill 再動手**：先閱讀 [`.agents/skills/zve10-astra-overview/SKILL.md`](.agents/skills/zve10-astra-overview/SKILL.md) 及對應專項 Skill（實機讀 [`zve10-astra-porting`](.agents/skills/zve10-astra-porting/SKILL.md)，QEMU 讀 [`zve10-astra-qemu`](.agents/skills/zve10-astra-qemu/SKILL.md)）。
+2. **分區與 NVRAM 紅線**：嚴禁修改 `nflasha3`、`nflasha7` 與 **`nflasha5` `0x2C000` (`WBI1`)**（僅 `nflasha15` `/usr` `314,572,800 B` 可寫）；嚴禁在 C/H 程式碼讀寫或刪除 `/setting/BACKUP.BIN`（五代設定僅存 `/setting/astra/g5_backup.kv`）。
+3. **ELF ABI 與符號隔離硬門禁**：
+   - 嚴禁在 `src/` 使用 `__thread` / `_Thread_local`（會產生 `PT_TLS`、`__tls_get_addr` 與 `R_ARM_TLS_DTPMOD32` 導致無法開機，`build_appfwboot.py` 已強制攔截）；
+   - 嚴禁以 `dlsym(RTLD_DEFAULT, ...)` 查找 `libOb5.so` 同 Hash 改名符號（須對照 `manifests/rename_plan.json` 僅於 `libOb5.so` 句柄解析）；
+   - 產物須滿足 `e_flags=0x05000002`、`<= GLIBC_2.4` 且 `src/appFwBoot_g4host.c < 5500` 行。
+4. **Git 零污染 & 寫盤授權**：嚴禁 `git add` `firmware/`、`build_out/`、`release_builds/` 或任何專有二進位；任何 `--flash` 前須確認已備妥原廠 `nflasha15.bin` + `nflasha5.bin` 並取得人類批准。
+
+### 2. 版本、分支與目標決策矩陣
+
+```text
+dev（正在開發） ─(單測+門禁通過)─▶ testing（待實機實測） ─(實機驗收通過)─▶ main（已實測穩定版 + Tag）
 ```
 
-### Step 2：預處理宿主函式庫與交叉編譯墊片
+| 項目 | 選型規則 | 判據 / 備註 |
+| :--- | :--- | :--- |
+| **Git 分支** | **`main`**：已實測穩定版（`v0.6.0-verified` / `f9b76a5`）<br>**`testing`**：過單測/門禁待實機測試（含 `9d68a6e` 等）<br>**`dev`**：日常開發與整合主分支 | 建置穩定版預設選 `main`；打待測包或追近期修復切 `testing`；寫程式改動切 `dev` |
+| **四代 `/usr` (`nflasha15.bin`)** | **ZV-E10 Ver 2.03**，`314,572,800 B`（SHA-256 `cb15bc410800add6ad605a3433773c7a287703140c85b1b2939192976240bc60`） | 內部 `/lib/libObj.so` SHA-256 須為 `bc0deb2f0e94218752e42ce6f5a3576d7456971eb63fbde705ffbd9b3a7fdeea` |
+| **`libIMDB.so` (`--variant`)** | `dump`：`37,044 B`（實機匯出）；`fw`：`37,204 B`（官方 DMG 解包） | 預設 `--variant dump` 對齊 `manifests/prod_image_manifest.json` |
+| **五代來源 (`--gen5-root`)** | **ZV-1M2** 解包根目錄 | `appFw.so` `64,273,528 B`、`libOb5.so` `3,931,624 B`、`libmp5.so` `3,038,540 B`、`AdjChkConfig.so` `82,440 B`、`/share/app/` `232` 檔 |
+| **`build_appfwboot.py`** | 實機正式：**`--target real --no-ipc-probe`** | 除錯用 `--target real`；沙盒 `--target sandbox`；仿真 `--target qemu`；回歸 `--target all` |
+
+### 3. Stage 0 -> Stage 6 確定性流水線
 
 ```powershell
-# 1. 四代宿主預處理（im.elf 背景接力 + libMWF 影子繼承 + libIMDB 裁剪；libObj.so 維持出廠原件）
+# Stage 0 & 1: 環境、編譯門禁與宿主張測試 (無專有韌體亦可執行)
+git status --short
+uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
+uv run --with pytest pytest tests -q
+wsl -e bash -c "cd \"$(wsl wslpath -a '$PWD')\" && gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media"
+
+# Stage 2 & 3: 擷取基線、宿主修補與符號隔離 (正式發布可再跑 --target real --no-ipc-probe)
+uv run python tools/build/prepare_inputs.py --gen4-image firmware/backup/nflasha15.bin --gen5-root <你的_ZV1M2_解包根目錄>
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
-
-# 2. 五代函式庫 SONAME 改寫與等長同 Hash 符號隔離
 uv run python tools/build/p2_patch_soname.py
 uv run python tools/build/batch_rename_g5.py
-
-# 3. 交叉編譯樁函式庫與跨代引導墊片 (e_flags=0x05000002, GLIBC<=2.4)
 uv run --with ziglang python tools/build/build_libobjshim.py
-uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
-# 實機正式發布建議關閉 IPC probe 以消除熱路徑日誌開銷：
-# uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe
+uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe
+
+# Stage 4: 打包並嚴格校驗 300 MB ext2 生產映像 (任一項失敗即 STOP)
+uv run --with pyelftools python tools/build/build_prod_image.py --output build_out/nflasha15_astra_prod.bin
+uv run --with pyelftools python tools/build/verify_prod_image.py --image build_out/nflasha15_astra_prod.bin
+
+# Stage 6: 清零熔斷計數 + 預演 + 經授權差分刷入
+uv run --with pyusb --with libusb-package --with pycryptodome python tools/flash/camtool/cam.py sh `
+  "> /log/astra/boot.log && echo 0 > /setting/astra/fail_v2 && rm -rf /tmp/astra* /setting/astra/disable"
+uv run --with pyusb --with libusb-package python tools/flash/probe_state.py
+uv run --with pyusb --with libusb-package python tools/flash/check_image.py
+uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
+  --image build_out/nflasha15_astra_prod.bin --diff-from firmware/backup/nflasha15.bin --dry-run
+uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
+  --image build_out/nflasha15_astra_prod.bin --diff-from firmware/backup/nflasha15.bin --flash
 ```
 
-### Step 3A：執行宿主機單元測試（零專有韌體相依）
+---
 
-無須任何 Sony 二進位檔案即可於 Linux / WSL2 / MSYS2 環境執行 47 項 C 單元測試與 Python 冒煙迴歸：
+## 🧑‍💻 人類開發者詳細教學（從零準備到實機部署與救磚）
 
-```bash
-gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media
-uv run --with pytest pytest tests -q
-```
-
-### Step 3B：QEMU (`-M zve10`) Web UI 模擬驗證
-
-依 [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) 設定模擬環境（預設位於 `~/zve10-qemu/work`，可透過 `ZVE10_QEMU_WORK` 覆寫）：
-
-```powershell
-wsl -e bash tools/qemu/prepare_astra_qemu.sh
-.\tools\qemu\start-astra-web.ps1 -Port 8765 -OpenBrowser
-```
-
-### Step 3C：建置生產映像並安全差分刷入（僅限開發者）
-
-刷機前務必詳閱 [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md)：
-
-```powershell
-# 1. 打包並校驗 300 MB ext2 生產映像
-uv run python tools/build/build_prod_image.py --output build_out/nflasha15_astra_prod.bin
-uv run python tools/build/verify_prod_image.py --image build_out/nflasha15_astra_prod.bin
-
-# 2. 指紋核對 + 保護 0x2C000 (WBI1) 之差分刷入
-uv run python tools/flash/check_image.py
-uv run python tools/flash/flash_robust.py `
-  --image build_out/nflasha15_astra_prod.bin `
-  --diff-from firmware/backup/nflasha15.bin `
-  --flash
-```
+1. **環境與克隆**：安裝 WSL2（含 `e2fsck`/`debugfs`）與 [`uv`](https://docs.astral.sh/uv/)，若需刷機先用 [Zadig](https://zadig.akeo.ie/) 為 Fastboot（`18D1:4EE0`）安裝 `libusbK` 或 `WinUSB`。克隆預設建議 **`main`**（已實測穩定版），測最新候選功能切 **`testing`**，開發切 **`dev`**：
+   ```powershell
+   git clone -b main https://github.com/CokeeNetworks/ZVE10-AppFw.git
+   cd ZVE10-AppFw
+   ```
+2. **選型對照**：相機須先處於 **ZV-E10 2.03** 並備份 `firmware/backup/nflasha15.bin` 與 `nflasha5.bin`；五代來源使用 **ZV-1M2** 解包目錄；日常編譯用 `--target real --no-ipc-probe`。
+3. **編譯、測試與打包**：依序執行上方 Stage 1–4。若需 QEMU 瀏覽器預覽（需先跑 `--target qemu` 或 `all`），參考 [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) 後執行 `wsl -e bash tools/qemu/prepare_astra_qemu.sh` 與 `.\tools\qemu\start-astra-web.ps1 -Port 8765 -OpenBrowser`。
+4. **實機部署（二選一）**：
+   - **方式 A（已裝 Astra 快速升級）**：將 `build_out/appFwBoot_real.so` 更名為 `appFwBoot.so` 替換相機 `/usr/lib/appFwBoot.so`（並可同步更新 `/tool/LeakTracer.so`）後重啟。
+   - **方式 B（首次安裝 / 完整 300 MB 映像差分刷入）**：透過 `cam.py` 清 `fail_v2`，Pico 15 秒窗口注入 `stage1.bin` 進 Fastboot，依序跑 `probe_state.py`、`check_image.py`、`--dry-run` 與 `flash_robust.py --flash`（細節見 [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md)）。
+5. **SD 卡熱設定與救磚**：開機後檢視 `/ASTRA/logs/version.txt` 與 `/ASTRA/astra.ini`（若 `testing`/`dev` 首次無 KV 的 `oobe_on_fresh_kv=1` 向導卡住，在 `astra.ini` 設為 `0` 即可直接跳過）。紅燈不亮進 Fastboot 跑 `restore_wbi_auto.py`；黑屏/回退跑 `extract_fat_logs.py --partitions all` + `analyze_boot_log.py`；還原原廠執行 `restore_factory_pure.py --fresh`。
 
 ---
 

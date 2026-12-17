@@ -29,7 +29,10 @@ description: >-
 └── build_out/            # [Git 已忽略] 编译与打补丁后的输出产物
 ```
 
-> **版权红线**：严禁向 Git 提交 `firmware/`、`build_out/` 或任何索尼专有 `.bin` / `.so` / `.elf` / `.cpio` 文件（仅 `tools/flash/` 下 3 个非索尼辅助载荷除外）。
+> **分支流转与编译硬门禁**：
+> - **三分支模型**：`dev`（正在开发/日常集成）-> `testing`（已过宿主机单测与门禁、待真机实测）-> `main`（已通过真机实测稳定版，当前代码基线 `v0.6.0-verified` / `f9b76a5`）。构建稳定版切 `main`，编译/排查最新待测特性切 `testing`，开发提交切 `dev`。
+> - **ELF 与符号隔离红线**：严禁在 `src/` 使用 `__thread` / `_Thread_local`（`build_appfwboot.py` 强制拦截 `PT_TLS` 与 `__tls_get_addr`）；严禁对 `libOb5.so` 中的同 Hash 改名符号使用 `dlsym(RTLD_DEFAULT, ...)`（须按 `manifests/rename_plan.json` 严格在 `libOb5.so` 句柄上解析，防止误命中四代 `libObj.so`）。
+> - **版权红线**：严禁向 Git 提交 `firmware/`、`build_out/`、`release_builds/` 或任何索尼专有 `.bin` / `.so` / `.elf` / `.cpio` 文件（仅 `tools/flash/` 下 3 个非索尼辅助载荷除外）。
 
 ---
 
@@ -67,6 +70,6 @@ uv run python tools/build/prepare_inputs.py `
 
 ## 5. 项目定位与当前已知功能边界
 
-- **仅面向开发者**：本项目处于工程研发阶段，**严禁引导或建议普通用户将自编译固件刷入真机**，以免变砖。
-- **创意外观（`FL`、`VV` 等）未打通**：目前 `FL`、`VV` 等滤镜底层尚未打通，需开发者自行从其他支持机型提取并桥接（参见 `https://github.com/751K/sony-look-bridge`）。
+- **仅面向开发者**：本项目处于工程研发阶段，**严禁引导或建议普通用户将自编译固件刷入真机**，以免变砖；任何真机 `--flash` 操作前必须向人类用户确认已有原厂 `nflasha15.bin` + `nflasha5.bin` 备份并获明确授权。
+- **创意外观（`FL`、`VV2`、`IN`、`SH`）**：现已默认通过 **`creative_look_pp=1`** 合成映射至四代硬件 Picture Profile（`PID 0x4066` 54B）；五代原厂 ISP 查找表尚需外部提取与桥接（参见 `https://github.com/751K/sony-look-bridge`）。
 - **自定义 LUT 方案**：自定义 LUT 需使用 `https://github.com/Erlla/sony-a7m4-custom-firmware` 的自定义 LUT 方案进行训练。
