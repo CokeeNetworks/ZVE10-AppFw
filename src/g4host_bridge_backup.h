@@ -67,6 +67,8 @@ static inline void g4backup_set_write_cb(g4backup_write_cb_t cb) { g4backup_writ
 #define G4BACKUP_SUBSYS_G5               0x02cfu
 #define G4BACKUP_SUBSYS_G5_MPR           0x02f9u
 #define G4BACKUP_BKID_RELEASE_WO_LENS         0x02cf02dfu /* BKID_APP_setting_release_wo_lens: 0=ENABLE, 1=DISABLE (1 B) */
+#define G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST   0x02cf0004u /* lib::backup_get_ntsc_pal_selector_dst: 0=NTSC_TO_PAL_OFF, 1=NTSC_TO_PAL_ON (1 B) */
+#define G4BACKUP_BKID_SETTING_NTSC_PAL_SELECTOR 0x02cf0c40u /* BKID_APP_setting_ntsc_pal_selector */
 #define G4BACKUP_BKID_MENU_SILENT_SHUTTER_MODE 0x02cf016au /* BKID_APP_extern_menu_silent_shutter_mode: INVALID=0/OFF=1/ON=2 (1 B) */
 #define G4BACKUP_BKID_MENU_SHUTTER_TYPE       0x02cf014du /* BKID_APP_extern_menu_shutter_type */
 #define G4BACKUP_BKID_MENU_FRONT_E_SHUTTER_MODE 0x02cf00f8u /* BKID_APP_extern_menu_front_e_shutter_mode */
@@ -360,6 +362,12 @@ static inline int g4backup_get_virtual_default_locked(uint32_t id, uint8_t out_v
     }
     if (id == G4BACKUP_BKID_RELEASE_WO_LENS) {
         if (out_val) { memset(out_val, 0, 4u); out_val[0] = 0u; }
+        if (out_sz)  *out_sz = 1u;
+        return 1;
+    }
+    if (id == G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST) {
+        /* 开放设置菜单中的“NTSC/PAL 选择器”开关 (NTSC_TO_PAL_ON=1)；实值键 0x010704fd 透传四代 libbackup */
+        if (out_val) { memset(out_val, 0, 4u); out_val[0] = 1u; }
         if (out_sz)  *out_sz = 1u;
         return 1;
     }
@@ -1230,6 +1238,7 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                         else if (it->id == G4BACKUP_BKID_IEM_INSTALL_INVALID ||
                                  it->id == G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID) vname = "hide_iem_nag";
                         else if (it->id == G4BACKUP_BKID_DATE_TIME_SET_STATUS) vname = "oobe_date_time_not_set";
+                        else if (it->id == G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST) vname = "ntsc_pal_selector_dst";
                         else if (it->id >= G4BACKUP_BKID_MYMENU_G1_SLOT0 &&
                                  it->id <= G4BACKUP_BKID_MYMENU_G1_SLOT3) vname = "cokee_mymenu";
                         uint32_t log_v = (def_sz >= 4u)

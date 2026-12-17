@@ -44,3 +44,26 @@
    - 在 SD 卡 `/ASTRA/astra.ini` 中可临时设置 `hide_iem_nag=0`（默认 `1` 仅屏蔽未装 App 提示弹窗），然后进入“连接至智能手机”触发 Wi-Fi Direct + 二维码：
    - 核对日志中 `G4_NET: GOConnectionManager::GetMacAddress` 与 `GetBSSID` 是否已填入真实 `p2p0`/`wlan0` MAC；
    - 抓包/查看 `appFw` seq 日志确认手机端能否通过 SSDP/PTP-IP 发现相机并完成 Creators' App 或 Imaging Edge Mobile 本地取景与传图。
+
+
+---
+
+## 4. Creators' App 3.4.1 APK 实证拆包分析（白名单与 BLE 过滤）
+
+对实测 APK `Creators' App_3.4.1.apk`（`classes2.dex` / `classes3.dex` / `assets/camera_guide.json`）反编译验证，**手机端确实同时存在 BLE 代际码过滤与 PTP 机型白名单两道硬校验**：
+
+1. **蓝牙列表扫描不到相机（BLE `mModelCode` 硬过滤）**：
+   - `BluetoothLeUtil.startLeScanWithLowPower` 只扫描索尼厂商 ID **`0x012D`**；
+   - `BluetoothLeDevice.<init>` 解析 `ManufacturerData` 载荷：`bytes[0..1] = 0x012D`（`mIsSony`）、`bytes[2..3] = 0x0003`（`mIsSonyCamera`）、`bytes[5..7]` 为 2 字节 ASCII **`mModelCode`**，配对能力位为 `PairingSupported (0x80)` 与 `PairingEnabled (0x40)`；
+   - `ScanDeviceListController.isReadyToBond()` 严格要求：
+     `PairingSupported && PairingEnabled && (mModelCode == "U0" || mModelCode == "U1")`。
+   - 四代 ZV-E10 原生 BLE 栈不广播 `"U0"`/`"U1"`（五代配对代际码），且当前五代测得 `set_server_info_type_support_info NG`，因此手机 BLE 扫描阶段直接丢弃或隐藏该设备。
+
+2. **连接后弹窗“不支持的设备”（`camera_guide.json` 机型白名单）**：
+   - `ClientDbUtil.getSupportedCameraInfoInitialData` 读取 `assets/camera_guide.json`（并经 `ImagingEdgeApi.getApplicationAvailableCameras` 同步写入 Realm 表 `SupportedCameraObject`）。
+   - 该表 VLOGCAM 分类下**仅列出 4 款机型**：`ZV-E1`、`ZV-E10M2`、`ZV-1M2`（且**无 `requiredUudVersion` 版本门槛**）、`ZV-1F`，**不包含 `ZV-E10`**。
+   - `UsbSupportedCameraManager$set$deviceInfoUpdaterListener$1.onDeviceInfoChanged` 在收到 PTP `GetDeviceInfo` 后，将 `DeviceInfoDataset.getModel()` 与 `SupportedCameraObject.modelName` 做严格相等校验；若仍上报四代原生型号 `"ZV-E10"`，会直接命中 `NOT_SUPPORTED_CAMERA_FAIL` / `UnsupportedSonyDevice`。
+
+3. **相机端后续适配路线（需从真机/固件提取四代 `/usr/lib/` 动态库）**：
+   - **路线 A（USB/PTP 型号欺骗）**：提取四代 `libInfraPtpExtCmd.so`、`libInfraRemote.so` 及 MTP 相关组件，定位 `GetDeviceInfo` 写入 `"ZV-E10"` 的源码位点与 GOT/符号出口，桥接改写为 `"ZV-1M2"`，先打通 USB 有线直连与白名单校验。
+   - **路线 B（BLE 广播与 Wi-Fi 配对）**：提取四代 `libInfraBluetoothLowEnergy.so`，定位 `0x012D` 厂商广播包组包接口（将 `mModelCode` 设为 `"U0"` 并置位配对标志）以及 `infra_wrapper_bluetooth::detail::create_set_server_info` 载荷差异；同步排查五代 `infra_wrapper_ssh_manager`（Creators' App 内置 `libssh2.so` / `libssh_module.so` 安全通道）。

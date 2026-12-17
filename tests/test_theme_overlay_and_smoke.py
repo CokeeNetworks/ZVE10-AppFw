@@ -234,6 +234,7 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
     backup_src = (SRC_DIR / "g4host_bridge_backup.h").read_text(encoding="utf-8")
     for tok in (
         "0x02cf02dfu",
+        "0x02cf0004u",
         "0x02cf0cb0u",
         "0x02cf049au",
         "0x02cf0b71u",

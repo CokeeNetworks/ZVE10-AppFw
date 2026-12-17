@@ -3745,6 +3745,37 @@ static void test_cokee_menu_stage2_and_creators_net(void)
     g4net_reset_state_for_test();
 }
 
+/* 55. NTSC/PAL 选择器可见性键 0x02cf0004 默认放行与 0x010704fd 四代透传校验 */
+static void test_ntsc_pal_selector_dst_virtual_default(void)
+{
+    const char *kv_path = "/tmp/test_ntsc_pal_dst.kv";
+    (void)unlink(kv_path);
+
+    g4backup_reset_all_state_for_test();
+    g4backup_set_store_path(kv_path);
+
+    /* (a) 全新 KV 中无 0x02cf0004 记录：虚拟默认值必须返回 1 (NTSC_TO_PAL_ON) */
+    uint8_t b = 0xffu;
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST, &b, 1u) == 1);
+    TEST_ASSERT(b == 1u);
+
+    uint32_t v4 = 0u;
+    TEST_ASSERT(g4backup_hook_read_4byte(G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST, &v4) == 4);
+    TEST_ASSERT(v4 == 1u);
+
+    /* (b) 若 KV 中显式写入 0，则已落盘值优先于虚拟默认值 */
+    uint8_t off_val = 0u;
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST, &off_val) == 0);
+    TEST_ASSERT(g4backup_hook_nread(G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST, &b, 1u) == 1 && b == 0u);
+
+    /* (c) 实际制式值 BKID 0x010704fd 不属于五代 0x02cf/0x02f9，直接透传四代 libbackup */
+    TEST_ASSERT(g4backup_is_g5_id(0x010704fdu) == 0);
+    TEST_ASSERT(g4backup_is_g5_id(G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST) == 1);
+
+    g4backup_reset_all_state_for_test();
+    (void)unlink(kv_path);
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -4982,7 +5013,10 @@ int main(void)
     test_cokee_menu_stage2_and_creators_net();
     printf("[PASS 54] Cokee 菜单阶段 2 E-mount 快门解锁与 Creators App MAC/BSSID 桥接校验通过\n");
 
+    test_ntsc_pal_selector_dst_virtual_default();
+    printf("[PASS 55] NTSC/PAL 选择器 0x02cf0004 默认放行与 0x010704fd 四代透传校验通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 54 项单元测试全部通过！===\n");
+    printf("=== 全部 55 项单元测试全部通过！===\n");
     return 0;
 }
