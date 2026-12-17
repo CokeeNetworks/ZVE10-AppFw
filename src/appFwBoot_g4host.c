@@ -1250,6 +1250,7 @@ static g5_osal_msg_size_fn_t        g_probe_osal_msg_size        = NULL;
 static g5_osal_valloc_msg_wait_fn_t g_probe_osal_valloc_msg_wait = NULL;
 static g5_osal_free_msg_fn_t        g_probe_osal_free_msg        = NULL;
 
+static pthread_mutex_t g5_cam_tx_hdr_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g5_cam_tx_last_sender = 0u;
 static uint8_t  g5_cam_tx_last_hdr[4] = { 0u, 0u, 0u, 0u };
 static int      g5_cam_tx_hdr_valid = 0;
@@ -1359,12 +1360,24 @@ static inline int g5_pid_is_flash(uint16_t pid)
 
 static int g5_inject_cam_pid_u8(uint16_t pid, uint8_t value)
 {
+    uint32_t snap_sender = 0u;
+    uint8_t  snap_hdr[4] = { 0u, 0u, 0u, 0u };
+    int      snap_valid = 0;
+
+    pthread_mutex_lock(&g5_cam_tx_hdr_mu);
+    snap_valid = g5_cam_tx_hdr_valid;
+    if (snap_valid != 0) {
+        snap_sender = g5_cam_tx_last_sender;
+        memcpy(snap_hdr, g5_cam_tx_last_hdr, 4u);
+    }
+    pthread_mutex_unlock(&g5_cam_tx_hdr_mu);
+
     if (g_probe_osal_snd_msg == NULL || g_probe_osal_valloc_msg_wait == NULL ||
-        g_probe_osal_free_msg == NULL || g5_cam_tx_hdr_valid == 0) {
+        g_probe_osal_free_msg == NULL || snap_valid == 0) {
         logf_("G5_CAM_INJECT_SKIP: pid=0x%04x val=%u (snd=%p alloc=%p free=%p hdr=%d)",
               (unsigned)pid, (unsigned)value,
               (void *)g_probe_osal_snd_msg, (void *)g_probe_osal_valloc_msg_wait,
-              (void *)g_probe_osal_free_msg, g5_cam_tx_hdr_valid);
+              (void *)g_probe_osal_free_msg, snap_valid);
         return -1;
     }
     void *m = NULL;
@@ -1373,22 +1386,22 @@ static int g5_inject_cam_pid_u8(uint16_t pid, uint8_t value)
         logf_("G5_CAM_INJECT_FAIL: alloc rc=%d m=%p", arc, m);
         return -2;
     }
-    *(uint32_t *)((uintptr_t)m - 4u) = g5_cam_tx_last_sender;
+    *(uint32_t *)((uintptr_t)m - 4u) = snap_sender;
     memset(m, 0, 16u);
     uint8_t *p = (uint8_t *)m;
     p[0] = 5u;
     p[1] = 0u;
     p[2] = (uint8_t)(pid & 0xffu);
     p[3] = (uint8_t)(pid >> 8);
-    memcpy(p + 4u, g5_cam_tx_last_hdr, 4u);
+    memcpy(p + 4u, snap_hdr, 4u);
     p[8] = value;
     int rc = g_probe_osal_snd_msg(0x00030001u, m);
     if (rc != 0) {
         (void)g_probe_osal_free_msg(0x00030001u, m);
     }
     logf_("G5_CAM_INJECT: pid=0x%04x val=%u rc=%d sender=0x%08x hdr=[%02x %02x %02x %02x]",
-          (unsigned)pid, (unsigned)value, rc, (unsigned)g5_cam_tx_last_sender,
-          g5_cam_tx_last_hdr[0], g5_cam_tx_last_hdr[1], g5_cam_tx_last_hdr[2], g5_cam_tx_last_hdr[3]);
+          (unsigned)pid, (unsigned)value, rc, (unsigned)snap_sender,
+          snap_hdr[0], snap_hdr[1], snap_hdr[2], snap_hdr[3]);
     return rc;
 }
 
@@ -1410,10 +1423,13 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
         msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
         uint8_t *msg_rw = (uint8_t *)msg;
         uint16_t pid = g5_probe_u16le(&msg_rw[2]);
-        if (msg_rw[0] == 5u) {
-            g5_cam_tx_last_sender = *(const volatile uint32_t *)((uintptr_t)msg_rw - 4u);
+        if (qid == 0x00030001u && msg_rw[0] == 5u && (msz == 0u || msz >= 8u)) {
+            uint32_t sender = *(const volatile uint32_t *)((uintptr_t)msg_rw - 4u);
+            pthread_mutex_lock(&g5_cam_tx_hdr_mu);
+            g5_cam_tx_last_sender = sender;
             memcpy(g5_cam_tx_last_hdr, &msg_rw[4], 4u);
             g5_cam_tx_hdr_valid = 1;
+            pthread_mutex_unlock(&g5_cam_tx_hdr_mu);
         }
         if (qid == 0x00030001u && msg_rw[0] == 5u && pid == G4ISP_PID_SET_COLOR_MODE && (msz == 0u || msz >= 9u)) {
             g4isp_set_active_g5_look(msg_rw[8]);

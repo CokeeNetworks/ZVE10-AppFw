@@ -1610,6 +1610,9 @@ static int g4backup_hook_write_vsize(uint32_t subsys, uint32_t id, const void *d
         logf_("G4_BACKUP: write_vsize #%u subsys=0x%04x id=0x%08x sz=%u ptr=%p val=[%02x %02x %02x %02x] -> rc=%d sync=%d deb=%d",
               wc, subsys, id, size, data, snap[0], snap[1], snap[2], snap[3], rc, sync_flush, deferred);
     }
+    if (rc == 0 && g4backup_write_cb != NULL) {
+        g4backup_write_cb(id, (uint16_t)size, (const uint8_t *)data);
+    }
     return rc;
 }
 

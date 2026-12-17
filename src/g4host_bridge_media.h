@@ -2758,7 +2758,7 @@ static uint32_t g4media_wrap_codec_get_audio_info_read_list(uint32_t stream_id, 
     uint32_t saved_ptr = *ptr_slot;
     int swapped_wp = 0;
     *ptr_slot = (uint32_t)(uintptr_t)st->buf;
-    if (saved_wp_ptr >= 0x10000u && wp < area_count) {
+    if (saved_wp_ptr >= 0x10000u) {
         *wp_wrapper_ptr_slot = (uint32_t)(uintptr_t)snap_wp_cell;
         swapped_wp = 1;
     }
