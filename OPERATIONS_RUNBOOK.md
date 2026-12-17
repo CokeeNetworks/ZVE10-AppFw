@@ -3,6 +3,18 @@
 
 ---
 
+## 0. 三分支管理与发版规程 (`main` / `testing` / `dev`)
+
+```text
+dev（正在开发 · 日常提交） ─(单测+门禁通过)─▶ testing（待真机实测 · 发测候选） ─(真机验收通过)─▶ main（已实测稳定版 + Tag）
+```
+
+- **`main`**：仅保留已通过真机实测的稳定版本（当前代码基线 `v0.6.0-verified` / `f9b76a5`），面向稳定版构建与普通开发者默认克隆。
+- **`testing`**：已通过全部宿主机 C/Python 单测与 `PT_TLS`/`__tls_get_addr`/`GLIBC_2.4` ELF 门禁、待真机测试验收的候选分支。
+- **`dev`**：日常开发、实验改动与外部 AI 补丁集成主分支；功能收敛并过测后合并到 `testing` 发测，真机通过后再合入 `main`。
+
+---
+
 ## 1. 核心命令速查表 (Quick Reference)
 
 所有 Python 操作均统一通过 `uv` 工具链执行。在终端进入项目根目录 `ZVE10-AppFw`（或 `ZVE10-Astra-Public`）后执行：
@@ -68,7 +80,7 @@ ZVE10-AppFw\
 │   ├── g4host_core_hook.h            # 单页 W^X 跳板池、Thumb-2 校验器与 dl_iterate_phdr 缓存
 │   ├── g4host_astra_config.h         # 26 项 /ASTRA/astra.ini 热配置解析与 SD 同步/导日志
 │   ├── g4host_bridge_ipc.h           # 0x4074 / 0x4049 / 0x401b / 0x400e / 0x1006 / 0x2040 / 0x204e 改写器
-│   ├── g4host_bridge_{isp,optics,input,media,fsys,dmm,avbbc,backup,usb}.h
+│   ├── g4host_bridge_{isp,optics,input,menu,media,fsys,dmm,avbbc,backup,usb}.h
 │   ├── libObjShim.S                  # 五代新增符号空桩 (93 函数 + 2 数据符号)
 │   └── test_bridge_media.c           # 51 项宿主机 C 单元测试套件
 ├── tools\

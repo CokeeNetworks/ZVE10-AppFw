@@ -60,7 +60,9 @@
 | **Creative Look PP / Vlog Keys / Selfie / E-Mount** | ✅ Integrated | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B hardware PP, top Still/Movie/S&Q & W/T zoom, 180° selfie OSD XOR, E-mount shutter/lens unlock & lens comp auto (`0x40a1..a3`) |
 | **System Beep / Shutter Sound & Theme Overlay** | ✅ Integrated | `GOT[fopen]` remaps `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`; `apply_theme_overlay.py` handles lossless overlay & `--revert` |
 | **In-Camera Format, UVC/HDMI & IEM Suppression** | ✅ Integrated | Bridged `Fsys_FormatV2` (drive A safety guard), USB UVC/UAC streaming, Micro-HDMI jack sync, Clean HDMI (`hdmi_clean_output`), and IEM nag suppression |
-| **Movie Recording & Clip Combine (`C*.MP4`)** | ✅ Verified | Isolated Gen 5 `0x02f9` Backup subsystem, adapted Gen 4 `0x18 B` `AudioInfo` stride (fixes `err=0xb`), and bridged `Fsys_Combine` via PrFILE2 `pf2_combine` (`f9b76a5`) |
+| **Movie Recording, Combine & ShotMark** | ✅ Verified | Isolated Gen 5 `0x02f9` Backup, Gen 4 `0x18 B` `AudioInfo` + WP TOCTOU snapshot (incl. empty-ring guard, fixes `err=0xb`), PrFILE2 `Fsys_Combine`; `Fsys_Lock(fd)` fix enables ShotMark |
+| **Cokee Custom Page & Silent Mode `0x40e3`** | ✅ Coded / Testing | Rewrites `My Menu` Page 1 title to `Cokee` (4 shutter presets) & syncs Silent Mode to Gen 4 `0x40e3` (`PT_TLS` & `libOb5.so` renamed symbol fixes applied) |
+| **Gen 5 OOBE Wizard on Fresh KV** | ✅ Coded / Testing | `oobe_on_fresh_kv=1` (default): shows Gen 5 OOBE setup wizard when `/setting/astra/g5_backup.kv` is absent at boot; bypasses when KV exists or set to `0` |
 | **WBI Warm-Boot Image Write** | ⏸️ Deferred | Scheduled after core recording closure (`nflasha5` `WBI1` warm-boot validation on hold) |
 | **Custom Skins / Color Workflows / 5GHz Wi-Fi & FTP** | 🔭 Long-Term Vision | Planned milestones once core recording, playback, persistence, and power-off closures are completed |
 
@@ -79,7 +81,7 @@ flowchart TB
         Loader["appFwBoot_g4host.c\n16 MB Stack Coordinator · GOT/IPC Router"]
         Targets["target_qemu / target_real\nQEMU & Real-Device Platform Adapters"]
         CoreCfg["core_hook (W^X) / astra_config (astra.ini)"]
-        Bridges["Modular Protocol Bridges\nipc / isp / optics / input / media(fsys,dmm,avbbc) / backup / usb"]
+        Bridges["Modular Protocol Bridges\nipc / isp / optics / input / menu / media(fsys,dmm,avbbc) / backup / usb"]
         ObjShim["libObjShim.S\nMinimal Compatibility Stubs"]
     end
 
@@ -112,11 +114,12 @@ flowchart TB
 | [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP/color-mode mapping, Creative Look (`FL`/`VV2`/`IN`/`SH`) → `0x4066` 54B Picture Profile synthesis & boot-still patch |
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF, E-mount shutter/lens-mount unlock (PRM `0x0bd`/`0x235`), and `libMWF.so` shadow-inheritance bridge |
 | [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | Vlog top Still/Movie/S&Q key & W/T zoom, 180° selfie OSD XOR, touch-wake guard, `osal_msg_size` & 100-frame health reset (merged `sched`) |
-| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | Core media dispatcher & inflight `mpr` lock tracker; split submodules [fsys](src/g4host_bridge_fsys.h) (`Fsys_FormatV2`), [dmm](src/g4host_bridge_dmm.h), [avbbc](src/g4host_bridge_avbbc.h) |
-| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Isolated Gen 5 `0x02cf` KV store (`GBK5` + CRC32 + 500ms async debounce coalesce, DISP histogram / Clean HDMI / IEM virtual defaults) |
+| `src/g4host_bridge_menu.h` (`testing`/`dev`) | Cokee custom menu page title bridge (`My Menu` Page 1 `0x0200624e` → `"Cokee"`), strict renamed `libOb5.so` symbol resolution (0 `__thread` / 0 `PT_TLS`) |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | Core media dispatcher, `AudioInfo` stride/WP snapshot & ShotMark hooks; submodules [fsys](src/g4host_bridge_fsys.h) (`Fsys_FormatV2`/`Fsys_Combine`/`Fsys_Lock`), [dmm](src/g4host_bridge_dmm.h), [avbbc](src/g4host_bridge_avbbc.h) |
+| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Isolated Gen 5 `0x02cf`/`0x02f9` KV (`GBK5` + CRC32 + 500ms debounce, OOBE boot check, Cokee 4B virtual defaults & write callback) |
 | [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC streaming bridge, ConflictLock wait, key cache & Micro-HDMI hotplug sync |
 | [src/libObjShim.S](src/libObjShim.S) | Minimal ELF compatibility stub library exporting essential missing Gen 5 entrypoints |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | Standalone host C unit test suite (51 test cases covering IPC, config, DMM, KV, sound remapping, burst fix, etc.) |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | Standalone host C unit test suite (51 test cases covering IPC, config, DMM, KV, sound remapping, burst, menu & OOBE logic) |
 
 ---
 
@@ -142,84 +145,141 @@ ZVE10-AppFw/
 
 ---
 
-## Quickstart (Developer Workflow)
-
-### Prerequisites & Upstream Credits
+## Prerequisites & Upstream Credits
 
 | Resource / Component | Upstream Source | Local Convention / Role |
 | :--- | :--- | :--- |
-| **ZV-E10 2.03 Firmware Update** | [Sony Official Downloads](https://www.sony.com/electronics/support/e-mount-body-zv-e-series/zv-e10/downloads) | User-supplied `Update_ZVE10V203.dmg` (`nflasha15.bin` baseline) |
+| **ZV-E10 2.03 Firmware Update** | [Sony Official Downloads](https://www.sony.com/electronics/support/e-mount-body-zv-e-series/zv-e10/downloads) | User-supplied `Update_ZVE10V203.dmg` or device dump (`nflasha15.bin`) |
 | **Sony Linux Kernel Source** | [linux-kernel.tar.gz](https://prodgpl.blob.core.windows.net/download/DI/ZV-E10_Ver.2.02/linux-kernel.tar.gz) | `work/linux-kernel.tar.gz` (for building the QEMU kernel) |
 | **QEMU 11.1.2 & Toolchain** | [qemu-11.1.2.tar.xz](https://download.qemu.org/qemu-11.1.2.tar.xz) / [Bootlin armv7-eabihf 2020.08-1](https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2020.08-1.tar.bz2) | Required for `-M zve10` QEMU emulation |
-| **Host Toolchain** | [`uv`](https://docs.astral.sh/uv/) (auto-fetches `ziglang`, `pyelftools`, `pyusb`, etc.) | Host `uv` + WSL2 (`e2fsck` / `debugfs` / QEMU) |
+| **Host Toolchain** | [`uv`](https://docs.astral.sh/uv/) (auto-fetches `ziglang`, `pyelftools`, `pyusb`, etc.) | Host `uv` + WSL2 / Linux (`e2fsck` / `debugfs` / QEMU) |
 | **Original Port Upstream** | [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | Original GPLv3 base repository this project continues from |
 | **USB & Camtool Suite** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Jiritsu/MSC online debugging & patching (`tools/flash/camtool/`) |
 | **Fastboot Flasher Upstream** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse flashing & Darwin `0x16` keepalive (`tools/flash/toolkit_fastboot/`) |
 | **QEMU / RE / LUT Research** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu) · [chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu) · [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) · [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | `-M zve10` machine model, firmware unpacking, User LUTs & Creative Look bridging |
 
-### Step 1: Prepare Firmware Inputs
+---
 
-Follow [docs/firmware-extraction.md](docs/firmware-extraction.md) to populate local baselines under `firmware/`, then run:
+## 🤖 AI Agent Autonomous Build, Packaging & Deployment Handbook (For AI Agents)
 
-```powershell
-uv run python tools/build/prepare_inputs.py `
-  --gen4-image firmware/backup/nflasha15.bin `
-  --gen5-root <path_to_unpacked_ZV1M2>
+> [!IMPORTANT]
+> **Machine-actionable runbook for external AI coding agents (Claude Code, Codex, Cursor, Gemini CLI, etc.)**.
+> When asked to select firmware versions, build, package, verify, or deploy on hardware, follow the decision matrices and Stage 0–6 gates strictly. Never guess baselines, skip verification, or flash hardware without explicit user confirmation.
+
+### 1. Hard Guardrails
+
+1. **Read context skills first**: Inspect [`.agents/skills/zve10-astra-overview/SKILL.md`](.agents/skills/zve10-astra-overview/SKILL.md), [`zve10-astra-porting`](.agents/skills/zve10-astra-porting/SKILL.md) for hardware packaging/flashing, or [`zve10-astra-qemu`](.agents/skills/zve10-astra-qemu/SKILL.md) for QEMU work.
+2. **Partition & NVRAM boundaries**:
+   - **NEVER** modify `nflasha3`, `nflasha7`, or **`nflasha5` sector `0x2C000` (`WBI1`)**. Only `nflasha15` (`/usr`, `314,572,800 B`) may be modified.
+   - **NEVER** read/write/unlink `/setting/BACKUP.BIN` in C/H code (Gen 5 settings belong strictly in `/setting/astra/g5_backup.kv`).
+3. **ELF ABI & symbol isolation gates**:
+   - **NEVER** use `__thread` / `_Thread_local` in `src/` (it emits `PT_TLS`, `__tls_get_addr`, and `R_ARM_TLS_DTPMOD32`, breaking Gen 4 `im.elf` / `glibc 2.4` boot; `tools/build/build_appfwboot.py` enforces assertions against this).
+   - **NEVER** use `dlsym(RTLD_DEFAULT, ...)` for renamed `libOb5.so` symbols (check `manifests/rename_plan.json`, resolve on `libOb5.so` handle only, skip safely if incomplete).
+   - Built `.so` outputs must stay `e_flags=0x05000002` with `<= GLIBC_2.4`, and `src/appFwBoot_g4host.c` must remain `< 5500` lines.
+4. **Clean Git**: Never stage `firmware/`, `build_out/`, `release_builds/`, `.bin`, `.so`, or `.elf`.
+5. **Hardware flash authorization**: Before any `--flash`, `restore_*`, or device shell mutation, confirm with the user that factory `firmware/backup/nflasha15.bin` + `nflasha5.bin` exist and obtain explicit approval.
+
+### 2. Version, Branch & Target Selection Matrix
+
+#### A. 3-Branch Release Workflow
+```text
+dev (active dev) ─(unit tests + ELF gates pass)─▶ testing (pending hardware test) ─(hardware verified)─▶ main (verified release + Tag)
 ```
+| Branch | Role | When AI should choose it |
+| :--- | :--- | :--- |
+| **`main`** | **Hardware-verified stable** (baseline tag `v0.6.0-verified` / `f9b76a5`: still + movie recording + combine verified) | Default for building stable user/developer artifacts unless testing features are requested |
+| **`testing`** | **Host tests + ELF gates passed, awaiting hardware QA** (`9d68a6e`: boot `PT_TLS`/symbol fixes, AudioInfo TOCTOU, ShotMark, Cokee page, Silent `0x40e3`, OOBE) | Use when building QA packages or debugging pending hardware verification items |
+| **`dev`** | **Active development** (feature work & remote AI patch integration) | Use for ongoing code edits and integration; promote to `testing` once verified cleanly |
 
-### Step 2: Patch Libraries & Cross-Compile Shims
+#### B. Firmware Baseline Matrix
+| Asset | Expected Baseline | Selection Rule / Stop Condition |
+| :--- | :--- | :--- |
+| **Gen 4 `/usr` (`nflasha15.bin`)** | Sony **ZV-E10 Ver 2.03**, `314,572,800 B` (SHA-256 `cb15bc410800add6ad605a3433773c7a287703140c85b1b2939192976240bc60`) | Internal `/lib/libObj.so` SHA-256 must match `bc0deb2f0e94218752e42ce6f5a3576d7456971eb63fbde705ffbd9b3a7fdeea`; abort image build on mismatch |
+| **`libIMDB.so` (`--variant`)** | `dump`: `37,044 B` (from device `/usr`)<br>`fw`: `37,204 B` (from `Update_ZVE10V203.dmg`) | Default `--variant dump` matches `manifests/prod_image_manifest.json`; use `--variant fw` only if supplying updater-extracted `37,204 B` input |
+| **Gen 5 source (`--gen5-root`)** | Unpacked Sony **ZV-1M2** matching `manifests/prod_image_manifest.json` | Expected sizes: `appFw.so` `64,273,528 B`, `libOb5.so` `3,931,624 B`, `libmp5.so` `3,038,540 B`, `AdjChkConfig.so` `82,440 B`, `libappFwBoot_g5.so` `8,312 B`, `/share/app/` `232` files. Never substitute another model/version without re-auditing GOT offsets |
+| **`WBI1` backup (`nflasha5.bin`)** | `62,914,560 B` (`0x2C000` header) | Recovery baseline only; do not write `nflasha5` during routine workflows |
+
+#### C. `build_appfwboot.py` Targets & Delivery Modes
+- **`--target real --no-ipc-probe`**: Primary real-device production shim (`build_out/appFwBoot_real.so`), lowest runtime logging overhead.
+- **`--target real` / `--target sandbox` / `--target qemu` / `--target all`**: Full IPC probe real build / `/log/g5/` USB sandbox / QEMU `-M zve10` / all 3 targets. Whenever `firmware/gen5/lib/appFwBoot.so` exists, `libappFwBoot_g5.so` is emitted automatically.
+- **Mode 1 (No proprietary firmware / code QA & component package)**: Run Stage 1 + Stage 5 (`appFwBoot_real.so` + `SHA256SUMS.txt` + `README`).
+- **Mode 2 (Full 300 MB `nflasha15` build & safe differential flash)**: Run Stages 0–6 with `verify_prod_image.py`.
+
+### 3. Deterministic Execution Pipeline (Stage 0 -> Stage 6)
 
 ```powershell
-# 1. Gen 4 host preprocessing (im.elf relay + libMWF shadow + libIMDB trim; libObj.so stays factory-intact)
+# Stage 0: Check repo, ziglang & WSL2 ext2 tools
+git status --short
+uv run --with ziglang python -c "import ziglang; print('zig ok')"
+wsl -e bash -c "which debugfs e2fsck"
+
+# Stage 1: Proprietary-free build & host regression tests (MANDATORY gate)
+uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
+# Production release binary (low-overhead IPC):
+# uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe
+uv run --with pytest pytest tests -q
+wsl -e bash -c "cd \"$(wsl wslpath -a '$PWD')\" && gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media"
+
+# Stage 2 & 3: Extract baselines & patch Gen4/Gen5 ELF libraries
+uv run python tools/build/prepare_inputs.py --gen4-image firmware/backup/nflasha15.bin --gen5-root <path_to_unpacked_ZV1M2>
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
-
-# 2. Gen 5 SONAME rewrite & same-hash symbol isolation
 uv run python tools/build/p2_patch_soname.py
 uv run python tools/build/batch_rename_g5.py
-
-# 3. Cross-compile stub & bootloader shim (e_flags=0x05000002, GLIBC<=2.4)
 uv run --with ziglang python tools/build/build_libobjshim.py
-uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
-# For production real-device release builds without IPC probe logging overhead:
-# uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe
+uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe
+
+# Stage 4: Assemble & strictly audit the 300 MB ext2 image (STOP on any failure)
+uv run --with pyelftools python tools/build/build_prod_image.py --output build_out/nflasha15_astra_prod.bin
+uv run --with pyelftools python tools/build/verify_prod_image.py --image build_out/nflasha15_astra_prod.bin
+
+# Stage 6: Reset fuse counter + dry-run + authorized differential flash
+uv run --with pyusb --with libusb-package --with pycryptodome python tools/flash/camtool/cam.py sh `
+  "> /log/astra/boot.log && echo 0 > /setting/astra/fail_v2 && rm -rf /tmp/astra* /setting/astra/disable"
+uv run --with pyusb --with libusb-package python tools/flash/probe_state.py
+uv run --with pyusb --with libusb-package python tools/flash/check_image.py
+uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
+  --image build_out/nflasha15_astra_prod.bin --diff-from firmware/backup/nflasha15.bin --dry-run
+uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
+  --image build_out/nflasha15_astra_prod.bin --diff-from firmware/backup/nflasha15.bin --flash
 ```
 
-### Step 3A: Run Host Unit Tests (No Proprietary Binaries Needed)
+---
 
-Verify all 47 C unit tests and the Python smoke/regression suite locally without proprietary binaries:
+## 🧑‍💻 Detailed Guide for Human Developers
 
-```bash
-gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media
-uv run --with pytest pytest tests -q
-```
+> [!NOTE]
+> You can also ask your own AI coding assistant to follow the [🤖 AI Agent Handbook](#-ai-agent-autonomous-build-packaging--deployment-handbook-for-ai-agents) above to run checks, compile, and package builds for you.
 
-### Step 3B: Verify Menu & Touch in QEMU (`-M zve10`) Web UI
+### 1. Environment & Branch Selection
+- **Host setup**: Windows 10/11 + **WSL2 (Ubuntu)** or native **Linux**, install [`uv`](https://docs.astral.sh/uv/) (`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`). For hardware flashing/recovery, install `libusbK` or `WinUSB` onto `18D1:4EE0` (`Android Bootloader Interface`) via [Zadig](https://zadig.akeo.ie/) while in Fastboot mode.
+- **Clone & pick your branch**:
+  ```powershell
+  # Stable hardware-verified release (recommended default):
+  git clone -b main https://github.com/CokeeNetworks/ZVE10-AppFw.git
+  # Or latest QA candidate (testing) / active dev branch (dev):
+  # git clone -b testing https://github.com/CokeeNetworks/ZVE10-AppFw.git
+  cd ZVE10-AppFw
+  ```
+- **Version selection quick rule**: Keep your camera on **ZV-E10 2.03** (`nflasha15.bin` + `nflasha5.bin` backed up in `firmware/backup/`), supply an unpacked **ZV-1M2** directory for `--gen5-root`, use `--target real --no-ipc-probe` for normal builds, `--variant dump` for dumped `libIMDB.so` (`37,044 B`, or `--variant fw` for `37,204 B` from `Update_ZVE10V203.dmg`).
 
-After preparing the QEMU workspace per [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) (defaults to `~/zve10-qemu/work`, overridable via `ZVE10_QEMU_WORK`):
+### 2. Build, Verify & Package
+1. Follow Stages 1–4 above (`prepare_inputs.py` → `patch_*` / `p2_patch_soname.py` / `batch_rename_g5.py` → `build_libobjshim.py` / `build_appfwboot.py` → `pytest` / C 51 unit tests → `build_prod_image.py` & `verify_prod_image.py`).
+2. Optional QEMU preview (built after `--target qemu` or `--target all`, see [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md)):
+   ```powershell
+   wsl -e bash tools/qemu/prepare_astra_qemu.sh
+   .\tools\qemu\start-astra-web.ps1 -Port 8765 -OpenBrowser
+   ```
 
-```powershell
-wsl -e bash tools/qemu/prepare_astra_qemu.sh
-.\tools\qemu\start-astra-web.ps1 -Port 8765 -OpenBrowser
-```
+### 3. Deploy to Camera (2 Options)
+- **Option A (Fast shim upgrade if Astra is already installed)**: Rename `build_out/appFwBoot_real.so` to `appFwBoot.so` and replace `/usr/lib/appFwBoot.so` on the camera (optionally also `/tool/LeakTracer.so`), then reboot and check `/ASTRA/logs/version.txt`.
+- **Option B (Full initial install / system-wide image update)**: Reset `/setting/astra/fail_v2` via `cam.py`, inject `tools/flash/hardware/stage1.bin` via Pico serial within the 15s power-on window (`18D1:4EE0`), verify with `probe_state.py` + `check_image.py` + `--dry-run`, then flash with `flash_robust.py --flash` (see [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md)).
 
-### Step 3C: Build Production Image & Flash Safely (Developers Only)
-
-Read [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md) in full before running:
-
-```powershell
-# 1. Build and validate the 300 MB ext2 production image
-uv run python tools/build/build_prod_image.py --output build_out/nflasha15_astra_prod.bin
-uv run python tools/build/verify_prod_image.py --image build_out/nflasha15_astra_prod.bin
-
-# 2. Fingerprint check + WBI1-safe differential flash
-uv run python tools/flash/check_image.py
-uv run python tools/flash/flash_robust.py `
-  --image build_out/nflasha15_astra_prod.bin `
-  --diff-from firmware/backup/nflasha15.bin `
-  --flash
-```
+### 4. SD Hot-Config (`/ASTRA/astra.ini`) & Recovery
+- On boot with an SD card inserted, logs auto-export to `/ASTRA/logs/` and settings sync with `/ASTRA/astra.ini` (`efcs=1`, `silent_shutter=0`, `cont_hi_plus=0/1`, `creative_look_pp=1`, `oobe_on_fresh_kv=1`). On `testing`/`dev`, if fresh KV OOBE blocks setup or you prefer immediate skip, set `oobe_on_fresh_kv=0` in `/ASTRA/astra.ini`; `MENU -> My Menu` Page 1 shows `"Cokee"` with 4 preset shutter items.
+- **No red LED / won't power on (`WBI1` damaged)**: Enter Fastboot via Pico and run `uv run --with pyusb --with libusb-package python tools/flash/restore_wbi_auto.py`.
+- **Boot hang / fallback to Gen 4**: Extract `/log/astra/boot.log` in Fastboot (`extract_fat_logs.py --partitions all`) and inspect with `uv run python tools/diag/analyze_boot_log.py <boot.log>`. To restore stock ZV-E10 2.03 `/usr`, run `restore_factory_pure.py --fresh`.
 
 ---
 

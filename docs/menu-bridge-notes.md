@@ -143,9 +143,9 @@ ZV-1M2 appFw 的闪光相关 PID（从 PID 名称表解析）：
 - ZV-1M2 appFw 只有 10 个 `PRM_FEATURE_MANAGER_*` 名称，而 ZV-E10M2 有 32 个；`PRM_FEATURE_MANAGER_menu_item` 在 ZV-1M2 中不存在。
 - 修改 `lens_mount/mecha_shutter/shutter_curtain` 等能力 getter 不会让隐藏菜单项凭空出现；隐藏项需要菜单模型/描述表本身存在。
 
-## 8. Cokee 自定义页面（阶段 1，维护者分支实现，待合并验证）
+## 8. Cokee 自定义页面（阶段 1，已合入 `testing`/`dev` 待真机验证）
 
-维护者已在 `g4host_bridge_menu.h` 中实现 My Menu 第 1 页的 Cokee 页面（尚未推送到本分支，待真机验证）：
+已在 `g4host_bridge_menu.h` 中实现并修复开机兼容性，目前合入 `testing` / `dev` 分支待真机复测：
 
 - My Menu 第 1 页槽位 `0x02cf0c85..0x02cf0c88` 虚拟默认值（KV 无用户记录时生效）：
   - `0x0107` = 静音模式
@@ -153,7 +153,8 @@ ZV-1M2 appFw 的闪光相关 PID（从 PID 名称表解析）：
   - `0x010f` = 电子前帘快门
   - `0x015c` = 快门速度
 - 用户一旦在 My Menu 编辑，KV 用户值覆盖虚拟默认值。
-- 页面标题：仅第 1 页的 `0x0200624e` 渲染文本替换为 `"Cokee"`。实现挂钩 `appFw.so GOT[IntFormatter::format]`（`0x0377ad7c`）、`GOT[TextSprite::setString(uint32_t)]`（`0x0377af14`）、`GOT[TextSprite::setDictionary]`（`0x0377b354`），兼容两种调用顺序。
+- 页面标题：仅第 1 页的 `0x0200624e` 渲染文本替换为 `"Cokee"`。实现挂钩 `appFw.so GOT[IntFormatter::format]`（`0x0377ad7c`）、`GOT[TextSprite::setString(uint32_t)]`（`0x0377af14`）、`GOT[TextSprite::setDictionary]`（`0x0377b354`），兼容两种调用顺序及 4 寄存器参数/返回值透传（`r0..r3`）。
+- 开机加载硬约束（`a0ddbda` 修复）：使用 `pthread_mutex_t` + `pthread_self()` 状态表替代 `__thread`（禁止生成 `PT_TLS` / `__tls_get_addr`）；`libOb5.so` 中的 `TextSprite::setString*` 优先查找五代改名符号（`...EPLB` / `...FI`）且严禁回落 `RTLD_DEFAULT`（防止误调四代 `libObj.so`）。
 - 这些 My Menu 槽位值确认是小型菜单项 ID（不是 `0x0200xxxx` 标题资源 ID）；后续要加新项，需要先为新项取得可用 ID，并确保菜单描述表/分组表认识它。
 
 ## 9. 关于“电子后帘”与快门的结论

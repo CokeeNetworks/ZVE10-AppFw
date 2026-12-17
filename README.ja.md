@@ -60,7 +60,9 @@
 | **Creative Look PP 合成 / 物理キー / 自撮り / E マウント** | ✅ 統合済み | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B PP 合成、天面 Still/Movie/S&Q ＆ W/T ズーム、180° 自撮り OSD XOR、E マウント/レンズ補正自動（`0x40a1..a3`） |
 | **システム電子音 / シャッター音 & テーマ重ね合わせ** | ✅ 統合済み | `GOT[fopen]` で `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin` にマップ。`apply_theme_overlay.py` で無損失適用・`--revert` 復元 |
 | **カメラ内フォーマット & USB UVC / HDMI / IEM 抑制** | ✅ 統合済み | `Fsys_FormatV2` 安全ブリッジ、USB UVC/UAC ストリーミング、Micro-HDMI 同期・Clean HDMI（`hdmi_clean_output`）、IEM ポップアップ抑制（`hide_iem_nag`） |
-| **動画録画＆結合出力（`C*.MP4`）** | ✅ 実機検証済み | Gen 5 `0x02f9` Backup サブシステム分離、Gen 4 `0x18 B` `AudioInfo` ストライド適合（`err=0xb` 解消）、PrFILE2 `pf2_combine` による `Fsys_Combine` 結合実装で録画・保存完了（`f9b76a5`） |
+| **動画録画・結合・ShotMark** | ✅ 実機検証済み | Gen 5 `0x02f9` Backup 分離、Gen 4 `0x18 B` `AudioInfo` + WP TOCTOU スナップショット（空リング保護含む、`err=0xb` 解消）、PrFILE2 `Fsys_Combine`、`Fsys_Lock(fd)` 修正 |
+| **Cokee カスタムページ & 静音 `0x40e3`** | ✅ 実装済み / 検証待ち | `My Menu` 1 ページ目タイトルを `Cokee` へ書換（シャッター 4 項目プリセット）＆静音モードを `0x40e3` へ連携（`PT_TLS` / `libOb5.so` 改名シンボル修正済み） |
+| **初回 KV なし OOBE ウィザード表示** | ✅ 実装済み / 検証待ち | `oobe_on_fresh_kv=1`（既定）：起動時に `/setting/astra/g5_backup.kv` が存在しない場合 Gen 5 初期設定を表示し UI 準備フラグを設定 |
 | **WBI ウォームブートイメージ生成** | ⏸️ 延期中 | 動画録画の完結後に `nflasha5` `WBI1` 書込み検証を再開予定 |
 | **カスタムスキン / 色彩ワークフロー / 5GHz Wi-Fi & FTP** | 🔭 長期目標 | 録画・再生・設定永続化・電源断の基盤完成後に順次展開予定 |
 
@@ -79,7 +81,7 @@ flowchart TB
         Loader["appFwBoot_g4host.c\n16 MB 専用スタックコーディネータ · GOT/IPC ルーター"]
         Targets["target_qemu / target_real\nQEMU＆実機プラットフォームアダプタ"]
         CoreCfg["core_hook (W^X) / astra_config (astra.ini)"]
-        Bridges["モジュール別プロトコルブリッジ\nipc / isp / optics / input / media(fsys,dmm,avbbc) / backup / usb"]
+        Bridges["モジュール別プロトコルブリッジ\nipc / isp / optics / input / menu / media(fsys,dmm,avbbc) / backup / usb"]
         ObjShim["libObjShim.S\n最小互換シンボルスタブ"]
     end
 
@@ -112,11 +114,12 @@ flowchart TB
 | [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP・カラーモード変換、Creative Look（`FL`/`VV2`/`IN`/`SH`）→ `0x4066` 54B PP 合成、強制静止画起動パッチ |
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E マウントシャッター/レンズロック解除（PRM `0x0bd`/`0x235`）、`libMWF.so` シャドウ継承ブリッジ |
 | [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | 天面 Still/Movie/S&Q キー＆W/T ズーム、180° 自撮り OSD XOR、タッチ連動、`osal_msg_size`・100 フレーム正常リセット（`sched` 統合） |
-| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | メディア管理ディスパッチャ＆`mpr` ロック追跡。[fsys](src/g4host_bridge_fsys.h)（`Fsys_FormatV2`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) へ分割 |
-| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Gen 5 `0x02cf` 隔離 KV ストア（`GBK5` + CRC32 + 500ms 非同期デバウンス保存、ヒストグラム/Clean HDMI/IEM 既定値） |
+| `src/g4host_bridge_menu.h`（`testing`/`dev`） | Cokee カスタムメニュータイトル（`My Menu` 1 ページ目 `0x0200624e` → `"Cokee"`）、`libOb5.so` 改名シンボルの厳密解決（0 `__thread` / 0 `PT_TLS`） |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | メディア管理、`AudioInfo` ストライド/WP スナップショット＆ShotMark フック。[fsys](src/g4host_bridge_fsys.h)（`Fsys_FormatV2`/`Fsys_Combine`/`Fsys_Lock`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) |
+| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Gen 5 `0x02cf`/`0x02f9` 隔離 KV（`GBK5` + CRC32 + 500ms デバウンス、OOBE 起動判定、Cokee 4B 既定値＆書込コールバック） |
 | [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC ストリーミングブリッジ、ConflictLock 待機、キーキャッシュ＆Micro-HDMI 同期 |
 | [src/libObjShim.S](src/libObjShim.S) | Gen 5 依存の最小 ELF 互換スタブライブラリ |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | ソニー独自バイナリ不要のホスト C 単体テスト（51 項目：IPC・設定・DMM・KV・音声パス・連写修正等を検証） |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | ソニー独自バイナリ不要のホスト C 単体テスト（51 項目：IPC・設定・DMM・KV・音声・連写・メニュー・OOBE 等を検証） |
 
 ---
 
@@ -142,84 +145,100 @@ ZVE10-AppFw/
 
 ---
 
-## クイックスタート（開発者ワークフロー）
-
-### 前提依存と上流クレジット
+## 前提依存と上流クレジット
 
 | リソース / コンポーネント | 上流ソース | ローカル規約 / 用途 |
 | :--- | :--- | :--- |
-| **ZV-E10 2.03 公式ファームウェア** | [Sony 公式ダウンロード](https://www.sony.com/electronics/support/e-mount-body-zv-e-series/zv-e10/downloads) | 各自で `Update_ZVE10V203.dmg` を用意し `nflasha15.bin` を抽出 |
+| **ZV-E10 2.03 公式ファームウェア** | [Sony 公式ダウンロード](https://www.sony.com/electronics/support/e-mount-body-zv-e-series/zv-e10/downloads) | 各自で `Update_ZVE10V203.dmg` または実機ダンプから `nflasha15.bin` を用意 |
 | **Sony Linux カーネルソース** | [linux-kernel.tar.gz](https://prodgpl.blob.core.windows.net/download/DI/ZV-E10_Ver.2.02/linux-kernel.tar.gz) | `work/linux-kernel.tar.gz`（QEMU 用カーネルビルド） |
 | **QEMU 11.1.2 & ツールチェーン** | [qemu-11.1.2.tar.xz](https://download.qemu.org/qemu-11.1.2.tar.xz) / [Bootlin armv7-eabihf 2020.08-1](https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--glibc--stable-2020.08-1.tar.bz2) | `-M zve10` エミュレーション環境構築用 |
-| **ホストツールチェーン** | [`uv`](https://docs.astral.sh/uv/)（`ziglang`、`pyelftools`、`pyusb` 等を自動取得） | ホスト側 `uv` + WSL2（`e2fsck`/`debugfs`/QEMU 用） |
+| **ホストツールチェーン** | [`uv`](https://docs.astral.sh/uv/)（`ziglang`、`pyelftools`、`pyusb` 等を自動取得） | ホスト側 `uv` + WSL2 / Linux（`e2fsck`/`debugfs`/QEMU 用） |
 | **ベース移植上流リポジトリ** | [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | 本プロジェクトが継承するオリジナルの GPLv3 上流基盤 |
 | **USB / Camtool スイート** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Jiritsu/MSC オンラインデバッグ＆パッチ注入（`tools/flash/camtool/` に同梱） |
 | **Fastboot 書き込みアーキテクチャ** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse 書き込み・Darwin `0x16` キープアライブ（`tools/flash/toolkit_fastboot/`） |
 | **QEMU / 解析 / LUT 研究** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu) · [chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu) · [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) · [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | `-M zve10` マシンモデル、ファーム展開、カスタム LUT・クリエイティブルック研究 |
 
-### Step 1：ベースラインファームウェア入力の準備
+---
 
-[docs/firmware-extraction.md](docs/firmware-extraction.md) に従いローカル `firmware/` 配下へファイルを配置して実行します：
+## 🤖 AI エージェント向け自律ビルド・パッケージング・デプロイ手順（For AI Agents）
 
-```powershell
-uv run python tools/build/prepare_inputs.py `
-  --gen4-image firmware/backup/nflasha15.bin `
-  --gen5-root <展開済み_ZV1M2_ルートディレクトリ>
+> [!IMPORTANT]
+> **外部 AI コーディングエージェント（Claude Code / Codex / Cursor / Gemini CLI 等）向け仕様**。
+> バージョン選定・ビルド・検証・実機書き込みでは本セクションの判断基準と Stage 0–6 ゲートを厳守し、ベースライン推測や無断書き込みを禁止します。
+
+### 1. 絶対遵守ガードレール
+
+1. **先に Skill を読む**: [`.agents/skills/zve10-astra-overview/SKILL.md`](.agents/skills/zve10-astra-overview/SKILL.md) および作業に応じた [`zve10-astra-porting`](.agents/skills/zve10-astra-porting/SKILL.md) / [`zve10-astra-qemu`](.agents/skills/zve10-astra-qemu/SKILL.md) を参照する。
+2. **パーティション・NVRAM 保護**: `nflasha3` / `nflasha7` / **`nflasha5` `0x2C000` (`WBI1`)** の変更は厳禁（書込対象は `nflasha15` `314,572,800 B` のみ）。C/H コードで `/setting/BACKUP.BIN` を読み書き・削除しないこと（Gen 5 設定は `/setting/astra/g5_backup.kv` に隔離）。
+3. **ELF ABI & シンボル分離ゲート**:
+   - `src/` で `__thread` / `_Thread_local` 使用禁止（`PT_TLS` / `__tls_get_addr` / `R_ARM_TLS_DTPMOD32` が入り起動不能になるため `build_appfwboot.py` がビルド時強制検査）。
+   - `libOb5.so` の同一 Hash 改名シンボルに `dlsym(RTLD_DEFAULT, ...)` を使わない（`manifests/rename_plan.json` を確認し `libOb5.so` ハンドルから解決）。
+   - `e_flags=0x05000002`、`<= GLIBC_2.4`、`src/appFwBoot_g4host.c < 5500` 行を維持する。
+4. **Git 非汚染・書込許可**: `firmware/`、`build_out/`、`release_builds/` 等をステージしない。実機 `--flash` 前には純正 `nflasha15.bin` + `nflasha5.bin` バックアップ存在確認とユーザー承認を必須とする。
+
+### 2. ブランチ・ファームウェア・ターゲット選択基準
+
+```text
+dev（開発中） ─(単体テスト+ELFゲート合格)─▶ testing（実機検証待ち） ─(実機合格)─▶ main（検証済み安定版 + Tag）
 ```
 
-### Step 2：ライブラリ前処理とシムのクロスコンパイル
+| 選択対象 | 基準 | 判定仕様 / 備考 |
+| :--- | :--- | :--- |
+| **Git ブランチ** | **`main`**：実機検証済み安定版（`v0.6.0-verified` / `f9b76a5`）<br>**`testing`**：ホストテスト合格・実機待ち（`9d68a6e` 等）<br>**`dev`**：日常開発・統合ブランチ | 安定版ビルドは既定で `main`、最新検証用は `testing`、開発作業は `dev` |
+| **Gen 4 `/usr` (`nflasha15.bin`)** | **ZV-E10 Ver 2.03**、`314,572,800 B`（SHA-256 `cb15bc410800add6ad605a3433773c7a287703140c85b1b2939192976240bc60`） | 内部 `/lib/libObj.so` SHA-256 は `bc0deb2f0e94218752e42ce6f5a3576d7456971eb63fbde705ffbd9b3a7fdeea` |
+| **`libIMDB.so` (`--variant`)** | `dump`：`37,044 B`（実機抽出）；`fw`：`37,204 B`（公式 DMG 抽出） | 既定は `manifests/prod_image_manifest.json` 準拠の `--variant dump` |
+| **Gen 5 ソース (`--gen5-root`)** | **ZV-1M2** 展開ルート | `appFw.so` `64,273,528 B`、`libOb5.so` `3,931,624 B`、`libmp5.so` `3,038,540 B`、`AdjChkConfig.so` `82,440 B`、`/share/app/` `232` ファイル |
+| **`build_appfwboot.py`** | 本番実機：**`--target real --no-ipc-probe`** | 解析用 `--target real` / サンドボックス `--target sandbox` / QEMU `--target qemu` / 全体検証 `--target all` |
+
+### 3. Stage 0 -> Stage 6 確定パイプライン
 
 ```powershell
-# 1. Gen 4 ホスト前処理 (im.elf リレー起動 + libMWF シャドウ継承 + libIMDB トリム; libObj.so は純正維持)
+# Stage 0 & 1: 環境確認・コンパイルゲート・ホストテスト (独自バイナリ不要)
+git status --short
+uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
+uv run --with pytest pytest tests -q
+wsl -e bash -c "cd \"$(wsl wslpath -a '$PWD')\" && gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media"
+
+# Stage 2 & 3: 入力抽出・ホストパッチ・シンボル分離
+uv run python tools/build/prepare_inputs.py --gen4-image firmware/backup/nflasha15.bin --gen5-root <展開済み_ZV1M2_ルートディレクトリ>
 uv run python tools/build/patch_im_elf.py
 uv run python tools/build/patch_mwf_shadow.py
 uv run python tools/build/generate_hybrid_imdb.py --variant dump
-
-# 2. Gen 5 SONAME 書き換え＆等長同一 Hash シンボル分離
 uv run python tools/build/p2_patch_soname.py
 uv run python tools/build/batch_rename_g5.py
-
-# 3. スタブ＆世代間ブートローダーシムのクロスビルド (e_flags=0x05000002, GLIBC<=2.4)
 uv run --with ziglang python tools/build/build_libobjshim.py
-uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target all
-# 実機リリース時は IPC probe ログ負荷を抑えるため以下を推奨：
-# uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe
+uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --target real --no-ipc-probe
+
+# Stage 4: 300 MB ext2 イメージ構築＆厳格オフライン監査 (失敗時は即停止)
+uv run --with pyelftools python tools/build/build_prod_image.py --output build_out/nflasha15_astra_prod.bin
+uv run --with pyelftools python tools/build/verify_prod_image.py --image build_out/nflasha15_astra_prod.bin
+
+# Stage 6: 保護カウンタ初期化・予行演習・承認済み差分フラッシュ
+uv run --with pyusb --with libusb-package --with pycryptodome python tools/flash/camtool/cam.py sh `
+  "> /log/astra/boot.log && echo 0 > /setting/astra/fail_v2 && rm -rf /tmp/astra* /setting/astra/disable"
+uv run --with pyusb --with libusb-package python tools/flash/probe_state.py
+uv run --with pyusb --with libusb-package python tools/flash/check_image.py
+uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
+  --image build_out/nflasha15_astra_prod.bin --diff-from firmware/backup/nflasha15.bin --dry-run
+uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
+  --image build_out/nflasha15_astra_prod.bin --diff-from firmware/backup/nflasha15.bin --flash
 ```
 
-### Step 3A：ホスト単体テストの実行（独自バイナリ不要）
+---
 
-ソニー独自バイナリなしで 47 項目の C 単体テストおよび Python スモーク回帰テストを実行できます：
+## 🧑‍💻 開発者向け詳細ガイド（準備〜実機デプロイ・復旧）
 
-```bash
-gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media
-uv run --with pytest pytest tests -q
-```
-
-### Step 3B：QEMU (`-M zve10`) Web UI でのメニュー・タッチ検証
-
-[docs/qemu-prerequisites.md](docs/qemu-prerequisites.md) に従い環境（デフォルト `~/zve10-qemu/work`、`ZVE10_QEMU_WORK` で変更可）を構築後：
-
-```powershell
-wsl -e bash tools/qemu/prepare_astra_qemu.sh
-.\tools\qemu\start-astra-web.ps1 -Port 8765 -OpenBrowser
-```
-
-### Step 3C：実機イメージの生成と安全な差分書き込み（開発者限定）
-
-実行前に必ず [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md) を熟読してください：
-
-```powershell
-# 1. 300 MB ext2 本番イメージの生成と整合性チェック
-uv run python tools/build/build_prod_image.py --output build_out/nflasha15_astra_prod.bin
-uv run python tools/build/verify_prod_image.py --image build_out/nflasha15_astra_prod.bin
-
-# 2. フィンガープリント確認 + 0x2C000 (WBI1) 保護付き差分フラッシュ
-uv run python tools/flash/check_image.py
-uv run python tools/flash/flash_robust.py `
-  --image build_out/nflasha15_astra_prod.bin `
-  --diff-from firmware/backup/nflasha15.bin `
-  --flash
-```
+1. **環境＆リポジトリ取得**：Windows + WSL2（`e2fsck`/`debugfs`）または Linux に [`uv`](https://docs.astral.sh/uv/) を導入。Fastboot（`18D1:4EE0`）書込時は [Zadig](https://zadig.akeo.ie/) で `libusbK` / `WinUSB` を適用します。安定版は **`main`**、検証候補は **`testing`**、開発は **`dev`** を利用：
+   ```powershell
+   git clone -b main https://github.com/CokeeNetworks/ZVE10-AppFw.git
+   cd ZVE10-AppFw
+   ```
+2. **バージョン選定**：カメラは **ZV-E10 2.03**（`nflasha15.bin` + `nflasha5.bin` を `firmware/backup/` へ退避）、Gen 5 は **ZV-1M2** 展開ルートを指定。通常ビルドは `--target real --no-ipc-probe`、`libIMDB` は実機ダンプ版なら `--variant dump`（公式アップデータ抽出なら `--variant fw`）。
+3. **ビルド＆検証**：上記 Stage 1–4 を実行。QEMU Web UI（[docs/qemu-prerequisites.md](docs/qemu-prerequisites.md)）は `--target qemu` ビルド後、`wsl -e bash tools/qemu/prepare_astra_qemu.sh` と `.\tools\qemu\start-astra-web.ps1 -Port 8765 -OpenBrowser` で起動できます。
+4. **実機デプロイ（2 通り）**：
+   - **方法 A（導入済み環境の高速更新）**：`build_out/appFwBoot_real.so` を `appFwBoot.so` にリネームしてカメラ側 `/usr/lib/appFwBoot.so`（必要に応じて `/tool/LeakTracer.so` も）へ上書き再起動。
+   - **方法 B（初回導入 / 全イメージ差分更新）**：`cam.py` で `fail_v2` リセット後、Pico 経由で `stage1.bin` を注入し、`probe_state.py` → `check_image.py` → `--dry-run` → `flash_robust.py --flash` を実行（詳細：[docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md)）。
+5. **SD 熱設定と復旧**：`/ASTRA/logs/version.txt` と `/ASTRA/astra.ini`（`testing`/`dev` で初回 KV なし OOBE 画面が進まない場合は `oobe_on_fresh_kv=0` に変更）。赤 LED 不点灯時は Fastboot で `restore_wbi_auto.py`、起動停止時は `extract_fat_logs.py --partitions all` + `analyze_boot_log.py`、純正復旧は `restore_factory_pure.py --fresh` を実行。
 
 ---
 
