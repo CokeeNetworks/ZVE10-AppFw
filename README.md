@@ -114,7 +114,7 @@ flowchart TB
 | [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP / 色彩模式映射、Creative Look（`FL`/`VV2`/`IN`/`SH`）→ `0x4066` 54B Picture Profile 合成与开机强制拍照补丁 |
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E 卡口物理快门/镜头卡口解锁（PRM `0x0bd`/`0x235`）与 MWF 影子继承桥接 |
 | [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | Vlog 顶部 Still/Movie/S&Q 键与 W/T 变焦杆、180° 自拍 OSD XOR、触控方向联动、`osal_msg_size` 与 100 帧健康复位（已合并原 `sched`） |
-| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | Cokee 自定义菜单页标题桥接（`My Menu` 第 1 页 `0x0200624e` 改为 `Cokee`），严格解析 `libOb5.so` 改名符号（0 `__thread` / 0 `PT_TLS`） |
+| `src/g4host_bridge_menu.h`（`testing`/`dev`） | Cokee 自定义菜单页标题桥接（`My Menu` 第 1 页 `0x0200624e` 改为 `Cokee`），严格解析 `libOb5.so` 改名符号（0 `__thread` / 0 `PT_TLS`） |
 | [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | 媒体管理核心调度、`AudioInfo` 步长/WP 快照与 ShotMark 钩子；拆分 [fsys](src/g4host_bridge_fsys.h)（`Fsys_FormatV2`/`Fsys_Combine`/`Fsys_Lock`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) |
 | [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | 五代 `0x02cf`/`0x02f9` 隔离 KV（`GBK5` + CRC32 + 500ms 防抖、OOBE 启动态判定、Cokee 4B 虚拟默认值与写回调） |
 | [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC 推流桥接、ConflictLock 等待、按键缓存与 Micro-HDMI 热插拔同步 |
@@ -181,11 +181,17 @@ ZVE10-AppFw/
 
 ### 2. AI 版本、基线与构建目标决策矩阵
 
-#### A. Git 分支选择
+#### A. Git 三分支流转模型与分支选择
+
+```text
+dev（正在开发 · 日常提交/AI 集成） ─(单测+门禁通过)─▶ testing（待真机实测 · 打包发测） ─(真机验收通过)─▶ main（已实测稳定版 + Tag）
+```
+
 | 分支名 | 定位 | AI 何时选用 |
 | :--- | :--- | :--- |
-| **`fix/g5-mpr-protocol-boot-still`** | 当前主线开发与最新真机发布分支 | **默认首选**：包含录像 `AudioInfo`/`Fsys_Combine`、ShotMark、`Cokee` 自定义页、OOBE 向导与开机 `PT_TLS` 修复等全部最新成果 |
-| **`main`** | 上游基线 / 阶段性合并归档分支 | 仅当需要对比早期纯净结构或做上游 PR 基线时使用 |
+| **`main`** | **已通过真机实测 · 稳定可用**（当前代码基线 `v0.6.0-verified` / `f9b76a5`：静态拍照、录像与 `Fsys_Combine` 合片已实测通过） | **构建稳定版默认首选**：用户未指明要测新特性时一律基于 `main` 构建与交付 |
+| **`testing`** | **已过宿主机单测与 ELF 门禁 · 待真机实测**（当前含 `9d68a6e` 开机修复、AudioInfo TOCTOU、ShotMark、`Cokee` 页面、静音 `0x40e3` 与 OOBE） | 当用户要求编译最新待测包、打包 `testing` 组件给测试人员或排查待验收问题时使用 |
+| **`dev`** | **正在开发 · 日常活跃集成分支**（新功能开发、实验性逆向与临时 `feat/*`/`fix/*` 分支从此处切出并合回） | 进行代码研发、接收/整理新补丁与跑单测时在 `dev` 工作，收敛过测后再合入 `testing` |
 
 #### B. 输入固件基线版本与变体选择
 | 资产 | 期望基线与精确判据 | 选型规则与异常处理 |
@@ -297,9 +303,14 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
    ```powershell
    powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
    ```
-3. **克隆仓库（建议使用最新真机分支）**：
+3. **克隆仓库（按目标选择分支）**：
    ```powershell
-   git clone -b fix/g5-mpr-protocol-boot-still https://github.com/CokeeNetworks/ZVE10-AppFw.git
+   # 1) 稳定版（已通过真机实测，推荐默认）：
+   git clone -b main https://github.com/CokeeNetworks/ZVE10-AppFw.git
+   # 2) 参与最新特性真机测试（待实测候选版）：
+   # git clone -b testing https://github.com/CokeeNetworks/ZVE10-AppFw.git
+   # 3) 参与日常研发与提交代码（开发主分支）：
+   # git clone -b dev https://github.com/CokeeNetworks/ZVE10-AppFw.git
    cd ZVE10-AppFw
    ```
 4. **若需刷机 / USB 救砖，提前准备硬件与驱动**：
@@ -310,7 +321,7 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 
 | 你要选什么 | 推荐选择 | 什么时候选别的 |
 | :--- | :--- | :--- |
-| **Git 分支** | **`fix/g5-mpr-protocol-boot-still`**（包含最新录像/ShotMark/Cokee 菜单/OOBE 与开机修复） | `main` 仅作为旧基线留档，日常测试勿用 `main` |
+| **Git 分支** | **`main`**（已通过真机实测稳定版 `v0.6.0-verified`） | 测最新候选功能（Cokee 页/OOBE/ShotMark）切 **`testing`**；日常写代码研发切 **`dev`** |
 | **相机本体固件** | **ZV-E10 官方 Ver 2.03**（需确保 `nflasha15.bin` 来自 2.03 基线） | 相机低于 2.03 请先官方升级到 2.03，再备份 `nflasha15` 与 `nflasha5` |
 | **五代移植源固件** | **ZV-1M2 官方固件解包目录** | 当前仓库偏移/签名均针对 ZV-1M2，不要直接替换成 ZV-E10M2 / A7M4 |
 | **`libIMDB` 版本 (`Patch` 脚本)** | `--variant dump`（真机导出 `37,044 B` 版） | 只有手头拿的是官方 `Update_ZVE10V203.dmg` 解出的 `37,204 B` 版时才换 `--variant fw` |
