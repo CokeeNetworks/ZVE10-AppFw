@@ -121,6 +121,21 @@ ZVE10-AppFw\
 
 > **注**：WBI 热启动镜像写入（`make_wbi`）已排期延后至录像等核心闭环完成后再统一联调，日常测试请勿手动触发。
 
+### 5.1 SD 卡危险功能开关（safe gate，防变砖）
+
+4 代原厂 UI 已被删除，`ASTRA_FALLBACK` 的“回退四代 UI”路径无效（回退了也是黑屏）。
+为防止新功能早期崩溃导致无限重启，容易崩溃的实验性功能改为 **SD 卡开关**控制：
+
+- 开关文件：**`/mnt/sd/ASTRA/cfg/risky_on`**（空文件即可，存在=开）
+- 存在 → 加载：Cokee MyMenu 标题钩子（`g4menu_install_hooks`）、OOBE 放行（`g5_should_allow_fresh_kv_oobe`）
+- 不存在 / **拔掉 SD 卡** → 安全模式：跳过上述功能，并**复位 `/setting/astra/fail_v2` 计数**继续启动 5 代
+- 若开了开关后崩溃：拔掉 SD 卡开机即可安全启动（不会卡在 fail 计数 / 无效四代回退里）
+
+时序细节：开机 +3s 的 `Application_System_Init` 阶段内核还没枚举 SD（mount 返回 ENXIO），
+所以早期的开关判定必然是 OFF；由 `real_heartbeat_thread` 在 +10s 心跳里重试
+（`/dev/mmca1` 只读挂载到 `/mnt/sd`）——若读到开关文件就补装菜单钩子。
+日志关键字：`ASTRA_SDGATE`。
+
 ---
 
 ## 6. 常见故障自愈指南 (Troubleshooting)

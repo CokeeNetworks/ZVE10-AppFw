@@ -1060,6 +1060,10 @@ static uintptr_t get_module_base_maps(const char *name)
 #include "g4host_bridge_backup.h"
 #include "g4host_bridge_menu.h"
 
+static uintptr_t g_astra_menu_app_base = 0u;
+static uintptr_t g_astra_menu_ob5_base = 0u;
+static volatile int g_astra_menu_hooks_installed = 0;
+
 static volatile int g_oobe_pcm_logged = 0;
 static volatile int g_oobe_scr0039_logged = 0;
 static volatile int g_oobe_boot_phase_done = 0;
@@ -1072,7 +1076,8 @@ static int g5_should_allow_fresh_kv_oobe(void)
     if (cached >= 0) {
         return cached;
     }
-    int allow = (g4astra_cfg_get_oobe_on_fresh_kv() != 0 &&
+    int allow = (g4astra_sd_gate_enabled() != 0 &&
+                 g4astra_cfg_get_oobe_on_fresh_kv() != 0 &&
                  g4backup_was_store_present_at_boot() == 0) ? 1 : 0;
     int expected = -1;
     if (__atomic_compare_exchange_n(&g_oobe_allow_latched, &expected, allow,
@@ -3251,7 +3256,14 @@ static void *astra_thread(void *unused)
         g4backup_set_hide_iem_nag_default(g4astra_cfg_get_hide_iem_nag());
         g4backup_install_hooks(app_base, v30_mp5_base);
         g4backup_set_write_cb(g5_backup_write_cb);
-        g4menu_install_hooks(app_base, v30_ob5_base);
+        g_astra_menu_app_base = app_base;
+        g_astra_menu_ob5_base = v30_ob5_base;
+        if (g4astra_sd_gate_enabled()) {
+            g4menu_install_hooks(app_base, v30_ob5_base);
+            g_astra_menu_hooks_installed = 1;
+        } else {
+            logf_("ASTRA_SDGATE: 安全模式：跳过 Cokee 菜单标题钩子（SD 开关未开），待心跳期 SD 可读时再试");
+        }
         if (g5_should_allow_fresh_kv_oobe()) {
             logf_("BOOT_OOBE: 启动时 g5_backup.kv 不存在且 oobe_on_fresh_kv=1，本次进入五代开机向导 (OOBE) 模式（放行向导屏，禁用 BOOT_BYPASS / BOOT_MENU_FALLBACK / WIZARD_BYPASS）");
         }
@@ -5323,6 +5335,7 @@ int Application_System_Init(void *arg)
         }
     }
     g4astra_cfg_init(ASTRA_INI_PATH);
+    (void)g4astra_sd_gate_init();
 
     if (access(DISABLE_PATH, F_OK) == 0)
         return fallback_g4("disable 标志存在");
@@ -5330,7 +5343,11 @@ int Application_System_Init(void *arg)
     int fails = read_int(FAILCNT_PATH, 0);
     __atomic_store_n(&g_boot_prev_fails, fails, __ATOMIC_RELEASE);
     if (fails >= ASTRA_MAX_FAIL) {
-        if (g4astra_cfg_get_no_fallback() != 0 || access(NO_FALLBACK_PATH, F_OK) == 0) {
+        if (g4astra_sd_gate_enabled() == 0) {
+            logf_("ASTRA_SDGATE: 安全模式（SD 开关未开）忽略历史失败计数=%d，复位计数继续启动五代", fails);
+            write_int(FAILCNT_PATH, 0);
+            fails = 0;
+        } else if (g4astra_cfg_get_no_fallback() != 0 || access(NO_FALLBACK_PATH, F_OK) == 0) {
             logf_("ASTRA_WARN: 历史失败计数=%d 达到上限，检测到 %s 调试标志，复位计数继续拉起五代",
                   fails, NO_FALLBACK_PATH);
             write_int(FAILCNT_PATH, 0);

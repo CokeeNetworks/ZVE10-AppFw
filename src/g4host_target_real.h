@@ -1036,6 +1036,20 @@ static void *real_heartbeat_thread(void *unused)
     for (unsigned i = 0; i < 3; i++) {
         sleep(points[i].wait_s);
         if (!g_astra_running) break;
+        /* SD 卡在 +3s 的 Application_System_Init 阶段尚未就绪，SD 开关迟到的重试判定在这里做 */
+        if (!__atomic_load_n(&g_astra_menu_hooks_installed, __ATOMIC_ACQUIRE) &&
+            g_astra_menu_app_base != 0u) {
+            if (g4astra_sd_gate_enabled() == 0) {
+                (void)g4astra_sd_gate_init();
+            }
+            if (g4astra_sd_gate_enabled() != 0) {
+                logf_("ASTRA_SDGATE: HB 重试判定 SD 开关已可读 -> 安装 Cokee 菜单标题钩子");
+                g4menu_install_hooks(g_astra_menu_app_base, g_astra_menu_ob5_base);
+                __atomic_store_n(&g_astra_menu_hooks_installed, 1, __ATOMIC_RELEASE);
+            } else {
+                logf_("ASTRA_SDGATE: HB 重试 SD 开关仍不可用，保持安全模式");
+            }
+        }
         if (__atomic_load_n(&g4astra_sd_synced, __ATOMIC_ACQUIRE) == 0 &&
             access("/mnt/sd", R_OK | X_OK) == 0) {
             struct stat st_sd, st_mnt;

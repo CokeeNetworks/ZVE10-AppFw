@@ -57,6 +57,7 @@
 | **静态照片回放预览** | ✅ 真机已验证 | `6000×4000` 正常打开；部分滑动缩略图 DMM 池将在独立分支逐项验证，避免破坏主回放 |
 | **五代 `0x02cf` 隔离设置持久化** | ✅ 已合入实测 | `/setting/astra/g5_backup.kv` 实现 `GBK5` + CRC32 + 500ms 异步合并防抖落盘（**绝不触碰原厂 `BACKUP.BIN`**） |
 | **SD 卡热配置（`astra.ini`）与自动导日志** | ✅ 已合入实测 | 支持 26 项运行配置同步至 `/ASTRA/astra.ini`（EFCS、静音电子后帘 `silent_shutter`、`cont_hi_plus`、防闪烁 `0x4116`、首次无 KV 向导 `oobe_on_fresh_kv` 等）并自动导出 `/log/astra/*` 至 `/ASTRA/logs/` |
+| **SD 卡危险功能开关（safe gate）** | ✅ 新增 | SD 卡 `/ASTRA/cfg/risky_on` 存在才加载 Cokee 菜单标题钩子/OOBE；拔卡即安全模式（自动复位 fail_v2），防变砖 |
 | **创意外观 PP 合成与硬件按键 / 翻转屏 / E 卡口** | ✅ 已合入实测 | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B 硬件 PP、顶部 Still/Movie/S&Q 与 W/T 变焦杆、180° 自拍 OSD XOR、E 卡口快门/镜头解锁及镜头补偿自动（`0x40a1..a3`） |
 | **全系统提示音 / 快门音 & 主题叠加工具** | ✅ 已合入实测 | `GOT[fopen]` 映射 `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`；`apply_theme_overlay.py` 支持音效/主题无损叠加与 `--revert` 回退 |
 | **机内格式化 & USB UVC / HDMI / IEM 弹窗** | ✅ 已合入实测 | 桥接 `Fsys_FormatV2`（A 盘安全护栏）、USB UVC/UAC 推流、Micro-HDMI 同步与 Clean HDMI（`hdmi_clean_output`）、抑制 IEM 弹窗（`hide_iem_nag`） |

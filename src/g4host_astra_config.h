@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -102,6 +103,64 @@ static g4astra_cfg_t   g4astra_cfg = {
     0u       /* synced_from_sd */
 };
 static volatile int g4astra_sd_synced = 0;
+
+/* =========================================================================
+ * SD 卡危险功能开关（safe gate）
+ *
+ * 4 代原厂 UI 已删除，ASTRA_FALLBACK 的“回退四代 UI”路径早已无效，
+ * 一旦新功能在启动早期崩溃就会无限重启（变砖）。
+ *
+ * 方案：把容易造成启动崩溃的实验性功能（Cokee MyMenu 标题钩子、OOBE 放行）
+ * 放在 SD 卡开关之后：
+ *   - 文件 <SD>/ASTRA/cfg/risky_on 存在 → 加载这些功能；
+ *   - 不存在 / 拔掉 SD 卡 → 全部跳过（安全模式），并复位 fail_v2 计数；
+ * 若开启后崩溃，拔掉 SD 卡重新开机即可安全启动。
+ *
+ * 启动早期 4 代系统未把 SD 挂到 Linux VFS（Sony 用私有 PrFILE2 访问 A: 盘），
+ * 这里自行用 mount() 把 /dev/mmca1 以只读方式挂到 /mnt/sd 后再检查开关文件。
+ * ========================================================================= */
+#define G4ASTRA_SD_GATE_FILE "/mnt/sd/ASTRA/cfg/risky_on"
+
+static volatile int g4astra_sd_gate_state = -1; /* -1=未判定, 0=off, 1=on */
+
+static inline int g4astra_sd_gate_init(void)
+{
+    int on = 0;
+    int a0 = access(G4ASTRA_SD_GATE_FILE, F_OK);
+    if (a0 == 0) {
+        on = 1;
+    } else {
+        int da = access("/dev/mmca1", F_OK);
+        if (da == 0) {
+            (void)mkdir("/mnt/sd", 0777);
+            errno = 0;
+            int mrc = mount("/dev/mmca1", "/mnt/sd", "vfat",
+                            MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOATIME, NULL);
+            int me = errno;
+            int a1 = (mrc == 0) ? access(G4ASTRA_SD_GATE_FILE, F_OK) : -1;
+            if (a1 == 0) {
+                on = 1;
+            }
+            logf_("ASTRA_SDGATE: mount /dev/mmca1 -> %d errno=%d; file_after=%d",
+                  mrc, me, a1);
+        } else {
+            logf_("ASTRA_SDGATE: no /dev/mmca1 (access=%d errno=%d)", da, errno);
+        }
+    }
+    __atomic_store_n(&g4astra_sd_gate_state, on, __ATOMIC_RELEASE);
+    logf_("ASTRA_SDGATE: SD switch %s -> %s", G4ASTRA_SD_GATE_FILE,
+          on ? "ON (load risky features)" : "OFF (safe mode: skip risky features)");
+    return on;
+}
+
+static inline int g4astra_sd_gate_enabled(void)
+{
+    int v = __atomic_load_n(&g4astra_sd_gate_state, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        return g4astra_sd_gate_init();
+    }
+    return v;
+}
 
 static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
 {
