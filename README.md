@@ -132,7 +132,8 @@ ZVE10-AppFw/
 │   ├── build/                # 输入准备、等长同 Hash 符号重命名、补丁、主题叠加与 300 MB ext2 打包校验
 │   ├── diag/                 # 真机 boot.log 自动诊断与异常分析脚本
 │   ├── qemu/                 # QEMU (-M zve10) initramfs 打包、软光栅与 Web 触控控制台
-│   └── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保护差量刷写与救砖工具
+│   ├── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保护差量刷写与救砖工具
+│   └── cam_agent/            # 相机端 LD_PRELOAD agent（TCP 7777 命令通道）：源码/预编译/客户端/文档
 ├── tests/                    # Python 回归、配置键冒烟检查与构建/刷写单测套件
 ├── manifests/                # prod_image_manifest.json、rename_plan.json 等确定性清单
 ├── docs/                     # 架构图、工程公理、固件提取、QEMU 搭建与真机刷写手册
