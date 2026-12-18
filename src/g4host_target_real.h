@@ -564,6 +564,8 @@ static int                           g_g5_appfw_in_cb_ids[G5_APPFW_IN_MAX_SLOTS]
 static volatile uint32_t             g_g5_appfw_in_slot_cnt = 0;
 static volatile uint32_t             g_g5_appfw_in_ev_cnt = 0;
 static volatile int                  g_g5_appfw_has_kuru_left = 0;
+static volatile uint32_t             g_g5_appfw_dial_sub_mask = 0u;
+static volatile uint32_t             g_g5_in_dial_raw_cnt = 0u;
 static volatile int                  g_g5_appfw_has_mode_key = 0;
 static volatile int                  g_g5_appfw_has_tele_key = 0;
 static volatile int                  g_g5_appfw_has_wide_key = 0;
@@ -609,6 +611,27 @@ static inline int g5_is_high_freq_dial_code(uint32_t code)
             (code >= 0x10000000u && code <= 0x10000004u) ||
             code == 0x02d2u || code == 0x02d3u || code == 0x02d4u ||
             code == 0x02e1u || code == 0x02e7u || code == 0x02e9u);
+}
+
+static inline uint32_t g5_dial_sub_bit(uint32_t code)
+{
+    switch (code) {
+    case 0x10000000u: return (1u << 0);
+    case 0x10000001u: return (1u << 1);
+    case 0x10000002u: return (1u << 2);
+    case 0x10000003u: return (1u << 3);
+    case 0x10000004u: return (1u << 4);
+    case 0x10000011u: return (1u << 5);
+    case 0x10000016u: return (1u << 6);
+    case 0x10000017u: return (1u << 7);
+    case 0x02d2u:     return (1u << 8);
+    case 0x02d3u:     return (1u << 9);
+    case 0x02d4u:     return (1u << 10);
+    case 0x02e1u:     return (1u << 11);
+    case 0x02e7u:     return (1u << 12);
+    case 0x02e9u:     return (1u << 13);
+    default:          return 0u;
+    }
 }
 
 static void g5_appfw_in_dispatch(unsigned slot, int ch, void *ev_ptr)
@@ -687,6 +710,10 @@ static int g5_hook_appfw_in_set_keylist(void *self, int cb_id, const void *list,
         int pos = 0;
         for (int i = 0; i < count; i++) {
             const uint32_t *ent = (const uint32_t *)((const uint8_t *)list + (size_t)i * 12u);
+            uint32_t db = g5_dial_sub_bit(ent[0]);
+            if (db != 0u) {
+                __sync_fetch_and_or(&g_g5_appfw_dial_sub_mask, db);
+            }
             if (ent[0] == 0x10000000u) {
                 g_g5_appfw_has_kuru_left = 1;
             } else if (ent[0] == 0x01c0u) {
@@ -706,6 +733,8 @@ static int g5_hook_appfw_in_set_keylist(void *self, int cb_id, const void *list,
                 }
             }
         }
+        logf_("G5_IN_DIAL_SUBMASK: cb=%d mask=0x%x", cb_id,
+              (unsigned)__atomic_load_n(&g_g5_appfw_dial_sub_mask, __ATOMIC_RELAXED));
     }
     return g_orig_g5_in_set_keylist ? g_orig_g5_in_set_keylist(self, cb_id, list, count) : 0;
 }
@@ -746,6 +775,18 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
         logf_("G5_IN_ALL_RAW[#%u ch=%d]: code=0x%08x st=%d prev=0x%x ex=0x%x rep=%u tp=(%d,%d)",
               cnt, ch, ev->event_code, ev->status, ev->prev_status, ev->ex_info, ev->repeat,
               (int)ev->tp_x, (int)ev->tp_y);
+    } else {
+        uint32_t db = g5_dial_sub_bit(ev->event_code);
+        int is_sub = (db != 0u) && ((__atomic_load_n(&g_g5_appfw_dial_sub_mask, __ATOMIC_RELAXED) & db) != 0u);
+        uint32_t dcnt = __sync_add_and_fetch(&g_g5_in_dial_raw_cnt, 1u);
+        if (dcnt <= 24u || (dcnt % 200u) == 0u) {
+            logf_("G5_IN_DIAL_RAW[#%u ch=%d]: code=0x%08x st=%d prev=0x%x sub=%d",
+                  dcnt, ch, ev->event_code, ev->status, ev->prev_status, is_sub);
+        }
+        if (db != 0u && !is_sub &&
+            g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
+            g5_inject_raw_infra_event(ev->event_code, ev->status, ev->prev_status);
+        }
     }
 
     if (g4disp_update_panel_flip_flags(&g_real_osd_rot, ev->event_code, ev->status)) {
@@ -756,12 +797,6 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
               ev->event_code, ev->status, g_real_osd_rot.flip_flags,
               g_real_osd_rot.baseline_rot, g_real_osd_rot.last_out_rot,
               (unsigned)d0, (unsigned)d1);
-    }
-
-    /* 若 appFw 原生 SetEventKeyList 未订阅 KURU_LEFT (0x10000000)，由诊断全键回调转发至 appFw */
-    if (!g_g5_appfw_has_kuru_left && ev->event_code == 0x10000000u &&
-        g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
-        g5_inject_raw_infra_event(ev->event_code, ev->status, ev->prev_status);
     }
 
     /* ZV-E10 顶部 Still/Movie/S&Q 模式键与 W/T 变焦杆转发 */
@@ -1049,6 +1084,9 @@ static void *real_heartbeat_thread(void *unused)
             } else {
                 logf_("ASTRA_SDGATE: HB 重试 SD 开关仍不可用，保持安全模式");
             }
+        }
+        if (g_astra_menu_app_base != 0u) {
+            g4menu_sync_emount_shutter_visibility(g_astra_menu_app_base, g4astra_cfg_get_unlock_emount());
         }
         g4usb_try_install_ptp_model_spoof_hooks();
         g4usb_try_install_ble_adv_spoof_hook();

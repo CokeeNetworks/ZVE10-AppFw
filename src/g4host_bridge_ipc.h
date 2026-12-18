@@ -214,7 +214,7 @@ static inline int g5_sanitize_pid_4049_nolens_lock(uint8_t *buf, uint32_t sz, ui
     return 1;
 }
 
-/* 规范化 NID 0x2040 (NID_GAIN): 越界 gain_idx 钳位至 [0x07, 0x2f] 且清零 mode_flag */
+/* 规范化 NID 0x2040 (NID_GAIN): 越界 gain_idx 钳位至 [0x07, 0x2f]；仅非法 mode_flag (>1) 时归零 */
 static inline int g5_normalize_nid_2040_gain_inplace(
     uint8_t *buf, uint32_t sz,
     uint8_t *out_raw_idx, uint8_t *out_raw_flag, uint8_t *out_norm_idx)
@@ -227,12 +227,12 @@ static inline int g5_normalize_nid_2040_gain_inplace(
     }
     uint8_t raw_idx = buf[8];
     uint8_t raw_flag = buf[9];
-    if (raw_idx >= 0x07u && raw_idx <= 0x2fu && raw_flag == 0u) {
+    if (raw_idx >= 0x07u && raw_idx <= 0x2fu && raw_flag <= 1u) {
         return 0;
     }
     uint8_t norm_idx = (raw_idx < 0x07u) ? 0x07u : ((raw_idx > 0x2fu) ? 0x2fu : raw_idx);
     buf[8] = norm_idx;
-    buf[9] = 0u;
+    buf[9] = (raw_flag <= 1u) ? raw_flag : 0u;
     if (out_raw_idx != NULL)  *out_raw_idx  = raw_idx;
     if (out_raw_flag != NULL) *out_raw_flag = raw_flag;
     if (out_norm_idx != NULL) *out_norm_idx = norm_idx;

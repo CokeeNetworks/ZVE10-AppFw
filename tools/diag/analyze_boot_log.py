@@ -228,6 +228,7 @@ RE_G4_MENU_UNLOCK_SHUTTER = re.compile(
     r"efcs:(?P<efcs_from>\d+)->(?P<efcs_to>\d+)"
     r"(?:\s+rwl:(?P<rwl_from>\d+)->(?P<rwl_to>\d+)\s+af:(?P<af_from>\d+)->(?P<af_to>\d+))?\)"
 )
+RE_G4_MENU_VIS_WAIT = re.compile(r"G4_MENU_VIS_WAIT:\s*(?P<msg>.+)")
 RE_G4_MENU_HOOK_READY = re.compile(r"G4_MENU:\s*Cokee\s*自定义菜单标题钩子挂载完成")
 RE_G4_MENU_TITLE_OVERRIDE = re.compile(r"G4_MENU:\s*MyMenu\s*第\s*1\s*页标题覆写\s*->\s*'(?P<title>[^']*)'")
 RE_G4_MENU_CUSTOM_READY = re.compile(
@@ -589,6 +590,8 @@ def analyze_lines(
     g4_menu_title_overrides: list[str] = []
     g4_menu_shutter_unlocks: list[dict[str, Any]] = []
     g4_menu_warnings: list[dict[str, Any]] = []
+    vis_wait_count = 0
+    vis_wait_last: str | None = None
     efcs_writes: list[dict[str, Any]] = []
     shutter_type_writes: list[dict[str, Any]] = []
     rwl_writes: list[dict[str, Any]] = []
@@ -1715,6 +1718,12 @@ def analyze_lines(
             g4_menu_warnings.append({"line": lineno, "ts": ts, "message": m.group("msg").strip()})
             continue
 
+        m = RE_G4_MENU_VIS_WAIT.search(body)
+        if m:
+            vis_wait_count += 1
+            vis_wait_last = m.group("msg").strip()
+            continue
+
         m = RE_MENU_EFCS_WR.search(body)
         if m:
             efcs_writes.append({
@@ -2183,6 +2192,8 @@ def analyze_lines(
             "g4_menu_shutter_unlock_count": len(g4_menu_shutter_unlocks),
             "g4_menu_shutter_unlocks": g4_menu_shutter_unlocks,
             "g4_menu_warnings": g4_menu_warnings,
+            "vis_wait_count": vis_wait_count,
+            "vis_wait_last": vis_wait_last,
             "efcs_write_count": len(efcs_writes),
             "efcs_writes": efcs_writes,
             "shutter_type_write_count": len(shutter_type_writes),
@@ -2616,6 +2627,7 @@ def format_report(report: dict[str, Any]) -> str:
         or bool(msd["g4_menu_title_overrides"])
         or msd["g4_menu_shutter_unlock_count"] > 0
         or bool(msd["g4_menu_warnings"])
+        or msd.get("vis_wait_count", 0) > 0
         or msd["efcs_write_count"] > 0
         or msd["shutter_type_write_count"] > 0
         or msd["rwl_write_count"] > 0
@@ -2639,6 +2651,10 @@ def format_report(report: dict[str, Any]) -> str:
             f"RWL={msd['rwl_write_count']} | AF={msd['af_write_count']} | "
             f"CokeeCustom={msd['cokee_custom_write_count']}"
         )
+        if msd.get("vis_wait_count", 0) > 0:
+            out.append(
+                f"  VIS_WAIT: count={msd['vis_wait_count']} last={msd.get('vis_wait_last') or ''}"
+            )
         for u in msd["g4_menu_shutter_unlocks"][:5]:
             extra = (
                 f" rwl:{u['rwl_from']}->{u['rwl_to']} af:{u['af_from']}->{u['af_to']}"

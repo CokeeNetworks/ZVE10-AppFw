@@ -68,6 +68,10 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_APPFW_OFF_EFCS_VIS_BYTE            0x07435a68u /* 0x010f 电子前帘快门 (struct 0x07435a60+8, 2 选项) */
 #define G4MENU_APPFW_OFF_RWL_VIS_BYTE             0x07435a78u /* 0x0110 无镜头释放快门 (struct 0x07435a70+8, 2 选项) */
 #define G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE    0x07435a98u /* 0x0114 防闪烁拍摄 (struct 0x07435a90+8, 2 选项) */
+#define G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE      0x07436268u /* mid 0x051d 闪光模式 (struct 0x07436260+8, 7 选项) */
+#define G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE      0x0743627cu /* mid 0x051e 闪光补偿 (struct 0x07436274+8, 25 选项) */
+#define G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE  0x074362b4u /* mid 0x0520 无线闪光 (struct 0x074362ac+8, 2 选项) */
+#define G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE         0x074362f8u /* mid 0x0524 防红眼 (struct 0x074362f0+8, 2 选项) */
 
 /* appFw.so 阶段 3 菜单克隆原厂表与函数偏移 (来自 ZV-1M2 appFw.so 直接核对) */
 #define G4MENU_DESC_WORDS                         30u /* 0x78 bytes */
@@ -114,6 +118,7 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_APPFW_GOT_LOOK_UXC_NAMES           0x037bdefcu /* 原指 0x02dda568 (10x UXC ID) */
 #define G4MENU_APPFW_GOT_LOOK_OPT_META            0x037ad878u /* 原指 0x02ebf650 (9x 0x30B) */
 #define G4MENU_APPFW_OFF_LOOK_OPT_META            0x02ebf650u
+#define G4MENU_APPFW_OFF_LOOK_WIDGET_TBL          0x02ebf238u /* 原 10 项 widget ID 表 (0x6a3..0x6ac) */
 #define G4MENU_APPFW_OFF_LOOK_WIDGET_ID           0x0197db0cu /* cmp r1, #9 -> uint32_t widget_id */
 #define G4MENU_APPFW_OFF_CHANGE_LOOK_CMP10        0x0197e77cu /* cmp r4, #0xa (0x2c0a -> 0x2c0c) */
 #define G4MENU_APPFW_OFF_CHANGE_LOOK_CMP9         0x0197e782u /* cmp r4, #9   (0x2c09 -> 0x2c0b) */
@@ -134,19 +139,19 @@ typedef uintptr_t (*g4menu_int_formatter_format_fn_t)(uintptr_t r0, uintptr_t r1
 typedef uintptr_t (*g4menu_text_sprite_set_str_id_fn_t)(void *sprite, uint32_t str_id, uintptr_t r2, uintptr_t r3);
 typedef uintptr_t (*g4menu_text_sprite_set_str_cstr_fn_t)(void *sprite, const char *cstr);
 typedef uintptr_t (*g4menu_text_sprite_set_dict_fn_t)(void *sprite, void *dict, uintptr_t r2, uintptr_t r3);
-typedef uint32_t  (*g4menu_look_widget_id_fn_t)(void *self, uint32_t look_opt);
 typedef void (*g4menu_got_hook_cb_t)(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label);
 
 static g4menu_int_formatter_format_fn_t    g4menu_orig_int_formatter_format   = NULL;
 static g4menu_text_sprite_set_str_id_fn_t   g4menu_orig_text_sprite_set_str_id = NULL;
 static g4menu_text_sprite_set_str_cstr_fn_t g4menu_orig_text_sprite_set_str_cstr = NULL;
 static g4menu_text_sprite_set_dict_fn_t     g4menu_orig_text_sprite_set_dict   = NULL;
-static g4menu_look_widget_id_fn_t           g4menu_orig_look_widget_id         = NULL;
 static g4menu_got_hook_cb_t                 g4menu_custom_got_hook_cb          = NULL;
 
 static int               g4menu_cokee_title_enabled = 1;
 static volatile uint32_t g4menu_title_rewrite_logs  = 0u;
 static volatile uint32_t g4menu_emount_vis_logs     = 0u;
+static volatile uint32_t g4menu_emount_vis_zero_logs = 0u;
+static volatile uint32_t g4menu_flash_vis_logs      = 0u;
 static volatile uint32_t g4menu_cached_vis_val      = 1u;
 static uintptr_t         g4menu_app_base            = 0u;
 static g4menu_cokee_ops_t g4menu_cokee_ops          = { NULL, NULL, NULL, NULL, NULL };
@@ -167,6 +172,11 @@ static const uint32_t g4menu_fl23_look_uxc_names[12] = {
     G4MENU_STRID_LOOK_FL2, G4MENU_STRID_LOOK_FL3
 };
 static uint32_t g4menu_fl23_opt_meta[9u * 12u];
+static const uint32_t g4menu_fl23_look_widget_ids[12] = {
+    0x000006a3u, 0x000006a4u, 0x000006a5u, 0x000006a6u, 0x000006a7u,
+    0x000006a8u, 0x000006a9u, 0x000006aau, 0x000006abu, 0x000006acu,
+    G4MENU_LOOK_WIDGET_ID_FL, G4MENU_LOOK_WIDGET_ID_FL
+};
 
 typedef struct {
     int       used;
@@ -241,6 +251,8 @@ static inline void g4menu_reset_state_for_test(void)
     __atomic_store_n(&g4menu_cokee_title_enabled, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g4menu_title_rewrite_logs, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4menu_emount_vis_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4menu_emount_vis_zero_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4menu_flash_vis_logs, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4menu_cached_vis_val, 1u, __ATOMIC_RELEASE);
     g4menu_app_base = 0u;
     g4menu_custom_items_installed = 0;
@@ -259,7 +271,6 @@ static inline void g4menu_reset_state_for_test(void)
     g4menu_orig_text_sprite_set_str_id = NULL;
     g4menu_orig_text_sprite_set_str_cstr = NULL;
     g4menu_orig_text_sprite_set_dict = NULL;
-    g4menu_orig_look_widget_id = NULL;
     g4menu_custom_got_hook_cb = NULL;
 }
 
@@ -623,10 +634,8 @@ static inline int g4menu_install_custom_items(uintptr_t app_base)
 
 static uint32_t g4menu_hook_look_widget_id(void *self, uint32_t look_opt)
 {
-    if (look_opt == 10u || look_opt == 11u) {
-        return G4MENU_LOOK_WIDGET_ID_FL;
-    }
-    return g4menu_orig_look_widget_id ? g4menu_orig_look_widget_id(self, look_opt) : 0x23a7u;
+    (void)self;
+    return (look_opt < 12u) ? g4menu_fl23_look_widget_ids[look_opt] : 0x000023a7u;
 }
 
 static inline int g4menu_patch_fl23_bounds_checked(uint16_t *p_cmp10, uint16_t *p_cmp9, uint16_t *p_mov9, int do_mprotect)
@@ -711,17 +720,19 @@ static inline int g4menu_install_fl23_look_ui(uintptr_t app_base)
 #if defined(G4HOST_CORE_HOOK_H) && defined(__arm__)
     {
         uintptr_t wid_va = app_base + G4MENU_APPFW_OFF_LOOK_WIDGET_ID;
+        const uint32_t *src_wtbl = (const uint32_t *)(app_base + G4MENU_APPFW_OFF_LOOK_WIDGET_TBL);
         static const uint8_t exp_wid[8] = {
             0x09u, 0x29u, 0x80u, 0xb5u, 0x00u, 0xafu, 0x04u, 0xd8u
         };
-        if (memcmp((const void *)wid_va, exp_wid, 8u) == 0) {
-            g4menu_orig_look_widget_id = (g4menu_look_widget_id_fn_t)g4hook_make_thumb_trampoline_8(
-                wid_va, (void *)g4menu_hook_look_widget_id, "appFw:look_widget_id_0197db0c");
-            if (g4menu_orig_look_widget_id != NULL) {
+        if (memcmp((const void *)wid_va, exp_wid, 8u) == 0 &&
+            src_wtbl[0] == 0x000006a3u && src_wtbl[9] == 0x000006acu) {
+            g4hook_patch_thumb_jump((void *)wid_va, (void *)g4menu_hook_look_widget_id,
+                                    "appFw:look_widget_id_0197db0c");
+            if (*(const volatile uint32_t *)wid_va == 0xf000f8dfu) {
                 wid_ok = 1;
             }
         } else {
-            logf_("G4_MENU_WARN: look_widget_id (+0x%x) 前言不匹配，跳过挂钩",
+            logf_("G4_MENU_WARN: look_widget_id (+0x%x) 前言或查表签名不匹配，跳过直跳",
                   G4MENU_APPFW_OFF_LOOK_WIDGET_ID);
         }
     }
@@ -853,6 +864,16 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
     volatile uint8_t *p_silent = (volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE);
     uint8_t silent_vis = *p_silent;
     if (silent_vis == 0u) {
+        uint32_t zcnt = __atomic_add_fetch(&g4menu_emount_vis_zero_logs, 1u, __ATOMIC_RELAXED);
+        if (zcnt <= 8u) {
+            logf_("G4_MENU_VIS_WAIT: silent_vis=0 @ app+0x%x (shutter=%u efcs=%u rwl=%u af=%u #%u)",
+                  (unsigned)G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE,
+                  (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE),
+                  (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_EFCS_VIS_BYTE),
+                  (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_RWL_VIS_BYTE),
+                  (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE),
+                  zcnt);
+        }
         return; /* 菜单属性尚未完成首次初始化 */
     }
     __atomic_store_n(&g4menu_cached_vis_val, (uint32_t)silent_vis, __ATOMIC_RELEASE);
@@ -876,6 +897,24 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
                   (unsigned)prev_ef, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_EFCS_VIS_BYTE),
                   (unsigned)prev_rw, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_RWL_VIS_BYTE),
                   (unsigned)prev_af, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE));
+        }
+    }
+
+    uint8_t prev_fm = 0u, prev_fc = 0u, prev_wl = 0u, prev_re = 0u;
+    int flash_changed = 0;
+    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE, silent_vis, 7, &prev_fm);
+    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE, silent_vis, 25, &prev_fc);
+    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE, silent_vis, 2, &prev_wl);
+    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE, silent_vis, 2, &prev_re);
+    if (flash_changed != 0) {
+        uint32_t fcnt = __atomic_add_fetch(&g4menu_flash_vis_logs, 1u, __ATOMIC_RELAXED);
+        if (fcnt <= 4u) {
+            logf_("G4_MENU: 解锁热靴闪光灯菜单项可见性 (silent=%u mode:%u->%u comp:%u->%u wl:%u->%u redeye:%u->%u)",
+                  (unsigned)silent_vis,
+                  (unsigned)prev_fm, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE),
+                  (unsigned)prev_fc, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE),
+                  (unsigned)prev_wl, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE),
+                  (unsigned)prev_re, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE));
         }
     }
 }

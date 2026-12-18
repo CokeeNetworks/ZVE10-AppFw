@@ -1860,14 +1860,14 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
         }
 #endif /* ASTRA_ENABLE_IPC_PROBE */
 
+        g4optics_diag_log_nid_2014_2040(mtype, mid, msg_rw, msz);
         if (mtype == 6u && mid == 0x2040u) {
             uint8_t raw_idx = 0u, raw_flag = 0u, norm_idx = 0u;
             if (g5_normalize_nid_2040_gain_inplace(msg_rw, msz, &raw_idx, &raw_flag, &norm_idx)) {
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_gain_fix_cnt, 1u);
-                if (fc <= 60u || (fc % 50u) == 0u) {
-                    logf_("G5_CAM_RX_FIX_GAIN #%u: raw=(idx=0x%02x,flag=0x%02x) -> norm=(idx=0x%02x,flag=0x00)",
-                          fc, raw_idx, raw_flag, norm_idx);
-                }
+                if (fc <= 60u || (fc % 50u) == 0u)
+                    logf_("G5_CAM_RX_FIX_GAIN #%u: raw=(idx=0x%02x,flag=0x%02x) -> norm=(idx=0x%02x,flag=0x%02x)",
+                          fc, raw_idx, raw_flag, norm_idx, msg_rw[9]);
             }
         } else if (mtype == 6u && mid == 0x204eu && msz >= 0x5b9u) {
             if (g5_rewrite_nid_204e_g4_to_g5_inplace(msg_rw, msz)) {
@@ -3465,8 +3465,8 @@ static const g4_to_g5_key_map_t g_key_bridge_map[] = {
     { "SHUTTER_S2",  0x00a7u, 0x020e0000u, 0x020e0001u }, /* 全按拍照 */
     { "KURU_LEFT",   0x10000000u, 0x02050001u, 0u },        /* 四代 KURU 逆时针 -> 五代左 */
     { "KURU_RIGHT",  0x10000001u, 0x02050000u, 0u },        /* 四代 KURU 顺时针 -> 五代右 */
-    { "WHEEL_LEFT",  0x10000003u, 0x02050001u, 0u },        /* 四代 WHEEL 逆时针 -> 五代左 */
-    { "WHEEL_RIGHT", 0x10000004u, 0x02050000u, 0u },        /* 四代 WHEEL 顺时针 -> 五代右 */
+    { "WHEEL_LEFT",  0x10000003u, 0x02050003u, 0u },        /* 四代 WHEEL2 逆时针 -> 五代 WHEEL2_LEFT */
+    { "WHEEL_RIGHT", 0x10000004u, 0x02050002u, 0u },        /* 四代 WHEEL2 顺时针 -> 五代 WHEEL2_RIGHT */
 
     /* 兼容 QEMU / ASCII / 辅助控制键码 */
     { "UP_QEMU",     0x11u, 0x02010000u, 0x02010001u },
@@ -4818,7 +4818,6 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
 
     if (n == ASTRA_SCR_MENU_CTRL || n == ASTRA_SCR_MENU_UI) {
         __atomic_store_n(&g_menu_boot_completed, 1, __ATOMIC_RELEASE);
-        g4menu_sync_emount_shutter_visibility(g_appfw_base, g4astra_cfg_get_unlock_emount());
     } else if (log_oobe_pcm) {
         if (!__atomic_exchange_n(&g_oobe_pcm_logged, 1, __ATOMIC_ACQ_REL)) {
             logf_("BOOT_OOBE: pcm_open_screen 放行向导屏 0x%x，不触发 BOOT_MENU_FALLBACK (reason: fresh_kv && oobe_on_fresh_kv=1)", n);
@@ -4830,10 +4829,12 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
         (void)g5_send_internal_event(ASTRA_WAKE_EVT_ID);
         g5_wake_render_driver();
     }
+    g4menu_sync_emount_shutter_visibility(g_appfw_base, g4astra_cfg_get_unlock_emount());
     int ret = 0;
     if (g_orig_pcm_open_screen) {
         ret = g_orig_pcm_open_screen(pcm_obj, cur_scr, next_scr, opt_scr, a4, b1, b2, a7, a8);
     }
+    g4menu_sync_emount_shutter_visibility(g_appfw_base, g4astra_cfg_get_unlock_emount());
     uint32_t top = ASTRA_SCR_INVALID;
     if (g5_get_active_screen_id(&top) == 0 && top > 0u && top < ASTRA_SCR_INVALID) {
         __atomic_store_n(&g_cached_top_scr, top, __ATOMIC_RELEASE);

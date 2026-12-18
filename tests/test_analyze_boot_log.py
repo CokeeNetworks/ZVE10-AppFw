@@ -638,6 +638,7 @@ def test_cokee_menu_and_sdgate_parsing_and_report():
     stage3_lines = [
         "[R00000008-1 +10.000] G4_MENU: Cokee 自定义菜单标题钩子挂载完成 (app=0x1000 ob5=0x2000 fmt=0x1 setId=0x2 setStr=0x3 setDict=0x4)",
         "[R00000008-1 +10.010] G4_MENU: Cokee 阶段3 自定义克隆菜单项就绪 (cloned=2/2 liro=0x0116 hiplus=0x0123)",
+        "[R00000008-1 +10.200] G4_MENU_VIS_WAIT: silent_vis=0 @ app+0x74359d8 (shutter=0 efcs=0 rwl=0 af=0 #1)",
         "[R00000008-1 +11.000] G4_MENU: 解锁 Cokee/快门菜单项可见性 (silent=2 shutter:0->2 efcs:0->2 rwl:0->2 af:0->2)",
         "[R00000008-1 +12.000] G5_MENU_RWL_WR: bkid=0x02cf02df val=0",
         "[R00000008-1 +12.100] G5_MENU_AF_WR: bkid=0x02cf02e3 val=1 -> 0x4116=1",
@@ -646,6 +647,8 @@ def test_cokee_menu_and_sdgate_parsing_and_report():
     res3 = abl.analyze_lines(stage3_lines)
     msd3 = res3["menu_sdgate"]
     assert msd3["g4_menu_custom_cloned_count"] == 2
+    assert msd3["vis_wait_count"] == 1
+    assert "silent_vis=0" in (msd3["vis_wait_last"] or "")
     assert msd3["g4_menu_shutter_unlocks"][0]["rwl_to"] == 2
     assert msd3["g4_menu_shutter_unlocks"][0]["af_to"] == 2
     assert msd3["rwl_write_count"] == 1
@@ -656,6 +659,7 @@ def test_cokee_menu_and_sdgate_parsing_and_report():
     assert msd3["cokee_custom_writes"][0]["enabled"] == 0
     txt3 = abl.format_report(res3)
     assert "cloned=2/2" in txt3
+    assert "VIS_WAIT: count=1" in txt3
     assert "COKEE_WR" in txt3
 
 

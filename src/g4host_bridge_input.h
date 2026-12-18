@@ -225,8 +225,16 @@ static inline int g4input_process_key_event(uint32_t keycode, int32_t status)
         return 1;
     }
 
-    /* 2. 滚轮/拨轮事件处理 */
-    if (keycode == 0x20u || keycode == 0x10000016u || keycode == 0x10000011u || keycode == 0x7023u) {
+    /* 2. 滚轮/拨轮事件处理 (保持 WHEEL1 / WHEEL2 双拨轮语义一致) */
+    if (keycode == 0x10000016u) {
+        if (status > 0) {
+            g5_inject_g4_key(0x10000004u /* WHEEL_RIGHT -> WHEEL2_RIGHT */, 1);
+        } else if (status < 0) {
+            g5_inject_g4_key(0x10000003u /* WHEEL_LEFT -> WHEEL2_LEFT */, 1);
+        }
+        return 1;
+    }
+    if (keycode == 0x20u || keycode == 0x10000011u || keycode == 0x7023u) {
         if (status > 0) {
             g5_inject_g4_key(0x21u /* WHEEL_R / 顺时针 */, 1);
         } else if (status < 0) {

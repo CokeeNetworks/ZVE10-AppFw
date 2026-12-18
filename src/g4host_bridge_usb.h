@@ -747,6 +747,8 @@ static int                    g_g4usb_ptp_ptpctrl_hooked  = 0;
 static int                    g_g4usb_ble_adv_hooked      = 0;
 static volatile uint32_t      g_g4usb_ptp_spoof_logs     = 0u;
 static volatile uint32_t      g_g4usb_ble_spoof_logs     = 0u;
+static volatile uint32_t      g_g4usb_ble_pass_logs      = 0u;
+static volatile uint32_t      g_g4usb_ble_wait_logs      = 0u;
 
 static g4usb_ptp_put_str_fn_t g4usb_orig_ptp_put_str     = NULL;
 static g4usb_read_backup3_fn_t g4usb_orig_mrpw_read_backup = NULL;
@@ -796,6 +798,8 @@ static inline void g4usb_reset_ptp_spoof_for_test(void)
     __atomic_store_n(&g_g4usb_ble_spoof_u0, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g_g4usb_ptp_spoof_logs, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_g4usb_ble_spoof_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_pass_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_wait_logs, 0u, __ATOMIC_RELEASE);
 }
 
 static uint8_t *g4usb_hook_ptp_put_str(uint8_t *dst, const char *src)
@@ -853,6 +857,26 @@ static int g4usb_hook_ptpctrl_backup_read(unsigned long backup_id, void *buf)
     return rc;
 }
 
+static inline void g4usb_fmt_hex(const uint8_t *buf, size_t len, char *out, size_t out_sz)
+{
+    static const char k_hex[] = "0123456789abcdef";
+    if (out == NULL || out_sz == 0u) {
+        return;
+    }
+    if (buf == NULL || len == 0u) {
+        out[0] = '\0';
+        return;
+    }
+    size_t max_bytes = (len > 31u) ? 31u : len;
+    size_t pos = 0u;
+    for (size_t i = 0u; i < max_bytes && pos + 3u < out_sz; i++) {
+        uint8_t b = buf[i];
+        out[pos++] = k_hex[(b >> 4) & 0x0fu];
+        out[pos++] = k_hex[b & 0x0fu];
+    }
+    out[pos] = '\0';
+}
+
 static int g4usb_hook_ble_set_adv_data(void *this_ptr, uint8_t *data, uint8_t len, bool is_scan_rsp)
 {
     if (g4usb_get_ble_spoof_u0() && !is_scan_rsp && data != NULL &&
@@ -906,15 +930,28 @@ static int g4usb_hook_ble_set_adv_data(void *this_ptr, uint8_t *data, uint8_t le
             pair_en = 1;
         }
 
+        int ret = g4usb_orig_ble_set_adv_data ? g4usb_orig_ble_set_adv_data(this_ptr, buf, new_len, false) : 0;
         uint32_t c = __atomic_add_fetch(&g_g4usb_ble_spoof_logs, 1u, __ATOMIC_RELAXED);
-        if (c <= 20u || (c % 50u) == 0u) {
-            logf_("G4BLE_ADV_SPOOF: pvtCoreDmSetConfigAdvData len=%u->%u model=%02x%02x->U0 tag2=%d(0x%02x->0x%02x) pair_en=%d (#%u)",
+        if (c <= 20u || (c % 50u) == 0u || ret != 0) {
+            char raw_hex[64], out_hex[64];
+            g4usb_fmt_hex(data, (size_t)len, raw_hex, sizeof(raw_hex));
+            g4usb_fmt_hex(buf, (size_t)new_len, out_hex, sizeof(out_hex));
+            logf_("G4BLE_ADV_SPOOF: len=%u->%u model=%02x%02x->U0 tag2=%d(0x%02x->0x%02x) pair_en=%d ret=%d raw=[%s] out=[%s] (#%u)",
                   (unsigned)len, (unsigned)new_len, (unsigned)orig_m0, (unsigned)orig_m1,
-                  found_tag2, (unsigned)orig_tag2, (unsigned)new_tag2, pair_en, c);
+                  found_tag2, (unsigned)orig_tag2, (unsigned)new_tag2, pair_en, ret, raw_hex, out_hex, c);
         }
-        return g4usb_orig_ble_set_adv_data ? g4usb_orig_ble_set_adv_data(this_ptr, buf, new_len, false) : 0;
+        return ret;
     }
-    return g4usb_orig_ble_set_adv_data ? g4usb_orig_ble_set_adv_data(this_ptr, data, len, is_scan_rsp) : 0;
+    int spoof_en = g4usb_get_ble_spoof_u0();
+    int ret = g4usb_orig_ble_set_adv_data ? g4usb_orig_ble_set_adv_data(this_ptr, data, len, is_scan_rsp) : 0;
+    uint32_t pc = __atomic_add_fetch(&g_g4usb_ble_pass_logs, 1u, __ATOMIC_RELAXED);
+    if (pc <= 16u || (pc % 100u) == 0u || ret != 0) {
+        char raw_hex[64];
+        g4usb_fmt_hex(data, (size_t)len, raw_hex, sizeof(raw_hex));
+        logf_("G4BLE_ADV_PASS: spoof_en=%d scan_rsp=%d len=%u ret=%d raw=[%s] (#%u)",
+              spoof_en, is_scan_rsp ? 1 : 0, (unsigned)len, ret, raw_hex, pc);
+    }
+    return ret;
 }
 
 static inline void g4usb_ptp_apply_got_slot(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label)
@@ -1097,6 +1134,11 @@ static inline void g4usb_try_install_ble_adv_spoof_hook(void)
     uintptr_t b_base = g4usb_get_module_base("libInfraBluetoothLowEnergy.so");
     if (b_base != 0u) {
         g4usb_ble_install_for_base(b_base);
+    } else {
+        uint32_t wc = __atomic_add_fetch(&g_g4usb_ble_wait_logs, 1u, __ATOMIC_RELAXED);
+        if (wc <= 4u) {
+            logf_("G4BLE_ADV_SPOOF_WAIT: libInfraBluetoothLowEnergy.so 未在 /proc/self/maps 中 (#%u)", wc);
+        }
     }
 }
 
