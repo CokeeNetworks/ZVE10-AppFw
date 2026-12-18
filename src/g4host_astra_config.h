@@ -69,6 +69,8 @@ typedef struct {
     int      hdmi_clean_output;
     int      hide_iem_nag;
     int      oobe_on_fresh_kv;
+    int      ui60_touch_opt;
+    int      yap_grain;
     int      verbose_diag;
     uint32_t loaded_from_internal;
     uint32_t synced_from_sd;
@@ -104,6 +106,8 @@ static g4astra_cfg_t   g4astra_cfg = {
     0,       /* hdmi_clean_output */
     1,       /* hide_iem_nag */
     1,       /* oobe_on_fresh_kv */
+    1,       /* ui60_touch_opt */
+    0,       /* yap_grain */
     0,       /* verbose_diag */
     0u,      /* loaded_from_internal */
     0u       /* synced_from_sd */
@@ -204,6 +208,8 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->hdmi_clean_output      = 0;
     cfg->hide_iem_nag           = 1;
     cfg->oobe_on_fresh_kv       = 1;
+    cfg->ui60_touch_opt         = 1;
+    cfg->yap_grain              = 0;
     cfg->verbose_diag           = 0;
     cfg->loaded_from_internal   = 0u;
     cfg->synced_from_sd         = 0u;
@@ -376,6 +382,10 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->hide_iem_nag = g4astra_parse_bool(val, cfg->hide_iem_nag);
     } else if (g4astra_ascii_strieq(key, "oobe_on_fresh_kv")) {
         cfg->oobe_on_fresh_kv = g4astra_parse_bool(val, cfg->oobe_on_fresh_kv);
+    } else if (g4astra_ascii_strieq(key, "ui60_touch_opt")) {
+        cfg->ui60_touch_opt = g4astra_parse_bool(val, cfg->ui60_touch_opt);
+    } else if (g4astra_ascii_strieq(key, "yap_grain")) {
+        cfg->yap_grain = g4astra_parse_int_clamped(val, 0, 5, cfg->yap_grain);
     } else if (g4astra_ascii_strieq(key, "verbose_diag")) {
         cfg->verbose_diag = g4astra_parse_bool(val, cfg->verbose_diag);
     }
@@ -522,7 +532,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d usb_spoof=%d ble_spoof=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d usb_spoof=%d ble_spoof=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d ui60=%d yap=%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.silent_shutter, snap.cont_hi_plus, snap.force_photo, snap.no_fallback,
@@ -534,7 +544,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
           snap.unlock_emount, snap.lens_comp_auto, snap.model_wait_ms,
           snap.allow_in_camera_format, snap.creative_look_pp, snap.creative_look_liro,
           snap.anti_flicker, snap.uvc_streaming, snap.usb_spoof_zv1m2, snap.ble_spoof_u0, snap.hdmi_clean_output,
-          snap.hide_iem_nag, snap.oobe_on_fresh_kv, snap.verbose_diag);
+          snap.hide_iem_nag, snap.oobe_on_fresh_kv, snap.ui60_touch_opt, snap.yap_grain, snap.verbose_diag);
 }
 
 static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg_t *cfg)
@@ -548,7 +558,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         pthread_mutex_unlock(&g4astra_cfg_lock);
     }
 
-    char txt[4608];
+    char txt[5120];
     int n = snprintf(
         txt, sizeof(txt),
         "# Sony ZV-E10 ASTRA Hot-Config (SD: /ASTRA/astra.ini)\n"
@@ -610,6 +620,10 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "hide_iem_nag=%d\n"
         "# 1=Show Gen5 OOBE setup wizard when /setting/astra/g5_backup.kv is absent at boot, 0=Always bypass wizard\n"
         "oobe_on_fresh_kv=%d\n"
+        "# 1=Enable 60Hz UI PLL + static menu anti-freeze + single-tap touch responsiveness, 0=Stock UI cadence\n"
+        "ui60_touch_opt=%d\n"
+        "# Hardware YAP film grain level (0=Off, 1..5=Light..Strong; applied on real hardware)\n"
+        "yap_grain=%d\n"
         "# 1=Verbose diagnostics, 0=Normal\n"
         "verbose_diag=%d\n",
         c.efcs, c.silent_shutter, c.cont_hi_plus, c.force_photo, c.no_fallback, c.auto_export_logs,
@@ -619,7 +633,8 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         c.selfie_osd_xor, c.selfie_tp_xor,
         c.unlock_emount, c.lens_comp_auto, c.model_wait_ms,
         c.allow_in_camera_format, c.creative_look_pp, c.creative_look_liro, c.anti_flicker,
-        c.uvc_streaming, c.usb_spoof_zv1m2, c.ble_spoof_u0, c.hdmi_clean_output, c.hide_iem_nag, c.oobe_on_fresh_kv, c.verbose_diag);
+        c.uvc_streaming, c.usb_spoof_zv1m2, c.ble_spoof_u0, c.hdmi_clean_output, c.hide_iem_nag,
+        c.oobe_on_fresh_kv, c.ui60_touch_opt, c.yap_grain, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
 }
@@ -1070,6 +1085,22 @@ static inline void g4astra_cfg_set_oobe_on_fresh_kv(int enabled)
     pthread_mutex_lock(&g4astra_cfg_lock);
     g4astra_cfg.oobe_on_fresh_kv = enabled ? 1 : 0;
     pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+static inline int g4astra_cfg_get_ui60_touch_opt(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.ui60_touch_opt;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_yap_grain(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.yap_grain;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
 }
 
 static inline void g4astra_cfg_set_creative_look_liro(int enabled)

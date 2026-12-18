@@ -36,14 +36,24 @@ class Device:
     def __init__(self, dev):
         self.dev = dev
         self.intf = None
-        # GET_CONFIGURATION distinguishes state 0 from a transport failure;
-        # a stalled/timed-out EP0 is propagated, never swallowed as "unconfigured".
-        configuration = usb.control.get_configuration(dev)
-        if configuration == 0:
-            dev.set_configuration(1)
-        elif configuration != 1:
-            raise ValueError(f'Unexpected USB configuration: {configuration}')
-        cfg = dev.get_active_configuration()
+        # On Windows (WinUSB/libusbK), issuing a raw GET_CONFIGURATION control
+        # transfer before claiming the interface can stall/wedge stage1's USB
+        # state machine; use the cached active configuration when available.
+        if sys.platform == 'win32':
+            try:
+                cfg = dev.get_active_configuration()
+            except usb.core.USBError:
+                dev.set_configuration(1)
+                cfg = dev.get_active_configuration()
+        else:
+            # GET_CONFIGURATION distinguishes state 0 from a transport failure;
+            # a stalled/timed-out EP0 is propagated, never swallowed as "unconfigured".
+            configuration = usb.control.get_configuration(dev)
+            if configuration == 0:
+                dev.set_configuration(1)
+            elif configuration != 1:
+                raise ValueError(f'Unexpected USB configuration: {configuration}')
+            cfg = dev.get_active_configuration()
         self.intf = cfg[(0, 0)]
         usb.util.claim_interface(dev, self.intf)
         self.ep_out = usb.util.find_descriptor(self.intf,

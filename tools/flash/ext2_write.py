@@ -418,16 +418,28 @@ class Ext2Writer:
         return cur
 
     # ---------------- 高层操作 ----------------
-    def create_file(self, parent_ino: int, name: str, data: bytes, mode: int = 0o100755) -> int:
+    def _calc_inode_sectors(self, data_blk_cnt: int, iblock: list[int]) -> int:
+        ppb = self._ptr_per_block()
+        total = data_blk_cnt
+        if iblock[12]:
+            total += 1
+        if iblock[13]:
+            l2 = max(data_blk_cnt - 12 - ppb, 0)
+            total += 1 + ((l2 + ppb - 1) // ppb)
+        return total * (BS // 512)
+
+    def create_file(self, parent_ino: int, name: str, data: bytes, mode: int = 0o100755, uid: int = 0, gid: int = 0) -> int:
         ino = self.alloc_inode()
-        iblock, _ = self.write_data(data)
+        iblock, datablocks = self.write_data(data)
         raw = bytearray(128)
-        struct.pack_into("<H", raw, 0, mode)
+        struct.pack_into("<H", raw, 0, mode & 0xffff)
+        struct.pack_into("<H", raw, 2, uid & 0xffff)
         struct.pack_into("<I", raw, 4, len(data))
+        struct.pack_into("<H", raw, 24, gid & 0xffff)
         struct.pack_into("<H", raw, 26, 1)          # i_links_count
         struct.pack_into("<15I", raw, 40, *iblock)
-        nblk = sum(1 for b in iblock if b) + len(data) // BS + 1
-        struct.pack_into("<I", raw, 28, nblk)       # i_blocks (512B 单位，粗略)
+        nblk = self._calc_inode_sectors(len(datablocks), iblock)
+        struct.pack_into("<I", raw, 28, nblk)       # i_blocks (512B 单位)
         import time as _t
         now = int(_t.time())
         struct.pack_into("<I", raw, 8, now)
@@ -465,11 +477,11 @@ class Ext2Writer:
         """原地替换：释放旧块，写新块，更新 inode。"""
         d = self.read_inode(ino)
         self.free_data(d["blocks"])
-        iblock, _ = self.write_data(data)
+        iblock, datablocks = self.write_data(data)
         raw = bytearray(d["raw"])
         struct.pack_into("<I", raw, 4, len(data))
         struct.pack_into("<15I", raw, 40, *iblock)
-        nblk = sum(1 for b in iblock if b) + len(data) // BS + 1
+        nblk = self._calc_inode_sectors(len(datablocks), iblock)
         struct.pack_into("<I", raw, 28, nblk)
         import time as _t
         now = int(_t.time())

@@ -1,0 +1,241 @@
+/**
+ * @file g4host_bridge_ui60.h
+ * @brief UI 60Hz 锁相环、静态菜单防假死与全界面单击直达触控优化
+ *
+ * 核心机制：
+ *   1. appFw 60Hz 帧门限补丁 (+0x0054fa5a/fad4/fae6 -> 9900/9901us)；
+ *   2. UI 主循环 [app_base+0x0054f494..0x0054f4a2] 期间在 osal_rcv_msg_tmo 施加 CLOCK_MONOTONIC
+ *      16.67ms 锁相调速，并对 tmout_ms < 0 静态菜单无限阻塞钳位至 <=16ms 防假死；
+ *   3. 清除触控入队/0x26c 瞬态抑制门控 (+0x0054ebde/+0x0054ec5e/+0x0054f84c)，缩短 MenuTab
+ *      定时器 (+0x00780b38/+0x00780d5e -> 80ms)，并优化 libOb5::WidgetSystem 手势识别器。
+ */
+
+#ifndef G4HOST_BRIDGE_UI60_H
+#define G4HOST_BRIDGE_UI60_H
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <time.h>
+#include <sys/mman.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define G4UI60_TICK_CHK_OFF      0x0054fa56u
+#define G4UI60_TICK_CMP_OFF      0x0054fa5au
+#define G4UI60_TICK_UPD_OFF      0x0054fad4u
+#define G4UI60_TICK_RST_OFF      0x0054fae6u
+#define G4UI60_RCV_LR_MIN_OFF    0x0054f494u
+#define G4UI60_RCV_LR_MAX_OFF    0x0054f4a2u
+#define G4UI60_FRAME_NS_60HZ     16666667ULL
+
+static uintptr_t         g4ui60_app_base          = 0u;
+static volatile int      g4ui60_enabled           = 0;
+static volatile int      g4ui60_tick_ok           = 0;
+static volatile uint64_t g4ui60_touch_wake_until_ms = 0ULL;
+static volatile uint32_t g4ui60_pll_log_cnt       = 0u;
+static volatile uint32_t g4ui60_cur_scr           = 0u;
+
+static inline void g4ui60_set_cur_scr(uint32_t scr)
+{
+    __atomic_store_n(&g4ui60_cur_scr, scr, __ATOMIC_RELEASE);
+}
+
+static inline uint32_t g4ui60_get_cur_scr(void)
+{
+    return __atomic_load_n(&g4ui60_cur_scr, __ATOMIC_ACQUIRE);
+}
+
+static inline uint64_t g4ui60_mono_ns(void)
+{
+    struct timespec ts = { 0, 0 };
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline uint64_t g4ui60_mono_ms(void)
+{
+    return g4ui60_mono_ns() / 1000000ULL;
+}
+
+/* 纯函数：计算 UI 主循环有效 osal_rcv_msg_tmo 超时 (ms) */
+static inline int32_t g4ui60_compute_pll_tmo_ms(
+    int32_t tmout_ms, uint64_t now_ns, uint64_t *next_ns_io,
+    uint64_t touch_wake_until_ms, uint64_t now_ms)
+{
+    if (now_ms < touch_wake_until_ms && (tmout_ms < 0 || tmout_ms > 8)) {
+        return 8;
+    }
+    if (tmout_ms < 0) {
+        return 16;
+    }
+    if (tmout_ms > 0 && tmout_ms <= 30 && next_ns_io != NULL && now_ns > 0ULL) {
+        uint64_t next_ns = *next_ns_io;
+        if (next_ns == 0ULL || now_ns + 2000000ULL >= next_ns) {
+            next_ns += G4UI60_FRAME_NS_60HZ;
+            if (next_ns < now_ns + 1000000ULL || next_ns > now_ns + 33333334ULL) {
+                next_ns = now_ns + G4UI60_FRAME_NS_60HZ;
+            }
+            *next_ns_io = next_ns;
+        }
+        uint64_t rem_ns = (next_ns > now_ns) ? (next_ns - now_ns) : 2000000ULL;
+        int32_t eff_ms = (int32_t)((rem_ns + 500000ULL) / 1000000ULL);
+        if (eff_ms < 1) eff_ms = 1;
+        else if (eff_ms > 16) eff_ms = 16;
+        return eff_ms;
+    }
+    return tmout_ms;
+}
+
+/* 运行期调用：若调用方 LR 处于 UI 主循环，则施加 60Hz PLL 与静态菜单防假死钳位 */
+static inline int32_t g4ui60_adjust_rcv_tmo(uintptr_t caller_lr, int32_t tmout_ms)
+{
+    if (!__atomic_load_n(&g4ui60_enabled, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&g4ui60_tick_ok, __ATOMIC_ACQUIRE)) {
+        return tmout_ms;
+    }
+    uintptr_t base = g4ui60_app_base;
+    if (!base || caller_lr < base + G4UI60_RCV_LR_MIN_OFF || caller_lr > base + G4UI60_RCV_LR_MAX_OFF) {
+        return tmout_ms;
+    }
+    static uint64_t s_next_ns = 0ULL;
+    uint64_t now_ns = g4ui60_mono_ns();
+    uint64_t wake_ms = __atomic_load_n(&g4ui60_touch_wake_until_ms, __ATOMIC_ACQUIRE);
+    int32_t eff = g4ui60_compute_pll_tmo_ms(tmout_ms, now_ns, &s_next_ns, wake_ms, now_ns / 1000000ULL);
+    if (tmout_ms > 0 && tmout_ms <= 30) {
+        uint32_t n = __sync_add_and_fetch(&g4ui60_pll_log_cnt, 1u);
+        if (n <= 8u) {
+            logf_("G4UI60_PLL #%u: tmo=%d->%d", n, (int)tmout_ms, (int)eff);
+        }
+    }
+    return eff;
+}
+
+/* 优化 WidgetSystem 手势参数，并于抬手时清零 last_x/y 坐标槽 (+0x4dc/+0x4de)，严禁覆写 +0x4e0 按键掩码 */
+static inline void g4ui60_prep_ws_touch(void *ws, uint8_t id, uint32_t scr, int is_down)
+{
+    uintptr_t wp = (uintptr_t)ws;
+#if UINTPTR_MAX == 0xffffffffu
+    if (wp < 0x10000u || wp >= 0xc0000000u || (wp & 3u) != 0u) return;
+#else
+    if (ws == NULL || (wp & 3u) != 0u) return;
+#endif
+    uint64_t until = g4ui60_mono_ms() + 250ULL;
+    __atomic_store_n(&g4ui60_touch_wake_until_ms, until, __ATOMIC_RELEASE);
+
+    if (!is_down && id < 4u) {
+        volatile int16_t *slot_xy = (volatile int16_t *)((uintptr_t)ws + (uintptr_t)id * 0x14u + 0x4dcu);
+        slot_xy[0] = (int16_t)0x7fff;
+        slot_xy[1] = (int16_t)0x7fff;
+    }
+    uint16_t *ga = (uint16_t *)((uintptr_t)ws + 0x20u);
+    if (ga[0] >= 200u && ga[0] <= 3000u && ga[5] >= 2u && ga[5] <= 64u) {
+        int need_dbl = (scr == 0x25u || scr == 0x70u || scr == 0x71u || scr == 0x1b3u || scr == 0x1b5u);
+        uint16_t tap_wait = need_dbl ? 240u : 35u;
+        if (ga[0] != 800u)     ga[0] = 800u;
+        if (ga[1] != tap_wait) ga[1] = tap_wait;
+        if (ga[5] != 24u)      ga[5] = 24u;
+        if (ga[6] != 280u)     ga[6] = 280u;
+    }
+}
+
+static inline int g4ui60_patch_bytes(uintptr_t va, const uint8_t *exp_b, const uint8_t *new_b, size_t n, const char *tag)
+{
+    if (memcmp((const void *)va, exp_b, n) != 0) {
+        logf_("G4UI60_PATCH WARN: %s @ 0x%lx sig mismatch", tag, (unsigned long)va);
+        return 0;
+    }
+    uintptr_t page = va & ~(uintptr_t)4095u;
+    size_t len = ((va + n) > (page + 4096u)) ? 8192u : 4096u;
+    if (mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return 0;
+    }
+    memcpy((void *)va, new_b, n);
+    __builtin___clear_cache((char *)va, (char *)(va + n));
+    (void)mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+    return (memcmp((const void *)va, new_b, n) == 0) ? 1 : 0;
+}
+
+static inline int g4ui60_patch_tick_9900(uintptr_t app_base)
+{
+    static const uint8_t sig_chk[8] = {
+        0xd0u, 0xe9u, 0x00u, 0x23u, 0x46u, 0xf2u, 0xf4u, 0x20u
+    };
+    static const uint8_t sig_upd[22] = {
+        0x46u, 0xf2u, 0xf5u, 0x20u, 0x00u, 0x21u, 0x80u, 0x1au,
+        0x61u, 0xebu, 0x03u, 0x01u, 0xc7u, 0xe9u, 0x08u, 0x01u,
+        0x04u, 0xe0u, 0x46u, 0xf2u, 0xf5u, 0x22u
+    };
+    static const uint8_t movw_r0_9900[4] = { 0x42u, 0xf2u, 0xacu, 0x60u };
+    static const uint8_t movw_r0_9901[4] = { 0x42u, 0xf2u, 0xadu, 0x60u };
+    static const uint8_t movw_r2_9901[4] = { 0x42u, 0xf2u, 0xadu, 0x62u };
+
+    if (memcmp((const void *)(app_base + G4UI60_TICK_CHK_OFF), sig_chk, sizeof(sig_chk)) != 0 ||
+        memcmp((const void *)(app_base + G4UI60_TICK_UPD_OFF), sig_upd, sizeof(sig_upd)) != 0) {
+        return 0;
+    }
+    uintptr_t page = (app_base + G4UI60_TICK_CHK_OFF) & ~(uintptr_t)4095u;
+    if (mprotect((void *)page, 8192u, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return 0;
+    }
+    memcpy((void *)(app_base + G4UI60_TICK_CMP_OFF), movw_r0_9900, 4u);
+    memcpy((void *)(app_base + G4UI60_TICK_UPD_OFF), movw_r0_9901, 4u);
+    memcpy((void *)(app_base + G4UI60_TICK_RST_OFF), movw_r2_9901, 4u);
+    __builtin___clear_cache((char *)(app_base + G4UI60_TICK_CMP_OFF),
+                            (char *)(app_base + G4UI60_TICK_RST_OFF + 4u));
+    (void)mprotect((void *)page, 8192u, PROT_READ | PROT_EXEC);
+    return 1;
+}
+
+static inline void g4ui60_install(uintptr_t app_base, int enabled)
+{
+    g4ui60_app_base = app_base;
+    __atomic_store_n(&g4ui60_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+    if (!app_base || !enabled) {
+        logf_("G4UI60_INIT: disabled (app=%p en=%d)", (void *)app_base, enabled);
+        return;
+    }
+
+    int ok_tick = g4ui60_patch_tick_9900(app_base);
+    __atomic_store_n(&g4ui60_tick_ok, ok_tick, __ATOMIC_RELEASE);
+
+    static const uint8_t ctx_enq1[8] = { 0xf9u, 0xf7u, 0x1eu, 0xfdu, 0x1cu, 0xb1u, 0x48u, 0x46u };
+    static const uint8_t ctx_enq2[8] = { 0xf9u, 0xf7u, 0xdeu, 0xfcu, 0x44u, 0xb9u, 0x28u, 0x46u };
+    static const uint8_t ctx_sup[12] = { 0x35u, 0xd1u, 0x00u, 0x28u, 0x33u, 0xd1u, 0x40u, 0x46u, 0xffu, 0xf7u, 0x56u, 0xfau };
+    static const uint8_t exp_enq1[2] = { 0x1cu, 0xb1u }, pat_nop2[2] = { 0x00u, 0xbfu };
+    static const uint8_t exp_enq2[2] = { 0x44u, 0xb9u };
+    static const uint8_t exp_sup8[8] = { 0x33u, 0xd1u, 0x40u, 0x46u, 0xffu, 0xf7u, 0x56u, 0xfau };
+    static const uint8_t pat_sup8[8] = { 0x00u, 0xbfu, 0x00u, 0x20u, 0x00u, 0xbfu, 0x00u, 0xbfu };
+    static const uint8_t exp_mtab[4] = { 0x4fu, 0xf4u, 0x96u, 0x72u };
+    static const uint8_t pat_mtab[4] = { 0x4fu, 0xf0u, 0x50u, 0x02u };
+
+    int ok_e1 = 0, ok_e2 = 0, ok_sup = 0, ok_t1 = 0, ok_t2 = 0;
+    if (memcmp((const void *)(app_base + 0x0054ebdau), ctx_enq1, 8u) == 0) {
+        ok_e1 = g4ui60_patch_bytes(app_base + 0x0054ebdeu, exp_enq1, pat_nop2, 2u, "tp_enq1_pass");
+    }
+    if (memcmp((const void *)(app_base + 0x0054ec5au), ctx_enq2, 8u) == 0) {
+        ok_e2 = g4ui60_patch_bytes(app_base + 0x0054ec5eu, exp_enq2, pat_nop2, 2u, "tp_enq2_pass");
+    }
+    if (memcmp((const void *)(app_base + 0x0054f848u), ctx_sup, 12u) == 0) {
+        ok_sup = g4ui60_patch_bytes(app_base + 0x0054f84cu, exp_sup8, pat_sup8, 8u, "tp_26c_unsuppress");
+    }
+    ok_t1 = g4ui60_patch_bytes(app_base + 0x00780b38u, exp_mtab, pat_mtab, 4u, "mtab_80ms_a");
+    ok_t2 = g4ui60_patch_bytes(app_base + 0x00780d5eu, exp_mtab, pat_mtab, 4u, "mtab_80ms_b");
+
+    logf_("G4UI60_INIT: tick_9900=%d enq=(%d,%d) sup26c=%d mtab=(%d,%d)",
+          ok_tick, ok_e1, ok_e2, ok_sup, ok_t1, ok_t2);
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* G4HOST_BRIDGE_UI60_H */

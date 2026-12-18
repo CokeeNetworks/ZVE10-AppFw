@@ -68,6 +68,8 @@ static void hook_got_slot(uintptr_t fbase, uintptr_t got_off, void *new_fn, cons
 #define G4HOST_TOOL_DECLS
 #include "g4host_bridge_isp.h"
 #include "g4host_astra_config.h"
+#include "g4host_bridge_pwrsave.h"
+#include "g4host_bridge_ui60.h"
 
 static uint32_t g_mock_input_last_g5_ev = 0u;
 static uint32_t g_mock_input_last_g4_key = 0u;
@@ -1959,11 +1961,11 @@ static void test_camuserif_ipc_rewriters(void)
 
     TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 0u, &info) == 1);
     TEST_ASSERT(info.nolens_filled == 1 && info.pid_4099_before == 0x4099u &&
-                info.val_4099_before == 0u && info.val_4099_after == 1u &&
+                info.val_4099_before == 0u && info.val_4099_after == 0u &&
                 info.pid_40e3 == 0x40e3u && info.val_40e3 == 2u &&
                 info.pid_4105 == 0x4105u && info.val_4105 == 3u);
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x304u + 2u]) == 0x4085u && p4074[0x30cu] == 1u);
-    TEST_ASSERT(g5_ipc_u16le(&p4074[0x329u + 2u]) == 0x4099u && p4074[0x331u] == 1u);
+    TEST_ASSERT(g5_ipc_u16le(&p4074[0x329u + 2u]) == 0x4099u && p4074[0x331u] == 0u && p4074[0x56fu] == 1u);
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x63cu + 2u]) == 0x4131u && p4074[0x63cu + 0x62u] == 0x5au);
     TEST_ASSERT(p4074[0x69fu] == 0u && p4074[0x703u] == 0u);
     TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, 0u, &info) == 0); /* 幂等 */
@@ -3745,23 +3747,71 @@ static void test_cokee_menu_stage2_and_creators_net(void)
     /* 写入 shutter_type desc 签名与原厂受限 mode_mask */
     uint8_t *sh_desc = fake_app_vis + G4MENU_APPFW_OFF_SHUTTER_TYPE_DESC;
     static const uint8_t k_orig_sh_mm[16] = { 1u, 0u, 1u };
-    static const uint8_t k_exp_sh_mm[16]  = { 1u, 1u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u };
+    static const uint8_t k_exp_sh_mm[16]  = { 1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u };
     *(uint32_t *)(sh_desc + 0x00u) = 0x0200a96au;
     *(uint32_t *)(sh_desc + 0x38u) = 3u;
     *(uint32_t *)(sh_desc + 0x44u) = 0x04bfu;
     memcpy(sh_desc + 0x28u, k_orig_sh_mm, sizeof(k_orig_sh_mm));
+    uint8_t *sh_opts = fake_app_vis + G4MENU_APPFW_OFF_SHUTTER_TYPE_OPTS;
+    for (uint32_t i = 0u; i < 3u; i++) {
+        *(uint32_t *)(sh_opts + (size_t)i * (G4MENU_OPT_WORDS * 4u)) = 0x0000034fu + i;
+    }
+
+    /* 写入其余 4 项 E卡口/闪光灯 (+0x2d=0, 选项 +0x1d=0) 与触摸快门调整表 (0x038df7c0) */
+    struct {
+        uintptr_t desc_off;
+        uint32_t title;
+        uint32_t nopt;
+        uint32_t nid;
+        uintptr_t opts_off;
+        uint32_t first_opt_id;
+    } mock_slot2_items[4] = {
+        { G4MENU_APPFW_OFF_EFCS_DESC,           0x0200886bu, 2u, 0x04c1u, G4MENU_APPFW_OFF_EFCS_OPTS,           0x00000355u },
+        { G4MENU_APPFW_OFF_ANTI_FLICKER_DESC,   0x0200a35bu, 2u, 0x04c4u, G4MENU_APPFW_OFF_ANTI_FLICKER_OPTS,   0x0000035bu },
+        { G4MENU_APPFW_OFF_WIRELESS_FLASH_DESC, 0x0200a576u, 2u, 0x0520u, G4MENU_APPFW_OFF_WIRELESS_FLASH_OPTS, 0x0000066fu },
+        { G4MENU_APPFW_OFF_RED_EYE_DESC,        0x02008e58u, 2u, 0x0524u, G4MENU_APPFW_OFF_RED_EYE_OPTS,        0x0000067cu },
+    };
+    for (size_t k = 0u; k < 4u; k++) {
+        uint8_t *d = fake_app_vis + mock_slot2_items[k].desc_off;
+        *(uint32_t *)(d + 0x00u) = mock_slot2_items[k].title;
+        *(uint32_t *)(d + 0x38u) = mock_slot2_items[k].nopt;
+        *(uint32_t *)(d + 0x44u) = mock_slot2_items[k].nid;
+        d[G4MENU_DESC_OFF_MODEL_SLOT2] = 0u;
+        uint8_t *o = fake_app_vis + mock_slot2_items[k].opts_off;
+        for (uint32_t i = 0u; i < mock_slot2_items[k].nopt; i++) {
+            uint8_t *oe = o + (size_t)i * (G4MENU_OPT_WORDS * 4u);
+            *(uint32_t *)oe = mock_slot2_items[k].first_opt_id + i;
+            oe[G4MENU_OPT_OFF_MODEL_SLOT2] = 0u;
+        }
+    }
+
+    uint8_t *ss_desc = fake_app_vis + G4MENU_APPFW_OFF_SS_TOUCH_DESC;
+    *(uint32_t *)(ss_desc + 0x00u) = 0xffffffffu;
+    *(uint32_t *)(ss_desc + 0x38u) = G4MENU_SS_TOUCH_NOPT;
+    *(uint32_t *)(ss_desc + 0x44u) = 0x0713u;
+    uint8_t *ss_opts = fake_app_vis + G4MENU_APPFW_OFF_SS_TOUCH_OPTS;
+    for (uint32_t i = 0u; i < G4MENU_SS_TOUCH_NOPT; i++) {
+        uint8_t *oe = ss_opts + (size_t)i * (G4MENU_OPT_WORDS * 4u);
+        *(uint32_t *)(oe + 0u) = 0x000011f7u + i;
+        *(uint32_t *)(oe + 4u) = (i == 0u) ? 0x0200a10cu : ((i == 18u) ? 0x0200a452u : 0x0200a4f0u);
+        oe[G4MENU_OPT_OFF_MODEL_SLOT0] = 1u;
+        oe[G4MENU_OPT_OFF_MODEL_SLOT2] = (i >= 18u) ? 1u : 0u;
+    }
 
     g4menu_reset_state_for_test();
     TEST_ASSERT(g4menu_emount_vis_zero_logs == 0u);
 
-    /* 1. unlock_emount=0 且 silent=0 时记录 WAIT 并保持所有可见性为 0 */
+    /* 1. unlock_emount=0 且 silent=0 时记录 WAIT 并保持所有可见性与机型掩码为 0 */
     g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 0);
     TEST_ASSERT(g4menu_emount_vis_zero_logs == 1u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 0u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] == 0u);
     TEST_ASSERT(sh_desc[0x29u] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_DESC + G4MENU_DESC_OFF_MODEL_SLOT2] == 0u);
+    TEST_ASSERT(ss_opts[G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
+    TEST_ASSERT(g4menu_emount_model_masks_patched == 0 && g4menu_slow_shutter_ui_patched == 0);
 
-    /* 2. silent_vis=0 且 cl_st_vis=0 时不再卡死：回退 vis_val=1 解锁全部 4快门+4闪光+FL2/FL3 并补丁 mode_mask */
+    /* 2. silent_vis=0 且 cl_st_vis=0 时不再卡死：回退 vis_val=1 解锁全部 4快门+4闪光+FL2/FL3 并补丁 +0x2d/+0x1d 掩码 */
     g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 1);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE] == 1u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 1u);
@@ -3773,6 +3823,21 @@ static void test_cokee_menu_stage2_and_creators_net(void)
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] == 1u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE] == 1u);
     TEST_ASSERT(memcmp(sh_desc + 0x28u, k_exp_sh_mm, sizeof(k_exp_sh_mm)) == 0);
+    for (uint32_t i = 0u; i < 3u; i++) {
+        TEST_ASSERT(sh_opts[(size_t)i * (G4MENU_OPT_WORDS * 4u) + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+    }
+    for (size_t k = 0u; k < 4u; k++) {
+        uint8_t *d = fake_app_vis + mock_slot2_items[k].desc_off;
+        TEST_ASSERT(d[G4MENU_DESC_OFF_MODEL_SLOT2] == 1u);
+        uint8_t *o = fake_app_vis + mock_slot2_items[k].opts_off;
+        for (uint32_t i = 0u; i < mock_slot2_items[k].nopt; i++) {
+            TEST_ASSERT(o[(size_t)i * (G4MENU_OPT_WORDS * 4u) + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+        }
+    }
+    for (uint32_t i = 0u; i < G4MENU_SS_TOUCH_NOPT; i++) {
+        TEST_ASSERT(ss_opts[(size_t)i * (G4MENU_OPT_WORDS * 4u) + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+    }
+    TEST_ASSERT(g4menu_emount_model_masks_patched == 1 && g4menu_slow_shutter_ui_patched == 1);
     TEST_ASSERT(g4menu_cokee_always_visible() == 1u);
 
     /* 3. silent_vis=0 而 cl_st_vis=2 时优先采用 cl_st_vis=2；并将非零槽位重新清 0 验证完整范围赋值 */
@@ -3852,7 +3917,8 @@ static void test_cokee_menu_stage2_and_creators_net(void)
 
     char mac_out[32];
     memset(mac_out, 0, sizeof(mac_out));
-    TEST_ASSERT(g4net_hook_gcm_get_mac_address((void *)1, mac_out, (uint32_t)sizeof(mac_out)) == 0);
+    TEST_ASSERT(g4net_hook_gcm_get_mac_address((void *)1, NULL, 0u) == 0);
+    TEST_ASSERT(g4net_hook_gcm_get_mac_address((void *)1, mac_out, (uint32_t)sizeof(mac_out)) == 1);
     TEST_ASSERT(strcmp(mac_out, "12:34:56:AB:CD:EF") == 0);
     const char *bssid = g4net_hook_gcm_get_bssid((void *)1);
     TEST_ASSERT(bssid != NULL && strcmp(bssid, "12:34:56:AB:CD:EF") == 0);
@@ -4886,6 +4952,221 @@ static void test_dual_dial_iso32000_and_rx_probe(void)
     g4optics_diag_log_nid_2014_2040(6u, 0x2014u, n2014, 36u);
     g4optics_diag_log_nid_2014_2040(6u, 0x2040u, n2040, 10u);
     g4optics_diag_log_nid_2014_2040(6u, 0x2040u, NULL, 10u);
+}
+
+static char g_mock_mcmn_captured[64];
+static int  g_mock_mcmn_calls = 0;
+
+static void mock_mcmn_record_str(uint32_t cat, uint32_t sub, uint32_t code, const char *str)
+{
+    (void)cat; (void)sub; (void)code;
+    g_mock_mcmn_calls++;
+    if (str) {
+        memcpy(g_mock_mcmn_captured, str, 64u);
+    }
+}
+
+typedef struct {
+    test_liro_mock_mem_t base;
+    uint8_t              yap_buf[G4LIRO_YAP_BLK_SZ];
+} test_p01_liro_yap_mem_t;
+
+static int test_p01_liro_yap_read(void *ud, uint32_t paddr, void *out, size_t len)
+{
+    test_p01_liro_yap_mem_t *m = (test_p01_liro_yap_mem_t *)ud;
+    if (!m || !out) return -14;
+    if (paddr >= G4LIRO_YAP_BASE_PA && paddr + (uint32_t)len <= G4LIRO_YAP_BASE_PA + G4LIRO_YAP_BLK_SZ) {
+        memcpy(out, m->yap_buf + (paddr - G4LIRO_YAP_BASE_PA), len);
+        return 0;
+    }
+    return test_liro_phys_read(&m->base, paddr, out, len);
+}
+
+static int test_p01_liro_yap_write(void *ud, uint32_t paddr, const void *data, size_t len)
+{
+    test_p01_liro_yap_mem_t *m = (test_p01_liro_yap_mem_t *)ud;
+    if (!m || !data) return -14;
+    if (paddr >= G4LIRO_YAP_BASE_PA && paddr + (uint32_t)len <= G4LIRO_YAP_BASE_PA + G4LIRO_YAP_BLK_SZ) {
+        memcpy(m->yap_buf + (paddr - G4LIRO_YAP_BASE_PA), data, len);
+        m->base.write_count++;
+        return 0;
+    }
+    return test_liro_phys_write_verify(&m->base, paddr, data, len);
+}
+
+static void test_phase01_port_fixes_and_enhancements(void)
+{
+    /* 1. 0x4099 极性 + 三元组 (0x4105, 0x4099, 0x40e3) + 0x4074[0x0d4] 防竞态 + 0x401b 0x1a + 0x412e 10B->9B */
+    TEST_ASSERT(g5_ipc_efcs_wire_val(1u) == 0u);
+    TEST_ASSERT(g5_ipc_efcs_wire_val(0u) == 1u);
+    uint8_t w05 = 0xffu, w99 = 0xffu, we3 = 0xffu;
+    g5_ipc_shutter_hw_triplet(1u, 1u, 0u, &w05, &w99, &we3);
+    TEST_ASSERT(w05 == 2u && w99 == 0u && we3 == 1u);
+    g5_ipc_shutter_hw_triplet(0u, 0u, 2u, &w05, &w99, &we3);
+    TEST_ASSERT(w05 == 2u && w99 == 0u && we3 == 1u);
+    g5_ipc_shutter_hw_triplet(1u, 0u, 1u, &w05, &w99, &we3);
+    TEST_ASSERT(w05 == 1u && w99 == 0u && we3 == 0u);
+    g5_ipc_shutter_hw_triplet(0u, 0u, 1u, &w05, &w99, &we3);
+    TEST_ASSERT(w05 == 0u && w99 == 1u && we3 == 0u);
+
+    uint8_t p4074[0x710u];
+    memset(p4074, 0, sizeof(p4074));
+    p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
+    p4074[0x0d4u] = 0u; /* 拍照目标态 */
+    p4074[0x482u] = 0xdeu; p4074[0x483u] = 0x40u; p4074[0x488u] = 1u;
+    p4074[0x567u + 2u] = 0x05u; p4074[0x567u + 3u] = 0x41u; p4074[0x56fu] = 1u;
+    p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
+    g5_4074_fix_info_t info;
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, 0u, &info) == 1);
+    TEST_ASSERT(info.target_is_movie == 0u && info.val_40de_before == 1u && info.val_40de_after == 0u);
+    TEST_ASSERT(p4074[0x488u] == 0u && p4074[0x331u] == 1u && p4074[0x56fu] == 0u);
+
+    memset(p4074, 0, sizeof(p4074));
+    p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
+    p4074[0x0d4u] = 1u; /* 视频目标态 */
+    p4074[0x482u] = 0xdeu; p4074[0x483u] = 0x40u; p4074[0x488u] = 1u;
+    p4074[0x567u + 2u] = 0x05u; p4074[0x567u + 3u] = 0x41u; p4074[0x56fu] = 1u;
+    p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 1u, &info) == 1);
+    TEST_ASSERT(info.target_is_movie == 1u && info.val_40de_after == 1u && p4074[0x488u] == 1u);
+    TEST_ASSERT(p4074[0x4b8u] == 1u && p4074[0x331u] == 0u && p4074[0x56fu] == 2u);
+
+    uint8_t p401b[10] = { 5u, 0u, 0x1bu, 0x40u, 1u, 2u, 3u, 4u, 0x1au, 0u };
+    uint8_t oc = 0u, nc = 0u, os = 0u, ns = 0u;
+    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(p401b, 10u, 1, &oc, &nc, &os, &ns) == 1);
+    TEST_ASSERT(oc == 0x1au && nc == 0x01u && ns == 3u && p401b[8] == 0x01u && p401b[9] == 3u);
+
+    uint8_t p412e[10] = { 5u, 0u, 0x2eu, 0x41u, 1u, 2u, 3u, 4u, 1u, 0x7fu };
+    uint32_t sz412e = 10u;
+    TEST_ASSERT(g5_sanitize_pid_412e_inplace(p412e, 10u, &sz412e) == 1);
+    TEST_ASSERT(sz412e == 9u && p412e[9] == 0u);
+
+    /* 2. g4net 6B 工厂 MAC 校验与 GetMacAddress bool 返回 */
+    char mac18[18];
+    const uint8_t zero6[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+    const uint8_t real6[6] = { 0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0xabu };
+    TEST_ASSERT(g4net_format_valid_mac6(zero6, mac18) == 0);
+    TEST_ASSERT(g4net_format_valid_mac6(real6, mac18) == 1 && strcmp(mac18, "10:20:30:40:50:AB") == 0);
+
+    /* 3. mcmn_log_record_string 页尾保护页 44B 防越界读测试 */
+    uint8_t *guard_pages = (uint8_t *)mmap(NULL, 8192u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_ASSERT(guard_pages != MAP_FAILED);
+    TEST_ASSERT(mprotect(guard_pages + 4096u, 4096u, PROT_NONE) == 0);
+    char *edge_str = (char *)(guard_pages + 4096u - 9u);
+    memcpy(edge_str, "B:/AVF_E", 9u);
+    memset(g_mock_mcmn_captured, 0xff, sizeof(g_mock_mcmn_captured));
+    g_mock_mcmn_calls = 0;
+    g4fsys_orig_mcmn_log_str = mock_mcmn_record_str;
+    g4fsys_wrap_mcmn_log_str(1u, 2u, 3u, edge_str);
+    TEST_ASSERT(g_mock_mcmn_calls == 1 && strcmp(g_mock_mcmn_captured, "B:/AVF_E") == 0);
+    g4fsys_orig_mcmn_log_str = NULL;
+    munmap(guard_pages, 8192u);
+
+    /* 4. AVBBC DecChangeSpeed 截断 & signalLock::wait 2.5s 封顶 */
+    uint8_t pmpr[0x24];
+    memset(pmpr, 0, sizeof(pmpr));
+    pmpr[2] = 2u; /* cmd=2 */
+    pmpr[8] = 0x20u;
+    pmpr[0x1cu] = 0x20u; pmpr[0x1du] = 0x02u; /* 0x0220 */
+    TEST_ASSERT(g4media_translate_avbbc_send(pmpr, NULL) == 3 && g4media_rd32(pmpr + 0x08u) == 4u);
+    pmpr[8] = 0x20u;
+    pmpr[0x1cu] = 0x20u; pmpr[0x1du] = 0x16u; /* 0x1620 */
+    TEST_ASSERT(g4media_translate_avbbc_send(pmpr, NULL) == 3 && g4media_rd32(pmpr + 0x08u) == 4u);
+
+    uintptr_t fake_mp5 = (uintptr_t)0x20000000u;
+    TEST_ASSERT(g4media_clamp_avbbc_sig_wait_us(fake_mp5 + 0x00213680u, fake_mp5, 0xffffffffu) == 2500000u);
+    TEST_ASSERT(g4media_clamp_avbbc_sig_wait_us(fake_mp5 + 0x00100000u, fake_mp5, 0xffffffffu) == 0xffffffffu);
+
+    /* 5. pwrsave SDF 绿边清洗、ReceiveASync 350ms 封顶与 GRM 180ms 自愈判定 */
+    uint8_t sdf3[0x44], sdf_out[0x60];
+    uint16_t sack = 0u, scmp = 0u;
+    memset(sdf3, 0, sizeof(sdf3));
+    sdf3[0] = 0x00u; sdf3[1] = 0x20u; /* cid=0x2000 */
+    sdf3[2] = 0x03u; sdf3[3] = 0x00u; /* mid=3 */
+    sdf3[0x15u] = 9u;
+    sdf3[0x30u] = 9u; /* invalid rotateDegree */
+    sdf3[0x31u] = 5u;
+    TEST_ASSERT(g4pwr_sanitize_sdf_tx_pkt(sdf3, 0x44u, sdf_out, &sack, &scmp) == 1);
+    TEST_ASSERT(sack == 0x830bu && scmp == 0x830cu && sdf_out[0x15u] == 0u);
+    TEST_ASSERT(sdf_out[0x25u] == 1u && sdf_out[0x30u] == 0u && sdf_out[0x31u] == 1u);
+    TEST_ASSERT(sdf_out[0x32u] == 0u && sdf_out[0x33u] == 0x80u && sdf_out[0x34u] == 0x80u);
+
+    uint8_t sdf1[0x30];
+    memset(sdf1, 0, sizeof(sdf1));
+    sdf1[0] = 0x00u; sdf1[1] = 0x20u; sdf1[2] = 0x01u;
+    TEST_ASSERT(g4pwr_sanitize_sdf_tx_pkt(sdf1, 0x30u, sdf_out, &sack, &scmp) == 1);
+    TEST_ASSERT(sack == 0x8301u && scmp == 0x8302u && sdf_out[0x25u] == 0x80u && sdf_out[0x26u] == 0x80u);
+
+    TEST_ASSERT(g4pwr_effective_dfi_recv_tmo(0xffffffffu, 4242L, 4242L) == 350u);
+    TEST_ASSERT(g4pwr_effective_dfi_recv_tmo(0xffffffffu, 4242L, 9999L) == 0xffffffffu);
+
+    uint64_t busy_since = 0ULL;
+    TEST_ASSERT(g4pwr_grm_chk_should_heal(1, 1000ULL, 990ULL, &busy_since) == 0 && busy_since == 990ULL);
+    TEST_ASSERT(g4pwr_grm_chk_should_heal(1, 1169ULL, 990ULL, &busy_since) == 0);
+    TEST_ASSERT(g4pwr_grm_chk_should_heal(1, 1170ULL, 990ULL, &busy_since) == 1 && busy_since == 0ULL);
+
+    /* 6. UI60 60Hz PLL & WidgetSystem 单击触控 */
+    uint64_t next_ns = 0ULL;
+    TEST_ASSERT(g4ui60_compute_pll_tmo_ms(-1, 1000000000ULL, &next_ns, 0ULL, 1000ULL) == 16);
+    TEST_ASSERT(g4ui60_compute_pll_tmo_ms(-1, 1000000000ULL, &next_ns, 2000ULL, 1000ULL) == 8);
+    int32_t pll_tmo = g4ui60_compute_pll_tmo_ms(20, 1000000000ULL, &next_ns, 0ULL, 1000ULL);
+    TEST_ASSERT(pll_tmo >= 1 && pll_tmo <= 16);
+
+    uint8_t ws_buf[0x600];
+    memset(ws_buf, 0, sizeof(ws_buf));
+    uint16_t *ga = (uint16_t *)(ws_buf + 0x20u);
+    ga[0] = 1000u; ga[1] = 300u; ga[5] = 8u; ga[6] = 100u;
+    *(uint32_t *)(ws_buf + 0x4e0u) = 0x5a5a5a5au;
+    g4ui60_prep_ws_touch(ws_buf, 0u, 0x10u, 1);
+    g4ui60_prep_ws_touch(ws_buf, 0u, 0x10u, 0);
+    TEST_ASSERT(*(int16_t *)(ws_buf + 0x4dcu) == 0x7fff && *(int16_t *)(ws_buf + 0x4deu) == 0x7fff);
+    TEST_ASSERT(*(uint32_t *)(ws_buf + 0x4e0u) == 0x5a5a5a5au);
+    TEST_ASSERT(ga[0] == 800u && ga[1] == 35u && ga[5] == 24u && ga[6] == 280u);
+    g4ui60_prep_ws_touch(ws_buf, 0u, 0x25u, 0);
+    TEST_ASSERT(ga[1] == 240u);
+
+    /* 7. LIRO 黑白取景矩阵同步、128 帧休眠自愈与 YAP 五档硬件颗粒 */
+    test_p01_liro_yap_mem_t *ly = (test_p01_liro_yap_mem_t *)calloc(1u, sizeof(*ly));
+    TEST_ASSERT(ly != NULL);
+    test_liro_seed_stock_mock(&ly->base);
+    g4liro_reset_presets();
+    g4liro_phys_ops_t yops = { test_p01_liro_yap_read, test_p01_liro_yap_write };
+    g4liro_set_phys_ops(&yops, ly);
+    g4liro_adjust_t zero_adj = { 0, 0, 0, 0, 0 };
+    TEST_ASSERT(g4liro_apply_look((uint8_t)G4ISP_G5_WIRE_BW, zero_adj, 0, 1, "mono_sync") == 1);
+    zvp_color_shm_t *shm = (zvp_color_shm_t *)ly->base.shm_buf;
+    const zvp_color_bank_t *mb = &shm->banks[shm->active_bank & 1u];
+    TEST_ASSERT(memcmp(mb->live_mat3x3, mb->photo_mat3x3, sizeof(mb->live_mat3x3)) == 0);
+    TEST_ASSERT(memcmp(mb->live_coef8, mb->photo_coef8, sizeof(mb->live_coef8)) == 0);
+    TEST_ASSERT((mb->flags & ZVP_COLOR_FLAG_DYN_CHROMA) == 0u);
+
+    shm->magic = 0u;
+    TEST_ASSERT(g4liro_poll_frame_tick(127u, 0u) == 0);
+    TEST_ASSERT(g4liro_poll_frame_tick(128u, 0u) == 1);
+    TEST_ASSERT(shm->magic == ZVP_COLOR_MAGIC && shm->mode == ZVP_COLOR_MODE_ACTIVE);
+
+    TEST_ASSERT(g4liro_apply_yap_grain(3u) == -2); /* 缺少 8B 硬件特征字节必须安全拒绝 */
+    ly->yap_buf[0x26] = 1u; ly->yap_buf[0x27] = 1u; ly->yap_buf[0x2c] = 1u; ly->yap_buf[0x2d] = 1u;
+    ly->yap_buf[0xe4] = 8u; ly->yap_buf[0x110] = 0x40u; ly->yap_buf[0x13c] = 0xd5u; ly->yap_buf[0x15c] = 1u;
+    TEST_ASSERT(g4liro_apply_yap_grain(3u) == 0);
+    TEST_ASSERT(ly->yap_buf[0] == 180u && ly->yap_buf[1] == 0u && ly->yap_buf[0x0b4] == 168u);
+    TEST_ASSERT(g4liro_apply_yap_grain(0u) == 0);
+    TEST_ASSERT(ly->yap_buf[0] == 0x40u && ly->yap_buf[0x0b4] == 0x80u);
+    TEST_ASSERT(g4liro_uninstall() == 0);
+    g4liro_set_phys_ops(NULL, NULL);
+    g4liro_reset_presets();
+    free(ly);
+
+    /* 8. astra.ini ui60_touch_opt & yap_grain 解析与限幅 */
+    g4astra_cfg_t cfg;
+    g4astra_cfg_set_defaults(&cfg);
+    TEST_ASSERT(cfg.ui60_touch_opt == 1 && cfg.yap_grain == 0);
+    const char *ini1 = "ui60_touch_opt=0\nyap_grain=3\n";
+    g4astra_cfg_parse_buf(&cfg, ini1, strlen(ini1));
+    TEST_ASSERT(cfg.ui60_touch_opt == 0 && cfg.yap_grain == 3);
+    const char *ini2 = "yap_grain=9\n";
+    g4astra_cfg_parse_buf(&cfg, ini2, strlen(ini2));
+    TEST_ASSERT(cfg.yap_grain == 5);
 }
 
 int main(void)
@@ -6146,7 +6427,10 @@ int main(void)
     test_dual_dial_iso32000_and_rx_probe();
     printf("[PASS 61] 双拨轮 (FM 0x0054e194=2 + WHEEL1/2) / ISO 32000 (0x01f4b4bc + flag=1) / 2014 探针通过\n");
 
+    test_phase01_port_fixes_and_enhancements();
+    printf("[PASS 62] Phase 0/1 移植修复 (0x4099/0x4074[0xd4]/0x401b/0x412e/MAC/mcmn/AVBBC/SDF/UI60/LIRO+YAP) 全部通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 61 项单元测试全部通过！===\n");
+    printf("=== 全部 62 项单元测试全部通过！===\n");
     return 0;
 }

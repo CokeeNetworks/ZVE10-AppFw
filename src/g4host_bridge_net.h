@@ -178,6 +178,80 @@ static inline int g4net_query_iface_mac(const char *ifname, char out[18])
     return g4net_query_iface_mac_sysfs(ifname, out);
 }
 
+static inline int g4net_format_valid_mac6(const uint8_t mac[6], char out[18])
+{
+    if (!mac || !out || g4net_is_all_zero_mac(mac)) {
+        return 0;
+    }
+    g4net_format_mac_bytes(mac, out);
+    return 1;
+}
+
+static inline int g4net_read_factory_wifi_mac(char out[18])
+{
+    if (!out) return 0;
+    if (g4net_custom_mac_provider != NULL || g4net_custom_got_hook_cb != NULL) {
+        return 0;
+    }
+    typedef int (*g4net_wifi_mac_str_fn_t)(char *buf, uint32_t len);
+    typedef int (*g4net_backup_read2_fn_t)(uint32_t id, void *buf);
+
+    void *h_wlan = dlopen("libWlanControlCommon.so", RTLD_NOLOAD | RTLD_LAZY);
+    if (h_wlan != NULL) {
+        const uint8_t *sym_mac = (const uint8_t *)dlsym(h_wlan, "mac_addr");
+        if (g4net_format_valid_mac6(sym_mac, out)) {
+            dlclose(h_wlan);
+            return 1;
+        }
+        dlclose(h_wlan);
+    }
+
+    void *h_nc = dlopen("libNetCommon.so", RTLD_NOLOAD | RTLD_LAZY);
+#ifdef __arm__
+    int loaded_nc = 0;
+    if (h_nc == NULL) {
+        h_nc = dlopen("/usr/lib/libNetCommon.so", RTLD_LAZY | RTLD_GLOBAL);
+        loaded_nc = (h_nc != NULL);
+    }
+#endif
+    if (h_nc != NULL) {
+        g4net_wifi_mac_str_fn_t fn = (g4net_wifi_mac_str_fn_t)dlsym(
+            h_nc, "_ZN17NetCommonLibrary_14DeviceDescUtil20GetMacAddressWifiStrEPcj");
+        if (fn != NULL) {
+            char tmp[32];
+            memset(tmp, 0, sizeof(tmp));
+            if (fn(tmp, (uint32_t)sizeof(tmp)) == 0 && g4net_parse_mac_str(tmp, out)) {
+#ifdef __arm__
+                if (!loaded_nc) dlclose(h_nc);
+#else
+                dlclose(h_nc);
+#endif
+                return 1;
+            }
+        }
+#ifdef __arm__
+        if (!loaded_nc) dlclose(h_nc);
+#else
+        dlclose(h_nc);
+#endif
+    }
+
+    void *h_bk = dlopen("libbackup.so", RTLD_NOLOAD | RTLD_LAZY);
+    if (h_bk != NULL) {
+        g4net_backup_read2_fn_t bk_read = (g4net_backup_read2_fn_t)dlsym(h_bk, "Backup_read");
+        if (bk_read != NULL) {
+            uint8_t m[8];
+            memset(m, 0, sizeof(m));
+            if (bk_read(0x00a50000u, m) >= 6 && g4net_format_valid_mac6(m, out)) {
+                dlclose(h_bk);
+                return 1;
+            }
+        }
+        dlclose(h_bk);
+    }
+    return 0;
+}
+
 static inline void g4net_resolve_active_wifi_mac(void *gcm_this, char out[18])
 {
     if (!out) return;
@@ -201,11 +275,15 @@ static inline void g4net_resolve_active_wifi_mac(void *gcm_this, char out[18])
         }
     }
 
-    static const char * const k_ifaces[4] = { "p2p0", "wlan0", "ap0", "eth0" };
+    static const char * const k_ifaces[5] = { "p2p0", "wlan0", "wl0", "ra0", "eth0" };
     for (size_t i = 0u; i < sizeof(k_ifaces) / sizeof(k_ifaces[0]); i++) {
         if (g4net_query_iface_mac(k_ifaces[i], out)) {
             return;
         }
+    }
+
+    if (g4net_read_factory_wifi_mac(out)) {
+        return;
     }
 
     memcpy(out, G4NET_FALLBACK_MAC, 18u);
@@ -214,7 +292,7 @@ static inline void g4net_resolve_active_wifi_mac(void *gcm_this, char out[18])
 static int g4net_hook_gcm_get_mac_address(void *this_ptr, char *buf, uint32_t len)
 {
     if (!buf || len == 0u) {
-        return -1;
+        return 0;
     }
     char mac[18];
     g4net_resolve_active_wifi_mac(this_ptr, mac);
@@ -230,7 +308,7 @@ static int g4net_hook_gcm_get_mac_address(void *this_ptr, char *buf, uint32_t le
         logf_("G4_NET: GOConnectionManager::GetMacAddress -> '%s' (len=%u #%u)",
               buf, (unsigned)len, cnt);
     }
-    return 0;
+    return 1;
 }
 
 static const char *g4net_hook_gcm_get_bssid(void *this_ptr)

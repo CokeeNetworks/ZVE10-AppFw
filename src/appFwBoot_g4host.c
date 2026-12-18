@@ -1060,6 +1060,8 @@ static uintptr_t get_module_base_maps(const char *name)
 #include "g4host_bridge_backup.h"
 #include "g4host_bridge_menu.h"
 #include "g4host_bridge_net.h"
+#include "g4host_bridge_pwrsave.h"
+#include "g4host_bridge_ui60.h"
 
 static uintptr_t g_astra_menu_app_base = 0u;
 static uintptr_t g_astra_menu_ob5_base = 0u;
@@ -1244,7 +1246,7 @@ static int g5_hook_osal_snd_sync_direct(uint32_t qid, void *msg) {
  *   2. 诊断探针日志：受 ASTRA_ENABLE_IPC_PROBE 编译开关控制。
  * ========================================================================= */
 typedef int (*g5_osal_snd_msg_fn_t)(uint32_t qid, void *msg);
-typedef int (*g5_osal_rcv_msg_tmo_fn_t)(uint32_t qid, void **out_msg, int32_t tmo);
+typedef int (*g5_osal_rcv_msg_tmo_fn_t)(uint32_t qid, void **out_msg, int32_t tmo, uintptr_t a3);
 typedef uint32_t (*g5_osal_msg_size_fn_t)(const void *msg);
 typedef int (*g5_osal_valloc_msg_wait_fn_t)(uint32_t qid, void **out_msg, uint32_t size, uint32_t flag);
 typedef int (*g5_osal_free_msg_fn_t)(uint32_t qid, void *msg);
@@ -1473,17 +1475,43 @@ static void g5_backup_write_cb(uint32_t id, uint16_t size, const uint8_t *data)
 {
     if (size < 1u || data == NULL) return;
     if (id == G4BACKUP_BKID_MENU_SILENT_SHUTTER_MODE) {
-        /* 静音模式菜单：OFF=1/INVALID=0 -> 0x40e3=0; ON=2 -> 0x40e3=1。 */
-        (void)g5_inject_cam_pid_u8(0x40e3u, (data[0] == 2u) ? 1u : 0u);
+        /* 静音模式菜单：OFF=1/INVALID=0 -> 0x40e3=0; ON=2 -> 0x40e3=1；按四代快门三元组同步 0x4105/0x4099/0x40e3 */
+        uint8_t silent_on = (data[0] == 2u) ? 1u : 0u;
+        uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
+        g5_ipc_shutter_hw_triplet(g5_effective_efcs_setting(), silent_on, 0u, &w05, &w99, &we3);
+        logf_("G5_MENU_SILENT_WR: bkid=0x%08x val=%u -> (0x4105=%u, 0x4099=%u, 0x40e3=%u)",
+              id, (unsigned)data[0], (unsigned)w05, (unsigned)w99, (unsigned)we3);
+        if (we3 != 0u) {
+            (void)g5_inject_cam_pid_u8(0x4099u, w99);
+            (void)g5_inject_cam_pid_u8(0x4105u, w05);
+            (void)g5_inject_cam_pid_u8(0x40e3u, 1u);
+        } else {
+            (void)g5_inject_cam_pid_u8(0x40e3u, 0u);
+            (void)g5_inject_cam_pid_u8(0x4105u, w05);
+            (void)g5_inject_cam_pid_u8(0x4099u, w99);
+        }
     } else if (id == G4BACKUP_BKID_MENU_FRONT_E_SHUTTER_MODE) {
-        /* 电子前帘快门菜单 (0x02cf00f8)：ON(2) -> 0x4099=1；OFF(1)/0 -> 0x4099=0。 */
-        uint8_t on = (data[0] == 2u) ? 1u : 0u;
-        logf_("G5_MENU_EFCS_WR: bkid=0x%08x val=%u -> 0x4099=%u", id, (unsigned)data[0], (unsigned)on);
-        (void)g5_inject_cam_pid_u8(0x4099u, on);
+        /* 电子前帘快门菜单 (0x02cf00f8)：ON(2)->efcs_on=1(0x4099=0)；OFF(1)/0->efcs_on=0(0x4099=1) */
+        uint8_t efcs_on = (data[0] == 2u) ? 1u : 0u;
+        uint8_t silent = (g4astra_cfg_get_silent_shutter() != 0 || access(SILENT_ON_PATH, F_OK) == 0 ||
+                          g5_effective_menu_silent_shutter() != 0u) ? 1u : 0u;
+        uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
+        g5_ipc_shutter_hw_triplet(efcs_on, silent, 0u, &w05, &w99, &we3);
+        logf_("G5_MENU_EFCS_WR: bkid=0x%08x val=%u -> 0x4099=%u (0x4105=%u 0x40e3=%u)",
+              id, (unsigned)data[0], (unsigned)w99, (unsigned)w05, (unsigned)we3);
+        (void)g5_inject_cam_pid_u8(0x4099u, w99);
+        (void)g5_inject_cam_pid_u8(0x4105u, w05);
     } else if (id == G4BACKUP_BKID_MENU_SHUTTER_TYPE) {
-        /* 快门类型菜单 (0x02cf014d)：下发 0x4105 并打印原始值供实机校准枚举 */
-        logf_("G5_MENU_SHUTTER_TYPE_WR: bkid=0x%08x val=%u -> 0x4105=%u", id, (unsigned)data[0], (unsigned)data[0]);
-        (void)g5_inject_cam_pid_u8(0x4105u, data[0]);
+        /* 快门类型菜单 (0x02cf014d)：按四代三元组对齐 0x4105/0x4099/0x40e3 */
+        uint8_t silent = (g4astra_cfg_get_silent_shutter() != 0 || access(SILENT_ON_PATH, F_OK) == 0 ||
+                          g5_effective_menu_silent_shutter() != 0u) ? 1u : 0u;
+        uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
+        g5_ipc_shutter_hw_triplet(g5_effective_efcs_setting(), silent, data[0], &w05, &w99, &we3);
+        logf_("G5_MENU_SHUTTER_TYPE_WR: bkid=0x%08x val=%u -> 0x4105=%u (0x4099=%u 0x40e3=%u)",
+              id, (unsigned)data[0], (unsigned)w05, (unsigned)w99, (unsigned)we3);
+        (void)g5_inject_cam_pid_u8(0x40e3u, we3);
+        (void)g5_inject_cam_pid_u8(0x4105u, w05);
+        (void)g5_inject_cam_pid_u8(0x4099u, w99);
     } else if (id == G4BACKUP_BKID_RELEASE_WO_LENS) {
         logf_("G5_MENU_RWL_WR: bkid=0x%08x val=%u", id, (unsigned)data[0]);
     } else if (id == G4BACKUP_BKID_SETTING_ANTI_FLICKER_SHOOT) {
@@ -1580,19 +1608,46 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             static volatile uint32_t s_shutter_tx_cnt = 0u;
             uint8_t orig_v = msg_rw[8];
             uint8_t new_v = orig_v;
+            uint8_t want_silent = (g4astra_cfg_get_silent_shutter() != 0 || access(SILENT_ON_PATH, F_OK) == 0 ||
+                                   g5_effective_menu_silent_shutter() != 0u) ? 1u : 0u;
+            uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
+            g5_ipc_shutter_hw_triplet(g5_effective_efcs_setting(), want_silent,
+                                      (pid == 0x4105u) ? orig_v : 0u, &w05, &w99, &we3);
             if (pid == 0x4099u) {
-                new_v = g5_effective_efcs_setting();
+                new_v = w99;
                 msg_rw[8] = new_v;
-            } else if (pid == 0x40e3u &&
-                       (g4astra_cfg_get_silent_shutter() != 0 || access(SILENT_ON_PATH, F_OK) == 0 ||
-                        g5_effective_menu_silent_shutter() != 0u)) {
+            } else if (pid == 0x40e3u && want_silent != 0u) {
                 new_v = 1u;
+                msg_rw[8] = new_v;
+            } else if (pid == 0x4105u) {
+                new_v = w05;
                 msg_rw[8] = new_v;
             }
             uint32_t sc = __sync_add_and_fetch(&s_shutter_tx_cnt, 1u);
             if (sc <= 20u || (sc % 50u) == 0u) {
                 logf_("G5_CAM_TX_SHUTTER #%u: qid=0x%08x pid=0x%04x sz=%u val=%u->%u",
                       sc, qid, (unsigned)pid, msz, (unsigned)orig_v, (unsigned)new_v);
+            }
+        } else if (color_handled == 0 && (qid == 0x00030001u || qid == 0x00040193u) && msg_rw[0] == 5u &&
+                   pid == 0x412eu && msz == 10u) {
+            static volatile uint32_t s_412e_fix_cnt = 0u;
+            uint32_t new_sz = msz;
+            if (g5_sanitize_pid_412e_inplace(msg_rw, msz, &new_sz)) {
+                if (g_probe_osal_valloc_msg_wait && g_probe_osal_free_msg) {
+                    void *p9 = NULL;
+                    if (g_probe_osal_valloc_msg_wait(qid, &p9, new_sz, 0u) == 0 && p9 != NULL) {
+                        uint32_t sqid = *(const uint32_t *)((uintptr_t)msg - 4u);
+                        *(uint32_t *)((uintptr_t)p9 - 4u) = sqid;
+                        memcpy(p9, msg_rw, new_sz);
+                        (void)g_probe_osal_free_msg(qid, msg);
+                        msg = p9;
+                        msg_rw = (uint8_t *)p9;
+                    }
+                }
+                uint32_t c4 = __sync_add_and_fetch(&s_412e_fix_cnt, 1u);
+                if (c4 <= 16u || (c4 % 50u) == 0u) {
+                    logf_("G5_CAM_TX_FIX_412E #%u: qid=0x%08x sz=%u->%u", c4, qid, msz, new_sz);
+                }
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u &&
                    (pid == 0x40a1u || pid == 0x40a2u || pid == 0x40a3u) &&
@@ -1798,9 +1853,11 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
     return rc;
 }
 
-static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t tmo)
+static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t tmo, uintptr_t a3)
 {
-    int rc = g_probe_osal_rcv_msg_tmo ? g_probe_osal_rcv_msg_tmo(qid, out_msg, tmo) : -1;
+    uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
+    int32_t eff_tmo = g4ui60_adjust_rcv_tmo(lr, tmo);
+    int rc = g_probe_osal_rcv_msg_tmo ? g_probe_osal_rcv_msg_tmo(qid, out_msg, eff_tmo, a3) : -1;
     if (qid != 0x00020002u) {
         return rc;
     }
@@ -1967,9 +2024,9 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
 }
 
 #if ASTRA_ENABLE_IPC_PROBE
-static int g4_probe_libobj_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t tmo)
+static int g4_probe_libobj_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t tmo, uintptr_t a3)
 {
-    int rc = g_probe_osal_rcv_msg_tmo ? g_probe_osal_rcv_msg_tmo(qid, out_msg, tmo) : -1;
+    int rc = g_probe_osal_rcv_msg_tmo ? g_probe_osal_rcv_msg_tmo(qid, out_msg, tmo, a3) : -1;
     if (qid == 0x00020002u) {
         uint32_t c = __sync_add_and_fetch(&g_probe_g4_steal_rx, 1u);
         if (c <= 40u || (c % 100u) == 0u) {
@@ -2082,6 +2139,7 @@ static int g5_hook_grm_check_update_finished(void) {
     int rc = g_orig_grm_check_update ? g_orig_grm_check_update() : 0;
     uint32_t c = __sync_add_and_fetch(&g_grm_chk_cnt, 1);
 #ifdef ZVE10_REAL_DEVICE
+    rc = g4pwr_filter_grm_chk(rc);
     if (c <= 5 || (rc != 0 && (c % 3000) == 0)) {
         logf_("G5_GRM_CHECK_UPDATE_REAL #%u: orig_rc=%d (透传真机硬件结果)", c, rc);
     }
@@ -2110,6 +2168,8 @@ static void g5_hook_appfw_draw_framebuffer(void *ge) {
     if (g_orig_draw_framebuffer) {
         g_orig_draw_framebuffer(ge);
     }
+    g4pwr_on_stdosd_upd(NULL);
+    (void)g4liro_poll_frame_tick(c, (uint8_t)g4astra_cfg_get_yap_grain());
 #ifndef ZVE10_REAL_DEVICE
     g4sched_on_frame_drawn(c);
 #endif
@@ -3753,8 +3813,6 @@ static void install_g4_key_intercept(uintptr_t libobj_base)
 #define APPFW_OFF_GPS_LAT_FMT              0x01be0968u /* GPS 纬度 EXIF 格式化 (prolog 12B, 含 0x5e/0x62/0x66 除法) */
 #define APPFW_OFF_GPS_DIR_FMT              0x01be0a30u /* GPS 方向/海拔 EXIF 格式化 (prolog 8B, 含 0xd2 除法) */
 #define APPFW_OFF_GPS_LON_FMT              0x01be0a80u /* GPS 经度 EXIF 格式化 (prolog 12B, 含 0x72/0x76/0x7a 除法) */
-#define APPFW_OFF_SDF_IPC_TX               0x02b3a0acu /* appFw -> SDF QID 0x0056000f 发送封装 (prolog 8B) */
-#define APPFW_OFF_SDF_IPC_RX               0x02b3a24cu /* appFw <- SDF reply_qid 接收封装 (prolog 8B) */
 #define ASTRA_WAKE_EVT_ID                  0x5a564551u
 
 typedef int  (*pcm_open_screen_fn_t)(void *pcm_obj, const uint32_t *cur_scr, const uint32_t *next_scr,
@@ -3778,8 +3836,6 @@ typedef void (*g5_seq_power_on_fn_t)(void *self);
 typedef int  (*im_call_sym_fn_t)(void *dl_handle, const char *sym_name, int no_arg_flag);
 typedef int  (*im_write_power_state_fn_t)(int is_warm);
 typedef void (*g5_gps_exif_fmt_fn_t)(void *a0, void *out_w, void *a2, const void *info);
-typedef int  (*g5_sdf_ipc_tx_fn_t)(const void *payload, uint32_t size, uint32_t reply_qid, uint32_t dst_qid, uint32_t flag);
-typedef int  (*g5_sdf_ipc_rx_fn_t)(void *out_buf, uint32_t size, uint32_t reply_qid);
 
 static void *volatile g_pcm_obj = NULL;
 static volatile uint32_t g_last_cur_scr = ASTRA_SCR_INVALID;
@@ -3819,8 +3875,6 @@ static void                        *g_wbi_ob5_dl_handle = NULL;
 static g5_gps_exif_fmt_fn_t         g_orig_gps_lat_fmt = NULL;
 static g5_gps_exif_fmt_fn_t         g_orig_gps_dir_fmt = NULL;
 static g5_gps_exif_fmt_fn_t         g_orig_gps_lon_fmt = NULL;
-static g5_sdf_ipc_tx_fn_t           g_orig_sdf_ipc_tx = NULL;
-static g5_sdf_ipc_rx_fn_t           g_orig_sdf_ipc_rx = NULL;
 
 static volatile uint32_t g_g5_tr3_dial_log_cnt = 0;
 static volatile uint32_t g_g5_remap_log_cnt = 0;
@@ -3832,9 +3886,6 @@ static volatile uint32_t g_remote_regist_guard_cnt = 0u;
 static pthread_mutex_t g_remote_regist_mu = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint32_t g_remote_regist_hooked_cnt = 0u;
 static volatile uint32_t g_gps_guard_cnt = 0u;
-static volatile uint32_t g_sdf_last_reply_qid = 0u;
-static volatile uint32_t g_sdf_ipc_tx_cnt = 0u;
-static volatile uint32_t g_sdf_ipc_rx_cnt = 0u;
 
 /* 安全替换 16 字节 ARM PLT/long-branch veneer（前 8B 为 ldr pc, [pc, #-4] + 目标地址），直接返回原 Thumb 目标 (+1) */
 static void *patch_arm_veneer_jump(uintptr_t veneer_va, const uint8_t exp_veneer16[16],
@@ -4469,52 +4520,6 @@ static void g5_hook_gps_lon_fmt(void *a0, void *out_w, void *a2, const void *inf
     }
 }
 
-static int g5_hook_sdf_ipc_tx(const void *payload, uint32_t size, uint32_t reply_qid, uint32_t dst_qid, uint32_t flag)
-{
-    if (dst_qid == 0x0056000fu) {
-        __atomic_store_n(&g_sdf_last_reply_qid, reply_qid, __ATOMIC_RELEASE);
-        uint32_t c = __sync_add_and_fetch(&g_sdf_ipc_tx_cnt, 1u);
-        uint32_t w[17];
-        memset(w, 0, sizeof(w));
-        uint32_t copy_n = size & 0xffffu;
-        if (copy_n > (uint32_t)sizeof(w)) copy_n = (uint32_t)sizeof(w);
-        if (c <= 8u && payload != NULL && copy_n > 0u) {
-            memcpy(w, payload, copy_n);
-        }
-        int rc = g_orig_sdf_ipc_tx ? g_orig_sdf_ipc_tx(payload, size, reply_qid, dst_qid, flag) : -1;
-        if (c <= 8u) {
-            logf_("G5_SDF_IPC_TX #%u: dst=0x%08x reply=0x%08x sz=0x%x flag=%u rc=%d "
-                  "w0..7=[%08x %08x %08x %08x %08x %08x %08x %08x] "
-                  "w8..16=[%08x %08x %08x %08x %08x %08x %08x %08x %08x]",
-                  c, dst_qid, reply_qid, size, flag, rc,
-                  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
-                  w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15], w[16]);
-        }
-        return rc;
-    }
-    return g_orig_sdf_ipc_tx ? g_orig_sdf_ipc_tx(payload, size, reply_qid, dst_qid, flag) : -1;
-}
-
-static int g5_hook_sdf_ipc_rx(void *out_buf, uint32_t size, uint32_t reply_qid)
-{
-    int rc = g_orig_sdf_ipc_rx ? g_orig_sdf_ipc_rx(out_buf, size, reply_qid) : -1;
-    if (reply_qid != 0u && reply_qid == __atomic_load_n(&g_sdf_last_reply_qid, __ATOMIC_ACQUIRE)) {
-        uint32_t c = __sync_add_and_fetch(&g_sdf_ipc_rx_cnt, 1u);
-        if (c <= 16u) {
-            uint32_t w[6];
-            memset(w, 0, sizeof(w));
-            uint32_t copy_n = size & 0xffffu;
-            if (copy_n > (uint32_t)sizeof(w)) copy_n = (uint32_t)sizeof(w);
-            if (out_buf != NULL && copy_n > 0u) {
-                memcpy(w, out_buf, copy_n);
-            }
-            logf_("G5_SDF_IPC_RX #%u: reply=0x%08x sz=0x%x rc=%d w0..5=[0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x]",
-                  c, reply_qid, size, rc, w[0], w[1], w[2], w[3], w[4], w[5]);
-        }
-    }
-    return rc;
-}
-
 static void g5_read_upm_bootmode(char *buf, size_t cap)
 {
     if (!buf || cap == 0u) return;
@@ -4782,10 +4787,15 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
     uint32_t c = cur_scr ? *cur_scr : ASTRA_SCR_INVALID;
     uint32_t n = next_scr ? *next_scr : ASTRA_SCR_INVALID;
     uint32_t o = opt_scr ? *opt_scr : ASTRA_SCR_INVALID;
+    if (!next_scr || n >= ASTRA_SCR_INVALID) {
+        logf_("PCM_OPEN_GUARD_DROP: next_scr=%p n=0x%x cur=0x%x", (const void *)next_scr, n, c);
+        return 0;
+    }
     uint32_t prev_n = __atomic_load_n(&g_last_next_scr, __ATOMIC_RELAXED);
     __atomic_store_n(&g_last_cur_scr, c, __ATOMIC_RELAXED);
     if (n != ASTRA_SCR_INVALID) {
         __atomic_store_n(&g_last_next_scr, n, __ATOMIC_RELAXED);
+        g4ui60_set_cur_scr(n);
     }
     uint32_t seq = __atomic_add_fetch(&g_pcm_open_cnt, 1u, __ATOMIC_RELAXED);
     if (seq <= 40u || n != prev_n) {
@@ -5223,31 +5233,9 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
         logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 gps_lon_fmt hook", (unsigned)APPFW_OFF_GPS_LON_FMT);
     }
 
-    /* 常驻限频抓包：appFw -> QID 0x0056000f SDF 请求 68B 与回执 24B */
-    static const uint8_t sig_sdf_tx[16] = {
-        0x2du, 0xe9u, 0xf0u, 0x43u, 0xc9u, 0xb0u, 0x02u, 0xafu,
-        0x88u, 0x46u, 0x05u, 0x46u, 0x97u, 0xf8u, 0x38u, 0x91u
-    };
-    static const uint8_t sig_sdf_rx[16] = {
-        0xf0u, 0xb5u, 0xc9u, 0xb0u, 0x02u, 0xafu, 0x05u, 0x46u,
-        0x38u, 0x46u, 0x16u, 0x46u, 0x0cu, 0x46u, 0x66u, 0xf0u
-    };
-
-    uintptr_t p_sdf_tx = app_base + APPFW_OFF_SDF_IPC_TX;
-    if (memcmp((const void *)p_sdf_tx, sig_sdf_tx, sizeof(sig_sdf_tx)) == 0) {
-        g_orig_sdf_ipc_tx = (g5_sdf_ipc_tx_fn_t)make_thumb_trampoline_8(
-            p_sdf_tx, (void *)g5_hook_sdf_ipc_tx, "appFw.so sdf_ipc_tx");
-    } else {
-        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 sdf_ipc_tx hook", (unsigned)APPFW_OFF_SDF_IPC_TX);
-    }
-
-    uintptr_t p_sdf_rx = app_base + APPFW_OFF_SDF_IPC_RX;
-    if (memcmp((const void *)p_sdf_rx, sig_sdf_rx, sizeof(sig_sdf_rx)) == 0) {
-        g_orig_sdf_ipc_rx = (g5_sdf_ipc_rx_fn_t)make_thumb_trampoline_8(
-            p_sdf_rx, (void *)g5_hook_sdf_ipc_rx, "appFw.so sdf_ipc_rx");
-    } else {
-        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 sdf_ipc_rx hook", (unsigned)APPFW_OFF_SDF_IPC_RX);
-    }
+    /* 安装 VDF/CondVar/SDF 绿边自愈钩子（已提取至 g4host_bridge_pwrsave.h）与 UI60 帧率优化 */
+    g4pwr_install_hooks(app_base, get_module_base_maps("libOb5.so"));
+    g4ui60_install(app_base, g4astra_cfg_get_ui60_touch_opt());
 
     /* 拦截 im.elf 关机挂起分发器 (0xae1c) 与 /sys/power/state 写入器 (0x9548) */
     uintptr_t im_base = get_module_base_maps("/im.elf");

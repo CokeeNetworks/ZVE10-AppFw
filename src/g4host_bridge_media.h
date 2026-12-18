@@ -3052,6 +3052,15 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
                                                  : (g4media_send_msg_to_avbbc_fn_t)(mp5_base + 0x0021367du);
         }
         g4media_apply_got_slot(mp5_base, 0x00285be0u, (void *)g4media_wrap_codec_send_msg_to_avbbc, "libmp5.so GOT[Codec::SendMsgToAvbbc]");
+        if (g4media_custom_got_hook_cb == NULL) {
+            static const uint8_t sig_sw[8] = { 0xb1u, 0xf1u, 0xffu, 0x3fu, 0xf0u, 0xb5u, 0x83u, 0xb0u };
+            uintptr_t g5_sw_va = mp5_base + 0x000c07fcu;
+            if (memcmp((const void *)g5_sw_va, sig_sw, 8u) == 0) {
+                g4media_orig_avbbc_sig_wait = (g4media_sig_wait_fn_t)(g5_sw_va | 1u);
+                g4media_apply_got_slot(mp5_base, 0x00284754u, (void *)g4media_wrap_avbbc_sig_wait,
+                                       "libmp5.so GOT[signalLock::wait]");
+            }
+        }
         if (!g4media_orig_mpr_notify_movie_rec_err) {
             void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr19NotifyMovieRecErrorEjj");
             g4media_orig_mpr_notify_movie_rec_err = sym ? (g4media_mpr_notify_movie_rec_err_fn_t)sym
@@ -3322,6 +3331,12 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
             g4media_orig_g4mpr_avbbc_cb = (g4media_avbbc_cb_fn_t)g4media_install_tramp8(
                 g4media_mpr_base + 0x00372d9cu, sig_g4mpr_avbbc_cb,
                 (void *)g4media_hook_g4mpr_avbbc_cb, "libmpr:avbbc_00c70047_cb");
+        }
+        g4fsys_orig_mcmn_log_str = (g4fsys_mcmn_log_str_fn_t)dlsym(RTLD_DEFAULT, "mcmn_log_record_string");
+        uintptr_t fsys_base = g4hook_find_module_base("libInfraFsys.so");
+        if (fsys_base != 0u && g4fsys_orig_mcmn_log_str != NULL) {
+            g4media_apply_got_slot(fsys_base, 0x0006fd64u, (void *)g4fsys_wrap_mcmn_log_str,
+                                   "libInfraFsys.so GOT[mcmn_log_record_string]");
         }
     }
 

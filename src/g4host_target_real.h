@@ -530,6 +530,9 @@ static void real_appfw_post_mouse_press(void *ws, uint8_t id, uint8_t btn, const
     if (cnt <= 10u) {
         logf_("G5_APPFW_TOUCH #%u: postMousePress(ws=%p, id=%u, btn=%u)", cnt, ws, (unsigned)id, (unsigned)btn);
     }
+    if (g4astra_cfg_get_ui60_touch_opt() != 0) {
+        g4ui60_prep_ws_touch(ws, id, g4ui60_get_cur_scr(), 1);
+    }
     if (g_pPress) g_pPress(ws, id, btn, tm);
 }
 
@@ -538,6 +541,9 @@ static void real_appfw_post_mouse_release(void *ws, uint8_t id, uint8_t btn, con
     uint32_t cnt = __sync_add_and_fetch(&g_g5_mouse_rel_cnt, 1u);
     if (cnt <= 10u) {
         logf_("G5_APPFW_TOUCH #%u: postMouseRelease(ws=%p, id=%u, btn=%u)", cnt, ws, (unsigned)id, (unsigned)btn);
+    }
+    if (g4astra_cfg_get_ui60_touch_opt() != 0) {
+        g4ui60_prep_ws_touch(ws, id, g4ui60_get_cur_scr(), 0);
     }
     if (g_pRel) g_pRel(ws, id, btn, tm);
 }

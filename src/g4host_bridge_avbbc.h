@@ -27,10 +27,13 @@ extern "C" {
 typedef int  (*g4media_send_msg_to_avbbc_fn_t)(void *payload_mpr, void *payload_codec);
 typedef int  (*g4media_osal_reg_msg_queue_cb_fn_t)(uint32_t qid, void *a1, void *cb_fn, void *user_arg);
 typedef void (*g4media_avbbc_cb_fn_t)(void *msg, void *user_arg);
+typedef int  (*g4media_sig_wait_fn_t)(void *lock, uint32_t timeout_us);
 
 static g4media_send_msg_to_avbbc_fn_t      g4media_orig_send_msg_to_avbbc     = NULL;
 static g4media_osal_reg_msg_queue_cb_fn_t  g4media_orig_osal_reg_msg_queue_cb = NULL;
 static g4media_avbbc_cb_fn_t               g4media_orig_g4mpr_avbbc_cb        = NULL;
+static g4media_sig_wait_fn_t               g4media_orig_avbbc_sig_wait        = NULL;
+static volatile uint32_t                   g4media_avbbc_sig_wait_tmo_cnt     = 0u;
 static void *volatile                      g4media_mp5_avbbc_cb               = NULL;
 static void *volatile                      g4media_mp5_avbbc_cb_arg           = NULL;
 static volatile int                        g4media_mp5_avbbc_reg_rc           = -1;
@@ -68,7 +71,24 @@ static inline int g4media_translate_avbbc_send(uint8_t *payload_mpr, uint8_t *vi
         return 2;
     }
 
+    /* DecChangeSpeed (0x0220 / 0x1620, cmd=2): 四代 libmpr 仅接收 4B，五代发 0x20B */
+    if ((msg_id == 0x0220u || msg_id == 0x1620u) && cmd_id == 2u && payload_sz == 0x20u) {
+        g4media_wr32(payload_mpr + 0x08u, 4u);
+        return 3;
+    }
+
     return 0;
+}
+
+static inline uint32_t g4media_clamp_avbbc_sig_wait_us(uintptr_t lr, uintptr_t mp5_base, uint32_t timeout_us)
+{
+    if (mp5_base != 0u &&
+        lr >= mp5_base + 0x0021367cu &&
+        lr <  mp5_base + 0x00213764u &&
+        timeout_us == 0xffffffffu) {
+        return 2500000u;
+    }
+    return timeout_us;
 }
 
 /* libmp5.so @ 0x25408c mpr::pconv::GetVideoBitrate 查表 (kbps; 0=无效) */
@@ -320,6 +340,20 @@ static int g4media_wrap_codec_send_msg_to_avbbc(void *payload_mpr, void *payload
         uint32_t rep1 = pc ? g4media_rd32(pc + 0x04u) : 0u;
         logf_("G4_MEDIA_AVBBC_RX: msg=0x%x cmd=0x%x -> rc=%d rep=[0x%x 0x%x]",
               msg_id, (unsigned)cmd_id, rc, rep0, rep1);
+    }
+    return rc;
+}
+
+static int g4media_wrap_avbbc_sig_wait(void *lock, uint32_t timeout_us)
+{
+    uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
+    uint32_t eff = g4media_clamp_avbbc_sig_wait_us(lr, g4media_mp5_base, timeout_us);
+    int rc = g4media_orig_avbbc_sig_wait ? g4media_orig_avbbc_sig_wait(lock, eff) : -1;
+    if (eff != timeout_us && rc != 0) {
+        uint32_t tc = __sync_add_and_fetch(&g4media_avbbc_sig_wait_tmo_cnt, 1u);
+        if (tc <= 16u) {
+            logf_("G4_MEDIA_AVBBC_WAIT_TMO #%u: SendMsgToAvbbc wait(%uus) rc=%d", tc, eff, rc);
+        }
     }
     return rc;
 }

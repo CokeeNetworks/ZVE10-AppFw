@@ -873,6 +873,34 @@ static int g4media_c_fsys_format_v2(uint8_t drv_letter, uint32_t opt)
     return rc;
 }
 
+typedef void (*g4fsys_mcmn_log_str_fn_t)(uint32_t cat, uint32_t sub, uint32_t code, const char *str);
+static g4fsys_mcmn_log_str_fn_t g4fsys_orig_mcmn_log_str = NULL;
+
+/* 四代 mcmn_log_record_string(+0x1ccd4) 对第4参执行定长 44B memcpy，页面尾短字符串需安全转储防 SIGSEGV */
+static inline void g4fsys_copy_safe_log_str(const char *str, char out64[64])
+{
+    memset(out64, 0, 64u);
+#if UINTPTR_MAX == 0xffffffffu
+    int ptr_ok = (str != NULL && (uintptr_t)str >= 0x10000u && (uintptr_t)str < 0xc0000000u);
+#else
+    int ptr_ok = (str != NULL);
+#endif
+    if (ptr_ok) {
+        for (size_t i = 0u; i < 44u && str[i] != '\0'; ++i) {
+            out64[i] = str[i];
+        }
+    }
+}
+
+static void g4fsys_wrap_mcmn_log_str(uint32_t cat, uint32_t sub, uint32_t code, const char *str)
+{
+    char safe[64];
+    g4fsys_copy_safe_log_str(str, safe);
+    if (g4fsys_orig_mcmn_log_str != NULL) {
+        g4fsys_orig_mcmn_log_str(cat, sub, code, safe);
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -54,6 +54,10 @@ PARTITION_NAME = "nflasha15"
 PARTITION_START_BLOCK = 0x16C000
 IMAGE_SIZE = 314_572_800
 EXPECTED_SHA256 = "cb15bc410800add6ad605a3433773c7a287703140c85b1b2939192976240bc60"
+EXPECTED_SHA256_SET = {
+    "d9ad99548522727adf140437cc66bbac8e0111bb43eeab4440b8f9370fce4821",  # FW 2.03 (2026060501)
+    EXPECTED_SHA256,  # FW 2.00/2.01 backup
+}
 
 
 def load_progress() -> set[int]:
@@ -101,7 +105,8 @@ def main() -> int:
         while chunk := f.read(4 * 1024 * 1024):
             h.update(chunk)
     actual_hash = h.hexdigest().lower()
-    assert actual_hash == EXPECTED_SHA256, f"哈希校验不匹配: {actual_hash} != {EXPECTED_SHA256}"
+    allowed_hashes = EXPECTED_SHA256_SET | {EXPECTED_SHA256.lower()}
+    assert actual_hash in allowed_hashes, f"哈希不在原厂白名单: {actual_hash}"
     print(f"[+] 原厂底包校验通过: {actual_hash}")
 
     if args.fresh and PROGRESS_FILE.exists():

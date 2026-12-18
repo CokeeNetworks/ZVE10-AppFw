@@ -50,6 +50,8 @@ def detect_build_version() -> tuple[str, str]:
 
 
 def compile_and_verify(out_name: str, stack_mb: int, extra_defs: list[str], git_sha: str, build_time: str) -> Path:
+    src_lines = len(SRC.read_text(encoding="utf-8").splitlines())
+    assert src_lines < 5500, f"{SRC.name} 行数超限: {src_lines} >= 5500"
     out = OUT / out_name
     cmd = [
         sys.executable, "-m", "ziglang", "cc", "-target", "arm-linux-gnueabi.2.4",
@@ -90,9 +92,11 @@ def compile_and_verify(out_name: str, stack_mb: int, extra_defs: list[str], git_
     print(f"[+] {out.name} 外部依赖:", undef)
     print(f"[+] {out.name} 版本需求:", sorted(vers))
     expected_exports = {"Application_System_Init", "testcmd_scn_init", "testcmd_scn_exit"}
+    isoc99 = [u for u in undef if "__isoc99" in u]
     assert set(exports) == expected_exports, f"导出表异常: {exports}"
     assert not has_tls, f"{out.name} 禁止包含 PT_TLS 段 (会导致旧版 glibc/im.elf 加载失败)"
     assert "__tls_get_addr" not in undef, f"{out.name} 禁止依赖 __tls_get_addr"
+    assert not isoc99, f"{out.name} 禁止引入 __isoc99_* 符号: {isoc99}"
     assert not bad, f"存在高于 glibc 2.11 的版本需求: {bad}"
     return out
 

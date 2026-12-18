@@ -90,6 +90,8 @@ typedef struct {
     uint32_t        apply_count;
     uint32_t        bypass_count;
     uint32_t        sd_override_count;
+    uint8_t         cur_yap_grain;
+    uint32_t        wake_heal_count;
 } g4liro_context_t;
 
 static g4liro_context_t g_g4liro_ctx = {
@@ -97,7 +99,25 @@ static g4liro_context_t g_g4liro_ctx = {
     0, { NULL, NULL }, NULL,
     0, 0, 0u, 0u, 0u,
     0, 0, 0xffu, { 0, 0, 0, 0, 0 }, 0u,
-    0u, 0u, 0u, 0u
+    0u, 0u, 0u, 0u,
+    0u, 0u
+};
+
+#define G4LIRO_YAP_BASE_PA    0x044AAAA6u
+#define G4LIRO_YAP_BLK_SZ     0x190u
+
+typedef struct {
+    uint16_t apgain;
+    uint8_t  apc_mask[4];
+    uint8_t  yld_base;
+} g4liro_yap_cfg_t;
+
+static const g4liro_yap_cfg_t k_g4liro_yap[5] = {
+    { 100u, { 0x08u, 0x10u, 0x08u, 0x10u }, 144u },
+    { 140u, { 0x10u, 0x18u, 0x10u, 0x18u }, 156u },
+    { 180u, { 0x14u, 0x20u, 0x14u, 0x20u }, 168u },
+    { 220u, { 0x18u, 0x24u, 0x18u, 0x24u }, 176u },
+    { 256u, { 0x1Eu, 0x2Au, 0x1Eu, 0x2Au }, 192u },
 };
 
 static g4liro_preset_t g_g4liro_presets[G4LIRO_PRESET_COUNT];
@@ -967,6 +987,8 @@ static inline void g4liro_build_adjusted_bank(
 
     int is_mono = g4liro_is_monochrome(preset->name, preset->photo_mat);
     if (is_mono) {
+        memcpy(out_bank->live_mat3x3, preset->photo_mat, sizeof(out_bank->live_mat3x3));
+        memcpy(out_bank->live_coef8, preset->photo_coef, sizeof(out_bank->live_coef8));
         out_bank->flags &= ~ZVP_COLOR_FLAG_DYN_CHROMA;
         out_bank->dyn_sat_mul_q10 = 1024u;
     } else if ((out_bank->ch_mask & ZVP_COLOR_CH_COEF8) != 0u) {
@@ -1191,6 +1213,101 @@ static inline int g4liro_resync_if_active(const char *reason)
     }
     pthread_mutex_unlock(&g_g4liro_ctx.mu);
     return rc;
+}
+
+static inline int g4liro_apply_yap_grain_locked(uint8_t lv)
+{
+    if (lv > 5u) lv = 0u;
+    if (lv == 0u && g_g4liro_ctx.cur_yap_grain == 0u) {
+        return 0;
+    }
+    if (!g4liro_backend_available_locked()) {
+        return -ENODEV;
+    }
+    uint8_t cur[G4LIRO_YAP_BLK_SZ];
+    if (g4liro_phys_read_locked(G4LIRO_YAP_BASE_PA, cur, sizeof(cur)) != 0) {
+        return -1;
+    }
+    if (cur[0x26] != 1u || cur[0x27] != 1u || cur[0x2c] != 1u || cur[0x2d] != 1u ||
+        cur[0xe4] != 8u || cur[0x110] != 0x40u || cur[0x13c] != 0xd5u || cur[0x15c] != 1u) {
+        return -2;
+    }
+    uint8_t apg[22], apm[6] = { 0u, 0u, 0u, 0u, 1u, 1u };
+    uint8_t cor0[22] = {
+        2u, 0u, 2u, 0u, 2u, 0u, 3u, 0u, 4u, 0u, 4u, 0u,
+        5u, 0u, 6u, 0u, 8u, 0u, 12u, 0u, 12u, 0u
+    };
+    uint8_t cor1[4] = { 16u, 0u, 24u, 0u }, acm[12], yld = 0x80u;
+    uint16_t gv = (lv == 0u) ? 0x40u : k_g4liro_yap[lv - 1u].apgain;
+    uint16_t av = (lv == 0u) ? 2u : 1u;
+    for (int i = 0; i < 11; ++i) {
+        apg[i * 2] = (uint8_t)(gv & 0xffu);
+        apg[i * 2 + 1] = (uint8_t)(gv >> 8);
+    }
+    for (int i = 0; i < 6; ++i) {
+        acm[i * 2] = (uint8_t)(av & 0xffu);
+        acm[i * 2 + 1] = 0u;
+    }
+    if (lv > 0u) {
+        memcpy(apm, k_g4liro_yap[lv - 1u].apc_mask, 4u);
+        memset(cor0, 0, sizeof(cor0));
+        memset(cor1, 0, sizeof(cor1));
+        yld = k_g4liro_yap[lv - 1u].yld_base;
+    }
+    const struct { uint32_t off; const void *p; size_t n; } ops[8] = {
+        { 0x000u, apg, 22u }, { 0x028u, apm, 6u }, { 0x03cu, cor0, 22u }, { 0x06cu, cor1, 4u },
+        { 0x07cu, cor0, 22u }, { 0x0a0u, cor1, 4u }, { 0x0b4u, &yld, 1u }, { 0x17au, acm, 12u }
+    };
+    for (int i = 0; i < 8; ++i) {
+        if (memcmp(cur + ops[i].off, ops[i].p, ops[i].n) != 0 &&
+            g4liro_phys_write_verify_locked(G4LIRO_YAP_BASE_PA + ops[i].off, ops[i].p, ops[i].n) != 0) {
+            return -3;
+        }
+    }
+    g_g4liro_ctx.cur_yap_grain = lv;
+    return 0;
+}
+
+static inline int g4liro_apply_yap_grain(uint8_t lv)
+{
+    pthread_mutex_lock(&g_g4liro_ctx.mu);
+    int rc = g4liro_apply_yap_grain_locked(lv);
+    pthread_mutex_unlock(&g_g4liro_ctx.mu);
+    return rc;
+}
+
+/* 128 帧只读 SHM 探活自愈：休眠唤醒后若 LIRO SHM 掉电清零则自动重建并同步 YAP 颗粒 */
+static inline int g4liro_poll_frame_tick(uint32_t frame_cnt, uint8_t want_yap_grain)
+{
+    if ((frame_cnt & 127u) != 0u) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_g4liro_ctx.mu);
+    int healed = 0;
+    if (g4liro_backend_available_locked()) {
+        if (g_g4liro_ctx.last_valid && g_g4liro_ctx.last_mode_active) {
+            zvp_color_shm_t hdr;
+            if (g4liro_phys_read_locked(ZVP_COLOR_SHM_PA, &hdr, offsetof(zvp_color_shm_t, orig_cap_fn)) == 0 &&
+                (hdr.magic != ZVP_COLOR_MAGIC || hdr.mode != ZVP_COLOR_MODE_ACTIVE || hdr.generation == 0u)) {
+                g_g4liro_ctx.installed = 0;
+                g_g4liro_ctx.cur_yap_grain = 0u;
+                int rc = g4liro_apply_look_locked(
+                    g_g4liro_ctx.last_wire, g_g4liro_ctx.last_adj, 0, 1, "wake_heal");
+                if (want_yap_grain > 0u) {
+                    (void)g4liro_apply_yap_grain_locked(want_yap_grain);
+                }
+                g_g4liro_ctx.wake_heal_count++;
+                logf_("G4LIRO: wake_heal #%u restored active look (rc=%d yap=%u)",
+                      g_g4liro_ctx.wake_heal_count, rc, (unsigned)want_yap_grain);
+                healed = 1;
+            }
+        }
+        if (want_yap_grain != g_g4liro_ctx.cur_yap_grain) {
+            (void)g4liro_apply_yap_grain_locked(want_yap_grain);
+        }
+    }
+    pthread_mutex_unlock(&g_g4liro_ctx.mu);
+    return healed;
 }
 
 /* -------------------------------------------------------------------------

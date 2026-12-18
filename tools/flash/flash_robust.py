@@ -98,6 +98,9 @@ def build_slices_for_chunks(
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="ZV-E10 stage2-flash 极速 Sparse 刷写器")
     ap.add_argument("--image", required=True)
     ap.add_argument("--partition", default="nflasha15", help="目标分区名（默认 nflasha15）")

@@ -416,7 +416,7 @@ class AstraQemuController:
 
             cmdline = (
                 "console=ttyAM0,115200n8 cfg.uart=1 mem=1G@0 "
-                "memrsv=0x1A5E000@0x02E68000 memrsv=128M@0x20000000:uc "
+                "memrsv=0x1A5E000@0x02E68000 memrsv=128M@0x20000000:uc memrsv=16M@0x3f000000 "
                 f"rdinit=/init loglevel=4 web_ui=1 astra_boot={boot_mode}"
             )
             cmd = [
@@ -521,7 +521,7 @@ class AstraQemuController:
                     del buf[: nl + 1]
                     line = line_bytes.decode("utf-8", errors="replace").strip("\r\n ")
                     if line:
-                        self._handle_serial_line(line)
+                        self._handle_serial_line(line, gen)
             except socket.timeout:
                 continue
             except OSError:
@@ -535,11 +535,15 @@ class AstraQemuController:
         except OSError:
             pass
 
-    def _handle_serial_line(self, line: str) -> None:
+    def _handle_serial_line(self, line: str, gen: int | None = None) -> None:
+        if gen is not None and gen != self._gen:
+            return
         self.append_log(line)
 
         if "ASTRA_WEB_READY" in line:
             with self._state_lock:
+                if gen is not None and gen != self._gen:
+                    return
                 self.bootin_started = True
                 self.uart_ready = True
                 if self.ui_ready and self.frame_seq > 0:
@@ -552,6 +556,8 @@ class AstraQemuController:
 
         if "ASTRA_UI_READY" in line:
             with self._state_lock:
+                if gen is not None and gen != self._gen:
+                    return
                 self.bootin_started = True
                 self.ui_ready = True
                 if self.phase != "ready":
@@ -563,6 +569,8 @@ class AstraQemuController:
 
         if "ASTRA_FB_SYNC" in line:
             with self._state_lock:
+                if gen is not None and gen != self._gen:
+                    return
                 self.bootin_started = True
             self._capture_event.set()
             return
@@ -601,10 +609,22 @@ class AstraQemuController:
             with self._state_lock:
                 self.status_text = f"引导异常: {line}"
 
+    def _trigger_burst_capture(self, duration: float = 0.35) -> None:
+        deadline = time.monotonic() + duration
+        with self._state_lock:
+            cur = getattr(self, "_burst_until", 0.0)
+            if deadline > cur:
+                self._burst_until = deadline
+        self._capture_event.set()
+
     def _capture_worker(self) -> None:
         while not self._stop_all:
-            # 系统稳定就绪后主要依赖 ASTRA_FB_SYNC 事件驱动，同时保留 0.8s 兜底巡检
-            self._capture_event.wait(timeout=0.8)
+            now = time.monotonic()
+            with self._state_lock:
+                burst = now < getattr(self, "_burst_until", 0.0)
+                ui_ready = self.ui_ready
+            timeout = 0.07 if (burst and ui_ready) else (0.45 if ui_ready else 1.0)
+            self._capture_event.wait(timeout=timeout)
             self._capture_event.clear()
             if self._stop_all:
                 break
@@ -702,6 +722,7 @@ class AstraQemuController:
         with self._state_lock:
             self.key_sent += 1
             sent = self.key_sent
+        self._trigger_burst_capture(1.0)
         return {"ok": True, "key": k_up, "mode": m_up, "key_sent": sent}
 
     def wait_for_frame(self, after_seq: int, timeout: float) -> tuple[int, bytes | None]:
@@ -739,7 +760,7 @@ class AstraQemuController:
         cy = max(0, min(self.height - 1, int(y)))
         if op_up == "TAP":
             self.send_uart_line(f"TOUCH DOWN {cx} {cy}")
-            time.sleep(0.08)
+            time.sleep(0.045)
             self.send_uart_line(f"TOUCH UP {cx} {cy}")
             sent_delta = 2
         else:
@@ -748,12 +769,14 @@ class AstraQemuController:
         with self._state_lock:
             self.touch_sent += sent_delta
             sent = self.touch_sent
+        self._trigger_burst_capture(1.15 if op_up in ("UP", "TAP") else 0.25)
         return {"ok": True, "op": op_up, "x": cx, "y": cy, "touch_sent": sent}
 
     def get_state(self) -> dict[str, Any]:
         proc = self._proc
         proc_running = proc is not None and proc.poll() is None
         with self._state_lock:
+            cur_gen = self._gen
             running = proc_running or self._restarting
             phase = self.phase if running else "stopped"
             status_text = self.status_text
@@ -764,6 +787,7 @@ class AstraQemuController:
         with self._frame_cond:
             fseq = self.frame_seq
         return {
+            "gen": cur_gen,
             "phase": phase,
             "status_text": status_text,
             "running": running,
