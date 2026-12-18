@@ -371,6 +371,8 @@ static inline int g4media_resolve_beep_sound_path(const char *orig_path,
             fb_name = "Dslr_Emnt_T_On.bin";
         } else if (strcmp(base, "Dsc_Shutdown.bin") == 0) {
             fb_name = "Dslr_Emnt_T_Off.bin";
+        } else if (strcmp(base, "20fps_KaSha.bin") == 0) {
+            fb_name = "Dslr_Emnt_10FPS_Kasha.bin";
         }
         if (fb_name != NULL) {
             int n2 = snprintf(cand2, cand2_cap, "%s%s", prefix, fb_name);

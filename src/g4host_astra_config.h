@@ -71,6 +71,11 @@ typedef struct {
     int      oobe_on_fresh_kv;
     int      ui60_touch_opt;
     int      yap_grain;
+    int      wifi_5ghz_unlock;
+    int      wake_orient_fix;
+    int      battery_pct;
+    int      lcd_cal_preset;
+    int      lcd_cal_temp;
     int      verbose_diag;
     uint32_t loaded_from_internal;
     uint32_t synced_from_sd;
@@ -108,6 +113,11 @@ static g4astra_cfg_t   g4astra_cfg = {
     1,       /* oobe_on_fresh_kv */
     1,       /* ui60_touch_opt */
     0,       /* yap_grain */
+    1,       /* wifi_5ghz_unlock */
+    1,       /* wake_orient_fix */
+    1,       /* battery_pct */
+    0,       /* lcd_cal_preset */
+    0,       /* lcd_cal_temp */
     0,       /* verbose_diag */
     0u,      /* loaded_from_internal */
     0u       /* synced_from_sd */
@@ -210,6 +220,11 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->oobe_on_fresh_kv       = 1;
     cfg->ui60_touch_opt         = 1;
     cfg->yap_grain              = 0;
+    cfg->wifi_5ghz_unlock       = 1;
+    cfg->wake_orient_fix        = 1;
+    cfg->battery_pct            = 1;
+    cfg->lcd_cal_preset         = 0;
+    cfg->lcd_cal_temp           = 0;
     cfg->verbose_diag           = 0;
     cfg->loaded_from_internal   = 0u;
     cfg->synced_from_sd         = 0u;
@@ -302,6 +317,27 @@ static inline int g4astra_parse_int_clamped(const char *val, int min_v, int max_
     return v;
 }
 
+static inline int g4astra_parse_signed_int_clamped(const char *val, int min_v, int max_v, int def_val)
+{
+    if (!val || *val == '\0') return def_val;
+    int neg = 0;
+    const char *p = val;
+    if (*p == '-') { neg = 1; p++; }
+    else if (*p == '+') { p++; }
+    if (*p == '\0') return def_val;
+    int v = 0;
+    for (; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') return def_val;
+        int d = *p - '0';
+        if (v > (100000 - d) / 10) v = 100000;
+        else v = v * 10 + d;
+    }
+    if (neg) v = -v;
+    if (v < min_v) return min_v;
+    if (v > max_v) return max_v;
+    return v;
+}
+
 static inline uint32_t g4astra_parse_u32_clamped(const char *val, uint32_t min_v, uint32_t max_v, uint32_t def_val)
 {
     if (!val || *val == '\0') return def_val;
@@ -386,6 +422,16 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->ui60_touch_opt = g4astra_parse_bool(val, cfg->ui60_touch_opt);
     } else if (g4astra_ascii_strieq(key, "yap_grain")) {
         cfg->yap_grain = g4astra_parse_int_clamped(val, 0, 5, cfg->yap_grain);
+    } else if (g4astra_ascii_strieq(key, "wifi_5ghz_unlock")) {
+        cfg->wifi_5ghz_unlock = g4astra_parse_bool(val, cfg->wifi_5ghz_unlock);
+    } else if (g4astra_ascii_strieq(key, "wake_orient_fix")) {
+        cfg->wake_orient_fix = g4astra_parse_bool(val, cfg->wake_orient_fix);
+    } else if (g4astra_ascii_strieq(key, "battery_pct")) {
+        cfg->battery_pct = g4astra_parse_bool(val, cfg->battery_pct);
+    } else if (g4astra_ascii_strieq(key, "lcd_cal_preset")) {
+        cfg->lcd_cal_preset = g4astra_parse_int_clamped(val, 0, 5, cfg->lcd_cal_preset);
+    } else if (g4astra_ascii_strieq(key, "lcd_cal_temp")) {
+        cfg->lcd_cal_temp = g4astra_parse_signed_int_clamped(val, -30, 30, cfg->lcd_cal_temp);
     } else if (g4astra_ascii_strieq(key, "verbose_diag")) {
         cfg->verbose_diag = g4astra_parse_bool(val, cfg->verbose_diag);
     }
@@ -532,7 +578,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d usb_spoof=%d ble_spoof=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d ui60=%d yap=%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d usb_spoof=%d ble_spoof=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d ui60=%d yap=%d wifi5g=%d wake_ori=%d batt_pct=%d lcd_cal=%d/%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.silent_shutter, snap.cont_hi_plus, snap.force_photo, snap.no_fallback,
@@ -544,7 +590,8 @@ static inline void g4astra_cfg_init(const char *internal_path)
           snap.unlock_emount, snap.lens_comp_auto, snap.model_wait_ms,
           snap.allow_in_camera_format, snap.creative_look_pp, snap.creative_look_liro,
           snap.anti_flicker, snap.uvc_streaming, snap.usb_spoof_zv1m2, snap.ble_spoof_u0, snap.hdmi_clean_output,
-          snap.hide_iem_nag, snap.oobe_on_fresh_kv, snap.ui60_touch_opt, snap.yap_grain, snap.verbose_diag);
+          snap.hide_iem_nag, snap.oobe_on_fresh_kv, snap.ui60_touch_opt, snap.yap_grain,
+          snap.wifi_5ghz_unlock, snap.wake_orient_fix, snap.battery_pct, snap.lcd_cal_preset, snap.lcd_cal_temp, snap.verbose_diag);
 }
 
 static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg_t *cfg)
@@ -558,7 +605,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         pthread_mutex_unlock(&g4astra_cfg_lock);
     }
 
-    char txt[5120];
+    char txt[6144];
     int n = snprintf(
         txt, sizeof(txt),
         "# Sony ZV-E10 ASTRA Hot-Config (SD: /ASTRA/astra.ini)\n"
@@ -624,6 +671,16 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "ui60_touch_opt=%d\n"
         "# Hardware YAP film grain level (0=Off, 1..5=Light..Strong; applied on real hardware)\n"
         "yap_grain=%d\n"
+        "# 1=Unlock 5GHz Wi-Fi NVRAM + Band Menu + Gen5 ODL/BLE/NetService bridge, 0=2.4GHz only\n"
+        "wifi_5ghz_unlock=%d\n"
+        "# 1=Enable sleep S1/S2 anti-blind-shoot wake guard + gravity sensor dual-write, 0=Disabled\n"
+        "wake_orient_fix=%d\n"
+        "# 1=Force show InfoLITHIUM remaining battery percentage (0..100%%), 0=Factory icon only\n"
+        "battery_pct=%d\n"
+        "# Rear LCD hardware calibration preset (0=Off, 1=D65, 2=P3, 3=Cool, 4=HiCon, 5=LowSat)\n"
+        "lcd_cal_preset=%d\n"
+        "# Rear LCD temperature offset (-30..30, default 0)\n"
+        "lcd_cal_temp=%d\n"
         "# 1=Verbose diagnostics, 0=Normal\n"
         "verbose_diag=%d\n",
         c.efcs, c.silent_shutter, c.cont_hi_plus, c.force_photo, c.no_fallback, c.auto_export_logs,
@@ -634,7 +691,8 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         c.unlock_emount, c.lens_comp_auto, c.model_wait_ms,
         c.allow_in_camera_format, c.creative_look_pp, c.creative_look_liro, c.anti_flicker,
         c.uvc_streaming, c.usb_spoof_zv1m2, c.ble_spoof_u0, c.hdmi_clean_output, c.hide_iem_nag,
-        c.oobe_on_fresh_kv, c.ui60_touch_opt, c.yap_grain, c.verbose_diag);
+        c.oobe_on_fresh_kv, c.ui60_touch_opt, c.yap_grain, c.wifi_5ghz_unlock, c.wake_orient_fix,
+        c.battery_pct, c.lcd_cal_preset, c.lcd_cal_temp, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
 }
@@ -771,6 +829,40 @@ static inline int g4astra_cfg_export_logs_to_sd(const char *log_dir, const char 
     return exported;
 }
 
+static volatile int g4astra_safe_mode = 0;
+
+static inline int g4astra_is_safe_mode(void)
+{
+    return __atomic_load_n(&g4astra_safe_mode, __ATOMIC_ACQUIRE);
+}
+
+static inline void g4astra_check_sd_escape_flags(const char *sd_root, const char *internal_ini, const char *log_dir)
+{
+    if (!sd_root) return;
+    char safe_p[320], rst_p[320];
+    if (snprintf(safe_p, sizeof(safe_p), "%s/ASTRA_SAFE", sd_root) < (int)sizeof(safe_p) &&
+        access(safe_p, F_OK) == 0) {
+        __atomic_store_n(&g4astra_safe_mode, 1, __ATOMIC_RELEASE);
+        logf_("ASTRA_ESCAPE: detected %s -> entering safe mode", safe_p);
+    }
+    if (snprintf(rst_p, sizeof(rst_p), "%s/ASTRA_RESET", sd_root) < (int)sizeof(rst_p) &&
+        access(rst_p, F_OK) == 0) {
+        if (log_dir != NULL) {
+            char fail_p[320];
+            if (snprintf(fail_p, sizeof(fail_p), "%s/failcnt", log_dir) < (int)sizeof(fail_p)) {
+                (void)unlink(fail_p);
+            }
+        }
+        pthread_mutex_lock(&g4astra_cfg_lock);
+        g4astra_cfg_set_defaults(&g4astra_cfg);
+        pthread_mutex_unlock(&g4astra_cfg_lock);
+        if (internal_ini != NULL) {
+            (void)g4astra_cfg_write_template(internal_ini, NULL);
+        }
+        logf_("ASTRA_ESCAPE: detected %s -> reset failcnt and restored default astra.ini", rst_p);
+    }
+}
+
 static inline int g4astra_cfg_sync_with_sd_root(const char *sd_root,
                                                 const char *internal_ini,
                                                 const char *log_dir)
@@ -780,6 +872,7 @@ static inline int g4astra_cfg_sync_with_sd_root(const char *sd_root,
     if (stat(sd_root, &st_sd) != 0 || !S_ISDIR(st_sd.st_mode)) {
         return -1;
     }
+    g4astra_check_sd_escape_flags(sd_root, internal_ini, log_dir);
 
     char astra_dir[288];
     char sd_ini[320];
@@ -1099,6 +1192,46 @@ static inline int g4astra_cfg_get_yap_grain(void)
 {
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.yap_grain;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_wifi_5ghz_unlock(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.wifi_5ghz_unlock;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_wake_orient_fix(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.wake_orient_fix;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_battery_pct(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.battery_pct;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_lcd_cal_preset(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.lcd_cal_preset;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
+}
+
+static inline int g4astra_cfg_get_lcd_cal_temp(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.lcd_cal_temp;
     pthread_mutex_unlock(&g4astra_cfg_lock);
     return v;
 }

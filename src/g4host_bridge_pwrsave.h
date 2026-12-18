@@ -46,8 +46,29 @@ extern "C" {
 #define G4PWR_APPFW_GOT_DFI_RECV          0x0377ad48u
 #define G4PWR_APPFW_GOT_DFI_RECV_EX       0x0377b534u
 #define G4PWR_OB5_OFF_COND_WAIT_TIMED     0x0011fff0u
+#define G4PWR_OB5_OFF_GET_EV_STATUS       0x00208790u
 #define G4PWR_SDF_RECV_TMO_CAP_MS         350u
 #define G4PWR_GRM_BUSY_HEAL_MS            180ULL
+
+#define G4PWR_APPFW_OFF_CB_PWRSAVE        0x02bbc9d8u
+#define G4PWR_APPFW_OFF_UPM_RELOAD        0x02b1e450u
+#define G4PWR_APPFW_OFF_PANEL_PS          0x02b2cbf0u
+#define G4PWR_APPFW_OFF_PANEL_OUT         0x02b2cc60u
+#define G4PWR_APPFW_OFF_DISP_DIM          0x02b1d558u
+#define G4PWR_APPFW_OFF_DISP_ON           0x02b1d57cu
+#define G4PWR_APPFW_OFF_VDF_010D          0x02b25ca0u
+#define G4PWR_APPFW_OFF_ROLL_START        0x02b3bd44u
+#define G4PWR_APPFW_OFF_SEQ_MPS_START     0x02ab4dc4u
+#define G4PWR_APPFW_OFF_SEQ_MPS_END       0x02ab49c0u
+#define G4PWR_APPFW_OFF_MIC_DIR_RUN       0x028d0f48u /* sequence_get_mic_directivity::run (10Hz 3000ms UIPC阻塞) */
+
+#define G4PWR_UPM_WAKE_QID                0x00924579u
+#define G4PWR_ROLL_START_QID              0x01170319u
+#define G4PWR_RAW_ROLL_CODE               0x13000001u
+#define G4PWR_DISP_ORI_OFF                0x0743270cu
+#define G4PWR_VERT_SET_OFF                0x07437910u
+#define G4PWR_ORI_LOCK_OFF                0x07439764u
+#define G4PWR_SUBMODE_OFF                 0x0742cc60u
 
 typedef int  (*g5_sdf_ipc_tx_fn_t)(const void *payload, uint32_t size, uint32_t reply_qid, uint32_t dst_qid, uint32_t flag);
 typedef int  (*g5_sdf_ipc_rx_fn_t)(void *out_buf, uint32_t size, uint32_t reply_qid);
@@ -481,6 +502,655 @@ static __attribute__((unused)) void g4pwr_hook_vdf_path(const uint32_t *in_3u32,
     }
 }
 
+/* ========================================================================= */
+/* P1-3: 休眠息屏 S1/S2 唤醒防盲拍与重力传感器 0x13000001 横竖屏双写        */
+/* ========================================================================= */
+
+typedef int  (*g4pwr_osal_valloc_fn_t)(uint32_t qid, void **out_msg, uint32_t sz, uint32_t wait_flag);
+typedef int  (*g4pwr_osal_snd_fn_t)(uint32_t qid, void *msg);
+typedef int  (*g4pwr_osal_free_fn_t)(uint32_t qid, void *msg);
+typedef void (*g4pwr_g5_pwrsave_cb_fn_t)(uint32_t *msg, void *arg);
+typedef void (*g4pwr_g5_upm_reload_fn_t)(const uint32_t *in_arg, uint32_t *out_err);
+typedef void (*g4pwr_g5_panel_ps_fn_t)(const uint8_t *p_ps, int *out_err);
+typedef void (*g4pwr_g5_panel_out_fn_t)(const uint32_t *p_mode, int *out_err);
+typedef void (*g4pwr_g5_disp_ps_fn_t)(uint32_t *a0, uint32_t *a1);
+typedef void (*g4pwr_g5_vdf_010d_fn_t)(const uint32_t *req, uint32_t *out_err);
+typedef void (*g4pwr_roll_start_fn_t)(void *self, int *out_err);
+typedef void (*g4pwr_seq_mps_fn_t)(void *self);
+typedef int  (*g4pwr_get_ev_st_fn_t)(void *in_self, int ch, int code, void *out_ev);
+typedef int  (*g4pwr_usb_conn_cb_t)(void);
+typedef void (*g4pwr_wake_refresh_cb_t)(void);
+
+typedef struct {
+    uint32_t event_code;
+    int16_t  tp_y;
+    int16_t  tp_x;
+    int32_t  status;
+    uint32_t prev_status;
+    uint32_t ex_info;
+    uint32_t repeat;
+} g4pwr_infra_ev_layout_t;
+
+static g4pwr_osal_valloc_fn_t   g4pwr_osal_valloc      = NULL;
+static g4pwr_osal_snd_fn_t      g4pwr_osal_snd         = NULL;
+static g4pwr_osal_free_fn_t     g4pwr_osal_free        = NULL;
+static g4pwr_g5_pwrsave_cb_fn_t g4pwr_orig_pwrsave     = NULL;
+static g4pwr_g5_upm_reload_fn_t g4pwr_orig_reload      = NULL;
+static g4pwr_g5_panel_ps_fn_t   g4pwr_orig_panel_ps    = NULL;
+static g4pwr_g5_panel_out_fn_t  g4pwr_orig_panel_out   = NULL;
+static g4pwr_g5_disp_ps_fn_t    g4pwr_orig_disp_dim    = NULL;
+static g4pwr_g5_disp_ps_fn_t    g4pwr_orig_disp_on     = NULL;
+static g4pwr_g5_vdf_010d_fn_t   g4pwr_orig_vdf_010d    = NULL;
+static g4pwr_roll_start_fn_t    g4pwr_orig_roll_st     = NULL;
+static g4pwr_seq_mps_fn_t       g4pwr_orig_start_mps   = NULL;
+static g4pwr_seq_mps_fn_t       g4pwr_orig_end_mps     = NULL;
+static g4pwr_get_ev_st_fn_t     g4pwr_get_ev_status    = NULL;
+static g4pwr_usb_conn_cb_t      g4pwr_usb_conn_cb      = NULL;
+static g4pwr_wake_refresh_cb_t  g4pwr_wake_refresh_cb  = NULL;
+
+static volatile int      g4pwr_wake_orient_enabled = 1;
+static volatile uint32_t g4pwr_panel_sleeping      = 0u;
+static volatile uint32_t g4pwr_panel_dimmed        = 0u;
+static volatile uint32_t g4pwr_menu_ps_active      = 0u;
+static volatile uint32_t g4pwr_swallow_s1          = 0u;
+static volatile uint32_t g4pwr_swallow_s2          = 0u;
+static volatile uint64_t g4pwr_wake_guard_until_ms = 0ULL;
+static volatile uint64_t g4pwr_wake_sent_ms        = 0ULL;
+static volatile uint64_t g4pwr_wake_fb_due_ms      = 0ULL;
+static volatile uint32_t g4pwr_roll_valid          = 0u;
+static volatile uint32_t g4pwr_roll_probed         = 0u;
+static volatile uint32_t g4pwr_last_roll_q         = 1u;
+static volatile uint32_t g4pwr_prev_scr            = 0xffffffffu;
+static volatile uint32_t g4pwr_sync_tries          = 0u;
+static volatile uint32_t g4pwr_sync_target         = 0xffffffffu;
+static volatile uint64_t g4pwr_enter_bb_ms         = 0ULL;
+static volatile uint64_t g4pwr_last_sync_ms        = 0ULL;
+static volatile uint64_t g4pwr_last_probe_ms       = 0ULL;
+
+static inline void g4pwr_set_wake_orient_enabled(int enabled)
+{
+    __atomic_store_n(&g4pwr_wake_orient_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static inline void g4pwr_set_usb_connected_cb(g4pwr_usb_conn_cb_t cb)
+{
+    g4pwr_usb_conn_cb = cb;
+}
+
+static inline void g4pwr_set_wake_refresh_cb(g4pwr_wake_refresh_cb_t cb)
+{
+    g4pwr_wake_refresh_cb = cb;
+}
+
+static inline void g4pwr_reset_wake_orient_for_test(void)
+{
+    __atomic_store_n(&g4pwr_wake_orient_enabled, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_panel_dimmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_swallow_s1, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_swallow_s2, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_wake_guard_until_ms, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_wake_sent_ms, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_wake_fb_due_ms, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_roll_valid, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_roll_probed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_last_roll_q, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_prev_scr, 0xffffffffu, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_sync_tries, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_sync_target, 0xffffffffu, __ATOMIC_RELEASE);
+}
+
+static inline void g4pwr_ensure_osal_syms(void)
+{
+    if (g4pwr_osal_valloc != NULL && g4pwr_osal_snd != NULL && g4pwr_osal_free != NULL) {
+        return;
+    }
+    void *h_uipc = dlopen("libosal_uipc.so", RTLD_NOLOAD | RTLD_LAZY);
+    if (h_uipc != NULL) {
+        if (!g4pwr_osal_valloc) {
+            g4pwr_osal_valloc = (g4pwr_osal_valloc_fn_t)dlsym(h_uipc, "osal_valloc_msg_wait");
+        }
+        if (!g4pwr_osal_snd) {
+            g4pwr_osal_snd = (g4pwr_osal_snd_fn_t)dlsym(h_uipc, "osal_snd_msg");
+        }
+        if (!g4pwr_osal_free) {
+            g4pwr_osal_free = (g4pwr_osal_free_fn_t)dlsym(h_uipc, "osal_free_msg");
+        }
+        dlclose(h_uipc);
+    }
+}
+
+static inline int g4pwr_is_sleeping(void)
+{
+    return (__atomic_load_n(&g4pwr_panel_sleeping, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&g4pwr_panel_dimmed,   __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&g4pwr_menu_ps_active, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+static inline int g4pwr_is_menu_scr(uint32_t scr)
+{
+    return (scr == 0x27fu || scr == 0x280u || scr == 0x281u) ? 1 : 0;
+}
+
+static inline uint32_t g4pwr_normalize_roll_status(uint32_t raw_st)
+{
+    if (raw_st >= 0x7ffffff0u) {
+        return 0u;
+    }
+    uint32_t q = raw_st & 0xfu;
+    return (q == 1u || q == 3u || q == 6u || q == 8u) ? q : 0u;
+}
+
+static inline uint32_t g4pwr_pick_roll_q(int32_t st, uint32_t ex)
+{
+    uint32_t q = g4pwr_normalize_roll_status((uint32_t)st);
+    return (q != 0u) ? q : g4pwr_normalize_roll_status(ex);
+}
+
+static inline void g4pwr_record_roll_q(uint32_t q)
+{
+    if (q == 0u) {
+        return;
+    }
+    uint32_t prev = __atomic_exchange_n(&g4pwr_last_roll_q, q, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g4pwr_roll_valid, 1u, __ATOMIC_RELEASE);
+    if (prev != q) {
+        __atomic_store_n(&g4pwr_sync_tries, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void g4pwr_kick_wake_refresh(const char *why)
+{
+    __atomic_store_n(&g4pwr_busy_since_ms, 0ULL, __ATOMIC_RELAXED);
+    (void)g4pwr_heal_vdf_port(why);
+    if (g4pwr_wake_refresh_cb != NULL) {
+        g4pwr_wake_refresh_cb();
+    }
+}
+
+static inline void g4pwr_on_usb_jack_wake(const char *why)
+{
+    uint32_t was_slp = __atomic_exchange_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_ACQ_REL);
+    uint32_t was_dim = __atomic_exchange_n(&g4pwr_panel_dimmed,   0u, __ATOMIC_ACQ_REL);
+    if (was_slp != 0u || was_dim != 0u) {
+        uint8_t ps0 = 0u;
+        uint32_t md1 = 1u, d0 = 0u, d1 = 0u, e2 = 0u;
+        uint32_t r_on[4] = { 1u, 0u, 0u, 0u };
+        int e0 = 0, e1 = 0;
+        if (was_dim != 0u && g4pwr_orig_disp_on != NULL) {
+            g4pwr_orig_disp_on(&d0, &d1);
+        }
+        if (was_dim != 0u && g4pwr_orig_vdf_010d != NULL) {
+            g4pwr_orig_vdf_010d(r_on, &e2);
+        }
+        if (g4pwr_orig_panel_ps != NULL) {
+            g4pwr_orig_panel_ps(&ps0, &e0);
+        }
+        if (g4pwr_orig_panel_out != NULL) {
+            g4pwr_orig_panel_out(&md1, &e1);
+        }
+        logf_("G4PWR_PANEL_WAKE [%s]: slp=%u dim=%u (ps_e=%d out_e=%d e010d=0x%x)",
+              why ? why : "?", was_slp, was_dim, e0, e1, e2);
+    }
+    g4pwr_kick_wake_refresh(why ? why : "wake");
+}
+
+static inline void g4pwr_send_upm_wake_20b(uint32_t key_code, uint64_t now_ms)
+{
+    uint64_t prev = __atomic_load_n(&g4pwr_wake_sent_ms, __ATOMIC_ACQUIRE);
+    if (prev != 0ULL && now_ms >= prev && (now_ms - prev) < 220ULL) {
+        return;
+    }
+    __atomic_store_n(&g4pwr_wake_sent_ms, now_ms, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_wake_fb_due_ms, now_ms + 150ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_sync_tries, 0u, __ATOMIC_RELEASE);
+    g4pwr_ensure_osal_syms();
+    int snd_rc = -1;
+    if (g4pwr_osal_valloc != NULL && g4pwr_osal_snd != NULL) {
+        void *p_msg = NULL;
+        if (g4pwr_osal_valloc(G4PWR_UPM_WAKE_QID, &p_msg, 20u, 1u) == 0 && p_msg != NULL) {
+            uint32_t *m = (uint32_t *)p_msg;
+            m[0] = 1u; m[1] = 1u; m[2] = 1u; m[3] = 0u; m[4] = 0u;
+            snd_rc = g4pwr_osal_snd(G4PWR_UPM_WAKE_QID, p_msg);
+            if (snd_rc != 0 && g4pwr_osal_free != NULL) {
+                (void)g4pwr_osal_free(G4PWR_UPM_WAKE_QID, p_msg);
+            }
+        }
+    }
+    if (g4pwr_wake_refresh_cb != NULL) {
+        g4pwr_wake_refresh_cb();
+    }
+    logf_("G4PWR_SHUTTER_WAKE: code=0x%04x mps=%u ps=%u dim=%u upm_rc=%d",
+          key_code,
+          __atomic_load_n(&g4pwr_menu_ps_active, __ATOMIC_RELAXED),
+          __atomic_load_n(&g4pwr_panel_sleeping, __ATOMIC_RELAXED),
+          __atomic_load_n(&g4pwr_panel_dimmed,   __ATOMIC_RELAXED),
+          snd_rc);
+}
+
+static inline void g4pwr_check_wake_fallback_tick(uint64_t now_ms)
+{
+    uint64_t due = __atomic_load_n(&g4pwr_wake_fb_due_ms, __ATOMIC_ACQUIRE);
+    if (due == 0ULL) {
+        return;
+    }
+    if (!g4pwr_is_sleeping()) {
+        __atomic_store_n(&g4pwr_wake_fb_due_ms, 0ULL, __ATOMIC_RELEASE);
+        return;
+    }
+    if (now_ms < due || !__sync_bool_compare_and_swap(&g4pwr_wake_fb_due_ms, due, 0ULL)) {
+        return;
+    }
+    __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
+    g4pwr_on_usb_jack_wake("shutter_wake_fb");
+}
+
+static inline int g4pwr_filter_infra_ev_fields(
+    uint32_t event_code,
+    int32_t  *status,
+    uint32_t *prev_status,
+    uint32_t *ex_info,
+    uint32_t *repeat,
+    uint32_t cur_scr,
+    uint64_t now_ms,
+    int *out_trigger_wake)
+{
+    if (out_trigger_wake != NULL) {
+        *out_trigger_wake = 0;
+    }
+    if (__atomic_load_n(&g4pwr_wake_orient_enabled, __ATOMIC_ACQUIRE) == 0) {
+        return 0;
+    }
+
+    if (event_code == G4PWR_RAW_ROLL_CODE) {
+        int32_t st_in = status ? *status : 0;
+        uint32_t ex_in = ex_info ? *ex_info : 0u;
+        uint32_t q = g4pwr_pick_roll_q(st_in, ex_in);
+        if (q != 0u) {
+            g4pwr_record_roll_q(q);
+            if (status != NULL)      *status = (int32_t)q;
+            if (prev_status != NULL) *prev_status &= 0xfu;
+            if (ex_info != NULL)     *ex_info = q;
+            if (repeat != NULL)      *repeat = 0u;
+        }
+        return 0;
+    }
+
+    int32_t st = status ? *status : 0;
+    if (event_code != 0x01f1u && event_code != 0x00a7u) {
+        if (st == 1 &&
+            __atomic_load_n(&g4pwr_panel_sleeping, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&g4pwr_wake_fb_due_ms, __ATOMIC_ACQUIRE) == 0ULL) {
+            __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
+        }
+        return 0;
+    }
+
+    uint64_t g_ms = __atomic_load_n(&g4pwr_wake_guard_until_ms, __ATOMIC_ACQUIRE);
+    if (g_ms != 0ULL && now_ms > g_ms + 1500ULL) {
+        __atomic_store_n(&g4pwr_swallow_s1, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_swallow_s2, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_wake_guard_until_ms, 0ULL, __ATOMIC_RELEASE);
+        g_ms = 0ULL;
+    }
+
+    if (g4pwr_is_sleeping() && st != 0) {
+        int in_m = (__atomic_load_n(&g4pwr_menu_ps_active, __ATOMIC_ACQUIRE) != 0u ||
+                    g4pwr_is_menu_scr(cur_scr)) ? 1 : 0;
+        if (event_code == 0x00a7u) {
+            __atomic_store_n(&g4pwr_swallow_s2, 1u, __ATOMIC_RELEASE);
+        } else if (in_m) {
+            __atomic_store_n(&g4pwr_swallow_s1, 1u, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g4pwr_wake_guard_until_ms, now_ms + 480ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_wake_fb_due_ms,     now_ms + 150ULL, __ATOMIC_RELEASE);
+        if (out_trigger_wake != NULL) {
+            *out_trigger_wake = 1;
+        }
+        return (event_code == 0x00a7u || in_m) ? 1 : 0;
+    }
+
+    volatile uint32_t *p_sw = (event_code == 0x01f1u) ? &g4pwr_swallow_s1 : &g4pwr_swallow_s2;
+    if (__atomic_load_n(p_sw, __ATOMIC_ACQUIRE) != 0u ||
+        (event_code == 0x00a7u && g_ms != 0ULL && now_ms < g_ms)) {
+        __atomic_store_n(p_sw, (st != 0) ? 1u : 0u, __ATOMIC_RELEASE);
+        if (st == 0 &&
+            __atomic_load_n(&g4pwr_swallow_s1, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&g4pwr_swallow_s2, __ATOMIC_ACQUIRE) == 0u &&
+            now_ms >= g_ms) {
+            __atomic_store_n(&g4pwr_wake_guard_until_ms, 0ULL, __ATOMIC_RELEASE);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void g4pwr_hook_g5_cb_pwrsave(uint32_t *msg, void *arg)
+{
+    uint32_t m0 = msg ? msg[0] : 0u, m1 = msg ? msg[1] : 0u;
+    uint32_t m2 = msg ? msg[2] : 0u, m3 = msg ? msg[3] : 0u, m4 = msg ? msg[4] : 0u;
+    if (msg != NULL && m0 == 2u && g4pwr_usb_conn_cb != NULL && g4pwr_usb_conn_cb() != 0) {
+        logf_("G4PWR_UPM_SKIP_USB: m=[%u,%u,%u,%u,%u] (USB 连接期间保持屏幕常亮)",
+              m0, m1, m2, m3, m4);
+        return;
+    }
+    int clamped = 0;
+    if (msg != NULL && m0 == 2u) {
+        uint32_t lv = (m1 >= 1u && m1 <= 3u) ? msg[1u + m1] : 0u;
+        if (m1 == 4u || lv == 0u || lv >= 4u) {
+            msg[1] = 1u;
+            msg[2] = 1u;
+            clamped = 1;
+        }
+    }
+    logf_("G4PWR_UPM_PWRSAVE: m=[%u,%u,%u,%u,%u] clamped_disp_only=%d",
+          m0, m1, m2, m3, m4, clamped);
+    if (g4pwr_orig_pwrsave != NULL) {
+        g4pwr_orig_pwrsave(msg, arg);
+    }
+    if (m0 == 1u) {
+        g4pwr_kick_wake_refresh("upm_wake");
+    }
+}
+
+static void g4pwr_hook_g5_upm_reload(const uint32_t *in_arg, uint32_t *out_err)
+{
+    if (g4pwr_orig_reload != NULL) {
+        g4pwr_orig_reload(in_arg, out_err);
+    }
+    if (out_err != NULL && *out_err != 0u) {
+        uint32_t raw_err = *out_err;
+        *out_err = 0u;
+        static volatile uint32_t s_rl_cnt = 0u;
+        uint32_t n = __sync_add_and_fetch(&s_rl_cnt, 1u);
+        if (n <= 16u) {
+            logf_("G4PWR_UPM_RELOAD_COMPAT #%u: factor=%u mode=%u err=0x%x->0",
+                  n, in_arg ? in_arg[0] : 0u, in_arg ? in_arg[1] : 0u, raw_err);
+        }
+    }
+}
+
+static void g4pwr_hook_g5_disp_dim(uint32_t *a0, uint32_t *a1)
+{
+    __atomic_store_n(&g4pwr_panel_dimmed, 1u, __ATOMIC_RELEASE);
+    g4pwr_arm_ee_rebuild();
+    if (g4pwr_orig_disp_dim != NULL) {
+        g4pwr_orig_disp_dim(a0, a1);
+    }
+    logf_("G4PWR_DISP_DIM: active=1");
+}
+
+static void g4pwr_hook_g5_disp_on(uint32_t *a0, uint32_t *a1)
+{
+    __atomic_store_n(&g4pwr_panel_dimmed, 0u, __ATOMIC_RELEASE);
+    if (g4pwr_orig_disp_on != NULL) {
+        g4pwr_orig_disp_on(a0, a1);
+    }
+    logf_("G4PWR_DISP_DIM: active=0");
+    g4pwr_kick_wake_refresh("disp_ps_on");
+}
+
+static void g4pwr_hook_g5_vdf_010d(const uint32_t *req, uint32_t *out_err)
+{
+    uint32_t on = req ? req[0] : 1u;
+    __atomic_store_n(&g4pwr_panel_dimmed, (on == 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+    if (on == 0u) {
+        g4pwr_arm_ee_rebuild();
+    }
+    if (g4pwr_orig_vdf_010d != NULL) {
+        g4pwr_orig_vdf_010d(req, out_err);
+    }
+    logf_("G4PWR_VDF_010D: on=%u err=0x%x", on, out_err ? *out_err : 0u);
+    if (on != 0u) {
+        g4pwr_kick_wake_refresh("vdf_010d_on");
+    }
+}
+
+static void g4pwr_hook_g5_panel_ps(const uint8_t *p_ps, int *out_err)
+{
+    uint32_t ps = p_ps ? (uint32_t)(*p_ps) : 0u;
+    if (ps != 0u) {
+        __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
+        g4pwr_arm_ee_rebuild();
+    }
+    if (g4pwr_orig_panel_ps != NULL) {
+        g4pwr_orig_panel_ps(p_ps, out_err);
+    }
+    logf_("G4PWR_PANEL_PS: ps=%u err=%d", ps, out_err ? *out_err : 0);
+    if (ps == 0u) {
+        __atomic_store_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_RELEASE);
+        g4pwr_kick_wake_refresh("panel_ps_wake");
+    }
+}
+
+static void g4pwr_hook_g5_panel_out(const uint32_t *p_mode, int *out_err)
+{
+    uint32_t mode = p_mode ? *p_mode : 1u;
+    if (mode != 1u) {
+        __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
+        g4pwr_arm_ee_rebuild();
+    }
+    if (g4pwr_orig_panel_out != NULL) {
+        g4pwr_orig_panel_out(p_mode, out_err);
+    }
+    logf_("G4PWR_PANEL_OUT: mode=%u err=%d", mode, out_err ? *out_err : 0);
+    if (mode == 1u) {
+        __atomic_store_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_panel_dimmed,   0u, __ATOMIC_RELEASE);
+        g4pwr_kick_wake_refresh("panel_out_on");
+    }
+}
+
+static void g4pwr_hook_start_menu_ps(void *self)
+{
+    __atomic_store_n(&g4pwr_menu_ps_active, 1u, __ATOMIC_RELEASE);
+    logf_("G4PWR_MENU_PS: start (self=%p)", self);
+    if (g4pwr_orig_start_mps != NULL) {
+        g4pwr_orig_start_mps(self);
+    }
+}
+
+static void g4pwr_hook_end_menu_ps(void *self)
+{
+    __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
+    logf_("G4PWR_MENU_PS: end (self=%p)", self);
+    if (g4pwr_orig_end_mps != NULL) {
+        g4pwr_orig_end_mps(self);
+    }
+}
+
+static void g4pwr_hook_start_roll_notify(void *self, int *out_err)
+{
+    (void)self;
+    g4pwr_ensure_osal_syms();
+    int rc = 2;
+    if (g4pwr_osal_valloc != NULL && g4pwr_osal_snd != NULL) {
+        void *p = NULL;
+        if (g4pwr_osal_valloc(G4PWR_ROLL_START_QID, &p, 4u, 1u) == 0 && p != NULL) {
+            uint8_t *b = (uint8_t *)p;
+            b[0] = 0x64u; b[1] = 0x80u; b[2] = 0x05u; b[3] = 0x01u;
+            rc = g4pwr_osal_snd(G4PWR_ROLL_START_QID, p);
+            if (rc != 0 && g4pwr_osal_free != NULL) {
+                (void)g4pwr_osal_free(G4PWR_ROLL_START_QID, p);
+            }
+        }
+    } else if (g4pwr_orig_roll_st != NULL) {
+        g4pwr_orig_roll_st(self, out_err);
+        return;
+    }
+    if (out_err != NULL) {
+        *out_err = rc;
+    }
+    logf_("G4PWR_ROLL_NOTIFY_START: qid=0x%08x msg={64,80,05,01} rc=%d",
+          G4PWR_ROLL_START_QID, rc);
+}
+
+static inline void g4pwr_poll_wake_orient_tick(
+    uint32_t done_cnt,
+    uint32_t cur_scr,
+    uint64_t now_ms,
+    void *in_obj,
+    int (*inject_fn)(uint32_t, int32_t, uint32_t))
+{
+    g4pwr_check_wake_fallback_tick(now_ms);
+    if (__atomic_load_n(&g4pwr_wake_orient_enabled, __ATOMIC_ACQUIRE) == 0) {
+        return;
+    }
+    uintptr_t app = g4pwr_app_base;
+    if (done_cnt < 12u || app == 0u) {
+        return;
+    }
+
+    if (__atomic_load_n(&g4pwr_roll_valid, __ATOMIC_ACQUIRE) == 0u) {
+        uint32_t pn = __atomic_load_n(&g4pwr_roll_probed, __ATOMIC_ACQUIRE);
+        uint64_t lp = __atomic_load_n(&g4pwr_last_probe_ms, __ATOMIC_ACQUIRE);
+        if (pn < 10u && (pn == 0u || (now_ms >= lp && (now_ms - lp) >= 400ULL)) &&
+            __sync_bool_compare_and_swap(&g4pwr_roll_probed, pn, pn + 1u)) {
+            __atomic_store_n(&g4pwr_last_probe_ms, now_ms, __ATOMIC_RELEASE);
+            if (pn == 0u) {
+                int dummy_err = 0;
+                g4pwr_hook_start_roll_notify(NULL, &dummy_err);
+            }
+            if (g4pwr_get_ev_status != NULL && in_obj != NULL) {
+                uint8_t ev_buf[64];
+                memset(ev_buf, 0, sizeof(ev_buf));
+                int grc = g4pwr_get_ev_status(in_obj, 0, (int)G4PWR_RAW_ROLL_CODE, ev_buf);
+                const g4pwr_infra_ev_layout_t *pev = (const g4pwr_infra_ev_layout_t *)ev_buf;
+                uint32_t pq = (grc == 0 || grc == 1) ? g4pwr_pick_roll_q(pev->status, pev->ex_info) : 0u;
+                if (pq != 0u) {
+                    g4pwr_record_roll_q(pq);
+                }
+                logf_("G4PWR_ROLL_INIT_PROBE #%u: rc=%d raw_st=0x%08x ex=0x%08x q=%u",
+                      pn + 1u, grc, (uint32_t)pev->status, pev->ex_info,
+                      __atomic_load_n(&g4pwr_last_roll_q, __ATOMIC_ACQUIRE));
+            }
+        }
+    }
+
+    uint32_t pscr = __atomic_exchange_n(&g4pwr_prev_scr, cur_scr, __ATOMIC_ACQ_REL);
+    if (cur_scr != pscr) {
+        if (cur_scr != 0u && cur_scr != 0xffffffffu) {
+            __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
+        }
+        if (cur_scr == 0xbbu || cur_scr == 0u) {
+            __atomic_store_n(&g4pwr_enter_bb_ms, now_ms, __ATOMIC_RELEASE);
+            __atomic_store_n(&g4pwr_sync_tries, 0u, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    if ((cur_scr != 0xbbu && cur_scr != 0u) || g4pwr_is_sleeping()) {
+        return;
+    }
+    if (__atomic_load_n(&g4pwr_roll_valid, __ATOMIC_ACQUIRE) == 0u) {
+        return;
+    }
+    if (now_ms - __atomic_load_n(&g4pwr_enter_bb_ms, __ATOMIC_ACQUIRE) < 200ULL) {
+        return;
+    }
+    if (now_ms - __atomic_load_n(&g4pwr_wake_sent_ms, __ATOMIC_ACQUIRE) < 260ULL) {
+        return;
+    }
+
+    if (*(const volatile uint32_t *)(app + G4PWR_VERT_SET_OFF) == 1u) return;
+    if (*(const volatile uint32_t *)(app + G4PWR_ORI_LOCK_OFF) == 1u) return;
+    uint32_t subm = *(const volatile uint32_t *)(app + G4PWR_SUBMODE_OFF);
+    if (subm == 4u || subm == 5u) return;
+
+    uint32_t q = __atomic_load_n(&g4pwr_last_roll_q, __ATOMIC_ACQUIRE);
+    uint32_t want_ori = (q == 6u) ? 1u : ((q == 8u) ? 2u : 0u);
+    uint32_t cur_ori  = *(const volatile uint32_t *)(app + G4PWR_DISP_ORI_OFF);
+    if (cur_ori == want_ori) {
+        __atomic_store_n(&g4pwr_sync_tries, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (__atomic_load_n(&g4pwr_sync_target, __ATOMIC_ACQUIRE) != want_ori) {
+        __atomic_store_n(&g4pwr_sync_target, want_ori, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_sync_tries, 0u, __ATOMIC_RELEASE);
+    }
+    uint32_t tries = __atomic_load_n(&g4pwr_sync_tries, __ATOMIC_ACQUIRE);
+    if (tries >= 4u || (now_ms - __atomic_load_n(&g4pwr_last_sync_ms, __ATOMIC_ACQUIRE)) < 420ULL) {
+        return;
+    }
+
+    __atomic_store_n(&g4pwr_last_sync_ms, now_ms, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_sync_tries, tries + 1u, __ATOMIC_RELEASE);
+    int rc = inject_fn ? inject_fn(G4PWR_RAW_ROLL_CODE, (int32_t)q, (q == 1u) ? 6u : 1u) : -1;
+    logf_("G4PWR_ORIENT_RESYNC #%u: cur=%u->want=%u q=%u rc=%d",
+          tries + 1u, cur_ori, want_ori, q, rc);
+}
+
+static inline void *g4pwr_install_tramp8_checked(
+    uintptr_t base, uint32_t off, const uint8_t exp[8], void *hook_fn, const char *name)
+{
+    const void *addr = (const void *)(base + off);
+    if (memcmp(addr, exp, 8u) != 0) {
+        return NULL;
+    }
+    return make_thumb_trampoline_8((uintptr_t)addr, hook_fn, name);
+}
+
+static volatile uint32_t g4pwr_mic_dir_noop_cnt = 0u;
+static void g4pwr_mic_dir_noop(void *self)
+{
+    uint32_t seq = __sync_add_and_fetch(&g4pwr_mic_dir_noop_cnt, 1u);
+    if (seq == 1u || (seq % 500u) == 0u) {
+        logf_("G4PWR_MIC_DIR_NOOP #%u: self=%p (跳过 0x0058003f 3000ms UIPC 阻塞)", seq, self);
+    }
+}
+
+static inline void g4pwr_install_appfw_pwrsave_hooks(uintptr_t app_base, uintptr_t ob5_base)
+{
+    g4pwr_ensure_osal_syms();
+    static const uint8_t sig_ps8[8]  = { 0x2du, 0xe9u, 0xf0u, 0x4fu, 0x83u, 0xb0u, 0x04u, 0x46u };
+    static const uint8_t sig_rl8[8]  = { 0xb0u, 0xb5u, 0x05u, 0x46u, 0x00u, 0xafu, 0x0cu, 0x46u };
+    static const uint8_t sig_po8[8]  = { 0xb0u, 0xb5u, 0x86u, 0xb0u, 0x05u, 0x46u, 0x00u, 0xafu };
+    static const uint8_t sig_10d[8]  = { 0xb0u, 0xb5u, 0x88u, 0xb0u, 0x05u, 0x46u, 0x02u, 0xafu };
+    static const uint8_t sig_rs8[8]  = { 0xb0u, 0xb5u, 0x82u, 0xb0u, 0x00u, 0xafu, 0x01u, 0x23u };
+    static const uint8_t sig_mps8[8] = { 0x2du, 0xe9u, 0xf0u, 0x41u, 0x8au, 0xb0u, 0x04u, 0xafu };
+    static const uint8_t sig_mpe8[8] = { 0x2du, 0xe9u, 0xf0u, 0x41u, 0xa0u, 0xb0u, 0x04u, 0xafu };
+    static const uint8_t sig_ge8[8]  = { 0x2du, 0xe9u, 0xf0u, 0x47u, 0x8eu, 0xb0u, 0x04u, 0xafu };
+
+    if (app_base != 0u) {
+        g4pwr_orig_pwrsave   = (g4pwr_g5_pwrsave_cb_fn_t)g4pwr_install_tramp8_checked(
+            app_base, G4PWR_APPFW_OFF_CB_PWRSAVE, sig_ps8, (void *)g4pwr_hook_g5_cb_pwrsave, "appFw:callback_power_save");
+        g4pwr_orig_reload    = (g4pwr_g5_upm_reload_fn_t)g4pwr_install_tramp8_checked(
+            app_base, G4PWR_APPFW_OFF_UPM_RELOAD, sig_rl8, (void *)g4pwr_hook_g5_upm_reload, "appFw:upm_power_save_reload");
+        g4pwr_orig_panel_ps  = (g4pwr_g5_panel_ps_fn_t)g4pwr_install_tramp8_checked(
+            app_base, G4PWR_APPFW_OFF_PANEL_PS, sig_po8, (void *)g4pwr_hook_g5_panel_ps, "appFw:vdf_set_panel_out_ps");
+        g4pwr_orig_panel_out = (g4pwr_g5_panel_out_fn_t)g4pwr_install_tramp8_checked(
+            app_base, G4PWR_APPFW_OFF_PANEL_OUT, sig_po8, (void *)g4pwr_hook_g5_panel_out, "appFw:vdf_set_panel_out");
+        g4pwr_orig_disp_dim  = (g4pwr_g5_disp_ps_fn_t)g4pwr_install_tramp8_checked(
+            app_base, G4PWR_APPFW_OFF_DISP_DIM, sig_rl8, (void *)g4pwr_hook_g5_disp_dim, "appFw:disp_ps_dim");
+        g4pwr_orig_disp_on   = (g4pwr_g5_disp_ps_fn_t)g4pwr_install_tramp8_checked(
+            app_base, G4PWR_APPFW_OFF_DISP_ON, sig_rl8, (void *)g4pwr_hook_g5_disp_on, "appFw:disp_ps_on");
+        g4pwr_orig_vdf_010d  = (g4pwr_g5_vdf_010d_fn_t)g4pwr_install_tramp8_checked(
+            app_base, G4PWR_APPFW_OFF_VDF_010D, sig_10d, (void *)g4pwr_hook_g5_vdf_010d, "appFw:vdf_disp_ps_010d");
+        g4pwr_orig_roll_st   = (g4pwr_roll_start_fn_t)g4pwr_install_tramp8_checked(
+            app_base, G4PWR_APPFW_OFF_ROLL_START, sig_rs8, (void *)g4pwr_hook_start_roll_notify, "appFw:start_orientation_roll_notify");
+        g4pwr_orig_start_mps = (g4pwr_seq_mps_fn_t)g4pwr_install_tramp8_checked(
+            app_base, G4PWR_APPFW_OFF_SEQ_MPS_START, sig_mps8, (void *)g4pwr_hook_start_menu_ps, "appFw:seq_start_ps_movie_menu");
+        g4pwr_orig_end_mps   = (g4pwr_seq_mps_fn_t)g4pwr_install_tramp8_checked(
+            app_base, G4PWR_APPFW_OFF_SEQ_MPS_END, sig_mpe8, (void *)g4pwr_hook_end_menu_ps, "appFw:seq_end_ps_movie_menu");
+
+        static const uint8_t sig_mic16[16] = {
+            0x80u, 0xb5u, 0x98u, 0xb0u, 0x02u, 0xafu, 0x07u, 0xf1u,
+            0x54u, 0x00u, 0x07u, 0xf1u, 0x2cu, 0x01u, 0x45u, 0xf2u
+        };
+        uintptr_t p_mic = app_base + G4PWR_APPFW_OFF_MIC_DIR_RUN;
+        if (memcmp((const void *)p_mic, sig_mic16, sizeof(sig_mic16)) == 0) {
+            patch_thumb_jump((void *)p_mic, (void *)g4pwr_mic_dir_noop, "appFw:seq_mic_dir_noop");
+        }
+    }
+    if (ob5_base != 0u && memcmp((const void *)(ob5_base + G4PWR_OB5_OFF_GET_EV_STATUS), sig_ge8, 8u) == 0) {
+        g4pwr_get_ev_status = (g4pwr_get_ev_st_fn_t)((ob5_base + G4PWR_OB5_OFF_GET_EV_STATUS) | 1u);
+    }
+    logf_("G4PWR_WAKE_ORIENT_INIT: ps=%p panel=(%p,%p) roll=%p mps=(%p,%p) get_ev=%p",
+          (void *)g4pwr_orig_pwrsave, (void *)g4pwr_orig_panel_ps, (void *)g4pwr_orig_panel_out,
+          (void *)g4pwr_orig_roll_st, (void *)g4pwr_orig_start_mps, (void *)g4pwr_orig_end_mps,
+          (void *)g4pwr_get_ev_status);
+}
+
 static inline void g4pwr_install_hooks(uintptr_t app_base, uintptr_t ob5_base)
 {
     g4pwr_app_base = app_base;
@@ -579,6 +1249,8 @@ static inline void g4pwr_install_hooks(uintptr_t app_base, uintptr_t ob5_base)
           ok_cv, (void *)g_orig_sdf_ipc_tx, (void *)g_orig_sdf_ipc_rx, (void *)g4pwr_orig_sdf_ipc_rx_ex,
           (void *)g4pwr_orig_dfi_recv, (void *)g4pwr_orig_dfi_recv_ex, ok_mpr_it,
           (void *)g4pwr_orig_yuv_mute, (void *)g4pwr_orig_vdf_path);
+
+    g4pwr_install_appfw_pwrsave_hooks(app_base, ob5_base);
 }
 
 #ifdef __cplusplus

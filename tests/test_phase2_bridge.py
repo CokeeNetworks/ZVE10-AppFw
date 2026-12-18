@@ -1,0 +1,77 @@
+"""Smoke and red-line tests for Phase 2 bridge modules."""
+
+from pathlib import Path
+import re
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+
+
+def _strip_c_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//.*", "", text)
+    return text
+
+
+def test_appfwboot_line_count_under_red_line():
+    lines = (SRC_DIR / "appFwBoot_g4host.c").read_text(encoding="utf-8").splitlines()
+    assert len(lines) < 5500, f"appFwBoot_g4host.c exceeded 5500 lines: {len(lines)}"
+
+
+def test_phase2_zero_tls_and_rtld_default_guards():
+    for hdr in (
+        "g4host_bridge_wireless.h",
+        "g4host_bridge_pwrsave.h",
+        "g4host_bridge_optics.h",
+        "g4host_bridge_menu.h",
+        "g4host_bridge_usb.h",
+    ):
+        stripped = _strip_c_comments((SRC_DIR / hdr).read_text(encoding="utf-8"))
+        assert "__thread" not in stripped, f"__thread forbidden in {hdr}"
+
+    for hdr in (
+        "g4host_bridge_wireless.h",
+        "g4host_bridge_menu.h",
+        "g4host_bridge_usb.h",
+        "g4host_bridge_net.h",
+    ):
+        stripped = _strip_c_comments((SRC_DIR / hdr).read_text(encoding="utf-8"))
+        assert "RTLD_DEFAULT" not in stripped, f"RTLD_DEFAULT forbidden in {hdr}"
+
+
+def test_phase2_wireless_preserves_creators_app_and_ptp_spoof():
+    wls = (SRC_DIR / "g4host_bridge_wireless.h").read_text(encoding="utf-8")
+    for forbidden in (
+        "0x02fd489c",
+        "0x02b1da4c",
+        "0x02b1da70",
+        "0x016a8471",
+        "libInfraPtpControl",
+    ):
+        assert forbidden not in wls, f"Creators' App blocker '{forbidden}' must not appear in wireless bridge"
+
+    for required in (
+        "0x00a5000bu",
+        "0x00a5000cu",
+        "0x013e8402u",
+        "0x01a00581u",
+        "0x02bb6244u",
+        "0x0377ae1cu",
+        "0x0377b5e4u",
+        "0x0377b62cu",
+        "0x0377b578u",
+    ):
+        assert required in wls
+
+
+def test_phase2_config_and_boot_wiring():
+    cfg = (SRC_DIR / "g4host_astra_config.h").read_text(encoding="utf-8")
+    assert "wifi_5ghz_unlock" in cfg
+    assert "wake_orient_fix" in cfg
+
+    boot = (SRC_DIR / "appFwBoot_g4host.c").read_text(encoding="utf-8")
+    assert '#include "g4host_bridge_wireless.h"' in boot
+    assert "g4wls_try_handle_osal_snd_msg" in boot
+    assert "g4wls_install_hooks" in boot
+    assert "g4pwr_check_wake_fallback_tick" in boot

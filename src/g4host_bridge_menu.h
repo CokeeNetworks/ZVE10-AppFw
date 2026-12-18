@@ -149,6 +149,17 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_APPFW_OFF_MENU_BOX6_STRID          0x038dba0cu /* MenuRoot Custom Look 6 title ID */
 #define G4MENU_LOOK_WIDGET_ID_FL                  0x000006a8u /* 复用原生 FL 图标槽位 */
 
+/* ISO AUTO 最小快门速度 (0x0164) 原厂菜单表与确认回调偏移 */
+#define G4MENU_MINSS_IID                          0x00000164u
+#define G4MENU_APPFW_OFF_MINSS_DESC               0x039538e4u /* FuncDesc (nopt=23, nid=0x0505) */
+#define G4MENU_APPFW_OFF_MINSS_CHILDREN           0x038d0ec8u /* 23 项子表 (stride 0x70, 0x0569..0x057f) */
+#define G4MENU_APPFW_OFF_MINSS_AUTO_SUB           0x038d84d4u /* 5 项自动子表 (stride 0x44, 0x01bb..0x01bf) */
+#define G4MENU_APPFW_OFF_MINSS_CFM                0x013db3b4u /* minss_cfm */
+#define G4MENU_APPFW_OFF_MINSS_SUB_CFM            0x013db504u /* minss_sub_cfm */
+#define G4MENU_APPFW_OFF_MINSS_VAL_BSS            0x07436000u
+#define G4MENU_APPFW_OFF_MINSS_INH_BSS            0x07436004u /* +0x0e..+0x1f 为 1/4000..30" 机型禁能 */
+#define G4MENU_APPFW_OFF_MINSS_AUTO_VAL_BSS       0x07438a14u
+
 typedef struct {
     int  (*get_liro)(void);
     void (*set_liro)(int enabled);
@@ -875,6 +886,196 @@ static inline void g4menu_install_hooks(uintptr_t app_base, uintptr_t ob5_base)
     (void)g4menu_install_fl23_look_ui(app_base);
 }
 
+static uintptr_t g4menu_minss_app_base = 0u;
+typedef void (*g4menu_minss_cfm_fn_t)(uint32_t);
+static g4menu_minss_cfm_fn_t g4menu_orig_minss_cfm     = NULL;
+static g4menu_minss_cfm_fn_t g4menu_orig_minss_sub_cfm = NULL;
+static volatile uint32_t g4menu_minss_cfm_cnt          = 0u;
+static volatile int      g4menu_minss_installed        = 0;
+
+static int g4menu_minss_always_sup(void)    { return 1; }
+static int g4menu_minss_never_sup(void)     { return 0; }
+static int g4menu_minss_not_inhibited(void) { return 0; }
+
+static inline int g4menu_minss_unprot(uintptr_t addr, size_t len)
+{
+    if (len == 0u || addr < 0x10000u) {
+        return 0;
+    }
+#if UINTPTR_MAX == 0xffffffffu
+    if (addr >= 0xc0000000u) {
+        return 0;
+    }
+#endif
+    uintptr_t p0 = addr & ~(uintptr_t)4095u;
+    uintptr_t p1 = (addr + len - 1u) & ~(uintptr_t)4095u;
+    return (mprotect((void *)p0, (size_t)((p1 - p0) + 4096u), PROT_READ | PROT_WRITE) == 0) ? 1 : 0;
+}
+
+static inline void g4menu_clear_minss_inh_bss(uintptr_t app_base)
+{
+    if (app_base == 0u) {
+        return;
+    }
+    /* 清零 1/4000..30" (child[5..22]) 的机型级子项禁能字节，保留 +8/+9 原生曝光模式禁能判据 */
+    memset((void *)(app_base + G4MENU_APPFW_OFF_MINSS_INH_BSS + 0x0eu), 0, 18u);
+}
+
+static inline int g4menu_get_minss_val(void)
+{
+    if (g4menu_minss_app_base == 0u) {
+        return 0;
+    }
+    uint32_t v = *(const volatile uint32_t *)(g4menu_minss_app_base + G4MENU_APPFW_OFF_MINSS_VAL_BSS);
+    return (v >= 5u && v <= 22u) ? (int)v : 0;
+}
+
+static inline int g4menu_get_minss_auto(void)
+{
+    if (g4menu_minss_app_base == 0u) {
+        return 2;
+    }
+    uint32_t v = *(const volatile uint32_t *)(g4menu_minss_app_base + G4MENU_APPFW_OFF_MINSS_AUTO_VAL_BSS);
+    return (v <= 4u) ? (int)v : 2;
+}
+
+static void g4menu_hook_minss_cfm(uint32_t cid)
+{
+    if (g4menu_minss_app_base != 0u) {
+        g4menu_clear_minss_inh_bss(g4menu_minss_app_base);
+    }
+    if (g4menu_orig_minss_cfm != NULL) {
+        g4menu_orig_minss_cfm(cid);
+    }
+    uint32_t n = __sync_add_and_fetch(&g4menu_minss_cfm_cnt, 1u);
+    if (n <= 48u) {
+        logf_("G4_MENU_MINSS_SET #%u: cid=0x%04x val=%d auto=%d",
+              n, (unsigned)cid, g4menu_get_minss_val(), g4menu_get_minss_auto());
+    }
+}
+
+static void g4menu_hook_minss_sub_cfm(uint32_t sub_id)
+{
+    if (g4menu_minss_app_base != 0u) {
+        g4menu_clear_minss_inh_bss(g4menu_minss_app_base);
+    }
+    if (g4menu_orig_minss_sub_cfm != NULL) {
+        g4menu_orig_minss_sub_cfm(sub_id);
+    }
+    uint32_t n = __sync_add_and_fetch(&g4menu_minss_cfm_cnt, 1u);
+    if (n <= 48u) {
+        logf_("G4_MENU_MINSS_AUTO_SET #%u: sub=0x%04x val=%d auto=%d",
+              n, (unsigned)sub_id, g4menu_get_minss_val(), g4menu_get_minss_auto());
+    }
+}
+
+static inline int g4menu_patch_minss_0164_tables(
+    uint8_t *func_desc,
+    uint8_t *children_23,
+    uint8_t *auto_sub_5,
+    uintptr_t sup_fn,
+    uintptr_t never_sup_fn,
+    uintptr_t not_inhib_fn,
+    int do_mprotect)
+{
+    if (!func_desc || !children_23 || !auto_sub_5) {
+        return 0;
+    }
+    uint32_t fn_nopt = 0u, fn_nid = 0u, ch0_id = 0u, sub0_id = 0u;
+    memcpy(&fn_nopt, func_desc + 0x38u, sizeof(fn_nopt));
+    memcpy(&fn_nid,  func_desc + 0x44u, sizeof(fn_nid));
+    memcpy(&ch0_id,  children_23 + 0x00u, sizeof(ch0_id));
+    memcpy(&sub0_id, auto_sub_5 + 0x00u, sizeof(sub0_id));
+    if (fn_nopt != 23u || fn_nid != 0x0505u || ch0_id != 0x0569u || sub0_id != 0x01bbu) {
+        return 0;
+    }
+
+    int writes = 0;
+    if (do_mprotect == 0 || g4menu_minss_unprot((uintptr_t)func_desc, 0x74u)) {
+        memset(func_desc + 0x28u, 1, 13u);
+        *(volatile uint32_t *)(func_desc + 0x4cu) = (uint32_t)sup_fn;
+        writes++;
+    }
+
+    for (uint32_t k = 0u; k < 23u; k++) {
+        uint8_t *ip = children_23 + (size_t)k * 0x70u;
+        if (do_mprotect != 0 && !g4menu_minss_unprot((uintptr_t)ip, 0x70u)) {
+            continue;
+        }
+        /* 保持 1/64000..1/8000 (k=1..4, 0x056a..0x056d) 隐藏，对齐 ZV-E10 快门上限 1/4000 */
+        int en = (k == 0u || (k >= 5u && k <= 22u)) ? 1 : 0;
+        memset(ip + 0x18u, en ? 1 : 0, 13u);
+        *(volatile uint32_t *)(ip + 0x38u) = (uint32_t)(en ? sup_fn : never_sup_fn);
+        if (k >= 5u && k <= 22u) {
+            *(volatile uint32_t *)(ip + 0x5cu) = (uint32_t)not_inhib_fn;
+            *(volatile uint32_t *)(ip + 0x60u) = 0u;
+        }
+        writes++;
+    }
+
+    for (uint32_t s = 0u; s < 5u; s++) {
+        uint8_t *sp = auto_sub_5 + (size_t)s * 0x44u;
+        if (do_mprotect != 0 && !g4menu_minss_unprot((uintptr_t)sp, 0x44u)) {
+            continue;
+        }
+        /* +0x18 为 w6 图标资源 ID，严格仅写 12B vis */
+        memset(sp + 0x0cu, 1, 12u);
+        *(volatile uint32_t *)(sp + 0x28u) = (uint32_t)sup_fn;
+        if (*(const volatile uint32_t *)(sp + 0x2cu) != 0u) {
+            *(volatile uint32_t *)(sp + 0x2cu) = (uint32_t)not_inhib_fn;
+        }
+        if (*(const volatile uint32_t *)(sp + 0x30u) != 0u) {
+            *(volatile uint32_t *)(sp + 0x30u) = (uint32_t)not_inhib_fn;
+        }
+        writes++;
+    }
+    return writes;
+}
+
+static inline int g4menu_install_minss_0164(uintptr_t app_base)
+{
+    if (app_base == 0u) {
+        return 0;
+    }
+    if (__atomic_load_n(&g4menu_minss_installed, __ATOMIC_ACQUIRE) != 0) {
+        g4menu_clear_minss_inh_bss(app_base);
+        return 1;
+    }
+    uint8_t *fp  = (uint8_t *)(app_base + G4MENU_APPFW_OFF_MINSS_DESC);
+    uint8_t *cp  = (uint8_t *)(app_base + G4MENU_APPFW_OFF_MINSS_CHILDREN);
+    uint8_t *sub = (uint8_t *)(app_base + G4MENU_APPFW_OFF_MINSS_AUTO_SUB);
+    int writes = g4menu_patch_minss_0164_tables(
+        fp, cp, sub,
+        (uintptr_t)g4menu_minss_always_sup,
+        (uintptr_t)g4menu_minss_never_sup,
+        (uintptr_t)g4menu_minss_not_inhibited,
+        1);
+    if (writes <= 0) {
+        return 0;
+    }
+
+    g4menu_minss_app_base = app_base;
+    g4menu_clear_minss_inh_bss(app_base);
+
+    static const uint8_t sig_cfm8[8] = { 0x2du, 0xe9u, 0xf0u, 0x43u, 0x85u, 0xb0u, 0x00u, 0xafu };
+    if (memcmp((const void *)(app_base + G4MENU_APPFW_OFF_MINSS_CFM), sig_cfm8, 8u) == 0 &&
+        g4menu_orig_minss_cfm == NULL) {
+        g4menu_orig_minss_cfm = (g4menu_minss_cfm_fn_t)make_thumb_trampoline_8(
+            app_base + G4MENU_APPFW_OFF_MINSS_CFM, (void *)g4menu_hook_minss_cfm, "appFw:minss_cfm_3b3b4");
+    }
+    if (memcmp((const void *)(app_base + G4MENU_APPFW_OFF_MINSS_SUB_CFM), sig_cfm8, 8u) == 0 &&
+        g4menu_orig_minss_sub_cfm == NULL) {
+        g4menu_orig_minss_sub_cfm = (g4menu_minss_cfm_fn_t)make_thumb_trampoline_8(
+            app_base + G4MENU_APPFW_OFF_MINSS_SUB_CFM, (void *)g4menu_hook_minss_sub_cfm, "appFw:minss_sub_cfm_3b504");
+    }
+
+    __atomic_store_n(&g4menu_minss_installed, 1, __ATOMIC_RELEASE);
+    logf_("G4_MENU_MINSS_INIT: writes=%d cfm=%d sub_cfm=%d val=%d auto=%d",
+          writes, g4menu_orig_minss_cfm != NULL, g4menu_orig_minss_sub_cfm != NULL,
+          g4menu_get_minss_val(), g4menu_get_minss_auto());
+    return writes;
+}
+
 static inline int g4menu_unlock_vis_entry(uintptr_t app_base, uintptr_t vis_off, uint8_t vis_val, int num_opts, uint8_t *out_prev)
 {
     volatile uint8_t *p = (volatile uint8_t *)(app_base + vis_off);
@@ -1121,6 +1322,7 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
     (void)g4menu_patch_shutter_type_modemask(app_base);
     (void)g4menu_patch_emount_and_flash_model_masks(app_base);
     (void)g4menu_patch_slow_shutter_ui_mask(app_base);
+    (void)g4menu_install_minss_0164(app_base);
 
     uint8_t prev_fm = 0u, prev_fc = 0u, prev_wl = 0u, prev_re = 0u;
     int flash_changed = 0;

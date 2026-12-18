@@ -1060,8 +1060,10 @@ static uintptr_t get_module_base_maps(const char *name)
 #include "g4host_bridge_backup.h"
 #include "g4host_bridge_menu.h"
 #include "g4host_bridge_net.h"
+#include "g4host_bridge_wireless.h"
 #include "g4host_bridge_pwrsave.h"
 #include "g4host_bridge_ui60.h"
+#include "g4host_bridge_extras.h"
 
 static uintptr_t g_astra_menu_app_base = 0u;
 static uintptr_t g_astra_menu_ob5_base = 0u;
@@ -1524,6 +1526,9 @@ static void g5_backup_write_cb(uint32_t id, uint16_t size, const uint8_t *data)
 
 static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
 {
+    if (g4wls_try_handle_osal_snd_msg(qid, msg)) {
+        return 0;
+    }
     uint32_t msz = 0u;
     int sync_look_pp_after = 0;
     const char *sync_look_reason = NULL;
@@ -1856,6 +1861,7 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
 static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t tmo, uintptr_t a3)
 {
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
+    g4pwr_check_wake_fallback_tick(g4pwr_mono_ms());
     int32_t eff_tmo = g4ui60_adjust_rcv_tmo(lr, tmo);
     int rc = g_probe_osal_rcv_msg_tmo ? g_probe_osal_rcv_msg_tmo(qid, out_msg, eff_tmo, a3) : -1;
     if (qid != 0x00020002u) {
@@ -5233,9 +5239,13 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
         logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 gps_lon_fmt hook", (unsigned)APPFW_OFF_GPS_LON_FMT);
     }
 
-    /* 安装 VDF/CondVar/SDF 绿边自愈钩子（已提取至 g4host_bridge_pwrsave.h）与 UI60 帧率优化 */
+    /* 安装 VDF/CondVar/SDF 绿边自愈 + 休眠唤醒/重力 + 无线 5GHz/ODL/BLE + UI60 帧率优化 */
+    g4pwr_set_wake_orient_enabled(g4astra_cfg_get_wake_orient_fix());
+    g4pwr_set_usb_connected_cb(g4usb_is_host_connected);
     g4pwr_install_hooks(app_base, get_module_base_maps("libOb5.so"));
     g4ui60_install(app_base, g4astra_cfg_get_ui60_touch_opt());
+    g4wls_install_hooks(app_base, g4astra_cfg_get_wifi_5ghz_unlock());
+    g4extras_install_hooks(app_base, g4astra_cfg_get_battery_pct(), g4astra_cfg_get_lcd_cal_preset(), g4astra_cfg_get_lcd_cal_temp());
 
     /* 拦截 im.elf 关机挂起分发器 (0xae1c) 与 /sys/power/state 写入器 (0x9548) */
     uintptr_t im_base = get_module_base_maps("/im.elf");

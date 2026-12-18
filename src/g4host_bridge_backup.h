@@ -64,6 +64,18 @@ typedef void (*g4backup_write_cb_t)(uint32_t id, uint16_t size, const uint8_t *d
 static g4backup_write_cb_t g4backup_write_cb = NULL;
 static inline void g4backup_set_write_cb(g4backup_write_cb_t cb) { g4backup_write_cb = cb; }
 
+typedef int (*g4backup_nvram_read_ov_fn_t)(uint32_t id, void *buf, uint32_t size, int *out_rc);
+typedef int (*g4backup_nvram_write_ov_fn_t)(uint32_t id, const void *data, uint32_t size, int *out_rc);
+static g4backup_nvram_read_ov_fn_t  g4backup_nvram_read_ov_cb  = NULL;
+static g4backup_nvram_write_ov_fn_t g4backup_nvram_write_ov_cb = NULL;
+static inline void g4backup_set_nvram_overlay_cbs(
+    g4backup_nvram_read_ov_fn_t rcb,
+    g4backup_nvram_write_ov_fn_t wcb)
+{
+    g4backup_nvram_read_ov_cb  = rcb;
+    g4backup_nvram_write_ov_cb = wcb;
+}
+
 #define G4BACKUP_SUBSYS_G5               0x02cfu
 #define G4BACKUP_SUBSYS_G5_MPR           0x02f9u
 #define G4BACKUP_BKID_RELEASE_WO_LENS         0x02cf02dfu /* BKID_APP_setting_release_wo_lens: 0=ENABLE, 1=DISABLE (1 B) */
@@ -1377,6 +1389,12 @@ static inline void g4backup_log_read_locked(const char *fn, uint32_t id, uint32_
 
 static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size)
 {
+    if (g4backup_nvram_read_ov_cb != NULL && buf != NULL && size > 0u) {
+        int ov_rc = 0;
+        if (g4backup_nvram_read_ov_cb(id, buf, size, &ov_rc) != 0) {
+            return ov_rc;
+        }
+    }
     if (!g4backup_is_g5_id(id)) {
         return g4backup_orig_nread ? g4backup_orig_nread(id, buf, size) : -1;
     }
@@ -1427,6 +1445,12 @@ static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size)
 
 static int g4backup_hook_read(uint32_t id, void *buf)
 {
+    if (g4backup_nvram_read_ov_cb != NULL && buf != NULL) {
+        int ov_rc = 0;
+        if (g4backup_nvram_read_ov_cb(id, buf, 0u, &ov_rc) != 0) {
+            return ov_rc;
+        }
+    }
     if (!g4backup_is_g5_id(id)) {
         return g4backup_orig_read ? g4backup_orig_read(id, buf) : -1;
     }
@@ -1469,6 +1493,14 @@ static int g4backup_hook_read(uint32_t id, void *buf)
 
 static int g4backup_hook_read_4byte(uint32_t id, void *buf)
 {
+    if (g4backup_nvram_read_ov_cb != NULL && buf != NULL) {
+        uint8_t tmp4[4] = {0, 0, 0, 0};
+        int ov_rc = 0;
+        if (g4backup_nvram_read_ov_cb(id, tmp4, 4u, &ov_rc) != 0 && ov_rc > 0) {
+            memcpy(buf, tmp4, 4u);
+            return 4;
+        }
+    }
     if (!g4backup_is_g5_id(id)) {
         return g4backup_orig_read_4byte ? g4backup_orig_read_4byte(id, buf) : -1;
     }
@@ -1612,6 +1644,12 @@ static inline void g4backup_snapshot4(const void *data, uint16_t sz, uint8_t sna
 
 static int g4backup_hook_write(uint32_t subsys, uint32_t id, const void *data)
 {
+    if (g4backup_nvram_write_ov_cb != NULL && data != NULL) {
+        int ov_rc = 0;
+        if (g4backup_nvram_write_ov_cb(id, data, 0u, &ov_rc) != 0) {
+            return ov_rc;
+        }
+    }
     if (!g4backup_is_g5_subsys(subsys) && !g4backup_is_g5_id(id)) {
         return g4backup_orig_write ? g4backup_orig_write(subsys, id, data) : -1;
     }
@@ -1657,6 +1695,12 @@ static int g4backup_hook_write(uint32_t subsys, uint32_t id, const void *data)
 
 static int g4backup_hook_write_vsize(uint32_t subsys, uint32_t id, const void *data, uint32_t size)
 {
+    if (g4backup_nvram_write_ov_cb != NULL && data != NULL) {
+        int ov_rc = 0;
+        if (g4backup_nvram_write_ov_cb(id, data, size, &ov_rc) != 0) {
+            return ov_rc;
+        }
+    }
     if (!g4backup_is_g5_subsys(subsys) && !g4backup_is_g5_id(id)) {
         return g4backup_orig_write_vsize ? g4backup_orig_write_vsize(subsys, id, data, size) : -1;
     }
@@ -1705,6 +1749,12 @@ static int g4backup_hook_write_vsize(uint32_t subsys, uint32_t id, const void *d
 
 static int g4backup_hook_write_setting_attr(uint32_t attr, uint32_t subsys, uint32_t id, const void *data)
 {
+    if (g4backup_nvram_write_ov_cb != NULL && data != NULL) {
+        int ov_rc = 0;
+        if (g4backup_nvram_write_ov_cb(id, data, 0u, &ov_rc) != 0) {
+            return ov_rc;
+        }
+    }
     if (!g4backup_is_g5_subsys(subsys) && !g4backup_is_g5_id(id)) {
         return g4backup_orig_write_attr ? g4backup_orig_write_attr(attr, subsys, id, data) : -1;
     }

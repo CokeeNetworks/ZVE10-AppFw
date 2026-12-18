@@ -385,6 +385,12 @@ static inline int g4usb_query_g4_jack_status(uint32_t local_type)
     return 0;
 }
 
+static inline int g4usb_is_host_connected(void)
+{
+    return (__atomic_load_n(&g_g4usb_jack_state[1], __ATOMIC_ACQUIRE) != 0 ||
+            g4usb_query_g4_jack_status(1u) != 0) ? 1 : 0;
+}
+
 /* 判断是否为 USB_JACK (623 / 0x07000001) 或 USB_CHARGER (626 / 0x07000004) 键码 */
 static inline int g4usb_keycode_to_local_jack(uint32_t keycode, uint32_t *out_local)
 {
@@ -1273,6 +1279,13 @@ static inline void g4usb_try_install_ble_adv_spoof_hook(void)
     }
 }
 
+typedef void (*g4usb_ondemand_dlopen_cb_t)(const char *filename);
+static g4usb_ondemand_dlopen_cb_t g4usb_on_ondemand_dlopen_cb = NULL;
+static inline void g4usb_set_ondemand_dlopen_cb(g4usb_ondemand_dlopen_cb_t cb)
+{
+    g4usb_on_ondemand_dlopen_cb = cb;
+}
+
 static void *g4usb_hook_ondemand_dlopen(const char *filename, int flags)
 {
     void *h = dlopen(filename, flags);
@@ -1285,6 +1298,9 @@ static void *g4usb_hook_ondemand_dlopen(const char *filename, int flags)
         if (strstr(filename, "libInfraBluetoothLowEnergy.so") != NULL ||
             strstr(filename, "libInfraBluetoothCore.so") != NULL) {
             g4usb_try_install_ble_adv_spoof_hook();
+        }
+        if (g4usb_on_ondemand_dlopen_cb != NULL) {
+            g4usb_on_ondemand_dlopen_cb(filename);
         }
     }
     return h;
