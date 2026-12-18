@@ -24,8 +24,8 @@
 > 1. **プロプライエタリファームウェアの非同梱**：本リポジトリにはソニー独自のファームウェア、パーティションダンプ、共有ライブラリ、UI アセット（`appFw.so`、`libObj.so`、`nflasha15.bin` 等）は**一切含まれていません**。開発者自身の正当な実機または公式アップデータからローカルの `firmware/` ディレクトリ（`.gitignore` 指定済み）へ抽出してください。
 > 2. **同梱されている非ソニー製ペイロード**：非ソニー製の低レベル書き込み補助ペイロード（`tools/flash/stage2.bin`、`tools/flash/stage2_turbo_cmd25.bin`、`tools/flash/hardware/fastboot_zve10.bin`）およびオープンソース `pmca` コンポーネントのみ同梱しています（詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照）。
 > 3. **既知の制約（クリエイティブルック / カスタム LUT）**：
->    - **クリエイティブルック（`FL`、`VV2`、`IN`、`SH` 等）**：デフォルト有効の **`creative_look_pp=1`** により Gen 4 ハードウェア Picture Profile（`PID 0x4066` 54B）へ自動合成されます。Gen 5 純正 ISP ルックアップテーブル自体は未接続です（LUT ベース実装は [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) を参照）。
->    - **カスタム User LUT**：[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) のパイプラインを用いた学習・生成が必要です。
+>    - **クリエイティブルック（`FL`、`VV2`、`IN`、`SH`、`BW`、`SE` 等）＆フィルムグレイン**：現在は **`creative_look_liro=1`**（デフォルト有効）による Gen 4 LIRO ハードウェア 4 パイプライン実時間注入（モノクロ行列同期・128 フレーム休止自己修復・YAP 5 段階グレイン `yap_grain` 対応）を主系とし、Picture Profile（`PID 0x4066` 54B、`creative_look_pp=1`）をフォールバックとして併用します。独自 `.zplook` パッケージ読込にも対応（拡張 LUT 研究は [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) を参照）。
+>    - **カスタム User LUT**：`.zplook` 生成または [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) の学習・生成パイプラインを併用してください。
 > 4. **書き込み前の必須バックアップ**：実機への書き込み操作前には必ず純正 `nflasha15.bin`（`/usr`）および `nflasha5.bin`（`WBI1`）の完全バックアップを取得し、`0x2C000` セクタ保護ルールを厳守してください。
 
 ---
@@ -54,17 +54,18 @@
 | **マニュアルレンズ（レンズなしレリーズ）** | ✅ 実機検証済み | `CamUserIf` `0x4074` インプレース書き換え + `0x4085 = 1` によりレリーズ許可を解除 |
 | **露出 / ISO / VDF / DISP 連動＆ヒストグラム** | ✅ 実機検証済み | VDF パススルータイムアウト 0 回、半押し・露出 3 要素・`DISP_MODE_OPTION`・DISP リアルタイムヒストグラム（`0x02cf0cb0`）正常動作 |
 | **連写 `Hi` クラッシュ修正 & `Hi+` (11fps)** | ✅ 修正済み / 検証待ち | `PID 0x401b` の積層 CMOS 用 `cap_mode=0x21` を `0x01` へ書き換えて 2 枚後のハードリセットを解消。`cont_hi_plus=1` でメニュー `Hi` を ZV-E10 `Hi+` (11fps) 化可能 |
-| **静止画再生プレビュー** | ✅ 実機検証済み | 6000×4000 デコード動作。サムネイルスワイプ用 DMM プール再マップは再生安定性保護のため別ブランチへ分離 |
+| **静止画再生プレビュー＆緑縁修正** | ✅ 実機検証済み | 6000×4000 デコード動作。SDF `0x0056000f` 再生緑縁修正、`ReceiveASync(Ex)` タイムアウト上限、`AvbbcDecChangeSpeed` ペイロード長補正を統合 |
 | **Gen 5 `0x02cf` 隔離設定永続化** | ✅ 統合済み | `/setting/astra/g5_backup.kv` へ `GBK5` + CRC32 + 500ms 非同期デバウンス保存（**純正 `BACKUP.BIN` には一切触れない設計**） |
-| **SD カード熱設定（`astra.ini`）＆自動ログ出力** | ✅ 統合済み | `/ASTRA/astra.ini` で 26 個の実行時キー（EFCS・電子後幕静音 `silent_shutter`・`cont_hi_plus`・フリッカーレス `0x4116`・初回 KV なし OOBE `oobe_on_fresh_kv` 等）を同期し `/ASTRA/logs/` へ自動書き出し |
-| **Creative Look PP 合成 / 物理キー / 自撮り / E マウント** | ✅ 統合済み | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B PP 合成、天面 Still/Movie/S&Q ＆ W/T ズーム、180° 自撮り OSD XOR、E マウント/レンズ補正自動（`0x40a1..a3`） |
-| **システム電子音 / シャッター音 & テーマ重ね合わせ** | ✅ 統合済み | `GOT[fopen]` で `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin` にマップ。`apply_theme_overlay.py` で無損失適用・`--revert` 復元 |
-| **カメラ内フォーマット & USB UVC / HDMI / IEM 抑制** | ✅ 統合済み | `Fsys_FormatV2` 安全ブリッジ、USB UVC/UAC ストリーミング、Micro-HDMI 同期・Clean HDMI（`hdmi_clean_output`）、IEM ポップアップ抑制（`hide_iem_nag`） |
-| **動画録画・結合・ShotMark** | ✅ 実機検証済み | Gen 5 `0x02f9` Backup 分離、Gen 4 `0x18 B` `AudioInfo` + WP TOCTOU スナップショット（空リング保護含む、`err=0xb` 解消）、PrFILE2 `Fsys_Combine`、`Fsys_Lock(fd)` 修正 |
-| **Cokee カスタムページ & 静音 `0x40e3`** | ✅ 実装済み / 検証待ち | `My Menu` 1 ページ目タイトルを `Cokee` へ書換（シャッター 4 項目プリセット）＆静音モードを `0x40e3` へ連携（`PT_TLS` / `libOb5.so` 改名シンボル修正済み） |
-| **初回 KV なし OOBE ウィザード表示** | ✅ 実装済み / 検証待ち | `oobe_on_fresh_kv=1`（既定）：起動時に `/setting/astra/g5_backup.kv` が存在しない場合 Gen 5 初期設定を表示し UI 準備フラグを設定 |
-| **WBI ウォームブートイメージ生成** | ⏸️ 延期中 | 動画録画の完結後に `nflasha5` `WBI1` 書込み検証を再開予定 |
-| **カスタムスキン / 色彩ワークフロー / 5GHz Wi-Fi & FTP** | 🔭 長期目標 | 録画・再生・設定永続化・電源断の基盤完成後に順次展開予定 |
+| **SD 熱設定（`astra.ini`）・セーフモード＆ログ出力** | ✅ 統合済み | `/ASTRA/astra.ini` で **36** 個の実行時キー（`efcs`、`silent_shutter`、`ui60_touch_opt`、`wifi_5ghz_unlock`、`wake_orient_fix`、`yap_grain`、`lcd_cal_preset`、`oobe_on_fresh_kv` 等）を同期、`ASTRA_SAFE`/`ASTRA_RESET` 退避ゲート＆自動ログ書出し対応 |
+| **LIRO ハードウェアルック・YAP 粒子・LCD 較正** | ✅ 統合済み | 4 パイプライン Gen 4 LIRO 注入（`creative_look_liro=1`：BW 行列同期・128 フレーム復旧）、YAP 5 段階グレイン（`yap_grain`）、PP フォールバック＆VPH 背面液晶色較正（`lcd_cal_preset`/`lcd_cal_temp`） |
+| **60Hz UI・ワンタップ操作＆デュアルダイヤル** | ✅ 統合済み | 60Hz UI PLL + 静的メニュー固まり防止＆ワンタップタッチ（`ui60_touch_opt`）、ZV-E1 デュアルダイヤル/マイダイヤル割当、`ISO AUTO` 低速限界 `0x0164`、Vlog キー＆180° 自撮り OSD XOR |
+| **システム音声・多言語解除＆テーマ適用** | ✅ 統合済み | `GOT[fopen]` で `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin` マップ、非中国版 34 言語解除＋`cn_wIcon.ttf`（1,683 個の Sony PUA アイコン統合）、`apply_theme_overlay.py` 適用・`--revert` |
+| **5GHz Wi-Fi・BLE・Creators' App＆USB/HDMI** | ✅ 統合済み | 5GHz Wi-Fi NVRAM（`wifi_5ghz_unlock`）、NetService `0x013e8402`、欠落 ODL 仮想化、`GetMacAddress` bool + 3 段 MAC フォールバック、Creators' App 維持（`usb_spoof_zv1m2`、`ble_spoof_u0`）、UVC/UAC＆Clean HDMI |
+| **休止誤写防止・縦横二重書込＆実バッテリー残量** | ✅ 統合済み | 画面消灯 S1/S2 復帰誤写ガード＆4 象限 G センサ二重書込（`wake_orient_fix`）、`CondVar::wait_timed` / VDF ポート自己修復、実残量 % 表示（`battery_pct`）＆マイク指向性 UIPC 固まり解消 |
+| **動画録画・結合・ShotMark** | ✅ 実機検証済み | Gen 5 `0x02f9` Backup 分離、Gen 4 `0x18 B` `AudioInfo` + WP TOCTOU スナップショット、PrFILE2 `Fsys_Combine`/`FormatV2`/`Lock(fd)`、`mcmn_log_record_string` 境界保護＆EFCS 極性修正（`0x4099`） |
+| **Cokee カスタムページ（7 項目）＆初回 OOBE** | ✅ 実装済み / 検証待ち | `My Menu` 1 ページ目タイトルを `Cokee` へ書換（**7** 項目プリセット：EFCS・シャッター方式・静音 `0x40e3`・連写・`ISO AUTO` 低速限界 `0x0164` 等）。`oobe_on_fresh_kv=1` で KV 未作成時に OOBE 表示 |
+| **WBI ウォームブートイメージ生成** | ⏸️ 延期中 | 基盤機能の完全検証後に `nflasha5` `WBI1` 書込み検証を再開予定 |
+| **カスタムスキン / `.zplook` 分割読込＆無ロックシャッター音 / FTP** | 🔭 長期目標 | UI スキンカスタマイズ、SD `.zplook` 複数パック分割読込、無ロック 2 スロットシャッター音（`adf=12/13`）、FTP 拡張を順次推進 |
 
 ---
 
@@ -81,7 +82,7 @@ flowchart TB
         Loader["appFwBoot_g4host.c\n16 MB 専用スタックコーディネータ · GOT/IPC ルーター"]
         Targets["target_qemu / target_real\nQEMU＆実機プラットフォームアダプタ"]
         CoreCfg["core_hook (W^X) / astra_config (astra.ini)"]
-        Bridges["モジュール別プロトコルブリッジ\nipc / isp / optics / input / menu / media(fsys,dmm,avbbc) / backup / usb"]
+        Bridges["モジュール別プロトコルブリッジ\nipc / isp(+liro) / optics / input / ui60 / pwrsave / menu / net(+wireless) / extras(lang,batt,lcd_cal) / media(fsys,dmm,avbbc) / backup / usb"]
         ObjShim["libObjShim.S\n最小互換シンボルスタブ"]
     end
 
@@ -109,17 +110,20 @@ flowchart TB
 | [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | メインシムコーディネータ（<5,500 行）：**16 MB 専用スタックスレッド**生成、GOT/IPC フック統合、サブモジュール連携 |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | プラットフォームアダプタ：QEMU ソフトラスタライザ／UART 入力 と 実機 `g4_handoff_real_device` 表示・WDT・WBI・ログ回収 |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | 単一ページ W^X トランポリンプール、Thumb-2 命令/PC 相対検証器、`dl_iterate_phdr` ベースキャッシュ |
-| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` 26 キー設定パーサ（`efcs`/`silent_shutter`/`cont_hi_plus`/`oobe_on_fresh_kv` 等）、SD 同期＆自動ログ出力 |
-| [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` 書き換え：`0x4074`、`0x4049`（レンズなしロック解除）、`0x401b`/`0x400e`（連写 `Hi` 修正＆`Hi+`）、`0x1006`、`0x2040`、`0x204e` |
-| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP・カラーモード変換、Creative Look（`FL`/`VV2`/`IN`/`SH`）→ `0x4066` 54B PP 合成、強制静止画起動パッチ |
-| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E マウントシャッター/レンズロック解除（PRM `0x0bd`/`0x235`）、`libMWF.so` シャドウ継承ブリッジ |
-| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | 天面 Still/Movie/S&Q キー＆W/T ズーム、180° 自撮り OSD XOR、タッチ連動、`osal_msg_size`・100 フレーム正常リセット（`sched` 統合） |
-| `src/g4host_bridge_menu.h`（`testing`/`dev`） | Cokee カスタムメニュータイトル（`My Menu` 1 ページ目 `0x0200624e` → `"Cokee"`）、`libOb5.so` 改名シンボルの厳密解決（0 `__thread` / 0 `PT_TLS`） |
-| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | メディア管理、`AudioInfo` ストライド/WP スナップショット＆ShotMark フック。[fsys](src/g4host_bridge_fsys.h)（`Fsys_FormatV2`/`Fsys_Combine`/`Fsys_Lock`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) |
-| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Gen 5 `0x02cf`/`0x02f9` 隔離 KV（`GBK5` + CRC32 + 500ms デバウンス、OOBE 起動判定、Cokee 4B 既定値＆書込コールバック） |
-| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC ストリーミングブリッジ、ConflictLock 待機、キーキャッシュ＆Micro-HDMI 同期 |
+| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` **36** キー設定パーサ（`ui60_touch_opt`/`wifi_5ghz_unlock`/`wake_orient_fix`/`yap_grain`/`battery_pct`/`lcd_cal_*`/`usb_spoof_zv1m2`/`ble_spoof_u0` 等）、`ASTRA_SAFE`/`ASTRA_RESET` 退避ゲート＆ログ出力 |
+| [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` 書き換え：`0x4074`（`fixed[0x0d4]` モード固定）、`0x4099`/`0x4105`/`0x40e3` EFCS 真理値表、`0x4044`/`0x4049`、`0x401b`（`Hi+`/`Lo`）、`0x412e`、`0x2040`/`0x204e`/`0x2053` |
+| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) & [src/g4host_bridge_isp_liro.h](src/g4host_bridge_isp_liro.h) | ISP・カラー変換、4 パイプライン Gen 4 LIRO 注入、BW 行列同期、128 フレーム復旧、YAP 5 段階粒子＆`0x4066` PP フォールバック |
+| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E マウントシャッター/レンズロック解除（PRM `0x0bd`/`0x235`）、ZV-E1 デュアルダイヤル/マイダイヤル再配置＆`libMWF.so` シャドウ継承ブリッジ |
+| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) & [src/g4host_bridge_ui60.h](src/g4host_bridge_ui60.h) | Vlog キー＆W/T ズーム、180° 自撮り OSD/TP XOR、60Hz UI PLL + 静的メニュー固まり防止、ワンタップタッチ（`WidgetSystem`）、PCM 境界保護＆100 フレーム正常リセット |
+| [src/g4host_bridge_pwrsave.h](src/g4host_bridge_pwrsave.h) | `CondVar::wait_timed`＆VDF ポート自己修復、画面消灯 S1/S2 誤写防止、4 象限 G センサ二重書込、SDF `0x0056000f` 緑縁・`ReceiveASync(Ex)` 修正＆マイク指向性固まり解消 |
+| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Cokee` カスタムメニュー（**7** 項目、`My Menu` 1 ページ目）、`ISO AUTO` 低速限界 `0x0164`、センチネル文字列 `0x02ff2000..09`＆`libOb5.so` 改名シンボル解決 |
+| [src/g4host_bridge_net.h](src/g4host_bridge_net.h) / [src/g4host_bridge_wireless.h](src/g4host_bridge_wireless.h) | 5GHz Wi-Fi NVRAM オーバーレイ、NetService `0x013e8402`、欠落 ODL 仮想化、BLE `0x01a00581` 許可、`GetMacAddress` bool + 3 段 MAC 取得＆Creators' App 維持 |
+| [src/g4host_bridge_extras.h](src/g4host_bridge_extras.h)（[lang](src/g4host_bridge_lang.h)、[batt](src/g4host_bridge_batt.h)、[lcd_cal](src/g4host_bridge_lcd_cal.h)） | 拡張集約モジュール：34 言語解除（`cn_wIcon.ttf` リンク）、実バッテリー %（`0x01bb794c`）、VPH 背面 LCD 色較正（`/dev/mem`） |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | メディア管理、`AudioInfo` ストライド/WP スナップショット＆ShotMark フック。[fsys](src/g4host_bridge_fsys.h)（`mcmn_log_record_string` 保護、`Fsys_FormatV2`/`Combine`/`Lock`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h)（`signalLock::wait` 上限＆`DecChangeSpeed`） |
+| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Gen 5 `0x02cf`/`0x02f9` 隔離 KV（`GBK5` + CRC32 + 500ms デバウンス、OOBE 判定、Cokee 7 項目既定値＆5GHz NVRAM 仮想読込オーバーレイ） |
+| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP（`usb_spoof_zv1m2`）/ UVC ストリーミング、`libOnDemandLoader` dlopen フック、ConflictLock 待機＆Micro-HDMI 同期 |
 | [src/libObjShim.S](src/libObjShim.S) | Gen 5 依存の最小 ELF 互換スタブライブラリ |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | ソニー独自バイナリ不要のホスト C 単体テスト（51 項目：IPC・設定・DMM・KV・音声・連写・メニュー・OOBE 等を検証） |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | ソニー独自バイナリ不要のホスト C 単体テスト（**65** 項目：IPC・EFCS・SDF・LIRO/YAP・LCD 較正・5GHz KV・MAC・音声・復帰方向・メニュー・OOBE 等を検証） |
 
 ---
 
@@ -129,8 +133,8 @@ flowchart TB
 ZVE10-AppFw/
 ├── src/                      # C/ASM ランタイムシム、プロトコルブリッジヘッダ、ホスト単体テスト
 ├── tools/
-│   ├── build/                # 入力準備、同一 Hash シンボル改名、パッチ、テーマ重ね合わせ、300 MB ext2 検証
-│   ├── diag/                 # 実機 boot.log 自動診断・異常解析スクリプト
+│   ├── build/                # 入力準備、同一 Hash シンボル改名、パッチ、`cn_wIcon.ttf` 合成、テーマ重ね合わせ、300 MB ext2 検証
+│   ├── diag/                 # 実機 `boot.log` 自動診断（`analyze_boot_log.py`）＆ARM/Thumb-2 逆アセンブル解析プローブ（`re_probe.py`）
 │   ├── qemu/                 # QEMU (-M zve10) initramfs 生成、ソフトラスタライザ＆Web タッチコンソール
 │   └── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保護差分フラッシュ＆復旧ツール
 ├── tests/                    # Python 回帰・設定キー スモークチェック・ビルド/フラッシュ単体テスト
@@ -155,6 +159,8 @@ ZVE10-AppFw/
 | **ホストツールチェーン** | [`uv`](https://docs.astral.sh/uv/)（`ziglang`、`pyelftools`、`pyusb` 等を自動取得） | ホスト側 `uv` + WSL2 / Linux（`e2fsck`/`debugfs`/QEMU 用） |
 | **ベース移植上流リポジトリ** | [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | 本プロジェクトが継承するオリジナルの GPLv3 上流基盤 |
 | **USB / Camtool スイート** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Jiritsu/MSC オンラインデバッグ＆パッチ注入（`tools/flash/camtool/` に同梱） |
+| **RAM-Live・低層逆解析研究** | [hgong0505-cpu/zve-10](https://github.com/hgong0505-cpu/zve-10) | MIT License。LIRO 行列同期・YAP 粒子、60Hz UI/ワンタップ、デュアルダイヤル、5GHz Wi-Fi/BLE/ODL、復帰/向き修正、SDF/CondVar 自己修復、LCD 較正、実残量、多言語解除、`re_probe.py`＆`cn_wIcon.ttf` 合成を移植参考 |
+| **ISO AUTO 低速限界参考** | [dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods) | `ISO AUTO` 低速限界シャッター速度（`0x0164`）機構の参考（`zve-10` 経由） |
 | **Fastboot 書き込みアーキテクチャ** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse 書き込み・Darwin `0x16` キープアライブ（`tools/flash/toolkit_fastboot/`） |
 | **QEMU / 解析 / LUT 研究** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu) · [chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu) · [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) · [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | `-M zve10` マシンモデル、ファーム展開、カスタム LUT・クリエイティブルック研究 |
 
@@ -238,7 +244,7 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 4. **実機デプロイ（2 通り）**：
    - **方法 A（導入済み環境の高速更新）**：`build_out/appFwBoot_real.so` を `appFwBoot.so` にリネームしてカメラ側 `/usr/lib/appFwBoot.so`（必要に応じて `/tool/LeakTracer.so` も）へ上書き再起動。
    - **方法 B（初回導入 / 全イメージ差分更新）**：`cam.py` で `fail_v2` リセット後、Pico 経由で `stage1.bin` を注入し、`probe_state.py` → `check_image.py` → `--dry-run` → `flash_robust.py --flash` を実行（詳細：[docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md)）。
-5. **SD 熱設定と復旧**：`/ASTRA/logs/version.txt` と `/ASTRA/astra.ini`（`testing`/`dev` で初回 KV なし OOBE 画面が進まない場合は `oobe_on_fresh_kv=0` に変更）。赤 LED 不点灯時は Fastboot で `restore_wbi_auto.py`、起動停止時は `extract_fat_logs.py --partitions all` + `analyze_boot_log.py`、純正復旧は `restore_factory_pure.py --fresh` を実行。
+5. **SD 熱設定と復旧**：`/ASTRA/logs/version.txt` と全 **36** キー `/ASTRA/astra.ini`（`/ASTRA_SAFE` でセーフモード、`/ASTRA_RESET` で設定初期化、KV なし OOBE が進まない場合は `oobe_on_fresh_kv=0`）を確認。`MENU -> マイメニュー` 1 ページ目が `Cokee`（**7** 項目、`ISO AUTO` 低速限界 `0x0164` 含む）となります。赤 LED 不点灯時は Fastboot で `restore_wbi_auto.py`、起動停止時は `extract_fat_logs.py --partitions all` + `analyze_boot_log.py`、純正復旧は `restore_factory_pure.py --fresh` を実行。
 
 ---
 
