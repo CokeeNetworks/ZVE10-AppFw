@@ -3736,37 +3736,51 @@ static int test_net_mac_provider(void *gcm_this, char out_mac[18])
 /* 54. Cokee 菜单阶段 2 E-mount 快门可见性解锁与 Creators App MAC/BSSID 桥接校验 */
 static void test_cokee_menu_stage2_and_creators_net(void)
 {
-    /* (a) 菜单阶段 2/3：silent_mode=0 先等待记录 VIS_WAIT，就绪且 unlock_emount=1 时再同步放行 4 项快门及 4 项闪光灯可见性 */
-    size_t vis_sz = (size_t)(G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE + 16u);
-    uint8_t *fake_app_vis = (uint8_t *)calloc(1u, vis_sz);
-    TEST_ASSERT(fake_app_vis != NULL);
+    /* (a) 菜单阶段 2/3：不再因 silent_vis=0 空转；按 silent_vis -> cl_st_vis -> cl_item_vis -> 1 同步解锁快门/闪光/FL2/FL3，并补丁 shutter_type mode_mask */
+    size_t vis_sz = (size_t)(G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE + 0x1000u);
+    uint8_t *fake_app_vis = (uint8_t *)mmap(NULL, vis_sz, PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    TEST_ASSERT(fake_app_vis != MAP_FAILED);
+
+    /* 写入 shutter_type desc 签名与原厂受限 mode_mask */
+    uint8_t *sh_desc = fake_app_vis + G4MENU_APPFW_OFF_SHUTTER_TYPE_DESC;
+    static const uint8_t k_orig_sh_mm[16] = { 1u, 0u, 1u };
+    static const uint8_t k_exp_sh_mm[16]  = { 1u, 1u, 1u, 1u, 1u, 0u, 1u, 1u, 0u, 1u, 1u, 1u, 1u, 0u, 0u, 0u };
+    *(uint32_t *)(sh_desc + 0x00u) = 0x0200a96au;
+    *(uint32_t *)(sh_desc + 0x38u) = 3u;
+    *(uint32_t *)(sh_desc + 0x44u) = 0x04bfu;
+    memcpy(sh_desc + 0x28u, k_orig_sh_mm, sizeof(k_orig_sh_mm));
 
     g4menu_reset_state_for_test();
     TEST_ASSERT(g4menu_emount_vis_zero_logs == 0u);
-    g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 1);
+
+    /* 1. unlock_emount=0 且 silent=0 时记录 WAIT 并保持所有可见性为 0 */
+    g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 0);
     TEST_ASSERT(g4menu_emount_vis_zero_logs == 1u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] == 0u);
+    TEST_ASSERT(sh_desc[0x29u] == 0u);
 
-    fake_app_vis[G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE] = 2u;
-    g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 0);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE] == 0u);
-    TEST_ASSERT(g4menu_cokee_always_visible() == 2u);
-
+    /* 2. silent_vis=0 且 cl_st_vis=0 时不再卡死：回退 vis_val=1 解锁全部 4快门+4闪光+FL2/FL3 并补丁 mode_mask */
     g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 1);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE] == 1u);
+    TEST_ASSERT(memcmp(sh_desc + 0x28u, k_exp_sh_mm, sizeof(k_exp_sh_mm)) == 0);
+    TEST_ASSERT(g4menu_cokee_always_visible() == 1u);
+
+    /* 3. silent_vis=0 而 cl_st_vis=2 时优先采用 cl_st_vis=2；并将非零槽位重新清 0 验证完整范围赋值 */
+    memset(fake_app_vis + G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE, 0,
+           (G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE + 16u) - G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE);
+    fake_app_vis[G4MENU_APPFW_OFF_CL_ST_VIS_BYTE] = 2u;
+    g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 1);
+    TEST_ASSERT(g4menu_cokee_always_visible() == 2u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 2u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE + 1u] == 2u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE + 2u] == 2u);
@@ -3795,7 +3809,24 @@ static void test_cokee_menu_stage2_and_creators_net(void)
     }
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE + 3u] == 0u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE + 3u] == 0u);
-    free(fake_app_vis);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE] == 2u);
+    munmap(fake_app_vis, vis_sz);
+
+    /* 4. 防止 "1/48" 触发 IntFormatter::format(1) 后跨控件污染下一页 ("2 Cokee") */
+    g4menu_reset_state_for_test();
+    g4menu_orig_int_formatter_format   = mock_orig_int_fmt;
+    g4menu_orig_text_sprite_set_str_id = mock_orig_set_str_id;
+    g4menu_orig_text_sprite_set_str_cstr = mock_orig_set_str_cstr;
+    g4menu_orig_text_sprite_set_dict   = mock_orig_set_dict;
+    g_mock_fmt_calls = g_mock_set_id_calls = g_mock_set_cstr_calls = g_mock_set_dict_calls = 0;
+    void *spr1 = (void *)(uintptr_t)0x5111u;
+    void *spr2 = (void *)(uintptr_t)0x5222u;
+    TEST_ASSERT(g4menu_wrap_int_formatter_format(1u, 1u, 2u, 0u) == 0x101u);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr1, 0x02001234u, 0u, 0u) == 0x202u);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr2, G4MENU_STRID_MYMENU_PAGE_FMT, 0u, 0u) == 0x202u);
+    TEST_ASSERT(g_mock_set_cstr_calls == 0 && g_mock_set_id_calls == 2);
+    g4menu_reset_state_for_test();
 
     /* (b) Creators' App GOConnectionManager::GetMacAddress / GetBSSID 桥接校验 */
     g4net_reset_state_for_test();
@@ -4468,6 +4499,20 @@ static void mock_ble_set_pairing_enable(void *this_ptr, bool enable)
     g_mock_ble_pair_last = enable;
 }
 
+static int     g_mock_bsa_cfg_calls = 0;
+static uint8_t g_mock_bsa_cfg_last[G4USB_BSA_CFG_STRUCT_SZ];
+static int     g_mock_bsa_cfg_ret = 0;
+
+static int mock_orig_bsa_dm_set_config(void *p_config)
+{
+    g_mock_bsa_cfg_calls++;
+    memset(g_mock_bsa_cfg_last, 0, sizeof(g_mock_bsa_cfg_last));
+    if (p_config != NULL) {
+        memcpy(g_mock_bsa_cfg_last, p_config, G4USB_BSA_CFG_STRUCT_SZ);
+    }
+    return g_mock_bsa_cfg_ret;
+}
+
 static void test_ble_adv_spoof_u0(void)
 {
     /* (a) ble_spoof_u0 默认=1 及 INI 解析切换 */
@@ -4563,6 +4608,43 @@ static void test_ble_adv_spoof_u0(void)
     g4usb_set_ble_spoof_u0(0);
     TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt22, 22u, false) == -5);
     g_mock_ble_adv_ret_val = 0;
+
+    /* (i) 早拦截兜底：libInfraBluetoothCore.so GOT[0x00030898] (BSA_DmSetConfig) 安装与 0x2d0 结构体改写 */
+    g_mock_ptp_got_cnt = 0u;
+    g4usb_orig_bsa_dm_set_config = mock_orig_bsa_dm_set_config;
+    g4usb_ble_btcore_install_for_base((uintptr_t)0x67000000u);
+    g4usb_ble_btcore_install_for_base((uintptr_t)0x67000000u);
+    TEST_ASSERT(g_mock_ptp_got_cnt == 1u);
+    TEST_ASSERT(g_mock_ptp_got_recs[0].mod_base == (uintptr_t)0x67000000u);
+    TEST_ASSERT(g_mock_ptp_got_recs[0].got_off == G4USB_BTCORE_GOT_BSA_DM_SET_CONFIG);
+
+    uint8_t bsa_cfg[G4USB_BSA_CFG_STRUCT_SZ];
+    memset(bsa_cfg, 0, sizeof(bsa_cfg));
+    uint32_t adv_mask = 0x00008000u;
+    memcpy(bsa_cfg + G4USB_BSA_CFG_OFF_MASK, &adv_mask, sizeof(adv_mask));
+    bsa_cfg[G4USB_BSA_CFG_OFF_ADV_LEN] = 22u;
+    bsa_cfg[G4USB_BSA_CFG_OFF_IS_SCAN_RSP] = 0u;
+    memcpy(bsa_cfg + G4USB_BSA_CFG_OFF_ADV_VAL, pkt22, 22u);
+
+    g_mock_bsa_cfg_calls = 0;
+    g_mock_bsa_cfg_ret = 0;
+    g4usb_set_ble_spoof_u0(1);
+    TEST_ASSERT(g4usb_hook_ble_bsa_set_config(bsa_cfg) == 0);
+    TEST_ASSERT(g_mock_bsa_cfg_calls == 1);
+    TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_LEN] == 22u);
+    TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 6u] == 'U');
+    TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 7u] == '0');
+    TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 12u] == 0xC0u);
+    TEST_ASSERT(bsa_cfg[G4USB_BSA_CFG_OFF_ADV_VAL + 6u] == 'T');
+
+    /* ScanRsp 与 ble_spoof_u0=0 原样透传 BSA_DmSetConfig */
+    bsa_cfg[G4USB_BSA_CFG_OFF_IS_SCAN_RSP] = 1u;
+    TEST_ASSERT(g4usb_hook_ble_bsa_set_config(bsa_cfg) == 0);
+    TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 6u] == 'T');
+    bsa_cfg[G4USB_BSA_CFG_OFF_IS_SCAN_RSP] = 0u;
+    g4usb_set_ble_spoof_u0(0);
+    TEST_ASSERT(g4usb_hook_ble_bsa_set_config(bsa_cfg) == 0);
+    TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 6u] == 'T');
     g4usb_reset_ptp_spoof_for_test();
 }
 
@@ -4735,7 +4817,7 @@ static void test_dual_dial_iso32000_and_rx_probe(void)
     TEST_ASSERT(g4optics_resolve_fm_dial_type_for_caller(fbase + 0x011232deu) == 2u);
     g4optics_set_unlock_emount(1);
 
-    /* (b) normal_iso_range_max (0x01f4b4bc): 0x1a 读者重定向到 shadow(0x1e=32000)，0x023a028e 写者与更低上限透传 */
+    /* (b) normal_iso_range_max (0x01f4b4bc) 与 iso_limit_max (0x01f51934): 0x1a 读者重定向到 shadow(0x1e=32000)，写者与更低上限透传 */
     uint32_t real_iso_max = G4OPTICS_ISO_ENUM_12800;
     uint32_t *p_slot = g4optics_resolve_normal_iso_max_slot(&real_iso_max, fbase + 0x01203990u);
     TEST_ASSERT(p_slot == &g4optics_normal_iso_max_shadow && *p_slot == G4OPTICS_ISO_ENUM_32000);
@@ -4743,21 +4825,29 @@ static void test_dual_dial_iso32000_and_rx_probe(void)
     real_iso_max = 0x14u;
     TEST_ASSERT(g4optics_resolve_normal_iso_max_slot(&real_iso_max, fbase + 0x01203990u) == &real_iso_max);
     real_iso_max = G4OPTICS_ISO_ENUM_12800;
+
+    uint32_t real_iso_limit = G4OPTICS_ISO_ENUM_12800;
+    uint32_t *p_lslot = g4optics_resolve_iso_limit_max_slot(&real_iso_limit, fbase + 0x0110a1bau);
+    TEST_ASSERT(p_lslot == &g4optics_iso_limit_max_shadow && *p_lslot == G4OPTICS_ISO_ENUM_32000);
+    TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(&real_iso_limit, fbase + G4OPTICS_APPFW_ISO_LIMIT_MAX_WRITER_RET) == &real_iso_limit);
     g4optics_set_unlock_emount(0);
     TEST_ASSERT(g4optics_resolve_normal_iso_max_slot(&real_iso_max, fbase + 0x01203990u) == &real_iso_max);
+    TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(&real_iso_limit, fbase + 0x0110a1bau) == &real_iso_limit);
     g4optics_set_unlock_emount(1);
 
-    /* (c) 安装全部 4 个光学/拨轮/ISO 钩子（序言全匹配时 patch_thumb_jump 恰好 +4） */
+    /* (c) 安装全部 5 个光学/拨轮/ISO 钩子（序言全匹配时 patch_thumb_jump 恰好 +5） */
     static const uint8_t exp_shutter_type[8] = { 0x80u, 0xb5u, 0x00u, 0x20u, 0x00u, 0xafu, 0x80u, 0xbdu };
     static const uint8_t exp_lens_mount[8]   = { 0x04u, 0x4bu, 0x05u, 0x4au, 0x7bu, 0x44u, 0x7au, 0x44u };
     static const uint8_t exp_iso_max[8]      = { 0x04u, 0x48u, 0x80u, 0xb5u, 0x78u, 0x44u, 0x00u, 0xf5u };
+    static const uint8_t exp_iso_limit[8]    = { 0x04u, 0x4bu, 0x03u, 0x48u, 0x7bu, 0x44u, 0x80u, 0xb5u };
     memcpy(fake_app + G4OPTICS_APPFW_PRM_STILL_SHUTTER_TYPE_OFF, exp_shutter_type, 8u);
     memcpy(fake_app + G4OPTICS_APPFW_FM_LENS_MOUNT_OFF, exp_lens_mount, 8u);
     memcpy(fake_app + G4OPTICS_APPFW_FM_DIAL_TYPE_OFF, exp_lens_mount, 8u);
     memcpy(fake_app + G4OPTICS_APPFW_NORMAL_ISO_MAX_THUNK_OFF, exp_iso_max, 8u);
+    memcpy(fake_app + G4OPTICS_APPFW_ISO_LIMIT_MAX_THUNK_OFF, exp_iso_limit, 8u);
     int before_jumps = s_patch_jump_count;
     g4optics_install_emount_unlock_hooks(fbase);
-    TEST_ASSERT(s_patch_jump_count == before_jumps + 4);
+    TEST_ASSERT(s_patch_jump_count == before_jumps + 5);
     munmap(fake_app, fake_app_sz);
     g4optics_saved_app_base = 0u;
 
