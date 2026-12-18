@@ -10,10 +10,11 @@
  *      与 IntFormatter::format / TextSprite::setString(uint) / setDictionary 绘制；
  *      本模块挂钩上述 GOT，将第 1 页标题覆写为 "Cokee"，并拦截 0x0200ffe0..ffe7 哨兵 ID
  *      输出自定义菜单项英文名称与说明（零 .uxc 资源修改）。
- *   2. 阶段 2/3 (可见性解锁)：通过 ZV-1M2 appFw.so 描述项 +0x68 反汇编精确定位 UI 可见性 BSS：
- *      - 静音模式 0x0107 (0x074359d8) / 快门类型 0x010d (0x07435a48) /
+ *   2. 阶段 2/3 (解灰解锁)：通过 ZV-1M2 appFw.so 描述项 +0x68 反汇编精确定位 UI 禁能位 BSS
+ *      (is_inhibited: 0=正常可点/白字, !=0=禁能/灰字):
+ *      - 静音模式 0x0107 (0x074359d8 只读对照) / 快门类型 0x010d (0x07435a48) /
  *        EFCS 0x010f (0x07435a68) / 无镜头释放快门 0x0110 (0x07435a78) /
- *        防闪烁拍摄 0x0114 (0x07435a98)，同步点亮项与选项 (+1..+3) 可见性字节。
+ *        防闪烁拍摄 0x0114 (0x07435a98)，清零项与选项 (+1..+N) 禁能字节，并联合五表硬件解锁。
  *   3. 阶段 3 (自定义克隆菜单项)：劫持 MenuRoot 中两项在 ZV-E10/ZV-1M2 恒不启用的
  *      两态 ON/OFF 槽位 (0x0116 launch_high_res_ss_set, 0x0123 setting_tc_make)，
  *      克隆其 0x78 B 描述项与 2x0x70 B 选项结构体并替换为宿主 C 回调：
@@ -149,6 +150,18 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_APPFW_OFF_MENU_BOX6_STRID          0x038dba0cu /* MenuRoot Custom Look 6 title ID */
 #define G4MENU_LOOK_WIDGET_ID_FL                  0x000006a8u /* 复用原生 FL 图标槽位 */
 
+/* 五表 ZV-E10 硬件菜单解锁表与查表偏移 (appFw.so) */
+#define G4MENU_TAB0_OFF                           0x03902b44u
+#define G4MENU_TAB_STRIDE                         0x00000fccu
+#define G4MENU_GET_FUNC_OFF                       0x011e5e59u
+#define G4MENU_GET_SUB_OFF                        0x011e58a1u
+#define G4MENU_GET_ITEM_OFF                       0x011e603du
+#define G4MENU_GET_MAP4_OFF                       0x011e61f9u
+#define G4MENU_FUNC_SENT_OFF                      0x0391bd58u
+#define G4MENU_ITEM_SENT_OFF                      0x0395485cu
+#define G4MENU_MAP4_SENT_OFF                      0x039354e8u
+#define G4MENU_DASH_RES_ID                        0x0200a0d7u
+
 /* ISO AUTO 最小快门速度 (0x0164) 原厂菜单表与确认回调偏移 */
 #define G4MENU_MINSS_IID                          0x00000164u
 #define G4MENU_APPFW_OFF_MINSS_DESC               0x039538e4u /* FuncDesc (nopt=23, nid=0x0505) */
@@ -189,7 +202,9 @@ static volatile uint32_t g4menu_fl23_vis_logs       = 0u;
 static volatile int      g4menu_shutter_modemask_patched = 0;
 static volatile int      g4menu_emount_model_masks_patched = 0;
 static volatile int      g4menu_slow_shutter_ui_patched = 0;
-static volatile uint32_t g4menu_cached_vis_val      = 1u;
+static volatile int      g4menu_hw_tables_inited        = 0;
+static volatile int      g4menu_hw_maps_synced         = 0;
+static volatile uint32_t g4menu_cached_vis_val      = 0u; /* 0 = not inhibited (可点白字) */
 static uintptr_t         g4menu_app_base            = 0u;
 static g4menu_cokee_ops_t g4menu_cokee_ops          = { NULL, NULL, NULL, NULL, NULL };
 static int               g4menu_custom_items_installed = 0;
@@ -268,6 +283,14 @@ static inline void g4menu_set_cokee_ops(const g4menu_cokee_ops_t *ops)
 
 static inline const char *g4menu_lookup_custom_str(uint32_t str_id)
 {
+    static const char *const k_dial_titles[10] = {
+        "控制转盘 (M模式)", "控制转盘 (P/A/S)", "控制拨轮 (M模式)", "控制拨轮 (P/A/S)",
+        "我的转盘1 (转盘)", "我的转盘2 (转盘)", "我的转盘3 (转盘)",
+        "我的转盘1 (拨轮)", "我的转盘2 (拨轮)", "我的转盘3 (拨轮)"
+    };
+    if (str_id >= 0x02ff2000u && str_id < 0x02ff200au) {
+        return k_dial_titles[str_id - 0x02ff2000u];
+    }
     switch (str_id) {
     case G4MENU_STRID_COKEE_LIRO_TITLE:     return "LIRO Creative Look";
     case G4MENU_STRID_COKEE_LIRO_HELP:      return "BIONZ X ISP 4-Pipeline Gen5 Look";
@@ -294,7 +317,9 @@ static inline void g4menu_reset_state_for_test(void)
     __atomic_store_n(&g4menu_shutter_modemask_patched, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g4menu_emount_model_masks_patched, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g4menu_slow_shutter_ui_patched, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g4menu_cached_vis_val, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4menu_hw_tables_inited, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4menu_hw_maps_synced, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4menu_cached_vis_val, 0u, __ATOMIC_RELEASE);
     g4menu_app_base = 0u;
     g4menu_custom_items_installed = 0;
     g4menu_fl23_ui_installed = 0;
@@ -493,10 +518,11 @@ static inline void g4menu_notify_prop_changed(uint32_t prop_id)
 #endif
 }
 
+/* desc+0x68 / opt+0x5c 为 is_inhibited 回调，恒返回 0 表示未禁能（白色可点） */
 static uint32_t g4menu_cokee_always_visible(void)
 {
-    uint32_t v = __atomic_load_n(&g4menu_cached_vis_val, __ATOMIC_ACQUIRE);
-    return (v != 0u) ? v : 1u;
+    (void)g4menu_cached_vis_val;
+    return 0u;
 }
 
 static void g4menu_cokee_noop_seq(void)
@@ -576,18 +602,27 @@ static inline int g4menu_build_cloned_2opt_desc_u32(
     out_desc[0x54u / 4u] = fn_set_u32;
     out_desc[0x58u / 4u] = fn_noop_u32;
     out_desc[0x68u / 4u] = fn_vis_u32;
+    if (orig_desc[0x6cu / 4u] != 0u) {
+        out_desc[0x6cu / 4u] = fn_vis_u32;
+    }
 
     out_opts[0][0x00u / 4u] = opt_on_id;
     out_opts[0][0x04u / 4u] = G4MENU_STRID_OPT_ON;
     out_opts[0][0x0cu / 4u] = opt_on_help_strid;
     out_opts[0][0x38u / 4u] = fn_ret_one_u32;
     out_opts[0][0x5cu / 4u] = fn_vis_u32;
+    if (orig_opts[0u * G4MENU_OPT_WORDS + (0x60u / 4u)] != 0u) {
+        out_opts[0][0x60u / 4u] = fn_vis_u32;
+    }
 
     out_opts[1][0x00u / 4u] = opt_off_id;
     out_opts[1][0x04u / 4u] = G4MENU_STRID_OPT_OFF;
     out_opts[1][0x0cu / 4u] = opt_off_help_strid;
     out_opts[1][0x38u / 4u] = fn_ret_one_u32;
     out_opts[1][0x5cu / 4u] = fn_vis_u32;
+    if (orig_opts[1u * G4MENU_OPT_WORDS + (0x60u / 4u)] != 0u) {
+        out_opts[1][0x60u / 4u] = fn_vis_u32;
+    }
     return 0;
 }
 
@@ -1076,18 +1111,19 @@ static inline int g4menu_install_minss_0164(uintptr_t app_base)
     return writes;
 }
 
-static inline int g4menu_unlock_vis_entry(uintptr_t app_base, uintptr_t vis_off, uint8_t vis_val, int num_opts, uint8_t *out_prev)
+/* 清除 UI 禁能位 (is_inhibited: 0=可点白字, !=0=灰显禁能)，将非零项清零 */
+static inline int g4menu_unlock_vis_entry(uintptr_t app_base, uintptr_t inh_off, int num_opts, uint8_t *out_prev)
 {
-    volatile uint8_t *p = (volatile uint8_t *)(app_base + vis_off);
+    volatile uint8_t *p = (volatile uint8_t *)(app_base + inh_off);
     uint8_t prev = p[0];
     int changed = 0;
-    if (prev == 0u) {
-        p[0] = vis_val;
+    if (prev != 0u) {
+        p[0] = 0u;
         changed = 1;
     }
     for (int i = 1; i <= num_opts; i++) {
-        if (p[i] == 0u) {
-            p[i] = vis_val;
+        if (p[i] != 0u) {
+            p[i] = 0u;
             changed = 1;
         }
     }
@@ -1095,6 +1131,109 @@ static inline int g4menu_unlock_vis_entry(uintptr_t app_base, uintptr_t vis_off,
         *out_prev = prev;
     }
     return changed;
+}
+
+static inline int g4menu_patch_desc_and_opts_inhibit(
+    uint8_t *desc,
+    uint8_t *opts,
+    uint32_t exp_nopt,
+    uint32_t sup_fn_u32,
+    uint32_t not_inh_fn_u32,
+    int set_v10_masks,
+    int do_mprotect,
+    int *out_par_patched,
+    int *out_opt_patched)
+{
+    if (desc == NULL) {
+        return 0;
+    }
+    int par_hit = 0;
+    if (do_mprotect == 0 || g4menu_minss_unprot((uintptr_t)desc, G4MENU_DESC_WORDS * sizeof(uint32_t))) {
+        if (set_v10_masks != 0) {
+            for (size_t b = 0u; b < 10u; b++) {
+                if (desc[0x2bu + b] == 0u) {
+                    desc[0x2bu + b] = 1u;
+                    par_hit = 1;
+                }
+            }
+        } else if (desc[G4MENU_DESC_OFF_MODEL_SLOT2] == 0u) {
+            desc[G4MENU_DESC_OFF_MODEL_SLOT2] = 1u;
+            par_hit = 1;
+        }
+        if (sup_fn_u32 != 0u && *(const volatile uint32_t *)(desc + 0x4cu) != sup_fn_u32) {
+            *(volatile uint32_t *)(desc + 0x4cu) = sup_fn_u32;
+            par_hit = 1;
+        }
+        if (not_inh_fn_u32 != 0u) {
+            uint32_t c68 = *(const volatile uint32_t *)(desc + 0x68u);
+            uint32_t c6c = *(const volatile uint32_t *)(desc + 0x6cu);
+            if (c68 != 0u && c68 != not_inh_fn_u32) {
+                *(volatile uint32_t *)(desc + 0x68u) = not_inh_fn_u32;
+                par_hit = 1;
+            }
+            if (c6c != 0u && c6c != not_inh_fn_u32) {
+                *(volatile uint32_t *)(desc + 0x6cu) = not_inh_fn_u32;
+                par_hit = 1;
+            }
+        }
+        if (par_hit != 0 && out_par_patched != NULL) {
+            (*out_par_patched)++;
+        }
+    }
+
+    if (opts == NULL || exp_nopt == 0u) {
+        return par_hit;
+    }
+
+    const size_t opt_stride = G4MENU_OPT_WORDS * sizeof(uint32_t);
+    if (do_mprotect != 0 && !g4menu_minss_unprot((uintptr_t)opts, (size_t)exp_nopt * opt_stride)) {
+        return par_hit;
+    }
+
+    int opt_hits = 0;
+    for (uint32_t i = 0u; i < exp_nopt; i++) {
+        uint8_t *opt = opts + (size_t)i * opt_stride;
+        uint32_t title_res = 0u;
+        memcpy(&title_res, opt + 0x04u, sizeof(title_res));
+        int is_dash = (title_res == G4MENU_DASH_RES_ID);
+        int touched = 0;
+        if (set_v10_masks != 0) {
+            for (size_t b = 0u; b < 10u; b++) {
+                if (opt[0x1bu + b] == 0u) {
+                    opt[0x1bu + b] = 1u;
+                    touched = 1;
+                }
+            }
+        } else if (opt[G4MENU_OPT_OFF_MODEL_SLOT2] == 0u) {
+            opt[G4MENU_OPT_OFF_MODEL_SLOT2] = 1u;
+            touched = 1;
+        }
+        if (!is_dash) {
+            if (sup_fn_u32 != 0u && *(const volatile uint32_t *)(opt + 0x38u) != sup_fn_u32) {
+                *(volatile uint32_t *)(opt + 0x38u) = sup_fn_u32;
+                touched = 1;
+            }
+            if (not_inh_fn_u32 != 0u) {
+                uint32_t c5c = *(const volatile uint32_t *)(opt + 0x5cu);
+                uint32_t c60 = *(const volatile uint32_t *)(opt + 0x60u);
+                if (c5c != 0u && c5c != not_inh_fn_u32) {
+                    *(volatile uint32_t *)(opt + 0x5cu) = not_inh_fn_u32;
+                    touched = 1;
+                }
+                if (c60 != 0u && c60 != not_inh_fn_u32) {
+                    *(volatile uint32_t *)(opt + 0x60u) = not_inh_fn_u32;
+                    touched = 1;
+                }
+            }
+        }
+        if (touched != 0) {
+            opt_hits++;
+            if (out_opt_patched != NULL) {
+                (*out_opt_patched)++;
+            }
+        }
+    }
+    return par_hit + opt_hits;
 }
 
 static inline int g4menu_patch_shutter_type_modemask(uintptr_t app_base)
@@ -1150,42 +1289,25 @@ static inline void g4menu_patch_menu_item_slot2(
         return;
     }
 
-    if (desc[G4MENU_DESC_OFF_MODEL_SLOT2] == 0u) {
-        uintptr_t pg = ((uintptr_t)(desc + G4MENU_DESC_OFF_MODEL_SLOT2)) & ~(uintptr_t)4095u;
-        if (mprotect((void *)pg, 4096u, PROT_READ | PROT_WRITE) == 0) {
-            desc[G4MENU_DESC_OFF_MODEL_SLOT2] = 1u;
-            if (out_par_patched != NULL) {
-                (*out_par_patched)++;
-            }
+    uint8_t *opts = NULL;
+    if (opts_off != 0u && exp_nopt > 0u) {
+        uint8_t *cand = (uint8_t *)(app_base + opts_off);
+        uint32_t first_id = 0u;
+        memcpy(&first_id, cand, sizeof(first_id));
+        if (first_id == exp_first_opt_id) {
+            opts = cand;
         }
     }
 
-    if (opts_off == 0u || exp_nopt == 0u) {
-        return;
-    }
-
-    const size_t opt_stride = G4MENU_OPT_WORDS * sizeof(uint32_t);
-    uint8_t *opts = (uint8_t *)(app_base + opts_off);
-    uint32_t first_id = 0u;
-    memcpy(&first_id, opts, sizeof(first_id));
-    if (first_id != exp_first_opt_id) {
-        return;
-    }
-
-    uintptr_t lo = (uintptr_t)opts & ~(uintptr_t)4095u;
-    uintptr_t hi = ((uintptr_t)(opts + (exp_nopt * opt_stride) - 1u)) & ~(uintptr_t)4095u;
-    if (mprotect((void *)lo, (hi - lo) + 4096u, PROT_READ | PROT_WRITE) != 0) {
-        return;
-    }
-    for (uint32_t i = 0u; i < exp_nopt; i++) {
-        uint8_t *opt = opts + (size_t)i * opt_stride;
-        if (opt[G4MENU_OPT_OFF_MODEL_SLOT2] == 0u) {
-            opt[G4MENU_OPT_OFF_MODEL_SLOT2] = 1u;
-            if (out_opt_patched != NULL) {
-                (*out_opt_patched)++;
-            }
-        }
-    }
+#if UINTPTR_MAX == 0xffffffffu
+    uint32_t sup_fn = (uint32_t)(uintptr_t)g4menu_minss_always_sup;
+    uint32_t nih_fn = (uint32_t)(uintptr_t)g4menu_minss_not_inhibited;
+#else
+    uint32_t sup_fn = 0u;
+    uint32_t nih_fn = 0u;
+#endif
+    (void)g4menu_patch_desc_and_opts_inhibit(
+        desc, opts, exp_nopt, sup_fn, nih_fn, 0, 1, out_par_patched, out_opt_patched);
 }
 
 static inline int g4menu_patch_emount_and_flash_model_masks(uintptr_t app_base)
@@ -1270,25 +1392,326 @@ static inline int g4menu_patch_slow_shutter_ui_mask(uintptr_t app_base)
     return 1;
 }
 
+/* 返回: 1=解锁显示, 0=隐藏卡片机重复项, -1=保持原厂默认 (跳过 0x0116/0x0123 Cokee 克隆项) */
+static inline int g4menu_hw_target_vis(uint32_t parent_sub, uint32_t id)
+{
+    if (id == 0x0116u || id == 0x0123u) {
+        return -1;
+    }
+    if (id == 0x02bcu || id == 0x02ddu || id == 0x0399u || id == 0x03bau) {
+        return 0;
+    }
+    if (parent_sub == 0x0236u) {
+        return -1;
+    }
+    switch (id) {
+    case 0x008bu: case 0x008fu: case 0x0090u: case 0x0091u: case 0x0092u: case 0x0093u:
+    case 0x00a7u: case 0x00a8u: case 0x00a9u: case 0x00aau: case 0x00abu:
+    case 0x00d6u: case 0x00d9u: case 0x00dau: case 0x00dbu: case 0x00dcu:
+    case 0x0100u: case 0x0102u: case 0x010cu: case 0x010du: case 0x010eu: case 0x010fu:
+    case 0x0110u: case 0x0114u: case 0x0115u:
+    case 0x0118u: case 0x011cu: case 0x011du: case 0x0124u: case 0x0125u:
+    case 0x0132u: case 0x0133u: case 0x0134u: case 0x0135u: case 0x0137u: case 0x0138u:
+    case 0x0139u: case 0x013au: case 0x013cu: case 0x013du:
+    case 0x0163u: case 0x0171u: case 0x017au: case 0x017bu:
+    case 0x017fu: case 0x0183u: case 0x0184u: case 0x0185u: case 0x0186u:
+    case 0x019cu: case 0x019du: case 0x019fu: case 0x01a1u: case 0x01a2u: case 0x01b4u: case 0x01c7u:
+    case 0x01ffu: case 0x0205u:
+    case 0x0246u: case 0x0247u: case 0x0238u: case 0x0249u: case 0x024au:
+    case 0x023eu: case 0x023fu: case 0x0240u:
+    case 0x0283u: case 0x0284u: case 0x0285u:
+    case 0x02adu: case 0x02aeu: case 0x02afu: case 0x02b0u:
+    case 0x02bbu:
+    case 0x02bdu: case 0x02c7u: case 0x02c8u: case 0x02c9u: case 0x02cau:
+    case 0x02cbu: case 0x02ccu: case 0x02d4u: case 0x02d5u: case 0x02d6u: case 0x02d7u:
+    case 0x02dau: case 0x02dbu: case 0x02dcu:
+    case 0x02deu: case 0x02e8u: case 0x02e9u: case 0x02eau: case 0x02ebu:
+    case 0x02ecu: case 0x02edu: case 0x02f5u: case 0x02f6u: case 0x02f7u: case 0x02f8u:
+    case 0x02fbu: case 0x02fcu: case 0x02fdu: case 0x0300u:
+    case 0x0331u: case 0x0337u:
+    case 0x033au: case 0x033eu: case 0x033fu: case 0x0340u: case 0x034au: case 0x034bu: case 0x034cu:
+    case 0x034fu: case 0x0352u: case 0x0354u:
+    case 0x0382u: case 0x0392u: case 0x039au: case 0x039bu:
+    case 0x03b2u: case 0x03b6u: case 0x03b7u: case 0x03b9u:
+        return 1;
+    default:
+        return -1;
+    }
+}
+
+static inline int g4menu_hw_child_vis(uint32_t func_id, uint32_t cid)
+{
+    if (func_id == 0x010cu) return (cid == 0x034eu) ? 0 : 1;
+    if (func_id == 0x010eu) return (cid == 0x0354u) ? 0 : 1;
+    if (func_id == 0x0125u) return (cid == 0x03a2u || cid == 0x03a3u || cid == 0x03a5u || cid == 0x03a6u) ? 1 : 0;
+    if (func_id == 0x01ffu) return (cid == 0x0832u || cid == 0x0833u) ? 1 : 0;
+    if (func_id == 0x0238u) return (cid == 0x091eu || cid == 0x0921u || cid == 0x0922u) ? 1 : 0;
+    if (func_id == 0x0331u) return (cid == 0x09bbu) ? 0 : 1;
+    return 1;
+}
+
+static inline uint32_t g4menu_hw_custom_title_res(uint32_t id)
+{
+    if (id == 0x02c7u || id == 0x02e8u) return 0x02ff2000u;
+    if (id == 0x02c8u || id == 0x02e9u) return 0x02ff2001u;
+    if (id == 0x02c9u || id == 0x02eau) return 0x02ff2002u;
+    if (id == 0x02cau || id == 0x02ebu) return 0x02ff2003u;
+    if (id >= 0x033eu && id <= 0x0340u) return 0x02ff2004u + (id - 0x033eu);
+    if (id >= 0x034au && id <= 0x034cu) return 0x02ff2007u + (id - 0x034au);
+    return 0u;
+}
+
+#if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
+typedef const uint8_t *(*g4menu_hw_map_get_fn_t)(void *unused_self, uint32_t id);
+
+static inline int g4menu_hw_write_v10(uintptr_t addr, uint8_t val)
+{
+    if (!g4menu_minss_unprot(addr, 10u)) {
+        return 0;
+    }
+    memset((void *)addr, (int)val, 10u);
+    return 1;
+}
+
+static inline int g4menu_hw_write_u32(uintptr_t addr, uint32_t val, int only_nz)
+{
+    if (addr < 0x10000u || addr >= 0xc0000000u ||
+        (only_nz && *(const volatile uint32_t *)addr == 0u) ||
+        !g4menu_minss_unprot(addr, 4u)) {
+        return 0;
+    }
+    *(volatile uint32_t *)addr = val;
+    return 1;
+}
+
+static inline int g4menu_hw_patch_m4(uintptr_t m4p, uint8_t val, int keep_sup)
+{
+    if (!m4p || m4p < 0x10000u) {
+        return 0;
+    }
+    int cnt = g4menu_hw_write_v10(m4p + 0x0eu, val);
+    if (!keep_sup) {
+        cnt += g4menu_hw_write_u32(m4p + 0x28u,
+            (uint32_t)(uintptr_t)(val ? g4menu_minss_always_sup : g4menu_minss_never_sup), 0);
+    }
+    if (val == 1u) {
+        cnt += g4menu_hw_write_u32(m4p + 0x2cu, (uint32_t)(uintptr_t)g4menu_minss_not_inhibited, 1);
+        cnt += g4menu_hw_write_u32(m4p + 0x30u, (uint32_t)(uintptr_t)g4menu_minss_not_inhibited, 1);
+    }
+    return cnt;
+}
+
+static inline int g4menu_hw_patch_item(uintptr_t ip, uint8_t val)
+{
+    if (!ip || ip < 0x10000u) {
+        return 0;
+    }
+    int is_dash = (*(const volatile uint32_t *)(ip + 0x04u) == G4MENU_DASH_RES_ID);
+    int cnt = g4menu_hw_write_v10(ip + 0x1bu, val);
+    if (!is_dash) {
+        cnt += g4menu_hw_write_u32(ip + 0x38u,
+            (uint32_t)(uintptr_t)(val ? g4menu_minss_always_sup : g4menu_minss_never_sup), 0);
+    }
+    if (val == 1u && !is_dash) {
+        cnt += g4menu_hw_write_u32(ip + 0x5cu, (uint32_t)(uintptr_t)g4menu_minss_not_inhibited, 1);
+        cnt += g4menu_hw_write_u32(ip + 0x60u, (uint32_t)(uintptr_t)g4menu_minss_not_inhibited, 1);
+    }
+    return cnt;
+}
+
+static inline int g4menu_hw_patch_func(
+    uint32_t id, uintptr_t fp, uint8_t val,
+    g4menu_hw_map_get_fn_t gi, uintptr_t i_sent,
+    g4menu_hw_map_get_fn_t gm, uintptr_t m_sent)
+{
+    if (!fp || fp < 0x10000u) {
+        return 0;
+    }
+    int cnt = 0;
+    if (id == 0x010du && __atomic_load_n(&g4menu_shutter_modemask_patched, __ATOMIC_ACQUIRE) != 0) {
+        /* 0x010d 保留 k_efcs_modemask (+0x28..+0x37) 的 0/1 精确边界 */
+        if (*(const volatile uint8_t *)(fp + G4MENU_DESC_OFF_MODEL_SLOT2) == 0u &&
+            g4menu_minss_unprot(fp + G4MENU_DESC_OFF_MODEL_SLOT2, 1u)) {
+            *(volatile uint8_t *)(fp + G4MENU_DESC_OFF_MODEL_SLOT2) = 1u;
+            cnt++;
+        }
+    } else {
+        cnt += g4menu_hw_write_v10(fp + 0x2bu, val);
+    }
+    cnt += g4menu_hw_write_u32(fp + 0x4cu,
+        (uint32_t)(uintptr_t)(val ? g4menu_minss_always_sup : g4menu_minss_never_sup), 0);
+    if (val != 1u) {
+        return cnt;
+    }
+    uint32_t tres = g4menu_hw_custom_title_res(id);
+    if (tres != 0u) {
+        cnt += g4menu_hw_write_u32(fp + 0x00u, tres, 0);
+    }
+    cnt += g4menu_hw_write_u32(fp + 0x68u, (uint32_t)(uintptr_t)g4menu_minss_not_inhibited, 1);
+    cnt += g4menu_hw_write_u32(fp + 0x6cu, (uint32_t)(uintptr_t)g4menu_minss_not_inhibited, 1);
+    uint32_t ch_cnt = *(const volatile uint32_t *)(fp + 0x38u);
+    uintptr_t ch_p  = (uintptr_t)*(const volatile uint32_t *)(fp + 0x3cu);
+    if (ch_p >= 0x10000u && ch_cnt > 0u && ch_cnt <= 64u) {
+        for (uint32_t k = 0u; k < ch_cnt; k++) {
+            uintptr_t ip = ch_p + k * 0x70u;
+            uint32_t cid = *(const volatile uint32_t *)ip;
+            int is_dash  = (*(const volatile uint32_t *)(ip + 0x04u) == G4MENU_DASH_RES_ID);
+            uint8_t cv   = (uint8_t)g4menu_hw_child_vis(id, cid);
+            cnt += g4menu_hw_patch_item(ip, cv);
+            uintptr_t mip = gi ? (uintptr_t)gi(NULL, cid) : 0u;
+            if (mip && mip != i_sent && mip != ip) {
+                cnt += g4menu_hw_patch_item(mip, cv);
+            }
+            uintptr_t m4c = gm ? (uintptr_t)gm(NULL, cid) : 0u;
+            if (m4c && m4c != m_sent) {
+                cnt += g4menu_hw_patch_m4(m4c, cv, is_dash);
+            }
+        }
+    }
+    return cnt;
+}
+
+static inline int g4menu_hw_patch_sub(
+    uint32_t sub_id, uintptr_t sp, int sub_tv,
+    g4menu_hw_map_get_fn_t gf, uintptr_t f_sent,
+    g4menu_hw_map_get_fn_t gi, uintptr_t i_sent,
+    g4menu_hw_map_get_fn_t gm, uintptr_t m_sent)
+{
+    if (!sp || sp < 0x10000u) {
+        return 0;
+    }
+    int cnt = 0;
+    if (sub_tv >= 0) {
+        cnt += g4menu_hw_write_v10(sp + 0x29u, (uint8_t)sub_tv);
+        if (sub_tv == 1) {
+            cnt += g4menu_hw_write_u32(sp + 0x1cu, (uint32_t)(uintptr_t)g4menu_minss_always_sup, 0);
+            cnt += g4menu_hw_write_u32(sp + 0x24u, (uint32_t)(uintptr_t)g4menu_minss_not_inhibited, 1);
+        }
+    }
+    uint32_t scnt = *(const volatile uint32_t *)(sp + 0x34u);
+    if (scnt > 0u && scnt <= 40u) {
+        for (uint32_t k = 0u; k < scnt; k++) {
+            uint32_t  sid = *(const volatile uint32_t *)(sp + 0x40u + k * 8u);
+            uintptr_t sfp = (uintptr_t)*(const volatile uint32_t *)(sp + 0x44u + k * 8u);
+            int sv = (sub_tv == 0) ? 0 : g4menu_hw_target_vis(sub_id, sid);
+            if (sv < 0) {
+                continue;
+            }
+            cnt += g4menu_hw_patch_func(sid, sfp, (uint8_t)sv, gi, i_sent, gm, m_sent);
+            uintptr_t mfp = gf ? (uintptr_t)gf(NULL, sid) : 0u;
+            if (mfp && mfp != f_sent && mfp != sfp) {
+                cnt += g4menu_hw_patch_func(sid, mfp, (uint8_t)sv, gi, i_sent, gm, m_sent);
+            }
+            uintptr_t m4s = gm ? (uintptr_t)gm(NULL, sid) : 0u;
+            if (m4s && m4s != m_sent) {
+                cnt += g4menu_hw_patch_m4(m4s, (uint8_t)sv, 0);
+            }
+        }
+    }
+    return cnt;
+}
+#endif
+
+static inline int g4menu_hw_apply_all(uintptr_t app_base, int query_maps)
+{
+#if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
+    if (app_base == 0u) {
+        return 0;
+    }
+    g4menu_hw_map_get_fn_t gf = query_maps ? (g4menu_hw_map_get_fn_t)(app_base + G4MENU_GET_FUNC_OFF) : NULL;
+    g4menu_hw_map_get_fn_t gs = query_maps ? (g4menu_hw_map_get_fn_t)(app_base + G4MENU_GET_SUB_OFF)  : NULL;
+    g4menu_hw_map_get_fn_t gi = query_maps ? (g4menu_hw_map_get_fn_t)(app_base + G4MENU_GET_ITEM_OFF) : NULL;
+    g4menu_hw_map_get_fn_t gm = query_maps ? (g4menu_hw_map_get_fn_t)(app_base + G4MENU_GET_MAP4_OFF) : NULL;
+    uintptr_t f_sent = app_base + G4MENU_FUNC_SENT_OFF;
+    uintptr_t i_sent = app_base + G4MENU_ITEM_SENT_OFF;
+    uintptr_t m_sent = app_base + G4MENU_MAP4_SENT_OFF;
+    int total = 0;
+
+    for (uint32_t t = 2u; t < 8u; t++) {
+        uintptr_t tb   = app_base + G4MENU_TAB0_OFF + t * G4MENU_TAB_STRIDE;
+        uint32_t  gcnt = *(const volatile uint32_t *)(tb + 0x08u);
+        if (gcnt > 16u) {
+            continue;
+        }
+        for (uint32_t g = 0u; g < gcnt; g++) {
+            uintptr_t gb   = tb + 0x0cu + g * 0x120u;
+            uint32_t  icnt = *(const volatile uint32_t *)(gb + 0x08u);
+            if (icnt > 26u) {
+                continue;
+            }
+            for (uint32_t i = 0u; i < icnt; i++) {
+                uintptr_t ent = gb + 0x0cu + i * 12u;
+                uint32_t  iid = *(const volatile uint32_t *)(ent + 0u);
+                uintptr_t fp  = (uintptr_t)*(const volatile uint32_t *)(ent + 4u);
+                uintptr_t sp  = (uintptr_t)*(const volatile uint32_t *)(ent + 8u);
+                int tv = g4menu_hw_target_vis(0u, iid);
+                if (fp && tv >= 0) {
+                    total += g4menu_hw_patch_func(iid, fp, (uint8_t)tv, gi, i_sent, gm, m_sent);
+                    uintptr_t mfp = gf ? (uintptr_t)gf(NULL, iid) : 0u;
+                    if (mfp && mfp != f_sent && mfp != fp) {
+                        total += g4menu_hw_patch_func(iid, mfp, (uint8_t)tv, gi, i_sent, gm, m_sent);
+                    }
+                    uintptr_t m4p = gm ? (uintptr_t)gm(NULL, iid) : 0u;
+                    if (m4p && m4p != m_sent) {
+                        total += g4menu_hw_patch_m4(m4p, (uint8_t)tv, 0);
+                    }
+                }
+                if (sp) {
+                    total += g4menu_hw_patch_sub(iid, sp, tv, gf, f_sent, gi, i_sent, gm, m_sent);
+                    uintptr_t msp = (gs && tv >= 0) ? (uintptr_t)gs(NULL, iid) : 0u;
+                    if (msp && msp != sp) {
+                        total += g4menu_hw_patch_sub(iid, msp, tv, gf, f_sent, gi, i_sent, gm, m_sent);
+                    }
+                    uintptr_t m4s = (gm && tv >= 0) ? (uintptr_t)gm(NULL, iid) : 0u;
+                    if (m4s && m4s != m_sent) {
+                        total += g4menu_hw_patch_m4(m4s, (uint8_t)tv, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    if (query_maps != 0 && gf != NULL && gm != NULL) {
+        static const uint32_t k_extra_shutter_ids[8] = {
+            0x010cu, 0x010du, 0x010eu, 0x010fu, 0x0110u, 0x0114u, 0x0115u, 0x0118u
+        };
+        for (size_t k = 0u; k < 8u; k++) {
+            uint32_t eid = k_extra_shutter_ids[k];
+            uintptr_t mfp = (uintptr_t)gf(NULL, eid);
+            if (mfp && mfp != f_sent) {
+                total += g4menu_hw_patch_func(eid, mfp, 1u, gi, i_sent, gm, m_sent);
+            }
+            uintptr_t m4p = (uintptr_t)gm(NULL, eid);
+            if (m4p && m4p != m_sent) {
+                total += g4menu_hw_patch_m4(m4p, 1u, 0);
+            }
+        }
+    }
+    return total;
+#else
+    (void)app_base;
+    (void)query_maps;
+    return 0;
+#endif
+}
+
 static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int unlock_emount)
 {
     if (app_base == 0u) {
         return;
     }
-    uint8_t silent_vis  = *(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE);
-    uint8_t cl_st_vis   = *(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_CL_ST_VIS_BYTE);
-    uint8_t cl_item_vis = *(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_CL_ITEM_VIS_BYTE);
-    uint8_t vis_val = (silent_vis != 0u) ? silent_vis
-                    : ((cl_st_vis != 0u) ? cl_st_vis
-                    : ((cl_item_vis != 0u) ? cl_item_vis : 1u));
-    __atomic_store_n(&g4menu_cached_vis_val, (uint32_t)vis_val, __ATOMIC_RELEASE);
+    /* is_inhibited 只读对照: 0=正常可点/白字, !=0=禁能/灰字；不改写 silent_mode 原厂 BSS */
+    uint8_t silent_inh  = *(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE);
+    uint8_t cl_st_inh   = *(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_CL_ST_VIS_BYTE);
+    uint8_t cl_item_inh = *(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_CL_ITEM_VIS_BYTE);
+    __atomic_store_n(&g4menu_cached_vis_val, 0u, __ATOMIC_RELEASE);
 
     if (unlock_emount == 0) {
-        if (silent_vis == 0u) {
+        if (silent_inh == 0u) {
             uint32_t zcnt = __atomic_add_fetch(&g4menu_emount_vis_zero_logs, 1u, __ATOMIC_RELAXED);
             if (zcnt <= 8u) {
-                logf_("G4_MENU_VIS_WAIT: silent_vis=0 @ app+0x%x (shutter=%u efcs=%u rwl=%u af=%u #%u)",
-                      (unsigned)G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE,
+                logf_("G4_MENU_VIS_WAIT: unlock_emount=0 (silent_inh=%u shutter_inh=%u efcs_inh=%u rwl_inh=%u af_inh=%u #%u)",
+                      (unsigned)silent_inh,
                       (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE),
                       (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_EFCS_VIS_BYTE),
                       (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_RWL_VIS_BYTE),
@@ -1299,19 +1722,18 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
         return;
     }
 
-    uint8_t prev_sm = 0u, prev_sh = 0u, prev_ef = 0u, prev_rw = 0u, prev_af = 0u;
+    uint8_t prev_sh = 0u, prev_ef = 0u, prev_rw = 0u, prev_af = 0u;
     int changed = 0;
-    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE, vis_val, 2, &prev_sm);
-    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE, vis_val, 3, &prev_sh);
-    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_EFCS_VIS_BYTE, vis_val, 2, &prev_ef);
-    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_RWL_VIS_BYTE, vis_val, 2, &prev_rw);
-    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE, vis_val, 2, &prev_af);
+    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE, 3, &prev_sh);
+    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_EFCS_VIS_BYTE, 2, &prev_ef);
+    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_RWL_VIS_BYTE, 2, &prev_rw);
+    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE, 2, &prev_af);
 
     if (changed != 0) {
         uint32_t cnt = __atomic_add_fetch(&g4menu_emount_vis_logs, 1u, __ATOMIC_RELAXED);
         if (cnt <= 4u) {
-            logf_("G4_MENU: 解锁 Cokee/快门菜单项可见性 (silent=%u cl_st=%u vis=%u shutter:%u->%u efcs:%u->%u rwl:%u->%u af:%u->%u)",
-                  (unsigned)silent_vis, (unsigned)cl_st_vis, (unsigned)vis_val,
+            logf_("G4_MENU: 清除 Cokee/快门菜单项禁能位 (silent_inh=%u cl_st_inh=%u shutter:%u->%u efcs:%u->%u rwl:%u->%u af:%u->%u)",
+                  (unsigned)silent_inh, (unsigned)cl_st_inh,
                   (unsigned)prev_sh, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE),
                   (unsigned)prev_ef, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_EFCS_VIS_BYTE),
                   (unsigned)prev_rw, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_RWL_VIS_BYTE),
@@ -1324,17 +1746,32 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
     (void)g4menu_patch_slow_shutter_ui_mask(app_base);
     (void)g4menu_install_minss_0164(app_base);
 
+    if (__atomic_exchange_n(&g4menu_hw_tables_inited, 1, __ATOMIC_ACQ_REL) == 0) {
+        int wr = g4menu_hw_apply_all(app_base, 0);
+        logf_("G4_MENU_HW_INIT: tab_writes=%d", wr);
+    }
+#if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
+    if (__atomic_load_n(&g4menu_hw_maps_synced, __ATOMIC_ACQUIRE) == 0) {
+        g4menu_hw_map_get_fn_t gf = (g4menu_hw_map_get_fn_t)(app_base + G4MENU_GET_FUNC_OFF);
+        uintptr_t probe = (uintptr_t)gf(NULL, 0x0290u);
+        if (probe != 0u && probe != (app_base + G4MENU_FUNC_SENT_OFF) &&
+            __atomic_exchange_n(&g4menu_hw_maps_synced, 1, __ATOMIC_ACQ_REL) == 0) {
+            int hw_wr = g4menu_hw_apply_all(app_base, 1);
+            logf_("G4_MENU_HW_MAPS_SYNC: writes=%d", hw_wr);
+        }
+    }
+#endif
+
     uint8_t prev_fm = 0u, prev_fc = 0u, prev_wl = 0u, prev_re = 0u;
     int flash_changed = 0;
-    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE, vis_val, 7, &prev_fm);
-    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE, vis_val, 25, &prev_fc);
-    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE, vis_val, 2, &prev_wl);
-    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE, vis_val, 2, &prev_re);
+    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE, 7, &prev_fm);
+    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE, 25, &prev_fc);
+    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE, 2, &prev_wl);
+    flash_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE, 2, &prev_re);
     if (flash_changed != 0) {
         uint32_t fcnt = __atomic_add_fetch(&g4menu_flash_vis_logs, 1u, __ATOMIC_RELAXED);
         if (fcnt <= 4u) {
-            logf_("G4_MENU: 解锁热靴闪光灯菜单项可见性 (vis=%u mode:%u->%u comp:%u->%u wl:%u->%u redeye:%u->%u)",
-                  (unsigned)vis_val,
+            logf_("G4_MENU: 清除热靴闪光灯菜单项禁能位 (mode:%u->%u comp:%u->%u wl:%u->%u redeye:%u->%u)",
                   (unsigned)prev_fm, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE),
                   (unsigned)prev_fc, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE),
                   (unsigned)prev_wl, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE),
@@ -1342,20 +1779,33 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
         }
     }
 
-    uint8_t cl_val = (cl_st_vis != 0u) ? cl_st_vis : vis_val;
     uint8_t prev_fl2 = 0u, prev_fl3 = 0u;
     int fl23_changed = 0;
-    fl23_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE, cl_val, 0, &prev_fl2);
-    fl23_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE, cl_val, 0, &prev_fl3);
+    fl23_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE, 0, &prev_fl2);
+    fl23_changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE, 0, &prev_fl3);
     if (fl23_changed != 0) {
         uint32_t lcnt = __atomic_add_fetch(&g4menu_fl23_vis_logs, 1u, __ATOMIC_RELAXED);
         if (lcnt <= 4u) {
-            logf_("G4_MENU: 解锁创意外观 FL2/FL3 可见性 (cl_st=%u cl_item=%u fl2:%u->%u fl3:%u->%u)",
-                  (unsigned)cl_st_vis, (unsigned)cl_item_vis,
+            logf_("G4_MENU: 清除创意外观 FL2/FL3 禁能位 (cl_st_inh=%u cl_item_inh=%u fl2:%u->%u fl3:%u->%u)",
+                  (unsigned)cl_st_inh, (unsigned)cl_item_inh,
                   (unsigned)prev_fl2, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE),
                   (unsigned)prev_fl3, (unsigned)*(volatile uint8_t *)(app_base + G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE));
         }
     }
+}
+
+/* ZV-1M2 菜单“快门类型”(0x02cf014d): 仅用户显式选电子快门(val=2 或 BSS=1)时走静音全电子快门 */
+static inline uint8_t g4menu_eval_elec_shutter(uintptr_t app_base, uint8_t kv_val, int from_kv)
+{
+    if (from_kv != 0) {
+        return (kv_val == 2u) ? 1u : 0u;
+    }
+    if (app_base != 0u &&
+        *(const volatile uint32_t *)(app_base + 0x07431618u) != 0u &&
+        *(const volatile uint32_t *)(app_base + 0x07435a2cu) == 1u) {
+        return 1u;
+    }
+    return 0u;
 }
 
 #ifdef __cplusplus

@@ -126,15 +126,20 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
         info->val_40de_after = buf[0x488u];
     }
     uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
-    g5_ipc_shutter_hw_triplet(want_efcs, want_silent, g5_4105_raw, &w05, &w99, &we3);
-    if (we3 != 0u) {
-        buf[0x4b8u] = 1u;
+    (void)g5_4105_raw;
+    /* 不透传 ZV-1M2 原生包默认的 g5_4105_raw==2，由 want_silent 统一决定全电子静音分支 */
+    g5_ipc_shutter_hw_triplet(want_efcs, want_silent, 0u, &w05, &w99, &we3);
+    if (g5_ipc_u16le(&buf[0x4b0u + 2u]) == 0x40e3u) {
+        buf[0x4b8u] = we3;
         if (info != NULL) {
-            info->val_40e3 = 1u;
+            info->val_40e3 = we3;
         }
     }
     if (pid_4105_tag == 0x4105u) {
         buf[0x56fu] = w05;
+        if (info != NULL) {
+            info->val_4105 = w05;
+        }
     }
     if (buf[0x304u] == 0u && buf[0x306u] == 0u && buf[0x307u] == 0u) {
         buf[0x304u] = 5u;

@@ -51,7 +51,6 @@ extern "C" {
 #define G4PWR_GRM_BUSY_HEAL_MS            180ULL
 
 #define G4PWR_APPFW_OFF_CB_PWRSAVE        0x02bbc9d8u
-#define G4PWR_APPFW_OFF_UPM_RELOAD        0x02b1e450u
 #define G4PWR_APPFW_OFF_PANEL_PS          0x02b2cbf0u
 #define G4PWR_APPFW_OFF_PANEL_OUT         0x02b2cc60u
 #define G4PWR_APPFW_OFF_DISP_DIM          0x02b1d558u
@@ -510,7 +509,6 @@ typedef int  (*g4pwr_osal_valloc_fn_t)(uint32_t qid, void **out_msg, uint32_t sz
 typedef int  (*g4pwr_osal_snd_fn_t)(uint32_t qid, void *msg);
 typedef int  (*g4pwr_osal_free_fn_t)(uint32_t qid, void *msg);
 typedef void (*g4pwr_g5_pwrsave_cb_fn_t)(uint32_t *msg, void *arg);
-typedef void (*g4pwr_g5_upm_reload_fn_t)(const uint32_t *in_arg, uint32_t *out_err);
 typedef void (*g4pwr_g5_panel_ps_fn_t)(const uint8_t *p_ps, int *out_err);
 typedef void (*g4pwr_g5_panel_out_fn_t)(const uint32_t *p_mode, int *out_err);
 typedef void (*g4pwr_g5_disp_ps_fn_t)(uint32_t *a0, uint32_t *a1);
@@ -535,7 +533,6 @@ static g4pwr_osal_valloc_fn_t   g4pwr_osal_valloc      = NULL;
 static g4pwr_osal_snd_fn_t      g4pwr_osal_snd         = NULL;
 static g4pwr_osal_free_fn_t     g4pwr_osal_free        = NULL;
 static g4pwr_g5_pwrsave_cb_fn_t g4pwr_orig_pwrsave     = NULL;
-static g4pwr_g5_upm_reload_fn_t g4pwr_orig_reload      = NULL;
 static g4pwr_g5_panel_ps_fn_t   g4pwr_orig_panel_ps    = NULL;
 static g4pwr_g5_panel_out_fn_t  g4pwr_orig_panel_out   = NULL;
 static g4pwr_g5_disp_ps_fn_t    g4pwr_orig_disp_dim    = NULL;
@@ -854,23 +851,6 @@ static void g4pwr_hook_g5_cb_pwrsave(uint32_t *msg, void *arg)
     }
 }
 
-static void g4pwr_hook_g5_upm_reload(const uint32_t *in_arg, uint32_t *out_err)
-{
-    if (g4pwr_orig_reload != NULL) {
-        g4pwr_orig_reload(in_arg, out_err);
-    }
-    if (out_err != NULL && *out_err != 0u) {
-        uint32_t raw_err = *out_err;
-        *out_err = 0u;
-        static volatile uint32_t s_rl_cnt = 0u;
-        uint32_t n = __sync_add_and_fetch(&s_rl_cnt, 1u);
-        if (n <= 16u) {
-            logf_("G4PWR_UPM_RELOAD_COMPAT #%u: factor=%u mode=%u err=0x%x->0",
-                  n, in_arg ? in_arg[0] : 0u, in_arg ? in_arg[1] : 0u, raw_err);
-        }
-    }
-}
-
 static void g4pwr_hook_g5_disp_dim(uint32_t *a0, uint32_t *a1)
 {
     __atomic_store_n(&g4pwr_panel_dimmed, 1u, __ATOMIC_RELEASE);
@@ -1114,8 +1094,7 @@ static inline void g4pwr_install_appfw_pwrsave_hooks(uintptr_t app_base, uintptr
     if (app_base != 0u) {
         g4pwr_orig_pwrsave   = (g4pwr_g5_pwrsave_cb_fn_t)g4pwr_install_tramp8_checked(
             app_base, G4PWR_APPFW_OFF_CB_PWRSAVE, sig_ps8, (void *)g4pwr_hook_g5_cb_pwrsave, "appFw:callback_power_save");
-        g4pwr_orig_reload    = (g4pwr_g5_upm_reload_fn_t)g4pwr_install_tramp8_checked(
-            app_base, G4PWR_APPFW_OFF_UPM_RELOAD, sig_rl8, (void *)g4pwr_hook_g5_upm_reload, "appFw:upm_power_save_reload");
+        /* 0x02b1e450 (infra_wrapper_upm / upm_power_save_reload) 由 g4host_bridge_usb.h:g4usb_hook_UpmSet 统一承接并清零 *err_out */
         g4pwr_orig_panel_ps  = (g4pwr_g5_panel_ps_fn_t)g4pwr_install_tramp8_checked(
             app_base, G4PWR_APPFW_OFF_PANEL_PS, sig_po8, (void *)g4pwr_hook_g5_panel_ps, "appFw:vdf_set_panel_out_ps");
         g4pwr_orig_panel_out = (g4pwr_g5_panel_out_fn_t)g4pwr_install_tramp8_checked(

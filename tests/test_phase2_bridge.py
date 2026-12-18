@@ -75,3 +75,18 @@ def test_phase2_config_and_boot_wiring():
     assert "g4wls_try_handle_osal_snd_msg" in boot
     assert "g4wls_install_hooks" in boot
     assert "g4pwr_check_wake_fallback_tick" in boot
+
+
+def test_menu_inhibit_fix_and_no_duplicate_upm_hook():
+    pwrsave = _strip_c_comments((SRC_DIR / "g4host_bridge_pwrsave.h").read_text(encoding="utf-8"))
+    assert "0x02b1e450" not in pwrsave, "pwrsave.h must not duplicate usb.h hook at 0x02b1e450"
+
+    menu = (SRC_DIR / "g4host_bridge_menu.h").read_text(encoding="utf-8")
+    for tok in (
+        "g4menu_hw_apply_all",
+        "g4menu_hw_target_vis",
+        "g4menu_patch_desc_and_opts_inhibit",
+        "0x03902b44u",
+        "0x02ff2000u",
+    ):
+        assert tok in menu

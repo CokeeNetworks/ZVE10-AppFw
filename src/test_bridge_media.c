@@ -3803,27 +3803,58 @@ static void test_cokee_menu_stage2_and_creators_net(void)
     g4menu_reset_state_for_test();
     TEST_ASSERT(g4menu_emount_vis_zero_logs == 0u);
 
-    /* 1. unlock_emount=0 且 silent=0 时记录 WAIT 并保持所有可见性与机型掩码为 0 */
+    /* 1. unlock_emount=0 时仅记录 WAIT，保持所有禁能字节与机型掩码原样；g4menu_cokee_always_visible 恒返 0 (未禁能) */
+    fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] = 1u;
+    fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] = 1u;
     g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 0);
     TEST_ASSERT(g4menu_emount_vis_zero_logs == 1u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] == 0u);
+    TEST_ASSERT(g4menu_cokee_always_visible() == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] == 1u);
     TEST_ASSERT(sh_desc[0x29u] == 0u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_DESC + G4MENU_DESC_OFF_MODEL_SLOT2] == 0u);
     TEST_ASSERT(ss_opts[G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
     TEST_ASSERT(g4menu_emount_model_masks_patched == 0 && g4menu_slow_shutter_ui_patched == 0);
 
-    /* 2. silent_vis=0 且 cl_st_vis=0 时不再卡死：回退 vis_val=1 解锁全部 4快门+4闪光+FL2/FL3 并补丁 +0x2d/+0x1d 掩码 */
+    /* 2. unlock_emount=1 时不改写 silent_mode 原厂 BSS，清除全部 4快门+4闪光+FL2/FL3 禁能字节 (1/2 -> 0) 并补丁 +0x2d/+0x1d 掩码 */
+    fake_app_vis[G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE] = 7u; /* 验证只读对照，严禁被覆写 */
+    for (size_t i = 0u; i <= 3u; i++) fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE + i] = 1u;
+    for (size_t i = 0u; i <= 2u; i++) {
+        fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE + i] = 1u;
+        fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE + i] = 2u;
+        fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE + i] = 1u;
+    }
+    for (size_t i = 0u; i <= 7u; i++) fake_app_vis[G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE + i] = 2u;
+    for (size_t i = 0u; i <= 25u; i++) fake_app_vis[G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE + i] = 2u;
+    for (size_t i = 0u; i <= 2u; i++) {
+        fake_app_vis[G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE + i] = 2u;
+        fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE + i] = 2u;
+    }
+    fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] = 1u;
+    fake_app_vis[G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE] = 2u;
+
     g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 1);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE] == 1u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 1u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 1u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE] == 1u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE] == 1u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE] == 1u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE] == 1u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] == 1u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE] == 1u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE] == 7u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE + 3u] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE + 2u] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE + 2u] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE + 2u] == 0u);
+    for (size_t i = 0u; i <= 7u; i++) {
+        TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE + i] == 0u);
+    }
+    for (size_t i = 0u; i <= 25u; i++) {
+        TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE + i] == 0u);
+    }
+    for (size_t i = 0u; i <= 2u; i++) {
+        TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE + i] == 0u);
+        TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE + i] == 0u);
+    }
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] == 0u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE] == 0u);
     TEST_ASSERT(memcmp(sh_desc + 0x28u, k_exp_sh_mm, sizeof(k_exp_sh_mm)) == 0);
     for (uint32_t i = 0u; i < 3u; i++) {
         TEST_ASSERT(sh_opts[(size_t)i * (G4MENU_OPT_WORDS * 4u) + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
@@ -3840,44 +3871,19 @@ static void test_cokee_menu_stage2_and_creators_net(void)
         TEST_ASSERT(ss_opts[(size_t)i * (G4MENU_OPT_WORDS * 4u) + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
     }
     TEST_ASSERT(g4menu_emount_model_masks_patched == 1 && g4menu_slow_shutter_ui_patched == 1);
-    TEST_ASSERT(g4menu_cokee_always_visible() == 1u);
+    TEST_ASSERT(g4menu_cokee_always_visible() == 0u);
 
-    /* 3. silent_vis=0 而 cl_st_vis=2 时优先采用 cl_st_vis=2；并将非零槽位重新清 0 验证完整范围赋值 */
-    memset(fake_app_vis + G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE, 0,
-           (G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE + 16u) - G4MENU_APPFW_OFF_SILENT_MODE_VIS_BYTE);
-    fake_app_vis[G4MENU_APPFW_OFF_CL_ST_VIS_BYTE] = 2u;
+    /* 3. g4menu_hw_tables_inited 验证 + 越界哨兵字节不被误清 */
+    TEST_ASSERT(g4menu_hw_tables_inited == 1);
+    fake_app_vis[G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE + 8u] = 9u;
+    fake_app_vis[G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE + 26u] = 9u;
+    fake_app_vis[G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE + 3u] = 9u;
+    fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE + 3u] = 9u;
     g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 1);
-    TEST_ASSERT(g4menu_cokee_always_visible() == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE + 1u] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE + 2u] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE + 3u] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE + 1u] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_EFCS_VIS_BYTE + 2u] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE + 1u] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RWL_VIS_BYTE + 2u] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE + 1u] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE + 2u] == 2u);
-
-    for (size_t i = 0u; i <= 7u; i++) {
-        TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE + i] == 2u);
-    }
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE + 8u] == 0u);
-    for (size_t i = 0u; i <= 25u; i++) {
-        TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE + i] == 2u);
-    }
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE + 26u] == 0u);
-    for (size_t i = 0u; i <= 2u; i++) {
-        TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE + i] == 2u);
-        TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE + i] == 2u);
-    }
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE + 3u] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE + 3u] == 0u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE] == 2u);
-    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE] == 2u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_MODE_VIS_BYTE + 8u] == 9u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE + 26u] == 9u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE + 3u] == 9u);
+    TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE + 3u] == 9u);
     munmap(fake_app_vis, vis_sz);
 
     /* 4. 防止 "1/48" 触发 IntFormatter::format(1) 后跨控件污染下一页 ("2 Cokee") */
@@ -4334,10 +4340,12 @@ static void test_cokee_menu_stage3_cloning(void)
     TEST_ASSERT(g4menu_cloned_desc_liro[0x54u / 4u] == 0x44444444u);
     TEST_ASSERT(g4menu_cloned_desc_liro[0x58u / 4u] == 0x55555555u);
     TEST_ASSERT(g4menu_cloned_desc_liro[0x68u / 4u] == 0x22222222u);
+    TEST_ASSERT(g4menu_cloned_desc_liro[0x6cu / 4u] == 0x22222222u);
     TEST_ASSERT(g4menu_cloned_desc_liro[0x70u / 4u] == orig_desc[0x70u / 4u]);
     TEST_ASSERT(g4menu_cloned_opts_liro[0][0] == G4MENU_OPT_LIRO_ON && g4menu_cloned_opts_liro[0][1] == G4MENU_STRID_OPT_ON);
     TEST_ASSERT(g4menu_cloned_opts_liro[1][0] == G4MENU_OPT_LIRO_OFF && g4menu_cloned_opts_liro[1][1] == G4MENU_STRID_OPT_OFF);
     TEST_ASSERT(g4menu_cloned_opts_liro[0][0x5cu / 4u] == 0x22222222u && g4menu_cloned_opts_liro[1][0x5cu / 4u] == 0x22222222u);
+    TEST_ASSERT(g4menu_cloned_opts_liro[0][0x60u / 4u] == 0x22222222u && g4menu_cloned_opts_liro[1][0x60u / 4u] == 0x22222222u);
 
     /* (c) Cokee ops 回调与 notify_prop 通知验证 */
     s_mock_cokee_liro_en = 1;
@@ -4350,7 +4358,7 @@ static void test_cokee_menu_stage3_cloning(void)
     };
     g4menu_set_cokee_ops(&cops);
     g4menu_cokee_noop_seq();
-    TEST_ASSERT(g4menu_cokee_always_visible() == 1u);
+    TEST_ASSERT(g4menu_cokee_always_visible() == 0u);
     TEST_ASSERT(g4menu_cokee_liro_get() == G4MENU_OPT_LIRO_ON);
     g4menu_cokee_liro_set(G4MENU_OPT_LIRO_OFF);
     TEST_ASSERT(s_mock_cokee_liro_en == 0 && g4menu_cokee_liro_get() == G4MENU_OPT_LIRO_OFF);
@@ -5016,17 +5024,29 @@ static void test_phase01_port_fixes_and_enhancements(void)
     p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
     p4074[0x0d4u] = 0u; /* 拍照目标态 */
     p4074[0x482u] = 0xdeu; p4074[0x483u] = 0x40u; p4074[0x488u] = 1u;
-    p4074[0x567u + 2u] = 0x05u; p4074[0x567u + 3u] = 0x41u; p4074[0x56fu] = 1u;
+    p4074[0x4b0u + 2u] = 0xe3u; p4074[0x4b0u + 3u] = 0x40u; p4074[0x4b8u] = 0u;
+    p4074[0x567u + 2u] = 0x05u; p4074[0x567u + 3u] = 0x41u; p4074[0x56fu] = 2u; /* ZV-1M2 原生默认 2 严禁误锁静音 */
     p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
     g5_4074_fix_info_t info;
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, 0u, &info) == 1);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 0u, &info) == 1);
     TEST_ASSERT(info.target_is_movie == 0u && info.val_40de_before == 1u && info.val_40de_after == 0u);
-    TEST_ASSERT(p4074[0x488u] == 0u && p4074[0x331u] == 1u && p4074[0x56fu] == 0u);
+    TEST_ASSERT(info.val_4105 == 1u && info.val_40e3 == 0u && info.val_4099_after == 0u);
+    TEST_ASSERT(p4074[0x488u] == 0u && p4074[0x331u] == 0u && p4074[0x56fu] == 1u && p4074[0x4b8u] == 0u);
+
+    memset(p4074, 0, sizeof(p4074));
+    p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
+    p4074[0x0d4u] = 0u;
+    p4074[0x4b0u + 2u] = 0xe3u; p4074[0x4b0u + 3u] = 0x40u; p4074[0x4b8u] = 1u;
+    p4074[0x567u + 2u] = 0x05u; p4074[0x567u + 3u] = 0x41u; p4074[0x56fu] = 2u;
+    p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, 0u, &info) == 1);
+    TEST_ASSERT(p4074[0x331u] == 1u && p4074[0x56fu] == 0u && p4074[0x4b8u] == 0u);
 
     memset(p4074, 0, sizeof(p4074));
     p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
     p4074[0x0d4u] = 1u; /* 视频目标态 */
     p4074[0x482u] = 0xdeu; p4074[0x483u] = 0x40u; p4074[0x488u] = 1u;
+    p4074[0x4b0u + 2u] = 0xe3u; p4074[0x4b0u + 3u] = 0x40u; p4074[0x4b8u] = 0u;
     p4074[0x567u + 2u] = 0x05u; p4074[0x567u + 3u] = 0x41u; p4074[0x56fu] = 1u;
     p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
     TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 1u, &info) == 1);
@@ -6801,7 +6821,61 @@ int main(void)
     test_phase3_extras_and_lcd_cal();
     printf("[PASS 64] Phase 3 扩展特性 (LCD VPH 校色/34国语言/真实电量%%/20fps音效/SD逃生开关) 全部通过\n");
 
+    /* 65. 菜单解灰极性 (is_inhibited: 1->0) / 描述项回调 / 五表硬件判定 / 转盘标题映射 */
+    {
+        uint8_t fake_inh[0x7440u];
+        memset(fake_inh, 0, sizeof(fake_inh));
+        fake_inh[0x7400u + 0u] = 1u;
+        fake_inh[0x7400u + 1u] = 0u;
+        fake_inh[0x7400u + 2u] = 2u;
+        fake_inh[0x7400u + 3u] = 5u; /* 越界槽位 */
+        uint8_t prev = 0xffu;
+        TEST_ASSERT(g4menu_unlock_vis_entry((uintptr_t)fake_inh, 0x7400u, 2, &prev) == 1);
+        TEST_ASSERT(prev == 1u && fake_inh[0x7400u] == 0u && fake_inh[0x7401u] == 0u && fake_inh[0x7402u] == 0u);
+        TEST_ASSERT(fake_inh[0x7403u] == 5u);
+        TEST_ASSERT(g4menu_unlock_vis_entry((uintptr_t)fake_inh, 0x7400u, 2, &prev) == 0);
+        TEST_ASSERT(prev == 0u);
+
+        uint8_t desc[0x78u];
+        uint8_t opts[2u * 0x70u];
+        memset(desc, 0, sizeof(desc));
+        memset(opts, 0, sizeof(opts));
+        *(uint32_t *)(desc + 0x4cu) = 0x9999u;
+        *(uint32_t *)(desc + 0x68u) = 0x8888u;
+        *(uint32_t *)(desc + 0x6cu) = 0u;
+        *(uint32_t *)(opts + 0u * 0x70u + 0x04u) = 0x02001111u;
+        *(uint32_t *)(opts + 0u * 0x70u + 0x38u) = 0x7777u;
+        *(uint32_t *)(opts + 0u * 0x70u + 0x5cu) = 0x6666u;
+        *(uint32_t *)(opts + 0u * 0x70u + 0x60u) = 0x5555u;
+        *(uint32_t *)(opts + 1u * 0x70u + 0x04u) = G4MENU_DASH_RES_ID; /* 分隔线 */
+        *(uint32_t *)(opts + 1u * 0x70u + 0x5cu) = 0x4444u;
+        int par_p = 0, opt_p = 0;
+        TEST_ASSERT(g4menu_patch_desc_and_opts_inhibit(desc, opts, 2u, 0x1111u, 0x3333u, 1, 0, &par_p, &opt_p) > 0);
+        TEST_ASSERT(par_p == 1 && opt_p == 2);
+        TEST_ASSERT(desc[0x2bu] == 1u && desc[0x34u] == 1u && desc[0x2du] == 1u);
+        TEST_ASSERT(*(uint32_t *)(desc + 0x4cu) == 0x1111u && *(uint32_t *)(desc + 0x68u) == 0x3333u);
+        TEST_ASSERT(*(uint32_t *)(desc + 0x6cu) == 0u);
+        TEST_ASSERT(opts[0x1bu] == 1u && opts[0x24u] == 1u);
+        TEST_ASSERT(*(uint32_t *)(opts + 0x38u) == 0x1111u && *(uint32_t *)(opts + 0x5cu) == 0x3333u && *(uint32_t *)(opts + 0x60u) == 0x3333u);
+        TEST_ASSERT(*(uint32_t *)(opts + 1u * 0x70u + 0x5cu) == 0x4444u);
+
+        static const uint32_t k_en_ids[] = { 0x010cu, 0x010du, 0x010eu, 0x010fu, 0x0110u, 0x0114u, 0x0115u, 0x0118u };
+        for (size_t i = 0u; i < sizeof(k_en_ids) / sizeof(k_en_ids[0]); i++) {
+            TEST_ASSERT(g4menu_hw_target_vis(0u, k_en_ids[i]) == 1);
+        }
+        TEST_ASSERT(g4menu_hw_target_vis(0u, 0x02bcu) == 0 && g4menu_hw_target_vis(0u, 0x02ddu) == 0);
+        TEST_ASSERT(g4menu_hw_target_vis(0u, 0x0399u) == 0 && g4menu_hw_target_vis(0u, 0x03bau) == 0);
+        TEST_ASSERT(g4menu_hw_target_vis(0u, 0x0116u) == -1 && g4menu_hw_target_vis(0u, 0x0123u) == -1);
+        TEST_ASSERT(g4menu_hw_target_vis(0x0236u, 0x010fu) == -1);
+
+        for (uint32_t sid = 0x02ff2000u; sid < 0x02ff200au; sid++) {
+            const char *s = g4menu_lookup_custom_str(sid);
+            TEST_ASSERT(s != NULL && s[0] != '\0');
+        }
+    }
+    printf("[PASS 65] 菜单解灰极性 (is_inhibited 1->0) / 描述项回调 / 五表硬件解锁 / 转盘标题映射通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 64 项单元测试全部通过！===\n");
+    printf("=== 全部 65 项单元测试全部通过！===\n");
     return 0;
 }

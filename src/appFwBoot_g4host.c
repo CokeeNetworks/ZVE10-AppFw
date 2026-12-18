@@ -1364,6 +1364,13 @@ static inline uint8_t g5_effective_menu_silent_shutter(void)
     return (v == 2u) ? 1u : 0u;
 }
 
+static inline uint8_t g5_effective_menu_elec_shutter(void)
+{
+    uint8_t v = 0u; int from_kv = 0;
+    (void)g4backup_read_effective_bkid_u8(G4BACKUP_BKID_MENU_SHUTTER_TYPE, &v, &from_kv, 0u);
+    return g4menu_eval_elec_shutter(g_appfw_base, v, from_kv);
+}
+
 static inline int g5_pid_is_flash(uint16_t pid)
 {
     return (pid == 0x4021u || pid == 0x4024u || pid == 0x402cu || pid == 0x402du ||
@@ -1473,47 +1480,32 @@ static void g5_cokee_set_liro(int en)
 
 static void g5_cokee_set_hiplus(int en) { g4astra_cfg_set_cont_hi_plus(en); (void)g4astra_cfg_persist_key_to_internal("cont_hi_plus", en); }
 
+static void g5_inject_shutter_triplet(uint8_t w05, uint8_t w99, uint8_t we3)
+{
+    if (we3 != 0u) { (void)g5_inject_cam_pid_u8(0x4099u, w99); (void)g5_inject_cam_pid_u8(0x4105u, w05); (void)g5_inject_cam_pid_u8(0x40e3u, 1u); }
+    else           { (void)g5_inject_cam_pid_u8(0x40e3u, 0u);  (void)g5_inject_cam_pid_u8(0x4105u, w05); (void)g5_inject_cam_pid_u8(0x4099u, w99); }
+}
+
 static void g5_backup_write_cb(uint32_t id, uint16_t size, const uint8_t *data)
 {
     if (size < 1u || data == NULL) return;
+    uint8_t silent = (g4astra_cfg_get_silent_shutter() != 0 || access(SILENT_ON_PATH, F_OK) == 0 || g5_effective_menu_silent_shutter() != 0u) ? 1u : 0u;
     if (id == G4BACKUP_BKID_MENU_SILENT_SHUTTER_MODE) {
-        /* 静音模式菜单：OFF=1/INVALID=0 -> 0x40e3=0; ON=2 -> 0x40e3=1；按四代快门三元组同步 0x4105/0x4099/0x40e3 */
-        uint8_t silent_on = (data[0] == 2u) ? 1u : 0u;
         uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
-        g5_ipc_shutter_hw_triplet(g5_effective_efcs_setting(), silent_on, 0u, &w05, &w99, &we3);
-        logf_("G5_MENU_SILENT_WR: bkid=0x%08x val=%u -> (0x4105=%u, 0x4099=%u, 0x40e3=%u)",
-              id, (unsigned)data[0], (unsigned)w05, (unsigned)w99, (unsigned)we3);
-        if (we3 != 0u) {
-            (void)g5_inject_cam_pid_u8(0x4099u, w99);
-            (void)g5_inject_cam_pid_u8(0x4105u, w05);
-            (void)g5_inject_cam_pid_u8(0x40e3u, 1u);
-        } else {
-            (void)g5_inject_cam_pid_u8(0x40e3u, 0u);
-            (void)g5_inject_cam_pid_u8(0x4105u, w05);
-            (void)g5_inject_cam_pid_u8(0x4099u, w99);
-        }
+        g5_ipc_shutter_hw_triplet(g5_effective_efcs_setting(), (data[0] == 2u) ? 1u : 0u, 0u, &w05, &w99, &we3);
+        logf_("G5_MENU_SILENT_WR: bkid=0x%08x val=%u -> (0x4105=%u, 0x4099=%u, 0x40e3=%u)", id, (unsigned)data[0], (unsigned)w05, (unsigned)w99, (unsigned)we3);
+        g5_inject_shutter_triplet(w05, w99, we3);
     } else if (id == G4BACKUP_BKID_MENU_FRONT_E_SHUTTER_MODE) {
-        /* 电子前帘快门菜单 (0x02cf00f8)：ON(2)->efcs_on=1(0x4099=0)；OFF(1)/0->efcs_on=0(0x4099=1) */
-        uint8_t efcs_on = (data[0] == 2u) ? 1u : 0u;
-        uint8_t silent = (g4astra_cfg_get_silent_shutter() != 0 || access(SILENT_ON_PATH, F_OK) == 0 ||
-                          g5_effective_menu_silent_shutter() != 0u) ? 1u : 0u;
         uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
-        g5_ipc_shutter_hw_triplet(efcs_on, silent, 0u, &w05, &w99, &we3);
-        logf_("G5_MENU_EFCS_WR: bkid=0x%08x val=%u -> 0x4099=%u (0x4105=%u 0x40e3=%u)",
-              id, (unsigned)data[0], (unsigned)w99, (unsigned)w05, (unsigned)we3);
+        g5_ipc_shutter_hw_triplet((data[0] == 2u) ? 1u : 0u, silent, 0u, &w05, &w99, &we3);
+        logf_("G5_MENU_EFCS_WR: bkid=0x%08x val=%u -> 0x4099=%u (0x4105=%u 0x40e3=%u)", id, (unsigned)data[0], (unsigned)w99, (unsigned)w05, (unsigned)we3);
         (void)g5_inject_cam_pid_u8(0x4099u, w99);
         (void)g5_inject_cam_pid_u8(0x4105u, w05);
     } else if (id == G4BACKUP_BKID_MENU_SHUTTER_TYPE) {
-        /* 快门类型菜单 (0x02cf014d)：按四代三元组对齐 0x4105/0x4099/0x40e3 */
-        uint8_t silent = (g4astra_cfg_get_silent_shutter() != 0 || access(SILENT_ON_PATH, F_OK) == 0 ||
-                          g5_effective_menu_silent_shutter() != 0u) ? 1u : 0u;
         uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
         g5_ipc_shutter_hw_triplet(g5_effective_efcs_setting(), silent, data[0], &w05, &w99, &we3);
-        logf_("G5_MENU_SHUTTER_TYPE_WR: bkid=0x%08x val=%u -> 0x4105=%u (0x4099=%u 0x40e3=%u)",
-              id, (unsigned)data[0], (unsigned)w05, (unsigned)w99, (unsigned)we3);
-        (void)g5_inject_cam_pid_u8(0x40e3u, we3);
-        (void)g5_inject_cam_pid_u8(0x4105u, w05);
-        (void)g5_inject_cam_pid_u8(0x4099u, w99);
+        logf_("G5_MENU_SHUTTER_TYPE_WR: bkid=0x%08x val=%u -> 0x4105=%u (0x4099=%u 0x40e3=%u)", id, (unsigned)data[0], (unsigned)w05, (unsigned)w99, (unsigned)we3);
+        g5_inject_shutter_triplet(w05, w99, we3);
     } else if (id == G4BACKUP_BKID_RELEASE_WO_LENS) {
         logf_("G5_MENU_RWL_WR: bkid=0x%08x val=%u", id, (unsigned)data[0]);
     } else if (id == G4BACKUP_BKID_SETTING_ANTI_FLICKER_SHOOT) {
@@ -1573,7 +1565,8 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
             uint8_t menu_silent = g5_effective_menu_silent_shutter();
             uint8_t want_silent = (g4astra_cfg_get_silent_shutter() != 0 ||
                                    access(SILENT_ON_PATH, F_OK) == 0 ||
-                                   menu_silent != 0u) ? 1u : 0u;
+                                   menu_silent != 0u ||
+                                   g5_effective_menu_elec_shutter() != 0u) ? 1u : 0u;
             /* 截断尾部前先从五代原包采集 8 项创意外观微调滑块 */
             g4isp_capture_sliders_from_4074(msg_rw, msz);
             g5_4074_fix_info_t info;
