@@ -325,6 +325,9 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
         "0x0197db0cu",
         "0x0200ffe8u",
         "0x0200ffe9u",
+        "g4menu_apply_ui60fps",
+        "0x4b0u",
+        "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceFU",
     ):
         assert tok in menu_src
 

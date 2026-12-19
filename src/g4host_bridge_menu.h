@@ -922,6 +922,40 @@ static inline int g4menu_install_fl23_look_ui(uintptr_t app_base)
 static inline void g4menu_install_pixel_mapping_guard(uintptr_t app_base);
 static inline void g4menu_install_cokee_tab0(uintptr_t app_base, uintptr_t ob5_base);
 
+/* UI 60fps: 5代 libOb5 的 WidgetSystem 帧步进字段在 [ws+0x4b0] (sys_getFrameStep 返回 (v+1)&0xff)；
+ * 设 0 = 每帧步进 1 (60fps)。概念参考 A6400-Extra-Menu 的 PerfFix（其 +0x480）。 */
+static uint32_t g4menu_ui60fps_logs = 0u;
+static inline void g4menu_apply_ui60fps(void *h_ob5)
+{
+#if UINTPTR_MAX == 0xffffffffu
+    typedef void *(*g4menu_ws_get_instance_fn_t)(void);
+    if (h_ob5 == NULL) {
+        return;
+    }
+    g4menu_ws_get_instance_fn_t get_inst = (g4menu_ws_get_instance_fn_t)g4menu_resolve_sym(
+        h_ob5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceFU", NULL);
+    if (get_inst == NULL) {
+        logf_("G4_MENU_WARN: UI60FPS WidgetSystem::sys_getInstance 未找到");
+        return;
+    }
+    void *ws = get_inst();
+    if (ws == NULL) {
+        logf_("G4_MENU_WARN: UI60FPS WidgetSystem 实例为空");
+        return;
+    }
+    volatile uint32_t *step = (volatile uint32_t *)((uintptr_t)ws + 0x4b0u);
+    uint32_t prev = *step;
+    if (prev != 0u) {
+        *step = 0u;
+        if (__atomic_add_fetch(&g4menu_ui60fps_logs, 1u, __ATOMIC_RELAXED) <= 2u) {
+            logf_("G4_MENU: UI60FPS WidgetSystem frame step %u -> 0 (60fps)", (unsigned)prev);
+        }
+    }
+#else
+    (void)h_ob5;
+#endif
+}
+
 static inline void g4menu_install_hooks(uintptr_t app_base, uintptr_t ob5_base)
 {
     if (app_base == 0u) {
@@ -958,6 +992,8 @@ static inline void g4menu_install_hooks(uintptr_t app_base, uintptr_t ob5_base)
         g4menu_orig_text_sprite_set_dict = (g4menu_text_sprite_set_dict_fn_t)g4menu_resolve_sym(
             h_ob5, G4MENU_SYM_TEXT_SPRITE_SET_DICT, NULL);
     }
+
+    g4menu_apply_ui60fps(h_ob5);
 
     if (h_ob5 != NULL) {
         dlclose(h_ob5);
