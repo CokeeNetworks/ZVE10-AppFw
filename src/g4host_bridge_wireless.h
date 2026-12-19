@@ -1476,6 +1476,7 @@ static int g4wls_hook_snprintf(char *buf, size_t sz, const char *fmt, ...)
 
 static inline void rl_r65_install_sm_remote(uintptr_t app_base);
 static inline void rl_r62_install_net_menu(uintptr_t app_base);
+static inline void rl_r76_install_hw_menu(uintptr_t app_base);
 static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 {
     if (__atomic_exchange_n(&g4wls_hooks_inited, 1, __ATOMIC_ACQ_REL) != 0) {
@@ -1649,6 +1650,7 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 
     rl_r65_install_sm_remote(app_base);
     rl_r62_install_net_menu(app_base);
+    rl_r76_install_hw_menu(app_base);
 
     logf_("G4WLS_INIT: wifi5g=%d ble_u0=%d sync=%p reg_cb=%p valloc=%p dyn=%p wait=%d btc=(%d,%d) prm1038=%d rem=(%d,%d) band_txt=%d/2 relro=%d/9",
           enable_wifi_5ghz, g4wls_get_ble_spoof_u0(), (void *)g4wls_orig_sync,
@@ -1692,7 +1694,7 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 static inline int  rl_r61_bind_band_func_desc(uintptr_t app_base, uintptr_t fptr) { (void)app_base; (void)fptr; return 0; }
 static inline void rl_r61_force_band_model_enable(void) {}
 static inline int  rl_r64_sync_mymenu_maps(uintptr_t app_base);
-static inline int  rl_r76_sync_hw_menu_maps(uintptr_t app_base) { (void)app_base; return 0; }
+static inline int  rl_r76_sync_hw_menu_maps(uintptr_t app_base);
 #include "astra_ramlive_r62_net_menu.h"
 #ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER2
 #undef ZVE10_RAMLIVE
@@ -1727,7 +1729,7 @@ static inline int  rl_r72_lut_apply_now(void) { return 0; }
 static inline void rl_r72_scan_lut_packs(void) {}
 static inline void rl_r74_reset_minss_default(void) {}
 static inline int  rl_r74_sync_minss_maps(uintptr_t a, int q) { (void)a; (void)q; return 0; }
-static inline const char *rl_r76_lookup_str(uint32_t id) { (void)id; return ""; }
+static inline const char *rl_r76_lookup_str(uint32_t id);
 static inline void rl_r70_mark_cfg_dirty(void) {}
 #ifndef ZVE10_RAMLIVE
 #define ZVE10_RAMLIVE 1
@@ -1737,5 +1739,19 @@ static inline void rl_r70_mark_cfg_dirty(void) {}
 #ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER3
 #undef ZVE10_RAMLIVE
 #undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER3
+#endif
+#endif
+
+/* ==== hgong r76_hw_menu + r76_dial: 106项原生隐藏菜单 + 双编码器/我的转盘 ==== */
+#ifndef G4WLS_HGONG_R76_INCLUDED
+#define G4WLS_HGONG_R76_INCLUDED
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER4 1
+#endif
+#include "astra_ramlive_r76_hw_menu.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER4
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER4
 #endif
 #endif
