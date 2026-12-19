@@ -29,6 +29,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <setjmp.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -1730,7 +1731,6 @@ static inline int32_t rl_r40_round(double v) { return (v >= 0.0) ? (int32_t)(v +
 static inline void rl_r40_cal_apply_now(void) {}
 static inline void rl_r74_reset_minss_default(void) {}
 static inline int  rl_r74_sync_minss_maps(uintptr_t a, int q) { (void)a; (void)q; return 0; }
-static inline void rl_r70_mark_cfg_dirty(void) {}
 
 /* ==== hgong r72_lut + r38_og + r72_hires_tbl ==== */
 #ifndef G4WLS_HGONG_R72_INCLUDED
@@ -1865,5 +1865,31 @@ static volatile uint32_t g_rl_r38_panel_open = 0u;
 #ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER7
 #undef ZVE10_RAMLIVE
 #undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER7
+#endif
+#endif
+
+/* r70 依赖桩 */
+static volatile uint32_t g_g4usb_msc_unmounted = 0u;
+static volatile long g_rl_plugin_sb_tid = 0;
+static volatile int  g_rl_plugin_sb_sig = 0;
+static sigjmp_buf    g_rl_plugin_sb_jmp;
+static volatile uint32_t g_real_drawfb_done_cnt;
+static volatile uint32_t g_rl_r28_start_cnt = 0u, g_rl_r28_stop_cnt = 0u;
+static inline int  rl_r74_get_minss_val(void) { return 0; }
+static inline int  rl_r74_get_minss_auto(void) { return 0; }
+static inline void rl_r74_apply_minss(int v, int a) { (void)v; (void)a; }
+static inline int  rl_r78_is_phys_card_present(int force_probe) { (void)force_probe; return 1; }
+
+/* ==== hgong r70_sdcore / r70_seed SD资产调度 ==== */
+#ifndef G4WLS_HGONG_R70_INCLUDED
+#define G4WLS_HGONG_R70_INCLUDED
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER10 1
+#endif
+#include "astra_ramlive_r70_sdcore.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER10
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER10
 #endif
 #endif
