@@ -457,6 +457,40 @@ static inline uintptr_t g4hook_find_module_base(const char *name)
     return found;
 }
 
+/* 实时无缓存模块基址查询（用于 libOnDemandLoader 可卸载/重载的无线/蓝牙/PTP 动态库） */
+static inline uintptr_t g4hook_find_module_base_live(const char *name)
+{
+    if (!name || name[0] == '\0') {
+        return 0u;
+    }
+
+    char exe_copy[256];
+    pthread_mutex_lock(&g4hook_mod_cache_lock);
+    if (!g4hook_self_exe_loaded) {
+        ssize_t n = readlink("/proc/self/exe", g4hook_self_exe, sizeof(g4hook_self_exe) - 1u);
+        if (n > 0) {
+            g4hook_self_exe[n] = '\0';
+        } else {
+            g4hook_self_exe[0] = '\0';
+        }
+        g4hook_self_exe_loaded = 1;
+    }
+    memcpy(exe_copy, g4hook_self_exe, sizeof(exe_copy));
+    pthread_mutex_unlock(&g4hook_mod_cache_lock);
+
+    g4hook_dl_iter_ctx_t ctx;
+    ctx.query = name;
+    ctx.self_exe = exe_copy;
+    ctx.out_base = 0u;
+    (void)dl_iterate_phdr(g4hook_dl_phdr_cb, &ctx);
+
+    uintptr_t found = ctx.out_base;
+    if (found == 0u) {
+        found = g4hook_find_module_base_maps_fallback(name);
+    }
+    return found;
+}
+
 /* ========================================================================= */
 /* 运行时 ELF .rel.plt 动态 GOT 槽位解析器 (兼容 FW 2.01 / FW 2.03 偏移差异)  */
 /* ========================================================================= */

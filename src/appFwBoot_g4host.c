@@ -4184,6 +4184,7 @@ static void g5_hook_mpr_power_off(const void *in, uint32_t *out_err)
     uint32_t now_ms = (uint32_t)g5_msec_now();
     __atomic_store_n(&g_poweroff_seq_ts_ms, (now_ms == 0u) ? 1u : now_ms, __ATOMIC_RELEASE);
     __atomic_store_n(&g_in_poweroff_seq, 1, __ATOMIC_RELEASE);
+    g4pwr_set_poweroff_active(1, g5_msec_now());
     int fl = g4backup_flush_if_dirty();
     if (out_err) {
         *out_err = 0u;
@@ -4231,6 +4232,7 @@ static void g5_hook_mpr_power_on(const void *in, uint32_t *out_err)
 {
     __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
+    g4pwr_set_poweroff_active(0, g5_msec_now());
     uint32_t in0 = 0u;
     uint32_t in1 = 0u;
     if (in != NULL) {
@@ -4249,6 +4251,7 @@ static void g5_hook_seq_power_on_run(void *self)
 {
     __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
+    g4pwr_set_poweroff_active(0, g5_msec_now());
     uint8_t  f100 = 0u;
     uint32_t f104 = 0u;
     uint32_t f108 = 0u;
@@ -4577,6 +4580,7 @@ static int g5_hook_im_write_power_state(int is_warm)
     int rc = g_orig_im_write_power_state ? g_orig_im_write_power_state(req_warm) : -1;
     __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
+    g4pwr_set_poweroff_active(0, g5_msec_now());
     char bm_post[32];
     g5_read_upm_bootmode(bm_post, sizeof(bm_post));
     logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) EXIT (唤醒返回或失败) -> rc=%d bootmode=%s",

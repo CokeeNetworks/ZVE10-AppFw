@@ -196,11 +196,11 @@ static inline void *g4usb_make_thumb_trampoline_8(uintptr_t va, void *hook_fn, c
 #endif
 }
 
-/* 动态获取模块加载基址 (已引入 g4host_core_hook.h 时走 dl_iterate_phdr 缓存) */
+/* 动态获取模块加载基址 (实时无缓存查询，兼容 libOnDemandLoader 卸载/重载后基址变化) */
 static inline uintptr_t g4usb_get_module_base(const char *name)
 {
 #ifdef G4HOST_CORE_HOOK_H
-    return g4hook_find_module_base(name);
+    return g4hook_find_module_base_live(name);
 #else
     FILE *fp = fopen("/proc/self/maps", "r");
     if (!fp) return 0;
@@ -763,6 +763,8 @@ static int                    g_g4usb_ptp_mtp_hooked      = 0;
 static int                    g_g4usb_ptp_ptpctrl_hooked  = 0;
 static int                    g_g4usb_ble_adv_hooked      = 0;
 static int                    g_g4usb_ble_btcore_hooked   = 0;
+static uintptr_t              g_g4usb_ble_adv_base        = 0u;
+static uintptr_t              g_g4usb_ble_btcore_base     = 0u;
 static volatile uint32_t      g_g4usb_ptp_spoof_logs     = 0u;
 static volatile uint32_t      g_g4usb_ble_spoof_logs     = 0u;
 static volatile uint32_t      g_g4usb_ble_pass_logs      = 0u;
@@ -810,6 +812,8 @@ static inline void g4usb_reset_ptp_spoof_for_test(void)
     g_g4usb_ptp_ptpctrl_hooked = 0;
     g_g4usb_ble_adv_hooked = 0;
     g_g4usb_ble_btcore_hooked = 0;
+    g_g4usb_ble_adv_base = 0u;
+    g_g4usb_ble_btcore_base = 0u;
     g4usb_orig_ptp_put_str = NULL;
     g4usb_orig_mrpw_read_backup = NULL;
     g4usb_orig_mtp_read_backup = NULL;
@@ -1214,7 +1218,7 @@ static inline void g4usb_ble_install_for_base(uintptr_t ble_base)
         return;
     }
     pthread_mutex_lock(&g_g4usb_ptp_spoof_mu);
-    if (!g_g4usb_ble_adv_hooked) {
+    if (!g_g4usb_ble_adv_hooked || g_g4usb_ble_adv_base != ble_base) {
         int mock_mode = (g4usb_ptp_got_hook_cb != NULL);
         if (!mock_mode && !g4usb_orig_ble_set_adv_data) {
             g4usb_orig_ble_set_adv_data = (g4usb_ble_set_adv_fn_t)g4usb_ptp_resolve_sym(
@@ -1233,6 +1237,7 @@ static inline void g4usb_ble_install_for_base(uintptr_t ble_base)
             g4usb_ptp_apply_got_slot(ble_base, off,
                                      (void *)g4usb_hook_ble_set_adv_data,
                                      "libInfraBluetoothLowEnergy.so GOT[pvtCoreDmSetConfigAdvData]");
+            g_g4usb_ble_adv_base = ble_base;
             g_g4usb_ble_adv_hooked = 1;
             logf_("G4BLE_ADV_SPOOF: 已挂载 libInfraBluetoothLowEnergy.so (base=0x%lx, got_off=0x%lx, pair_sym=%d)",
                   (unsigned long)ble_base, (unsigned long)off, g4usb_ble_set_pairing_enable != NULL ? 1 : 0);
@@ -1250,7 +1255,7 @@ static inline void g4usb_ble_btcore_install_for_base(uintptr_t btcore_base)
         return;
     }
     pthread_mutex_lock(&g_g4usb_ptp_spoof_mu);
-    if (!g_g4usb_ble_btcore_hooked) {
+    if (!g_g4usb_ble_btcore_hooked || g_g4usb_ble_btcore_base != btcore_base) {
         int mock_mode = (g4usb_ptp_got_hook_cb != NULL);
         if (!mock_mode && !g4usb_orig_bsa_dm_set_config) {
             g4usb_orig_bsa_dm_set_config = (g4usb_bsa_dm_set_config_fn_t)g4usb_ptp_resolve_sym(
@@ -1266,6 +1271,7 @@ static inline void g4usb_ble_btcore_install_for_base(uintptr_t btcore_base)
             g4usb_ptp_apply_got_slot(btcore_base, off,
                                      (void *)g4usb_hook_ble_bsa_set_config,
                                      "libInfraBluetoothCore.so GOT[BSA_DmSetConfig]");
+            g_g4usb_ble_btcore_base = btcore_base;
             g_g4usb_ble_btcore_hooked = 1;
             logf_("G4BLE_BSA_SPOOF: 已挂载 libInfraBluetoothCore.so (base=0x%lx, got_off=0x%lx, orig=%p)",
                   (unsigned long)btcore_base, (unsigned long)off, (void *)g4usb_orig_bsa_dm_set_config);
@@ -1282,19 +1288,19 @@ static inline void g4usb_try_install_ble_adv_spoof_hook(void)
     if (!g_g4usb_real_host_ready) {
         return;
     }
-    if (__atomic_load_n(&g_g4usb_ble_btcore_hooked, __ATOMIC_RELAXED) == 0) {
-        uintptr_t c_base = g4usb_get_module_base("libInfraBluetoothCore.so");
-        if (c_base != 0u) {
-            g4usb_ble_btcore_install_for_base(c_base);
-        }
-    }
-    if (__atomic_load_n(&g_g4usb_ble_adv_hooked, __ATOMIC_RELAXED) != 0) {
-        return;
+    uintptr_t c_base = g4usb_get_module_base("libInfraBluetoothCore.so");
+    if (c_base != 0u &&
+        (__atomic_load_n(&g_g4usb_ble_btcore_hooked, __ATOMIC_RELAXED) == 0 ||
+         __atomic_load_n(&g_g4usb_ble_btcore_base, __ATOMIC_RELAXED) != c_base)) {
+        g4usb_ble_btcore_install_for_base(c_base);
     }
     uintptr_t b_base = g4usb_get_module_base("libInfraBluetoothLowEnergy.so");
     if (b_base != 0u) {
-        g4usb_ble_install_for_base(b_base);
-    } else {
+        if (__atomic_load_n(&g_g4usb_ble_adv_hooked, __ATOMIC_RELAXED) == 0 ||
+            __atomic_load_n(&g_g4usb_ble_adv_base, __ATOMIC_RELAXED) != b_base) {
+            g4usb_ble_install_for_base(b_base);
+        }
+    } else if (__atomic_load_n(&g_g4usb_ble_adv_hooked, __ATOMIC_RELAXED) == 0) {
         uint32_t wc = __atomic_add_fetch(&g_g4usb_ble_wait_logs, 1u, __ATOMIC_RELAXED);
         if (wc <= 4u) {
             logf_("G4BLE_ADV_SPOOF_WAIT: libInfraBluetoothLowEnergy.so 未在 /proc/self/maps 中 (#%u)", wc);

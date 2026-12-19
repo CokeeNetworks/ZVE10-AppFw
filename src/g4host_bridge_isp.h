@@ -1390,9 +1390,24 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
 typedef void (*g4isp_set_color_mode_i_fn_t)(uint32_t style_plus, uint32_t look_opt, uint8_t *out_msg);
 static g4isp_set_color_mode_i_fn_t g_orig_g4isp_set_color_mode_i = NULL;
 
+static inline int g4isp_resolve_fl23_color_mode_wire(uint32_t style_plus, uint32_t look_opt, uint8_t *out_wire)
+{
+    if (style_plus == 0x10u || out_wire == NULL) {
+        return 0;
+    }
+    if (look_opt == 10u || (style_plus == 0x0eu && look_opt == 0u)) {
+        *out_wire = (uint8_t)G4ISP_G5_WIRE_FL2;
+        return 1;
+    }
+    if (look_opt == 11u || (style_plus == 0x0fu && look_opt == 0u)) {
+        *out_wire = (uint8_t)G4ISP_G5_WIRE_FL3;
+        return 1;
+    }
+    return 0;
+}
+
 static void g4isp_hook_set_color_mode_i(uint32_t style_plus, uint32_t look_opt, uint8_t *out_msg) {
-    if (style_plus != 0x10u && out_msg != NULL && (look_opt == 10u || look_opt == 11u)) {
-        *out_msg = (look_opt == 10u) ? (uint8_t)G4ISP_G5_WIRE_FL2 : (uint8_t)G4ISP_G5_WIRE_FL3;
+    if (g4isp_resolve_fl23_color_mode_wire(style_plus, look_opt, out_msg) != 0) {
         return;
     }
     if (g_orig_g4isp_set_color_mode_i != NULL) {

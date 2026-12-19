@@ -51,6 +51,13 @@ def test_phase3_wiring_present():
     for key in ("battery_pct", "lcd_cal_preset", "lcd_cal_temp", "ASTRA_SAFE", "ASTRA_RESET"):
         assert key in cfg
 
+    extras = (SRC_DIR / "g4host_bridge_extras.h").read_text(encoding="utf-8")
+    assert "g4menu_patch_iso_ui_masks" in extras
+    assert "g4menu_install_fl23_look_ui" in extras
+
+    batt = (SRC_DIR / "g4host_bridge_batt.h").read_text(encoding="utf-8")
+    assert "g4batt_extract_upm_pct" in batt
+
 
 def test_cn_font_wicon_tool_smoke():
     tool_path = ROOT / "tools" / "build" / "build_cn_font_wicon.py"

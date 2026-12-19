@@ -104,6 +104,10 @@ static inline void g4extras_install_hooks(
     g4lang_install_hooks(app_base);
     g4batt_install_hooks(app_base, enable_batt_pct);
     g4cal_set_config((uint32_t)lcd_preset, (int32_t)lcd_temp);
+#ifdef G4HOST_BRIDGE_MENU_H
+    (void)g4menu_patch_iso_ui_masks(app_base);
+    (void)g4menu_install_fl23_look_ui(app_base);
+#endif
 }
 
 #endif /* G4HOST_BRIDGE_EXTRAS_H */

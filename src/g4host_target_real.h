@@ -386,8 +386,11 @@ static void g4_handoff_real_device(void)
 #endif /* !ZVE10_USB_SANDBOX */
 
 static void * volatile g_real_g5_in_obj = NULL;
+static volatile int    g_poweroff_pending_before_main = 0;
+static volatile int    g_boot_power_sw_checked = 0;
 #ifndef ZVE10_USB_SANDBOX
 static int g5_inject_raw_infra_event(uint32_t raw_code, int32_t status, uint32_t prev_status);
+static void g5_trigger_poweroff_bridge(uint32_t prev_st, const char *reason);
 #endif
 
 static void real_ob5_draw_framebuffer(void *ge)
@@ -403,6 +406,26 @@ static void real_ob5_draw_framebuffer(void *ge)
     g4sched_on_frame_drawn(done);
     g4cal_poll_frame_tick(done, g5_msec_now());
 #ifndef ZVE10_USB_SANDBOX
+    if (done >= 3u && g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
+        if (__atomic_exchange_n(&g_poweroff_pending_before_main, 0, __ATOMIC_ACQ_REL) != 0) {
+            g5_trigger_poweroff_bridge(0u, "deferred_boot_01d2");
+        } else if (__atomic_exchange_n(&g_boot_power_sw_checked, 1, __ATOMIC_ACQ_REL) == 0 &&
+                   g4pwr_get_ev_status != NULL && g_real_g5_in_obj != NULL) {
+            uint8_t off_buf[64], on_buf[64];
+            memset(off_buf, 0, sizeof(off_buf));
+            memset(on_buf, 0, sizeof(on_buf));
+            int off_rc = g4pwr_get_ev_status(g_real_g5_in_obj, 0, 0x01d2, off_buf);
+            int on_rc  = g4pwr_get_ev_status(g_real_g5_in_obj, 0, 0x01d1, on_buf);
+            const g4pwr_infra_ev_layout_t *off_ev = (const g4pwr_infra_ev_layout_t *)off_buf;
+            const g4pwr_infra_ev_layout_t *on_ev  = (const g4pwr_infra_ev_layout_t *)on_buf;
+            logf_("G5_BOOT_PWR_SW_CHECK: off_rc=%d off_st=%d on_rc=%d on_st=%d",
+                  off_rc, (int)off_ev->status, on_rc, (int)on_ev->status);
+            if ((off_rc == 0 || off_rc == 1) && off_ev->status == 1 &&
+                (on_rc == 0 || on_rc == 1) && on_ev->status == 0) {
+                g5_trigger_poweroff_bridge(0u, "boot_switch_already_off");
+            }
+        }
+    }
     g4pwr_poll_wake_orient_tick(done, g4ui60_get_cur_scr(), g5_msec_now(),
                                 g_real_g5_in_obj, g5_inject_raw_infra_event);
 #endif
@@ -849,22 +872,39 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
     }
 
     /* ZV-E10 二段电源拨片 OFF (0x01d2): 异步交由工作线程刷盘 KV 并发送 0x0002 st=1->0，避免在输入回调内阻塞休眠 */
-    if (ev->event_code == 0x01d2u && ev->status == 1 && ev->prev_status != 1u &&
-        g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
-        if (__atomic_exchange_n(&g_poweroff_pulse_inflight, 1, __ATOMIC_ACQ_REL) == 0) {
-            logf_("G5_IN_POWER_OFF_BRIDGE: 检测到电源拨片拨至 OFF (0x01d2 st=1 prev=%u)，异步唤醒 poweroff_pulse 注入 KEY_TACT_POWER (0x0002)",
+    if (ev->event_code == 0x01d1u && ev->status == 1 && ev->prev_status != 1u) {
+        __atomic_store_n(&g_poweroff_pending_before_main, 0, __ATOMIC_RELEASE);
+        g4pwr_set_poweroff_active(0, g5_msec_now());
+    }
+    if (ev->event_code == 0x01d2u && ev->status == 1 && ev->prev_status != 1u) {
+        if (g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
+            g5_trigger_poweroff_bridge(ev->prev_status, "edge_01d2");
+        } else {
+            __atomic_store_n(&g_poweroff_pending_before_main, 1, __ATOMIC_RELEASE);
+            logf_("G5_IN_POWER_OFF_DEFER: 启动期检测到电源拨片 OFF (0x01d2 st=1 prev=%u)，待进入主循环后关机",
                   ev->prev_status);
-            if (spawn(g5_poweroff_pulse_thread, 64u * 1024u, "poweroff_pulse") != 0) {
-                __atomic_store_n(&g_poweroff_pulse_inflight, 0, __ATOMIC_RELEASE);
-                if (g5_inject_raw_infra_event(0x0002u, 1, 0u) == 0) {
-                    g5_inject_raw_infra_event(0x0002u, 0, 1u);
-                } else {
-                    g5_send_internal_event(0x020f0005u);
-                }
+        }
+    }
+}
+
+#ifndef ZVE10_USB_SANDBOX
+static void g5_trigger_poweroff_bridge(uint32_t prev_st, const char *reason)
+{
+    g4pwr_set_poweroff_active(1, g5_msec_now());
+    if (__atomic_exchange_n(&g_poweroff_pulse_inflight, 1, __ATOMIC_ACQ_REL) == 0) {
+        logf_("G5_IN_POWER_OFF_BRIDGE [%s]: 触发关机桥接 (prev=%u)，异步唤醒 poweroff_pulse 注入 KEY_TACT_POWER (0x0002)",
+              reason ? reason : "?", prev_st);
+        if (spawn(g5_poweroff_pulse_thread, 64u * 1024u, "poweroff_pulse") != 0) {
+            __atomic_store_n(&g_poweroff_pulse_inflight, 0, __ATOMIC_RELEASE);
+            if (g5_inject_raw_infra_event(0x0002u, 1, 0u) == 0) {
+                g5_inject_raw_infra_event(0x0002u, 0, 1u);
+            } else {
+                g5_send_internal_event(0x020f0005u);
             }
         }
     }
 }
+#endif
 
 static void g5_init_real_g5_input_probe(uintptr_t ob5_base)
 {

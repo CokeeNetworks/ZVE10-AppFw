@@ -61,12 +61,28 @@ def test_phase2_wireless_preserves_creators_app_and_ptp_spoof():
         "0x0377b62cu",
         "0x0377b578u",
         "0x01690472u",
-        "0x082fa9c0u",
         "0x013e0012u",
         "0x013e0013u",
         "G4WLS_MAX_BK_VAL_SZ",
+        "g4hook_find_module_base_live",
+        "g4wls_log_remocon_req",
     ):
         assert required in wls
+    wls_code = _strip_c_comments(wls)
+    assert "G4WLS_CCPF_INIT_FLAG_OFF" not in wls_code, "must not force CCPF init flag 0x082fa9c0=1"
+    assert "g4wls_fixup_remocon_if_mac" not in wls_code, "must not mutate StartRemocon struct pointer fields"
+
+
+def test_phase2_optics_and_menu_iso_unlock():
+    optics = (SRC_DIR / "g4host_bridge_optics.h").read_text(encoding="utf-8")
+    assert "0x01f4b3ccu" in optics
+    assert "0x07460aa0u" in optics
+    assert "g4optics_hook_still_iso_range_max" in optics
+
+    menu = (SRC_DIR / "g4host_bridge_menu.h").read_text(encoding="utf-8")
+    assert "0x038dcf34u" in menu
+    assert "0x039379a8u" in menu
+    assert "g4menu_patch_iso_ui_masks" in menu
 
 
 def test_phase2_config_and_boot_wiring():
@@ -84,6 +100,11 @@ def test_phase2_config_and_boot_wiring():
 def test_menu_inhibit_fix_and_no_duplicate_upm_hook():
     pwrsave = _strip_c_comments((SRC_DIR / "g4host_bridge_pwrsave.h").read_text(encoding="utf-8"))
     assert "0x02b1e450" not in pwrsave, "pwrsave.h must not duplicate usb.h hook at 0x02b1e450"
+    assert "m1 == 4u || lv == 0u || lv >= 4u" not in pwrsave, (
+        "pwrsave.h must not clamp legal m1==4 / lv==4 down to disp_only"
+    )
+    assert "g4pwr_set_poweroff_active" in pwrsave
+    assert "g4pwr_sanitize_cb_pwrsave_msg" in pwrsave
 
     menu = (SRC_DIR / "g4host_bridge_menu.h").read_text(encoding="utf-8")
     for tok in (

@@ -456,6 +456,26 @@ static inline int g4backup_get_virtual_default_locked(uint32_t id, uint8_t out_v
     return 0;
 }
 
+static inline int g4backup_upgrade_legacy_fl23_zero_byte(uint32_t id, uint8_t *val)
+{
+    if (g4backup_enable_cokee_mymenu_default == 0 || val == NULL || *val != 0u) {
+        return 0;
+    }
+    if (id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_14 ||
+        id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_14 ||
+        id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_MOVIE_14) {
+        *val = (uint8_t)G4BACKUP_CREATIVE_LOOK_VAL_FL2;
+        return 1;
+    }
+    if (id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_15 ||
+        id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_15 ||
+        id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_MOVIE_15) {
+        *val = (uint8_t)G4BACKUP_CREATIVE_LOOK_VAL_FL3;
+        return 1;
+    }
+    return 0;
+}
+
 static inline int g4backup_get_virtual_default_byte_locked(uint32_t id, uint8_t *out_val)
 {
     uint8_t buf[4] = {0, 0, 0, 0};
@@ -1268,6 +1288,9 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                 if (e != NULL) {
                     uint32_t cpy = (e->size < it->size) ? (uint32_t)e->size : it->size;
                     memcpy(it->buf, g4backup_entry_data_const(e), cpy);
+                    if (cpy > 0u) {
+                        (void)g4backup_upgrade_legacy_fl23_zero_byte(it->id, (uint8_t *)it->buf);
+                    }
                     applied++;
                 } else {
                     uint8_t def_buf[4] = {0, 0, 0, 0};
@@ -1330,6 +1353,9 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                     memset(bufs[i], 0, sizes[i]);
                 }
                 memcpy(bufs[i], g4backup_entry_data_const(e), cpy);
+                if (cpy > 0u) {
+                    (void)g4backup_upgrade_legacy_fl23_zero_byte(ids[i], (uint8_t *)bufs[i]);
+                }
             } else {
                 uint8_t def_buf[4] = {0, 0, 0, 0};
                 uint16_t def_sz = 0u;
@@ -1414,6 +1440,9 @@ static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size)
             memset(buf, 0, size);
         }
         memcpy(buf, g4backup_entry_data_const(e), cpy);
+        if (cpy > 0u) {
+            (void)g4backup_upgrade_legacy_fl23_zero_byte(id, (uint8_t *)buf);
+        }
         g4backup_log_read_locked("nread", id, size, 1);
         pthread_mutex_unlock(&g4backup_lock);
         return (int)size;
@@ -1465,6 +1494,7 @@ static int g4backup_hook_read(uint32_t id, void *buf)
     const g4backup_kv_entry_t *e = g4backup_kv_find_locked(0u, id);
     if (e != NULL && e->size > 0u) {
         memcpy(buf, g4backup_entry_data_const(e), e->size);
+        (void)g4backup_upgrade_legacy_fl23_zero_byte(id, (uint8_t *)buf);
         int sz = (int)e->size;
         g4backup_log_read_locked("read", id, (uint32_t)sz, 1);
         pthread_mutex_unlock(&g4backup_lock);
@@ -1517,6 +1547,7 @@ static int g4backup_hook_read_4byte(uint32_t id, void *buf)
         uint8_t tmp[4] = {0, 0, 0, 0};
         uint32_t cpy = (e->size < 4u) ? (uint32_t)e->size : 4u;
         memcpy(tmp, g4backup_entry_data_const(e), cpy);
+        (void)g4backup_upgrade_legacy_fl23_zero_byte(id, tmp);
         memcpy(buf, tmp, 4u);
         g4backup_log_read_locked("read_4Byte", id, 4u, 1);
         pthread_mutex_unlock(&g4backup_lock);
@@ -1625,6 +1656,7 @@ static int g4backup_hook_read_rst_attr(uint32_t id, void *buf)
     const g4backup_kv_entry_t *e = g4backup_kv_find_locked(0u, id);
     if (e != NULL && e->size > 0u) {
         memcpy(buf, g4backup_entry_data_const(e), e->size);
+        (void)g4backup_upgrade_legacy_fl23_zero_byte(id, (uint8_t *)buf);
         int sz = (int)e->size;
         pthread_mutex_unlock(&g4backup_lock);
         return sz;

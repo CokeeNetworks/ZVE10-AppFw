@@ -545,10 +545,14 @@ static g4pwr_get_ev_st_fn_t     g4pwr_get_ev_status    = NULL;
 static g4pwr_usb_conn_cb_t      g4pwr_usb_conn_cb      = NULL;
 static g4pwr_wake_refresh_cb_t  g4pwr_wake_refresh_cb  = NULL;
 
+#define G4PWR_POWEROFF_GUARD_MS  15000ULL
+
 static volatile int      g4pwr_wake_orient_enabled = 1;
 static volatile uint32_t g4pwr_panel_sleeping      = 0u;
 static volatile uint32_t g4pwr_panel_dimmed        = 0u;
 static volatile uint32_t g4pwr_menu_ps_active      = 0u;
+static volatile uint32_t g4pwr_poweroff_active     = 0u;
+static volatile uint64_t g4pwr_poweroff_since_ms   = 0ULL;
 static volatile uint32_t g4pwr_swallow_s1          = 0u;
 static volatile uint32_t g4pwr_swallow_s2          = 0u;
 static volatile uint64_t g4pwr_wake_guard_until_ms = 0ULL;
@@ -579,12 +583,84 @@ static inline void g4pwr_set_wake_refresh_cb(g4pwr_wake_refresh_cb_t cb)
     g4pwr_wake_refresh_cb = cb;
 }
 
+static inline void g4pwr_set_poweroff_active(int active, uint64_t now_ms)
+{
+    if (active != 0) {
+        __atomic_store_n(&g4pwr_poweroff_since_ms, (now_ms == 0ULL) ? 1ULL : now_ms, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_poweroff_active, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_panel_dimmed, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_wake_fb_due_ms, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_wake_guard_until_ms, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_swallow_s1, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_swallow_s2, 0u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g4pwr_poweroff_active, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_poweroff_since_ms, 0ULL, __ATOMIC_RELEASE);
+    }
+}
+
+static inline int g4pwr_is_poweroff_active_at(uint64_t now_ms)
+{
+    if (__atomic_load_n(&g4pwr_poweroff_active, __ATOMIC_ACQUIRE) == 0u) {
+        return 0;
+    }
+    uint64_t since = __atomic_load_n(&g4pwr_poweroff_since_ms, __ATOMIC_ACQUIRE);
+    if (since != 0ULL && now_ms > since && (now_ms - since) > G4PWR_POWEROFF_GUARD_MS) {
+        __atomic_store_n(&g4pwr_poweroff_active, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_poweroff_since_ms, 0ULL, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return 1;
+}
+
+static inline int g4pwr_sanitize_cb_pwrsave_msg(
+    uint32_t msg[5], int usb_conn, int in_poweroff, int *out_skip, int *out_clamped)
+{
+    if (out_skip != NULL)    *out_skip = 0;
+    if (out_clamped != NULL) *out_clamped = 0;
+    if (msg == NULL) {
+        return 0;
+    }
+    if (msg[0] != 2u) {
+        return 0;
+    }
+    if (!in_poweroff && usb_conn != 0) {
+        if (out_skip != NULL) *out_skip = 1;
+        return 1;
+    }
+    /* 反汇编 appFw+0x02bbc9d8 TBB 实证:
+     *   m1=1 -> 不读取 lv (默认 sl=0)
+     *   m1=2/3/4 -> 分别读取 msg[2]/msg[3]/msg[4] 传入 convert_psave_state (合法范围 1..4)
+     * 严禁将合法的 m1==4 或 lv==4 降级为 disp_only，否则会把 APO/深休眠关机篡改为仅息屏。
+     */
+    uint32_t m1 = msg[1];
+    if (m1 < 1u || m1 > 4u) {
+        msg[1] = 1u;
+        msg[2] = 1u;
+        if (out_clamped != NULL) *out_clamped = 1;
+        return 1;
+    }
+    if (m1 >= 2u) {
+        uint32_t lv = msg[m1];
+        if (lv < 1u || lv > 4u) {
+            msg[m1] = 1u;
+            if (out_clamped != NULL) *out_clamped = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static inline void g4pwr_reset_wake_orient_for_test(void)
 {
     __atomic_store_n(&g4pwr_wake_orient_enabled, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4pwr_panel_dimmed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_poweroff_active, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_poweroff_since_ms, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g4pwr_swallow_s1, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4pwr_swallow_s2, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4pwr_wake_guard_until_ms, 0ULL, __ATOMIC_RELEASE);
@@ -728,6 +804,10 @@ static inline void g4pwr_send_upm_wake_20b(uint32_t key_code, uint64_t now_ms)
 
 static inline void g4pwr_check_wake_fallback_tick(uint64_t now_ms)
 {
+    if (g4pwr_is_poweroff_active_at(now_ms)) {
+        __atomic_store_n(&g4pwr_wake_fb_due_ms, 0ULL, __ATOMIC_RELEASE);
+        return;
+    }
     uint64_t due = __atomic_load_n(&g4pwr_wake_fb_due_ms, __ATOMIC_ACQUIRE);
     if (due == 0ULL) {
         return;
@@ -771,6 +851,10 @@ static inline int g4pwr_filter_infra_ev_fields(
             if (ex_info != NULL)     *ex_info = q;
             if (repeat != NULL)      *repeat = 0u;
         }
+        return 0;
+    }
+
+    if (g4pwr_is_poweroff_active_at(now_ms)) {
         return 0;
     }
 
@@ -827,62 +911,68 @@ static void g4pwr_hook_g5_cb_pwrsave(uint32_t *msg, void *arg)
 {
     uint32_t m0 = msg ? msg[0] : 0u, m1 = msg ? msg[1] : 0u;
     uint32_t m2 = msg ? msg[2] : 0u, m3 = msg ? msg[3] : 0u, m4 = msg ? msg[4] : 0u;
-    if (msg != NULL && m0 == 2u && g4pwr_usb_conn_cb != NULL && g4pwr_usb_conn_cb() != 0) {
+    int in_poff = g4pwr_is_poweroff_active_at(g4pwr_mono_ms());
+    int usb_conn = (!in_poff && g4pwr_usb_conn_cb != NULL && g4pwr_usb_conn_cb() != 0) ? 1 : 0;
+    int skip = 0, clamped = 0;
+    (void)g4pwr_sanitize_cb_pwrsave_msg(msg, usb_conn, in_poff, &skip, &clamped);
+    if (skip != 0) {
         logf_("G4PWR_UPM_SKIP_USB: m=[%u,%u,%u,%u,%u] (USB 连接期间保持屏幕常亮)",
               m0, m1, m2, m3, m4);
         return;
     }
-    int clamped = 0;
-    if (msg != NULL && m0 == 2u) {
-        uint32_t lv = (m1 >= 1u && m1 <= 3u) ? msg[1u + m1] : 0u;
-        if (m1 == 4u || lv == 0u || lv >= 4u) {
-            msg[1] = 1u;
-            msg[2] = 1u;
-            clamped = 1;
-        }
-    }
-    logf_("G4PWR_UPM_PWRSAVE: m=[%u,%u,%u,%u,%u] clamped_disp_only=%d",
-          m0, m1, m2, m3, m4, clamped);
+    logf_("G4PWR_UPM_PWRSAVE: m=[%u,%u,%u,%u,%u] clamped_invalid=%d poff=%d",
+          m0, m1, m2, m3, m4, clamped, in_poff);
     if (g4pwr_orig_pwrsave != NULL) {
         g4pwr_orig_pwrsave(msg, arg);
     }
-    if (m0 == 1u) {
+    if (m0 == 1u && !in_poff) {
         g4pwr_kick_wake_refresh("upm_wake");
     }
 }
 
 static void g4pwr_hook_g5_disp_dim(uint32_t *a0, uint32_t *a1)
 {
-    __atomic_store_n(&g4pwr_panel_dimmed, 1u, __ATOMIC_RELEASE);
-    g4pwr_arm_ee_rebuild();
+    int in_poff = g4pwr_is_poweroff_active_at(g4pwr_mono_ms());
+    if (!in_poff) {
+        __atomic_store_n(&g4pwr_panel_dimmed, 1u, __ATOMIC_RELEASE);
+        g4pwr_arm_ee_rebuild();
+    }
     if (g4pwr_orig_disp_dim != NULL) {
         g4pwr_orig_disp_dim(a0, a1);
     }
-    logf_("G4PWR_DISP_DIM: active=1");
+    logf_("G4PWR_DISP_DIM: active=1 poff=%d", in_poff);
 }
 
 static void g4pwr_hook_g5_disp_on(uint32_t *a0, uint32_t *a1)
 {
-    __atomic_store_n(&g4pwr_panel_dimmed, 0u, __ATOMIC_RELEASE);
+    int in_poff = g4pwr_is_poweroff_active_at(g4pwr_mono_ms());
+    if (!in_poff) {
+        __atomic_store_n(&g4pwr_panel_dimmed, 0u, __ATOMIC_RELEASE);
+    }
     if (g4pwr_orig_disp_on != NULL) {
         g4pwr_orig_disp_on(a0, a1);
     }
-    logf_("G4PWR_DISP_DIM: active=0");
-    g4pwr_kick_wake_refresh("disp_ps_on");
+    logf_("G4PWR_DISP_DIM: active=0 poff=%d", in_poff);
+    if (!in_poff) {
+        g4pwr_kick_wake_refresh("disp_ps_on");
+    }
 }
 
 static void g4pwr_hook_g5_vdf_010d(const uint32_t *req, uint32_t *out_err)
 {
     uint32_t on = req ? req[0] : 1u;
-    __atomic_store_n(&g4pwr_panel_dimmed, (on == 0u) ? 1u : 0u, __ATOMIC_RELEASE);
-    if (on == 0u) {
-        g4pwr_arm_ee_rebuild();
+    int in_poff = g4pwr_is_poweroff_active_at(g4pwr_mono_ms());
+    if (!in_poff) {
+        __atomic_store_n(&g4pwr_panel_dimmed, (on == 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+        if (on == 0u) {
+            g4pwr_arm_ee_rebuild();
+        }
     }
     if (g4pwr_orig_vdf_010d != NULL) {
         g4pwr_orig_vdf_010d(req, out_err);
     }
-    logf_("G4PWR_VDF_010D: on=%u err=0x%x", on, out_err ? *out_err : 0u);
-    if (on != 0u) {
+    logf_("G4PWR_VDF_010D: on=%u err=0x%x poff=%d", on, out_err ? *out_err : 0u, in_poff);
+    if (on != 0u && !in_poff) {
         g4pwr_kick_wake_refresh("vdf_010d_on");
     }
 }
@@ -890,35 +980,61 @@ static void g4pwr_hook_g5_vdf_010d(const uint32_t *req, uint32_t *out_err)
 static void g4pwr_hook_g5_panel_ps(const uint8_t *p_ps, int *out_err)
 {
     uint32_t ps = p_ps ? (uint32_t)(*p_ps) : 0u;
-    if (ps != 0u) {
+    int in_poff = g4pwr_is_poweroff_active_at(g4pwr_mono_ms());
+    if (ps != 0u && !in_poff) {
         __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
         g4pwr_arm_ee_rebuild();
     }
     if (g4pwr_orig_panel_ps != NULL) {
         g4pwr_orig_panel_ps(p_ps, out_err);
     }
-    logf_("G4PWR_PANEL_PS: ps=%u err=%d", ps, out_err ? *out_err : 0);
-    if (ps == 0u) {
+    logf_("G4PWR_PANEL_PS: ps=%u err=%d poff=%d", ps, out_err ? *out_err : 0, in_poff);
+    if (ps == 0u && !in_poff) {
         __atomic_store_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_RELEASE);
         g4pwr_kick_wake_refresh("panel_ps_wake");
     }
 }
 
+/* appFw+0x02b2cc60 (vdf_set_panel_out) 反汇编实证:
+ *   mode == 0 -> [r7,#0xd]=1 (外接 HDMI/EVF 输出，并非休眠!)
+ *   mode == 1 -> [r7,#0xc]=1 (机背 LCD 输出)
+ *   mode == 2 -> 关闭显示 (真正息屏休眠)
+ * 返回值: -1=进入休眠, 1=从休眠/调暗恢复, 0=无状态切换 */
+static inline int g4pwr_apply_panel_out_mode(uint32_t mode, int in_poff)
+{
+    if (in_poff != 0) {
+        return 0;
+    }
+    if (mode == 2u) {
+        __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
+        return -1;
+    }
+    uint32_t was_slp = __atomic_exchange_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_ACQ_REL);
+    uint32_t was_dim = __atomic_exchange_n(&g4pwr_panel_dimmed,   0u, __ATOMIC_ACQ_REL);
+    if (was_slp != 0u || was_dim != 0u) {
+        __atomic_store_n(&g4pwr_wake_fb_due_ms, 0ULL, __ATOMIC_RELEASE);
+        return 1;
+    }
+    return 0;
+}
+
 static void g4pwr_hook_g5_panel_out(const uint32_t *p_mode, int *out_err)
 {
     uint32_t mode = p_mode ? *p_mode : 1u;
-    if (mode != 1u) {
-        __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
+    int in_poff = g4pwr_is_poweroff_active_at(g4pwr_mono_ms());
+    if (mode == 2u && !in_poff) {
+        (void)g4pwr_apply_panel_out_mode(mode, in_poff);
         g4pwr_arm_ee_rebuild();
     }
     if (g4pwr_orig_panel_out != NULL) {
         g4pwr_orig_panel_out(p_mode, out_err);
     }
-    logf_("G4PWR_PANEL_OUT: mode=%u err=%d", mode, out_err ? *out_err : 0);
-    if (mode == 1u) {
-        __atomic_store_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&g4pwr_panel_dimmed,   0u, __ATOMIC_RELEASE);
-        g4pwr_kick_wake_refresh("panel_out_on");
+    logf_("G4PWR_PANEL_OUT: mode=%u err=%d poff=%d", mode, out_err ? *out_err : 0, in_poff);
+    if (mode != 2u && !in_poff) {
+        int woke = g4pwr_apply_panel_out_mode(mode, in_poff);
+        if (woke > 0) {
+            g4pwr_kick_wake_refresh("panel_out_on");
+        }
     }
 }
 
@@ -973,6 +1089,9 @@ static inline void g4pwr_poll_wake_orient_tick(
     void *in_obj,
     int (*inject_fn)(uint32_t, int32_t, uint32_t))
 {
+    if (g4pwr_is_poweroff_active_at(now_ms)) {
+        return;
+    }
     g4pwr_check_wake_fallback_tick(now_ms);
     if (__atomic_load_n(&g4pwr_wake_orient_enabled, __ATOMIC_ACQUIRE) == 0) {
         return;

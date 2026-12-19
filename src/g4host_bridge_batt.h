@@ -63,18 +63,46 @@ static uint32_t g4batt_ret_zero(void)
     return 0u;
 }
 
+static inline int g4batt_extract_upm_pct(const uint8_t *msg, int32_t *out_pct)
+{
+    if (!g4batt_ptr_ok(msg) || out_pct == NULL) {
+        return 0;
+    }
+    uint16_t pct  = *(const uint16_t *)(msg + 0x10u);
+    int16_t  btyp = *(const int16_t  *)(msg + 0x12u);
+    int8_t   b1c  = *(const int8_t   *)(msg + 0x1cu);
+    int8_t   b1e  = *(const int8_t   *)(msg + 0x1eu);
+    if (pct > 0u && pct <= 100u && (btyp == 2 || b1e == 1 || b1e == 2)) {
+        *out_pct = (int32_t)pct;
+        return 1;
+    }
+    if (btyp == 2 && (b1e == 1 || b1e == 2) && pct == 0u && b1c == 0) {
+        *out_pct = 0;
+        return 1;
+    }
+    return 0;
+}
+
 static inline int g4batt_apply_pct_to_vm(uint8_t *out_vm, int32_t model_pct, int32_t upm_pct, int enabled)
 {
     if (!enabled || !g4batt_ptr_ok(out_vm)) {
         return 0;
     }
     int32_t bars = *(const int32_t *)(out_vm + 0x28u);
-    int32_t pct  = (model_pct >= 0 && model_pct <= 100) ? model_pct : upm_pct;
-    if (pct >= 0 && pct <= 100 && bars > 0) {
+    int32_t pct  = (model_pct > 0 && model_pct <= 100) ? model_pct
+                 : ((upm_pct > 0 && upm_pct <= 100) ? upm_pct : -1);
+    if (pct > 0 && pct <= 100 && bars > 0) {
         *(int32_t *)(out_vm + 0x34u) = 2;
         *(int32_t *)(out_vm + 0x3cu) = pct;
         out_vm[0x42u] = 1u;
         return 1;
+    }
+    /* 无有效 >0 百分比时禁止伪装显示 0%，回退原生电量格模式 */
+    if (bars > 0 &&
+        (*(const int32_t *)(out_vm + 0x34u) == 2 || out_vm[0x42u] != 0u) &&
+        *(const int32_t *)(out_vm + 0x3cu) <= 0) {
+        *(int32_t *)(out_vm + 0x34u) = 0;
+        out_vm[0x42u] = 0u;
     }
     return 0;
 }
@@ -85,12 +113,17 @@ static void g4batt_hook_cb(void *msg)
         const uint8_t *p = (const uint8_t *)msg;
         uint16_t pct  = *(const uint16_t *)(p + 0x10u);
         int16_t  btyp = *(const int16_t  *)(p + 0x12u);
-        if (pct <= 100u) {
-            __atomic_store_n(&g4batt_upm_pct, (int32_t)pct, __ATOMIC_RELEASE);
+        int8_t   b1c  = *(const int8_t   *)(p + 0x1cu);
+        int8_t   b1e  = *(const int8_t   *)(p + 0x1eu);
+        int32_t  ext_pct = -1;
+        int      accepted = g4batt_extract_upm_pct(p, &ext_pct);
+        if (accepted != 0) {
+            __atomic_store_n(&g4batt_upm_pct, ext_pct, __ATOMIC_RELEASE);
         }
         uint32_t n = __sync_add_and_fetch(&g4batt_cb_log_cnt, 1u);
         if (n <= 10u) {
-            logf_("G4BATT_CB #%u: pct=%u btyp=%d", n, (unsigned)pct, (int)btyp);
+            logf_("G4BATT_CB #%u: pct=%u btyp=%d b1c=%d b1e=%d acc=%d",
+                  n, (unsigned)pct, (int)btyp, (int)b1c, (int)b1e, accepted);
         }
     }
     if (g4batt_orig_cb != NULL) {

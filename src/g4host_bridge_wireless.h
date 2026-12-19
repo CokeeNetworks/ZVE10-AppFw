@@ -67,7 +67,6 @@ extern "C" {
 #define G4WLS_PRM1038_INIT_OFF    0x02bbc57au
 #define G4WLS_START_REMOCON_OFF   0x02b1da4cu
 #define G4WLS_START_REM_AVOID_OFF 0x02b1da70u
-#define G4WLS_CCPF_INIT_FLAG_OFF  0x082fa9c0u
 #define G4WLS_G4_OBJREM_UNREG_OFF 0x003a1d2cu
 #define G4WLS_REMOTE_GOT_UFW_RD   0x00850ec4u
 #define G4WLS_REMOTE_GOT_UFW_WR   0x00851c18u
@@ -105,7 +104,7 @@ typedef int   (*g4wls_unreg_cb_fn_t)(uint32_t qid, void *hdl);
 typedef int   (*g4wls_sync_cb_fn_t)(void *msg, void *arg, uintptr_t a2, uintptr_t a3);
 typedef int   (*g4wls_ufw_bk_rd_fn_t)(uint32_t id, void *buf, int sz);
 typedef uint32_t (*g4wls_objmsg_u32_fn_t)(const void *objmsg);
-typedef int   (*g4wls_start_remocon_fn_t)(void *fixed, void *cb, void *arg);
+typedef int   (*g4wls_start_remocon_fn_t)(void *fixed, int *out_err);
 
 typedef struct {
     uint32_t id;
@@ -525,7 +524,7 @@ static void g4wls_sync_wireless_lib_gots(void)
         { "libInfraNetworkServiceInfo.so", 0x0000fbf0u, 0x0000fd08u, 0u,          0u          },
     };
     for (unsigned i = 0u; i < 10u; ++i) {
-        uintptr_t base = g4hook_find_module_base(k_libs[i].so_name);
+        uintptr_t base = g4hook_find_module_base_live(k_libs[i].so_name);
         if (base == 0u) {
             g4wls_hooked_bases[i] = 0u;
             g4wls_hooked_got_rd[i] = 0u;
@@ -906,7 +905,7 @@ static inline void g4wls_release_g4_objremote(void)
     if (!__sync_bool_compare_and_swap(&g4wls_g4_rem_rel, 0, 1)) {
         return;
     }
-    uintptr_t g4_obj_base = g4hook_find_module_base("libObj.so");
+    uintptr_t g4_obj_base = g4hook_find_module_base_live("libObj.so");
     g4wls_mwf_get_inst_fn_t get_inst = NULL;
     g4wls_unreg_cb_fn_t unreg_fn = NULL;
     void *h_mwf = dlopen("libMWF.so", RTLD_NOLOAD | RTLD_LAZY);
@@ -1013,55 +1012,33 @@ static inline int g4wls_forward_016a_sync(void *msg, g4wls_osal_sync_fn_t orig_s
     return rc;
 }
 
-static inline void g4wls_mark_ccpf_inited(uintptr_t app_base)
-{
-#if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
-    if (app_base != 0u) {
-        /* 使 set_ap_dns_type (appFw+0x02bb567c) 通过 CCPF 0x0300 初始化检查，转入虚拟化队列 */
-        *(volatile uint8_t *)(app_base + G4WLS_CCPF_INIT_FLAG_OFF) = 1u;
-    }
-#else
-    (void)app_base;
-#endif
-}
-
-static inline void g4wls_fixup_remocon_if_mac(void *fixed_p, const char *tag)
+/* appFw+0x02b1da4c/0x02b1da70 -> 0x02bb3d00/0x02bb39ac 反汇编实证:
+ *   参数为 (fixed, out_err); fixed[+0]=const char* ifname, fixed[+4]=const char* mac,
+ *   fixed[+0x16]/[+0x17] 为布尔标志。此处仅做只读诊断日志，严禁改写结构体字段。 */
+static inline void g4wls_log_remocon_req(const void *fixed_p, const char *tag)
 {
     if (!g4wls_buf_ok(fixed_p)) {
         return;
     }
-    uint8_t *fixed = (uint8_t *)fixed_p;
-    char ifb[16], ipb[16];
-    memset(ifb, 0, sizeof(ifb));
-    memset(ipb, 0, sizeof(ipb));
-    if (fixed[0] == '\0' || strcmp((const char *)fixed, "lo") == 0) {
-        (void)g4wls_resolve_p2p_if_ip(ifb, ipb);
-        memset(fixed, 0, 16u);
-        snprintf((char *)fixed, 16u, "%s", ifb[0] ? ifb : "wlan0");
-    }
-    uint8_t mac_sum = (uint8_t)(fixed[16] | fixed[17] | fixed[18] | fixed[19] | fixed[20] | fixed[21]);
-    if (mac_sum == 0u) {
-        uint8_t raw6[6];
-        memset(raw6, 0, sizeof(raw6));
-        g4net_resolve_active_wifi_mac(raw6, NULL);
-        memcpy(fixed + 16, raw6, 6u);
-    }
-    fixed[22] = 0u;
-    logf_("G4WLS_%s: if='%.15s' mac=%02x:%02x:%02x:%02x:%02x:%02x",
-          tag ? tag : "REMOCON", (const char *)fixed,
-          fixed[16], fixed[17], fixed[18], fixed[19], fixed[20], fixed[21]);
+    const uint8_t *raw = (const uint8_t *)fixed_p;
+    const char *ifp  = *(const char *const *)(raw + 0x00u);
+    const char *macp = *(const char *const *)(raw + 0x04u);
+    const char *if_s  = g4wls_buf_ok(ifp)  ? ifp  : "(null)";
+    const char *mac_s = g4wls_buf_ok(macp) ? macp : "(null)";
+    logf_("G4WLS_%s: if='%s' mac='%s' f16=%u f17=%u",
+          tag ? tag : "REMOCON", if_s, mac_s, (unsigned)raw[0x16u], (unsigned)raw[0x17u]);
 }
 
-static int g4wls_hook_start_remocon(void *fixed, void *cb, void *arg)
+static int g4wls_hook_start_remocon(void *fixed, int *out_err)
 {
-    g4wls_fixup_remocon_if_mac(fixed, "START_REMOCON");
-    return g4wls_orig_start_remocon ? g4wls_orig_start_remocon(fixed, cb, arg) : 0;
+    g4wls_log_remocon_req(fixed, "START_REMOCON");
+    return g4wls_orig_start_remocon ? g4wls_orig_start_remocon(fixed, out_err) : 0;
 }
 
-static int g4wls_hook_start_remocon_avoid(void *fixed, void *cb, void *arg)
+static int g4wls_hook_start_remocon_avoid(void *fixed, int *out_err)
 {
-    g4wls_fixup_remocon_if_mac(fixed, "START_REM_AVOID");
-    return g4wls_orig_start_rem_av ? g4wls_orig_start_rem_av(fixed, cb, arg) : 0;
+    g4wls_log_remocon_req(fixed, "START_REM_AVOID");
+    return g4wls_orig_start_rem_av ? g4wls_orig_start_rem_av(fixed, out_err) : 0;
 }
 
 static inline int g4wls_handle_osal_snd_sync_msg_with_orig(
@@ -1077,9 +1054,6 @@ static inline int g4wls_handle_osal_snd_sync_msg_with_orig(
     if (qid == 0x0094016au) {
         uint32_t cmd = u32[0], prg_id = u32[1];
         if ((cmd == 0x00940021u || cmd == 0x00940022u) && g4wls_is_missing_odl_prg(prg_id)) {
-            if ((prg_id & 0xffffu) == 0x0300u) {
-                g4wls_mark_ccpf_inited(g4wls_app_base);
-            }
             u32[0] = 0u;
             u32[1] = 0u;
             u32[2] = 0u;
@@ -1356,7 +1330,6 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
     if (app_base == 0u) {
         return;
     }
-    g4wls_mark_ccpf_inited(app_base);
 
     /* 3. 挂载 appFw.so 空闲 GOT (osal_snd_msg 0x0377b3b0 由 appFwBoot_g4host.c 前置分流) */
     if (g4wls_orig_dyn_id != NULL) {

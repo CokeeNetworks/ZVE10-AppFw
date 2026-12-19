@@ -89,6 +89,14 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_APPFW_OFF_SS_TOUCH_DESC            0x0393fcd8u /* mid 0x0713 LiveView 触摸快门调节列表 (nopt=76) */
 #define G4MENU_APPFW_OFF_SS_TOUCH_OPTS            0x038df7c0u /* mid 0x0713 快门 76 选项表 (BULB+30"..1/32000, stride 0x70) */
 #define G4MENU_SS_TOUCH_NOPT                      76u
+#define G4MENU_APPFW_OFF_ISO_DESC                 0x038dcf34u /* 0x0161 ISO (nopt=71, nid=0x0502) */
+#define G4MENU_APPFW_OFF_ISO_OPTS                 0x038bd84cu /* 0x0161 ISO 71 选项表 (id0=0x04d9, stride 0x70) */
+#define G4MENU_APPFW_OFF_ISO_LIMIT_DESC           0x039379a8u /* 0x0162 ISO 范围限制 (nopt=71, nid=0x0503) */
+#define G4MENU_APPFW_OFF_ISO_LIMIT_OPTS           0x038dd8b0u /* 0x0162 ISO 范围限制 71 选项表 (id0=0x0520, stride 0x70) */
+#define G4MENU_ISO_NOPT                           71u
+#define G4MENU_ISO_OPT_STRIDE                     0x70u
+#define G4MENU_ISO_OPT_VAL_OFF                    0x3cu
+#define G4MENU_ISO_MAX_ENUM_UNLOCK                0x1eu       /* ISO 32000 */
 #define G4MENU_APPFW_OFF_CL_ITEM_VIS_BYTE         0x074363ccu /* 创意外观 DESC cb68 (0x074363c4 + 0x08) */
 #define G4MENU_APPFW_OFF_CL_ST_VIS_BYTE           0x074363cdu /* 创意外观 opt[0] ST cb5c (0x074363c4 + 0x09) */
 #define G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE          0x074363dbu /* 创意外观 opt[14] FL2/Box5 cb5c (0x074363c4 + 0x17) */
@@ -1463,6 +1471,80 @@ static inline int g4menu_patch_slow_shutter_ui_mask(uintptr_t app_base)
     return 1;
 }
 
+static volatile int g4menu_iso_ui_patched = 0;
+
+static inline int g4menu_patch_iso_opt_table_slot2(
+    uint8_t *opts, uint32_t nopt, uint32_t max_val, int do_mprotect)
+{
+    if (opts == NULL || nopt == 0u) {
+        return 0;
+    }
+    const size_t stride = (size_t)G4MENU_ISO_OPT_STRIDE;
+    if (do_mprotect != 0) {
+        uintptr_t lo = (uintptr_t)opts & ~(uintptr_t)4095u;
+        uintptr_t hi = ((uintptr_t)(opts + (nopt * stride) - 1u)) & ~(uintptr_t)4095u;
+        if (mprotect((void *)lo, (hi - lo) + 4096u, PROT_READ | PROT_WRITE) != 0) {
+            return 0;
+        }
+    }
+    int patched = 0;
+    for (uint32_t i = 0u; i < nopt; ++i) {
+        uint8_t *opt = opts + (size_t)i * stride;
+        uint32_t val = 0u;
+        memcpy(&val, opt + G4MENU_ISO_OPT_VAL_OFF, sizeof(val));
+        if (opt[G4MENU_OPT_OFF_MODEL_SLOT0] != 0u &&
+            opt[G4MENU_OPT_OFF_MODEL_SLOT2] == 0u &&
+            val <= max_val) {
+            opt[G4MENU_OPT_OFF_MODEL_SLOT2] = 1u;
+            ++patched;
+        }
+    }
+    return patched;
+}
+
+static inline int g4menu_patch_iso_ui_masks(uintptr_t app_base)
+{
+    if (app_base == 0u) {
+        return 0;
+    }
+    if (__atomic_load_n(&g4menu_iso_ui_patched, __ATOMIC_ACQUIRE) != 0) {
+        return 1;
+    }
+    int iso_opts_p = 0, lim_par_p = 0, lim_opts_p = 0;
+
+    const uint8_t *d_iso = (const uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_DESC);
+    uint32_t nopt1 = 0u, nid1 = 0u, id0_1 = 0u;
+    memcpy(&nopt1, d_iso + 0x38u, sizeof(nopt1));
+    memcpy(&nid1,  d_iso + 0x44u, sizeof(nid1));
+    uint8_t *o_iso = (uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_OPTS);
+    memcpy(&id0_1, o_iso, sizeof(id0_1));
+    if (nopt1 == G4MENU_ISO_NOPT && nid1 == 0x0502u && id0_1 == 0x04d9u) {
+        iso_opts_p = g4menu_patch_iso_opt_table_slot2(o_iso, G4MENU_ISO_NOPT, G4MENU_ISO_MAX_ENUM_UNLOCK, 1);
+    }
+
+    uint8_t *d_lim = (uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_LIMIT_DESC);
+    uint32_t nopt2 = 0u, nid2 = 0u, id0_2 = 0u;
+    memcpy(&nopt2, d_lim + 0x38u, sizeof(nopt2));
+    memcpy(&nid2,  d_lim + 0x44u, sizeof(nid2));
+    uint8_t *o_lim = (uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_LIMIT_OPTS);
+    memcpy(&id0_2, o_lim, sizeof(id0_2));
+    if (nopt2 == G4MENU_ISO_NOPT && nid2 == 0x0503u && id0_2 == 0x0520u) {
+        if (d_lim[G4MENU_DESC_OFF_MODEL_SLOT2] == 0u && g4menu_minss_unprot((uintptr_t)(d_lim + G4MENU_DESC_OFF_MODEL_SLOT2), 1u)) {
+            d_lim[G4MENU_DESC_OFF_MODEL_SLOT2] = 1u;
+            lim_par_p = 1;
+        }
+        lim_opts_p = g4menu_patch_iso_opt_table_slot2(o_lim, G4MENU_ISO_NOPT, G4MENU_ISO_MAX_ENUM_UNLOCK, 1);
+    }
+
+    if (iso_opts_p > 0 || lim_par_p > 0 || lim_opts_p > 0) {
+        __atomic_store_n(&g4menu_iso_ui_patched, 1, __ATOMIC_RELEASE);
+        logf_("G4_MENU: 解锁 ISO/ISO范围限制 ZV-1M2 机型掩码 (0x0161_opts=%d 0x0162_par=%d 0x0162_opts=%d)",
+              iso_opts_p, lim_par_p, lim_opts_p);
+        return 1;
+    }
+    return 0;
+}
+
 /* 返回: 1=解锁显示, 0=隐藏卡片机重复项/危险项, -1=保持原厂默认 (跳过 0x0116/0x0123 Cokee 克隆项) */
 static inline int g4menu_hw_target_vis(uint32_t parent_sub, uint32_t id)
 {
@@ -2144,6 +2226,7 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
     (void)g4menu_patch_shutter_type_modemask(app_base);
     (void)g4menu_patch_emount_and_flash_model_masks(app_base);
     (void)g4menu_patch_slow_shutter_ui_mask(app_base);
+    (void)g4menu_patch_iso_ui_masks(app_base);
     (void)g4menu_install_minss_0164(app_base);
 
     if (__atomic_exchange_n(&g4menu_hw_tables_inited, 1, __ATOMIC_ACQ_REL) == 0) {

@@ -5387,6 +5387,53 @@ static void test_phase2_port_fixes_and_enhancements(void)
     TEST_ASSERT(g4pwr_filter_infra_ev_fields(0x13000001u, &st, &prev_st, &ex, &rep, 0xbbu, 2000ULL, &trig) == 0);
     TEST_ASSERT(st == 8 && prev_st == 1u && ex == 8u && rep == 0u && g4pwr_last_roll_q == 8u);
 
+    /* 4b. callback_power_save 索引与合法值回归 + 关机态隔离护栏 */
+    {
+        int skip = 0, clamped = 0;
+        uint32_t pm_m4[5]  = { 2u, 4u, 0u, 0u, 4u };
+        uint32_t pm_lv4[5] = { 2u, 2u, 4u, 0u, 0u };
+        uint32_t pm_m1[5]  = { 2u, 1u, 0u, 0u, 0u };
+        TEST_ASSERT(g4pwr_sanitize_cb_pwrsave_msg(pm_m4, 0, 0, &skip, &clamped) == 0);
+        TEST_ASSERT(skip == 0 && clamped == 0 && pm_m4[1] == 4u && pm_m4[4] == 4u);
+        TEST_ASSERT(g4pwr_sanitize_cb_pwrsave_msg(pm_lv4, 0, 0, &skip, &clamped) == 0);
+        TEST_ASSERT(skip == 0 && clamped == 0 && pm_lv4[1] == 2u && pm_lv4[2] == 4u);
+        TEST_ASSERT(g4pwr_sanitize_cb_pwrsave_msg(pm_m1, 0, 0, &skip, &clamped) == 0);
+        TEST_ASSERT(skip == 0 && clamped == 0 && pm_m1[1] == 1u);
+
+        uint32_t pm_bad_m0[5]  = { 2u, 0u, 0u, 0u, 0u };
+        uint32_t pm_bad_m5[5]  = { 2u, 5u, 0u, 0u, 0u };
+        uint32_t pm_bad_lv0[5] = { 2u, 2u, 0u, 0u, 0u };
+        uint32_t pm_bad_lv5[5] = { 2u, 4u, 0u, 0u, 5u };
+        TEST_ASSERT(g4pwr_sanitize_cb_pwrsave_msg(pm_bad_m0, 0, 0, &skip, &clamped) == 1 && clamped == 1 && pm_bad_m0[1] == 1u && pm_bad_m0[2] == 1u);
+        TEST_ASSERT(g4pwr_sanitize_cb_pwrsave_msg(pm_bad_m5, 0, 0, &skip, &clamped) == 1 && clamped == 1 && pm_bad_m5[1] == 1u && pm_bad_m5[2] == 1u);
+        TEST_ASSERT(g4pwr_sanitize_cb_pwrsave_msg(pm_bad_lv0, 0, 0, &skip, &clamped) == 1 && clamped == 1 && pm_bad_lv0[1] == 2u && pm_bad_lv0[2] == 1u);
+        TEST_ASSERT(g4pwr_sanitize_cb_pwrsave_msg(pm_bad_lv5, 0, 0, &skip, &clamped) == 1 && clamped == 1 && pm_bad_lv5[1] == 4u && pm_bad_lv5[4] == 1u);
+
+        uint32_t pm_usb[5] = { 2u, 4u, 0u, 0u, 4u };
+        TEST_ASSERT(g4pwr_sanitize_cb_pwrsave_msg(pm_usb, 1, 0, &skip, &clamped) == 1 && skip == 1 && clamped == 0);
+        TEST_ASSERT(g4pwr_sanitize_cb_pwrsave_msg(pm_usb, 1, 1, &skip, &clamped) == 0 && skip == 0 && clamped == 0 && pm_usb[1] == 4u);
+
+        __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_panel_dimmed, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_menu_ps_active, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_wake_fb_due_ms, 3100ULL, __ATOMIC_RELEASE);
+        g4pwr_set_poweroff_active(1, 3000ULL);
+        TEST_ASSERT(g4pwr_is_sleeping() == 0);
+        TEST_ASSERT(g4pwr_is_poweroff_active_at(3500ULL) == 1);
+        st = 1; trig = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields(0x00a7u, &st, &prev_st, &ex, &rep, 0x0u, 3500ULL, &trig) == 0);
+        TEST_ASSERT(trig == 0);
+        TEST_ASSERT(g4pwr_is_poweroff_active_at(3000ULL + G4PWR_POWEROFF_GUARD_MS + 1ULL) == 0);
+        g4pwr_set_poweroff_active(1, 4000ULL);
+        g4pwr_set_poweroff_active(0, 4100ULL);
+        TEST_ASSERT(g4pwr_is_poweroff_active_at(4100ULL) == 0);
+        __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
+        st = 1; trig = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields(0x00a7u, &st, &prev_st, &ex, &rep, 0x0u, 4200ULL, &trig) == 1);
+        TEST_ASSERT(trig == 1);
+        g4pwr_reset_wake_orient_for_test();
+    }
+
     /* 5. 配置项 wifi_5ghz_unlock & wake_orient_fix 解析校验 */
     g4astra_cfg_t p2cfg;
     g4astra_cfg_set_defaults(&p2cfg);
@@ -6954,7 +7001,111 @@ int main(void)
     }
     printf("[PASS 66] 1500B AP 持久化 / BLE U0+ZV-1M2 / 0x016a8471 补齐 / Cokee 供体分发全部通过\n");
 
+    /* 67. 回归单测: 电量 0% 回退 / panel_out mode=0 不吞 S2 / ISO 32000 thunk+掩码 / FL2/FL3 Box5/6 */
+    {
+        /* (a) 电量百分比: 拒绝无效 0, 有有效 upm_pct 则显示, 无则回退电量格模式 */
+        uint8_t msg[0x24];
+        int32_t out_p = -1;
+        memset(msg, 0, sizeof(msg));
+        *(uint16_t *)(msg + 0x10u) = 0u;
+        *(int16_t  *)(msg + 0x12u) = 0;
+        *(int8_t   *)(msg + 0x1cu) = 3;
+        *(int8_t   *)(msg + 0x1eu) = 1;
+        TEST_ASSERT(g4batt_extract_upm_pct(msg, &out_p) == 0);
+        *(uint16_t *)(msg + 0x10u) = 65u;
+        *(int16_t  *)(msg + 0x12u) = 2;
+        TEST_ASSERT(g4batt_extract_upm_pct(msg, &out_p) == 1 && out_p == 65);
+        *(uint16_t *)(msg + 0x10u) = 0u;
+        *(int8_t   *)(msg + 0x1cu) = 0;
+        TEST_ASSERT(g4batt_extract_upm_pct(msg, &out_p) == 1 && out_p == 0);
+
+        uint8_t vm[0x50];
+        memset(vm, 0, sizeof(vm));
+        *(int32_t *)(vm + 0x28u) = 3;
+        TEST_ASSERT(g4batt_apply_pct_to_vm(vm, 0, 78, 1) == 1);
+        TEST_ASSERT(*(int32_t *)(vm + 0x34u) == 2 && *(int32_t *)(vm + 0x3cu) == 78 && vm[0x42u] == 1u);
+        memset(vm, 0, sizeof(vm));
+        *(int32_t *)(vm + 0x28u) = 3;
+        *(int32_t *)(vm + 0x34u) = 2;
+        *(int32_t *)(vm + 0x3cu) = 0;
+        vm[0x42u] = 1u;
+        TEST_ASSERT(g4batt_apply_pct_to_vm(vm, 0, -1, 1) == 0);
+        TEST_ASSERT(*(int32_t *)(vm + 0x34u) == 0 && vm[0x42u] == 0u);
+
+        /* (b) panel_out mode=0 (HDMI/外接) 不是休眠，绝不吞 S2 (0x00a7); mode=2 才是休眠 */
+        g4pwr_reset_wake_orient_for_test();
+        TEST_ASSERT(g4pwr_apply_panel_out_mode(0u, 0) == 0);
+        TEST_ASSERT(g4pwr_is_sleeping() == 0);
+        int32_t st = 1;
+        uint32_t prev = 0u, ex = 0u, rep = 0u;
+        int need_wake = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields(0x00a7u, &st, &prev, &ex, &rep, 0xbbu, 1000ULL, &need_wake) == 0);
+        TEST_ASSERT(need_wake == 0);
+
+        TEST_ASSERT(g4pwr_apply_panel_out_mode(2u, 0) == -1);
+        TEST_ASSERT(g4pwr_is_sleeping() == 1);
+        st = 1; prev = 0u; need_wake = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields(0x00a7u, &st, &prev, &ex, &rep, 0xbbu, 1100ULL, &need_wake) == 1);
+        TEST_ASSERT(need_wake == 1);
+        TEST_ASSERT(g4pwr_apply_panel_out_mode(0u, 0) == 1);
+        TEST_ASSERT(g4pwr_is_sleeping() == 0);
+        TEST_ASSERT(g4pwr_apply_panel_out_mode(2u, 0) == -1);
+        TEST_ASSERT(g4pwr_apply_panel_out_mode(1u, 0) == 1);
+        TEST_ASSERT(g4pwr_is_sleeping() == 0);
+
+        /* (c) still_iso_range_max (0x01f4b3cc / 0x07460aa0) + ISO 选项表 slot2 解锁 */
+        uintptr_t old_app = g4optics_saved_app_base;
+        g4optics_saved_app_base = 0x40000000u;
+        g4optics_set_unlock_emount(1);
+        uint32_t iso_slot = G4OPTICS_ISO_ENUM_12800;
+        uint32_t *res = g4optics_resolve_still_iso_max_slot(&iso_slot, 0x40000000u + 0x01248df8u);
+        TEST_ASSERT(res == &g4optics_still_iso_max_shadow && *res == G4OPTICS_ISO_ENUM_32000);
+        res = g4optics_resolve_still_iso_max_slot(&iso_slot, 0x40000000u + G4OPTICS_APPFW_STILL_ISO_MAX_WRITER_RET);
+        TEST_ASSERT(res == &iso_slot);
+        g4optics_saved_app_base = old_app;
+
+        uint8_t iso_opts[4 * G4MENU_ISO_OPT_STRIDE];
+        memset(iso_opts, 0, sizeof(iso_opts));
+        /* opt[0]: slot0=1, slot2=0, val=0x1b -> unlock */
+        iso_opts[0 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT0] = 1u;
+        *(uint32_t *)(iso_opts + 0 * G4MENU_ISO_OPT_STRIDE + G4MENU_ISO_OPT_VAL_OFF) = 0x1bu;
+        /* opt[1]: slot0=0, slot2=0, val=0x1e -> duplicate, skip */
+        *(uint32_t *)(iso_opts + 1 * G4MENU_ISO_OPT_STRIDE + G4MENU_ISO_OPT_VAL_OFF) = 0x1eu;
+        /* opt[2]: slot0=1, slot2=0, val=0x1e -> unlock */
+        iso_opts[2 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT0] = 1u;
+        *(uint32_t *)(iso_opts + 2 * G4MENU_ISO_OPT_STRIDE + G4MENU_ISO_OPT_VAL_OFF) = 0x1eu;
+        /* opt[3]: slot0=1, slot2=0, val=0x1f -> > ISO 32000, skip */
+        iso_opts[3 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT0] = 1u;
+        *(uint32_t *)(iso_opts + 3 * G4MENU_ISO_OPT_STRIDE + G4MENU_ISO_OPT_VAL_OFF) = 0x1fu;
+        TEST_ASSERT(g4menu_patch_iso_opt_table_slot2(iso_opts, 4u, G4MENU_ISO_MAX_ENUM_UNLOCK, 0) == 2);
+        TEST_ASSERT(iso_opts[0 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+        TEST_ASSERT(iso_opts[1 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
+        TEST_ASSERT(iso_opts[2 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+        TEST_ASSERT(iso_opts[3 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
+
+        /* (d) FL2 / FL3 Box5/Box6 wire 映射与旧 KV=0 自动升级 */
+        uint8_t wire = 0xffu;
+        TEST_ASSERT(g4isp_resolve_fl23_color_mode_wire(0x0eu, 0u, &wire) == 1 && wire == G4ISP_G5_WIRE_FL2);
+        TEST_ASSERT(g4isp_resolve_fl23_color_mode_wire(0x0fu, 0u, &wire) == 1 && wire == G4ISP_G5_WIRE_FL3);
+        TEST_ASSERT(g4isp_resolve_fl23_color_mode_wire(0x0eu, 10u, &wire) == 1 && wire == G4ISP_G5_WIRE_FL2);
+        TEST_ASSERT(g4isp_resolve_fl23_color_mode_wire(0x0eu, 2u, &wire) == 0);
+        TEST_ASSERT(g4isp_resolve_fl23_color_mode_wire(0x10u, 0u, &wire) == 0);
+
+        int old_ck = g4backup_enable_cokee_mymenu_default;
+        g4backup_enable_cokee_mymenu_default = 1;
+        uint8_t b = 0u;
+        TEST_ASSERT(g4backup_upgrade_legacy_fl23_zero_byte(G4BACKUP_BKID_CREATIVE_LOOK_OPT_14, &b) == 1 &&
+                    b == G4BACKUP_CREATIVE_LOOK_VAL_FL2);
+        b = 0u;
+        TEST_ASSERT(g4backup_upgrade_legacy_fl23_zero_byte(G4BACKUP_BKID_CREATIVE_LOOK_OPT_15, &b) == 1 &&
+                    b == G4BACKUP_CREATIVE_LOOK_VAL_FL3);
+        b = 2u;
+        TEST_ASSERT(g4backup_upgrade_legacy_fl23_zero_byte(G4BACKUP_BKID_CREATIVE_LOOK_OPT_14, &b) == 0 && b == 2u);
+        g4backup_enable_cokee_mymenu_default = old_ck;
+    }
+    printf("[PASS 67] 电量 0%% 回退 / panel_out mode=0 / ISO 32000 thunk+掩码 / FL2/FL3 回归通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 66 项单元测试全部通过！===\n");
+    printf("=== 全部 67 项单元测试全部通过！===\n");
     return 0;
 }
