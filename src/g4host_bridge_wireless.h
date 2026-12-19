@@ -1475,6 +1475,7 @@ static int g4wls_hook_snprintf(char *buf, size_t sz, const char *fmt, ...)
 }
 
 static inline void rl_r65_install_sm_remote(uintptr_t app_base);
+static inline void rl_r62_install_net_menu(uintptr_t app_base);
 static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 {
     if (__atomic_exchange_n(&g4wls_hooks_inited, 1, __ATOMIC_ACQ_REL) != 0) {
@@ -1647,6 +1648,7 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
     }
 
     rl_r65_install_sm_remote(app_base);
+    rl_r62_install_net_menu(app_base);
 
     logf_("G4WLS_INIT: wifi5g=%d ble_u0=%d sync=%p reg_cb=%p valloc=%p dyn=%p wait=%d btc=(%d,%d) prm1038=%d rem=(%d,%d) band_txt=%d/2 relro=%d/9",
           enable_wifi_5ghz, g4wls_get_ble_spoof_u0(), (void *)g4wls_orig_sync,
@@ -1676,5 +1678,24 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 #ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER
 #undef ZVE10_RAMLIVE
 #undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER
+#endif
+#endif
+
+/* ==== hgong r62_net_menu: 无线/流式菜单五表解灰 (拷自 hgong) ==== */
+#ifndef G4WLS_HGONG_R62_INCLUDED
+#define G4WLS_HGONG_R62_INCLUDED
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER2 1
+#endif
+/* r61/r64/r76 模块未搬：提供等价空桩，避免链接缺符号 */
+static inline int  rl_r61_bind_band_func_desc(uintptr_t app_base, uintptr_t fptr) { (void)app_base; (void)fptr; return 0; }
+static inline void rl_r61_force_band_model_enable(void) {}
+static inline int  rl_r64_sync_mymenu_maps(uintptr_t app_base) { (void)app_base; return 0; }
+static inline int  rl_r76_sync_hw_menu_maps(uintptr_t app_base) { (void)app_base; return 0; }
+#include "astra_ramlive_r62_net_menu.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER2
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER2
 #endif
 #endif
