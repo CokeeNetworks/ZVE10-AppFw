@@ -58,12 +58,12 @@
 | **五代 `0x02cf` 隔離設定持久化** | ✅ 已併入實測 | 於 `/setting/astra/g5_backup.kv` 實作 `GBK5` + CRC32 + 500ms 非同步合併防抖落盤（**絕不觸碰原廠 `BACKUP.BIN`**） |
 | **SD 卡熱設定（`astra.ini`）、安全模式與日誌匯出** | ✅ 已併入實測 | 支援 **36** 項執行期參數經 `/ASTRA/astra.ini` 同步（`efcs`、`silent_shutter`、`ui60_touch_opt`、`wifi_5ghz_unlock`、`wake_orient_fix`、`yap_grain`、`lcd_cal_preset`、`oobe_on_fresh_kv` 等），提供 `ASTRA_SAFE`/`ASTRA_RESET` 逃生門禁並自動匯出日誌 |
 | **LIRO 硬體外觀、YAP 顆粒與機背屏校色** | ✅ 已併入實測 | 四管線 LIRO 硬體注入（`creative_look_liro=1`，含黑白矩陣同步與 128 幀休眠自癒）、YAP 五檔顆粒（`yap_grain`）、PP 回退及 VPH 機背屏實時校色（`lcd_cal_preset`/`lcd_cal_temp`） |
-| **60Hz UI、單擊直達觸控與雙撥輪 / 光學** | ✅ 已併入實測 | 60Hz UI PLL + 靜態選單防假死與單擊直達（`ui60_touch_opt`）、ZV-E1 雙編碼器 / 我的轉盤重映射、`ISO AUTO` 最小快門 `0x0164`、Vlog 實體按鍵與 180° 自拍 OSD XOR |
+| **60Hz UI、單擊直達觸控與雙撥輪 / 光學** | ✅ 已併入實測 | 60Hz UI PLL + 靜態選單防假死與單擊直達（`ui60_touch_opt`）、ZV-E1 雙編碼器 / 我的轉盤重映射、ISO/ISO 範圍遮罩解灰（`0x0161`/`0x0162`）、`ISO AUTO` 最小快門 `0x0164`、106 項五表硬體選單同步（隱藏重複舊快門項 `0x010c`、攔截像素映射當機項 `0x03b6`/`0x03b7`）、Vlog 實體按鍵與 180° 自拍 OSD XOR |
 | **系統音效、多國語言解鎖與主題疊加** | ✅ 已併入實測 | `GOT[fopen]` 映射 `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`；非國行 34 國語言解鎖 + `cn_wIcon.ttf`（含 1,683 個 Sony PUA 圖示）；`apply_theme_overlay.py` 無損疊加與 `--revert` |
-| **5GHz Wi-Fi、BLE、Creators' App 與 USB/HDMI** | ✅ 已併入實測 | 5GHz Wi-Fi NVRAM 覆寫（`wifi_5ghz_unlock`）、NetService `0x013e8402`、缺失 ODL 虛擬化、`GetMacAddress` bool 與三級 MAC 兜底、Creators' App 偽裝（`usb_spoof_zv1m2`、`ble_spoof_u0`）、UVC/UAC 與 Clean HDMI |
-| **息屏防盲拍、橫豎屏雙寫與真實電量** | ✅ 已併入實測 | 息屏 S1/S2 喚醒防盲拍與重力四象限雙寫（`wake_orient_fix`）、`CondVar::wait_timed` / VDF 端口自癒、真實電量百分比（`battery_pct`）與麥克風指向性防卡頓 |
+| **5GHz Wi-Fi、BLE、Creators' App 與 USB/HDMI** | ✅ 已併入實測 | 5GHz Wi-Fi NVRAM 覆寫（`wifi_5ghz_unlock`）、NetService `0x013e8402`（含 Gen5 獨有 `cmd=0x25` `set_ap_dns_type` 旁路與 `0x013e0002` 截斷 KV 保護）、缺失 ODL（含 `0x02d9`）虛擬化、`0x02bb6244` 5s 非同步等待封頂防死鎖、`GetMacAddress` bool 與三級 MAC 兜底、Creators' App 偽裝（`usb_spoof_zv1m2`、`ble_spoof_u0`）、UVC/UAC 與 Clean HDMI |
+| **息屏防盲拍、橫豎屏雙寫與真實電量** | ✅ 已併入實測 | 息屏 S1/S2 喚醒防盲拍與重力四象限雙寫（`wake_orient_fix`）、`CondVar::wait_timed` / VDF 端口自癒、真實電量百分比（`battery_pct`，無有效上報時自動安全回退原廠電量條，避免假 `0%`）與麥克風指向性防卡頓 |
 | **影片錄製、合併與 ShotMark** | ✅ 實機已驗證 | 隔離五代 `0x02f9` Backup、適配四代 `0x18 B` `AudioInfo` + WP TOCTOU 快照、PrFILE2 `Fsys_Combine`、`Fsys_FormatV2`、`Fsys_Lock(fd)`、`mcmn_log_record_string` 越界防護與 EFCS 極性修正（`0x4099`） |
-| **Cokee 自訂頁（7 項）與五代開機精靈 (OOBE)** | ✅ 程式碼合入 / 待複測 | `My Menu` 第 1 頁標題覆寫為 `Cokee`（**7** 項預置：含快門類型、EFCS、靜音 `0x40e3`、連拍、`ISO AUTO` 最小快門 `0x0164` 等）；`oobe_on_fresh_kv=1` 無 KV 時展示 OOBE |
+| **Cokee 自訂頁（7 項）與五代開機精靈 (OOBE)** | ✅ 程式碼合入 / 待複測 | `My Menu` 第 1 頁 `Tab[0]` 標題覆寫為 `Cokee` 並原生融合 **7** 項（`ISO AUTO` 最小快門 `0x0164`、`LIRO` 創意外觀 `0x0116`、`Hi+` `0x0123`、`YAP` 膠片顆粒、螢幕即時校色、螢幕色溫微調、一鍵恢復預設）；`oobe_on_fresh_kv=1` 無 KV 時展示 OOBE |
 | **WBI 熱啟動映像寫入** | ⏸️ 排期延後 | 階段性延後至核心閉環完全驗證後再統一聯調 `nflasha5` `WBI1` 暖啟動寫入 |
 | **自訂皮膚 / 流式 `.zplook` 分頁與無鎖快門音 / FTP** | 🔭 長期演進目標 | 推進 UI 皮膚客製化、SD 卡 `.zplook` 多包流式分頁載入、無鎖雙槽快門音（`adf=12/13`）與 FTP 增強 |
 
@@ -116,8 +116,8 @@ flowchart TB
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E 接環實體快門/鏡頭接環解鎖（PRM `0x0bd`/`0x235`）、ZV-E1 雙編碼器 / 我的轉盤重映射與 `libMWF.so` 影子繼承橋接 |
 | [src/g4host_bridge_input.h](src/g4host_bridge_input.h) 與 [src/g4host_bridge_ui60.h](src/g4host_bridge_ui60.h) | Vlog 按鍵與 W/T 變焦、180° 自拍 OSD/TP XOR、60Hz UI PLL + 靜態選單防假死、單擊直達觸控（`WidgetSystem`）、PCM 越界攔截與 100 幀健康重設 |
 | [src/g4host_bridge_pwrsave.h](src/g4host_bridge_pwrsave.h) | `CondVar::wait_timed` 與 VDF 端口自癒、息屏 S1/S2 喚醒防盲拍、重力感測器四象限雙寫、SDF `0x0056000f` 綠邊與 `ReceiveASync(Ex)` 修復、麥克風指向性防卡頓 |
-| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Cokee` 自訂選單頁（**7** 項，`My Menu` 第 1 頁）、`ISO AUTO` 最小快門 `0x0164`、哨兵字串 `0x02ff2000..09` 與 `libOb5.so` 改名符號嚴格解析 |
-| [src/g4host_bridge_net.h](src/g4host_bridge_net.h) / [src/g4host_bridge_wireless.h](src/g4host_bridge_wireless.h) | 5GHz Wi-Fi NVRAM 覆寫、NetService `0x013e8402`、缺失 ODL 虛擬化、BLE `0x01a00581` 放行、`GetMacAddress` bool + 三級原廠 MAC 兜底與 Creators' App 模式保留 |
+| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Tab[0]` `Cokee` **7** 項原生融合（`ISO AUTO` 最小快門 `0x0164`、`LIRO` `0x0116`、`Hi+` `0x0123`、`YAP` 顆粒、螢幕校色/色溫、一鍵恢復預設）、ISO/ISO 範圍遮罩解灰（`0x0161`/`0x0162`）、106 項五表硬體選單、隱藏重複 `0x010c`、像素映射防當機保護（`0x03b6`/`0x03b7`）、哨兵字串 `0x02ff2000..09` 與 `libOb5.so` 改名符號嚴格解析 |
+| [src/g4host_bridge_net.h](src/g4host_bridge_net.h) / [src/g4host_bridge_wireless.h](src/g4host_bridge_wireless.h) | 5GHz Wi-Fi NVRAM 覆寫、NetService `0x013e8402`（含 `cmd=0x25` 旁路與 `0x013e0002` 截斷 AP KV 保護）、缺失 ODL（含 `0x02d9`）虛擬化、`0x02bb6244` 5s 非同步等待封頂、BLE `0x01a00581` 放行、`GetMacAddress` bool + 三級原廠 MAC 兜底與 Creators' App 模式保留 |
 | [src/g4host_bridge_extras.h](src/g4host_bridge_extras.h)（[lang](src/g4host_bridge_lang.h)、[batt](src/g4host_bridge_batt.h)、[lcd_cal](src/g4host_bridge_lcd_cal.h)） | 擴充聚合模組：34 國語言解鎖（`cn_wIcon.ttf` 軟連）、真實電量 `%`（`0x01bb794c`）與 VPH 機背屏校色（`/dev/mem`） |
 | [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | 媒體管理核心調度、`AudioInfo` 步長/WP 快照與 ShotMark 鉤子；拆分 [fsys](src/g4host_bridge_fsys.h)（`mcmn_log_record_string` 越界防護、`Fsys_FormatV2`/`Combine`/`Lock`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h)（`signalLock::wait` 封頂與 `DecChangeSpeed`） |
 | [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | 五代 `0x02cf`/`0x02f9` 隔離 KV 儲存（`GBK5` + CRC32 + 500ms 防抖、OOBE 判定、Cokee 7 項預設與 5GHz 虛擬 NVRAM 讀取覆寫） |

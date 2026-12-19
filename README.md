@@ -59,15 +59,15 @@
 | **SD 卡热配置（`astra.ini`）与自动导日志** | ✅ 已合入实测 | 支持 36 项运行配置同步至 `/ASTRA/astra.ini`（EFCS、静音电子快门 `silent_shutter`、`cont_hi_plus`、`creative_look_liro`、`yap_grain`、`ui60_touch_opt`、`wifi_5ghz_unlock`、`wake_orient_fix`、`lcd_cal_*` 等）并自动导出 `/log/astra/*` 至 `/ASTRA/logs/` |
 | **SD 卡防砖逃生门禁（safe gate）** | ✅ 已合入 | `/ASTRA/cfg/risky_on` 门控高风险特性；拔卡默认安全模式，并支持 `/ASTRA/cfg/ASTRA_SAFE`（极简安全模式）与 `ASTRA_RESET`（复位 `fail_v2`） |
 | **BIONZ X LIRO 硬件色彩引擎 + `FL2`/`FL3` + YAP 颗粒** | ✅ 已合入 / 待复测 | `/dev/mem` 直驱 `PA 0x04720000`/`0x04724000`（12 槽全含 `FL2`/`FL3`）、SD 卡 `ZPLOOK01/ZVLOOK01` v2 覆写、128 帧探活自愈、黑白矩阵同步与 YAP `PA 0x044AAAA6` 五档硬件颗粒；同步支持四代 PP 实时回退 |
-| **硬件按键 / 翻转屏 / 双编码器与五表菜单解灰** | ✅ 已合入 / 待复测 | 顶部 Still/Movie/S&Q 与 W/T 变焦、180° 自拍 OSD XOR、`TR3` 双拨轮 + 我的转盘（`0x02ddaf7c`/`0x02deb890`）、ISO 32000 与 `ISO AUTO` 最小快门 `0x0164`、1" 以上慢门 UI、五表 E 卡口/闪光菜单解锁与 `is_inhibited`（`1->0`）解灰 |
+| **硬件按键 / 翻转屏 / 双编码器与五表菜单解灰** | ✅ 已合入 / 待复测 | 顶部 Still/Movie/S&Q 与 W/T 变焦、180° 自拍 OSD XOR、`TR3` 双拨轮 + 我的转盘（`0x02ddaf7c`/`0x02deb890`）、ISO 32000 与 ISO/ISO 范围限制机型掩码解灰（`0x0161`/`0x0162`）、`ISO AUTO` 最小快门 `0x0164`、1" 以上慢门 UI、106 项硬件菜单五表同步与 `is_inhibited`（`1->0`）解灰（隐藏重复旧快门项 `0x010c`，拦截像素映射防死机项 `0x03b6`/`0x03b7`） |
 | **UI 60Hz 锁相环与单击直达触控** | ✅ 已合入 / 待复测 | `GOT[osal_rcv_msg_tmo]` 60Hz PLL 与静态菜单防假死钳位、`9900/9901us` 帧门限、触控门控旁路与 `WidgetSystem` 单击直达（`ui60_touch_opt=1`） |
-| **Creators' App 伪装 & 5GHz Wi-Fi / BLE 桥接** | ✅ 已合入 / 待复测 | USB PTP `ZV-1M2` 与 BLE `U0` 伪装、`GOConnectionManager` `bool` 语义修复与三级原厂 MAC 兜底、5GHz NVRAM 虚拟读覆写、缺失 ODL 虚拟化、NetService `0x013e8402` 与 BLE `0x01a00581`（完整保留 Creators' App 链路） |
+| **Creators' App 伪装 & 5GHz Wi-Fi / BLE 桥接** | ✅ 已合入 / 待复测 | USB PTP `ZV-1M2` 与 BLE `U0` 伪装、`GOConnectionManager` `bool` 语义修复与三级原厂 MAC 兜底、5GHz NVRAM 虚拟读覆写、缺失 ODL（含 `0x02d9`）虚拟化、`0x02bb6244` 5s 异步等待封顶防死锁、NetService `0x013e8402`（含 Gen5 独有 `cmd=0x25` `set_ap_dns_type` 旁路与 `0x013e0002` 截断 KV 保护）及 BLE `0x01a00581`（完整保留 Creators' App 模式 4 链路） |
 | **休眠 S1/S2 唤醒防盲拍 & 重力横竖屏双写** | ✅ 已合入 / 待复测 | 息屏 S1/S2 防盲拍守卫与 20B 唤醒包、重力 `0x13000001` EXIF/UI 双写及麦克风指向性 `0x028d0f48` NOOP 去卡顿 |
-| **机背 LCD 校色 / 34 国语言解锁 / 真实电量 %** | ✅ 已合入 / 待复测 | VPH 机背 LCD 实时校色（`lcd_cal_preset`/`lcd_cal_temp`，零 `libm`）、无刷写 34 国语言解锁（`+0x02bc31bc` + `build_cn_font_wicon.py`）、InfoLITHIUM 真实电量 %（`battery_pct`） |
+| **机背 LCD 校色 / 34 国语言解锁 / 真实电量 %** | ✅ 已合入 / 待复测 | VPH 机背 LCD 实时校色（`lcd_cal_preset`/`lcd_cal_temp`，零 `libm`）、无刷写 34 国语言解锁（`+0x02bc31bc` + `build_cn_font_wicon.py`）、InfoLITHIUM 真实电量 %（`battery_pct`，无有效上报时自动安全回退原厂电量条，避免假 `0%`） |
 | **全系统提示音 / 快门音 & 主题叠加工具** | ✅ 已合入实测 | `GOT[fopen]` 映射 `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`（含 `20fps_KaSha.bin` 回退）；`apply_theme_overlay.py` 支持无损叠加与 `--revert` 回退 |
 | **机内格式化 & USB UVC / HDMI / IEM 弹窗** | ✅ 已合入实测 | 桥接 `Fsys_FormatV2`（A 盘安全护栏）、USB UVC/UAC 推流、Micro-HDMI 同步与 Clean HDMI（`hdmi_clean_output`）、抑制 IEM 弹窗（`hide_iem_nag`） |
 | **视频录制与成片合片 / ShotMark** | ✅ 真机已验证 | 隔离五代 `0x02f9` Backup、适配四代 `0x18 B` `AudioInfo` + WP TOCTOU 快照隔离（含空环边界，消除 `err=0xb`）、PrFILE2 `Fsys_Combine` 合片；修正 `Fsys_Lock(fd)` 放行 ShotMark |
-| **Cokee 自定义页 & 快门三元组联动** | ✅ 代码合入 / 待复测 | `My Menu` 第 1 页标题覆写 `Cokee`（阶段 3 克隆 `0x0116` LIRO / `0x0123` Hi+ 共 7 槽位），已修正 `0x4099` EFCS 极性与 `0x4074` 误锁死静音电子快门问题及 `0x4074[0x0d4]` 防竞态 |
+| **Cokee 自定义页 & 快门三元组联动** | ✅ 代码合入 / 待复测 | `My Menu` 第 1 页 `Tab[0]` 标题覆写 `Cokee` 并原生融合 7 项（`ISO AUTO` 最小快门 `0x0164`、`LIRO` 创意外观 `0x0116`、`Hi+` `0x0123`、`YAP` 胶片颗粒、屏幕实时校色、屏幕色温微调、一键恢复默认）；已修正 `0x4099` EFCS 极性与 `0x4074` 误锁死静音电子快门问题及 `0x4074[0x0d4]` 防竞态 |
 | **首次无 KV 五代开机向导 (OOBE)** | ✅ 代码合入 / 待复测 | `oobe_on_fresh_kv=1`（默认）：启动时无 `/setting/astra/g5_backup.kv` 则放行五代 OOBE 并置位 UI 就绪防回退；已有 KV 或设为 `0` 按原逻辑跳过 |
 | **WBI 热启动镜像写入** | ⏸️ 排期延后 | 阶段性延后至核心录像闭环之后再统一联调 `nflasha5` `WBI1` 暖启动写入 |
 | **自定义皮肤 / 流式 `.zplook` 分页与无锁快门音 / FTP** | 🔭 长期演进目标 | 推进 UI 皮肤定制、SD `.zplook` 多包流式分页与无锁双槽快门音（`adf=12/13`）及 FTP 无线工作流 |
@@ -120,11 +120,11 @@ flowchart TB
 | [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) / [src/g4host_bridge_isp_liro.h](src/g4host_bridge_isp_liro.h) | 色彩模式映射、Creative Look → `0x4066` PP 合成与 **BIONZ X 4 管线 LIRO** 硬件色彩引擎（12 槽、`ZPLOOK01/ZVLOOK01`、128 帧探活自愈与 YAP 五档硬件颗粒） |
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E 卡口物理快门/镜头卡口解锁（PRM `0x0bd`/`0x235`）、双编码器/我的转盘矩阵、ISO 32000 与 `libMWF.so` 影子继承桥接 |
 | [src/g4host_bridge_input.h](src/g4host_bridge_input.h) / [src/g4host_bridge_ui60.h](src/g4host_bridge_ui60.h) | Vlog 物理按键与 W/T 变焦、180° 自拍 OSD XOR、`osal_msg_size` 池适配，以及 **UI 60Hz PLL**、静态菜单防假死与单击直达触控 |
-| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | Cokee 自定义页（7 槽位与阶段 3 克隆）、`FL2`/`FL3` 界面扩展、1" 以上慢门 UI、`ISO AUTO` 最小快门 `0x0164`、五表硬件菜单解锁与 `is_inhibited`（`1->0`）解灰 |
+| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Tab[0]` `Cokee` 7 项原生融合（`ISO AUTO` 最小快门 `0x0164`、LIRO `0x0116`、Hi+ `0x0123`、YAP 颗粒、屏幕校色/色温、一键恢复默认）、`FL2`/`FL3` 与 1" 以上慢门 UI、ISO/ISO 范围掩码解灰（`0x0161`/`0x0162`）、106 项五表硬件菜单解锁、`is_inhibited`（`1->0`）解灰、隐藏重复 `0x010c` 与像素映射防死机保护（`0x03b6`/`0x03b7`） |
 | [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | 媒体管理核心调度、`AudioInfo` 步长/WP 快照与 ShotMark 钩子；拆分 [fsys](src/g4host_bridge_fsys.h)（`Fsys_FormatV2`/`Fsys_Combine`/`Fsys_Lock`、`mcmn` 防越界）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) |
 | [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | 五代 `0x02cf`/`0x02f9` 隔离 KV（`GBK5` + CRC32 + 500ms 防抖、OOBE 启动态判定、Cokee 4B 虚拟默认值与 NVRAM 读覆写扩展接口） |
 | [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP（`ZV-1M2` Creators' App 伪装）/ UVC 推流、BLE `U0` 广播伪装、按键缓存与 Micro-HDMI 同步 |
-| [src/g4host_bridge_net.h](src/g4host_bridge_net.h) / [src/g4host_bridge_wireless.h](src/g4host_bridge_wireless.h) | `GOConnectionManager` `bool` MAC+BSSID 与三级原厂兜底、5GHz NVRAM 读覆写、缺失五代 ODL 虚拟化、NetService `0x013e8402` 与 BLE `0x01a00581` 桥接 |
+| [src/g4host_bridge_net.h](src/g4host_bridge_net.h) / [src/g4host_bridge_wireless.h](src/g4host_bridge_wireless.h) | `GOConnectionManager` `bool` MAC+BSSID 与三级原厂兜底、5GHz NVRAM 读覆写、缺失五代 ODL（含 `0x02d9`）虚拟化、`0x02bb6244` 5s 异步等待封顶、NetService `0x013e8402`（含 `cmd=0x25` 旁路与 `0x013e0002` 截断 AP KV 保护）与 BLE `0x01a00581` 桥接 |
 | [src/g4host_bridge_pwrsave.h](src/g4host_bridge_pwrsave.h) | `CondVar::wait_timed` & VDF 端口自愈、回放 SDF 绿边修复、休眠 S1/S2 防盲拍、重力 `0x13000001` 横竖屏双写与麦克风指向性 NOOP |
 | [src/g4host_bridge_extras.h](src/g4host_bridge_extras.h) | 扩展能力聚合模块：机背 LCD VPH 校色（[lcd_cal](src/g4host_bridge_lcd_cal.h)）、无刷写 34 国语言解锁（[lang](src/g4host_bridge_lang.h)）与 InfoLITHIUM 真实电量 %（[batt](src/g4host_bridge_batt.h)） |
 | [src/libObjShim.S](src/libObjShim.S) | 提供五代依赖的最小 ELF 符号兼容桩（仅导出必要入口） |

@@ -58,12 +58,12 @@
 | **Gen 5 `0x02cf` 隔離設定永続化** | ✅ 統合済み | `/setting/astra/g5_backup.kv` へ `GBK5` + CRC32 + 500ms 非同期デバウンス保存（**純正 `BACKUP.BIN` には一切触れない設計**） |
 | **SD 熱設定（`astra.ini`）・セーフモード＆ログ出力** | ✅ 統合済み | `/ASTRA/astra.ini` で **36** 個の実行時キー（`efcs`、`silent_shutter`、`ui60_touch_opt`、`wifi_5ghz_unlock`、`wake_orient_fix`、`yap_grain`、`lcd_cal_preset`、`oobe_on_fresh_kv` 等）を同期、`ASTRA_SAFE`/`ASTRA_RESET` 退避ゲート＆自動ログ書出し対応 |
 | **LIRO ハードウェアルック・YAP 粒子・LCD 較正** | ✅ 統合済み | 4 パイプライン Gen 4 LIRO 注入（`creative_look_liro=1`：BW 行列同期・128 フレーム復旧）、YAP 5 段階グレイン（`yap_grain`）、PP フォールバック＆VPH 背面液晶色較正（`lcd_cal_preset`/`lcd_cal_temp`） |
-| **60Hz UI・ワンタップ操作＆デュアルダイヤル** | ✅ 統合済み | 60Hz UI PLL + 静的メニュー固まり防止＆ワンタップタッチ（`ui60_touch_opt`）、ZV-E1 デュアルダイヤル/マイダイヤル割当、`ISO AUTO` 低速限界 `0x0164`、Vlog キー＆180° 自撮り OSD XOR |
+| **60Hz UI・ワンタップ操作＆デュアルダイヤル** | ✅ 統合済み | 60Hz UI PLL + 静的メニュー固まり防止＆ワンタップタッチ（`ui60_touch_opt`）、ZV-E1 デュアルダイヤル/マイダイヤル割当、ISO/ISO 範囲制限マスク解除（`0x0161`/`0x0162`）、`ISO AUTO` 低速限界 `0x0164`、106 項目 5 テーブルハードウェアメニュー同期（重複シャッター項目 `0x010c` 非表示・ピクセルマッピング `0x03b6`/`0x03b7` クラッシュ保護）、Vlog キー＆180° 自撮り OSD XOR |
 | **システム音声・多言語解除＆テーマ適用** | ✅ 統合済み | `GOT[fopen]` で `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin` マップ、非中国版 34 言語解除＋`cn_wIcon.ttf`（1,683 個の Sony PUA アイコン統合）、`apply_theme_overlay.py` 適用・`--revert` |
-| **5GHz Wi-Fi・BLE・Creators' App＆USB/HDMI** | ✅ 統合済み | 5GHz Wi-Fi NVRAM（`wifi_5ghz_unlock`）、NetService `0x013e8402`、欠落 ODL 仮想化、`GetMacAddress` bool + 3 段 MAC フォールバック、Creators' App 維持（`usb_spoof_zv1m2`、`ble_spoof_u0`）、UVC/UAC＆Clean HDMI |
-| **休止誤写防止・縦横二重書込＆実バッテリー残量** | ✅ 統合済み | 画面消灯 S1/S2 復帰誤写ガード＆4 象限 G センサ二重書込（`wake_orient_fix`）、`CondVar::wait_timed` / VDF ポート自己修復、実残量 % 表示（`battery_pct`）＆マイク指向性 UIPC 固まり解消 |
+| **5GHz Wi-Fi・BLE・Creators' App＆USB/HDMI** | ✅ 統合済み | 5GHz Wi-Fi NVRAM（`wifi_5ghz_unlock`）、NetService `0x013e8402`（Gen5 固有 `cmd=0x25` `set_ap_dns_type` バイパス＆`0x013e0002` 切り詰め KV 保護含む）、欠落 ODL（`0x02d9` 含む）仮想化、`0x02bb6244` 5s 非同期待機上限、`GetMacAddress` bool + 3 段 MAC フォールバック、Creators' App 維持（`usb_spoof_zv1m2`、`ble_spoof_u0`）、UVC/UAC＆Clean HDMI |
+| **休止誤写防止・縦横二重書込＆実バッテリー残量** | ✅ 統合済み | 画面消灯 S1/S2 復帰誤写ガード＆4 象限 G センサ二重書込（`wake_orient_fix`）、`CondVar::wait_timed` / VDF ポート自己修復、実残量 % 表示（`battery_pct`：有効値未取得時は純正バー表示へ安全フォールバックし仮 `0%` を回避）＆マイク指向性 UIPC 固まり解消 |
 | **動画録画・結合・ShotMark** | ✅ 実機検証済み | Gen 5 `0x02f9` Backup 分離、Gen 4 `0x18 B` `AudioInfo` + WP TOCTOU スナップショット、PrFILE2 `Fsys_Combine`/`FormatV2`/`Lock(fd)`、`mcmn_log_record_string` 境界保護＆EFCS 極性修正（`0x4099`） |
-| **Cokee カスタムページ（7 項目）＆初回 OOBE** | ✅ 実装済み / 検証待ち | `My Menu` 1 ページ目タイトルを `Cokee` へ書換（**7** 項目プリセット：EFCS・シャッター方式・静音 `0x40e3`・連写・`ISO AUTO` 低速限界 `0x0164` 等）。`oobe_on_fresh_kv=1` で KV 未作成時に OOBE 表示 |
+| **Cokee カスタムページ（7 項目）＆初回 OOBE** | ✅ 実装済み / 検証待ち | `My Menu` 1 ページ目 `Tab[0]` タイトルを `Cokee` へ書換え **7** 項目をネイティブ統合（`ISO AUTO` 低速限界 `0x0164`・`LIRO` クリエイティブルック `0x0116`・`Hi+` `0x0123`・`YAP` 粒子・LCD 色較正・色温度微調整・設定リセット）。`oobe_on_fresh_kv=1` で KV 未作成時に OOBE 表示 |
 | **WBI ウォームブートイメージ生成** | ⏸️ 延期中 | 基盤機能の完全検証後に `nflasha5` `WBI1` 書込み検証を再開予定 |
 | **カスタムスキン / `.zplook` 分割読込＆無ロックシャッター音 / FTP** | 🔭 長期目標 | UI スキンカスタマイズ、SD `.zplook` 複数パック分割読込、無ロック 2 スロットシャッター音（`adf=12/13`）、FTP 拡張を順次推進 |
 
@@ -116,8 +116,8 @@ flowchart TB
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E マウントシャッター/レンズロック解除（PRM `0x0bd`/`0x235`）、ZV-E1 デュアルダイヤル/マイダイヤル再配置＆`libMWF.so` シャドウ継承ブリッジ |
 | [src/g4host_bridge_input.h](src/g4host_bridge_input.h) & [src/g4host_bridge_ui60.h](src/g4host_bridge_ui60.h) | Vlog キー＆W/T ズーム、180° 自撮り OSD/TP XOR、60Hz UI PLL + 静的メニュー固まり防止、ワンタップタッチ（`WidgetSystem`）、PCM 境界保護＆100 フレーム正常リセット |
 | [src/g4host_bridge_pwrsave.h](src/g4host_bridge_pwrsave.h) | `CondVar::wait_timed`＆VDF ポート自己修復、画面消灯 S1/S2 誤写防止、4 象限 G センサ二重書込、SDF `0x0056000f` 緑縁・`ReceiveASync(Ex)` 修正＆マイク指向性固まり解消 |
-| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Cokee` カスタムメニュー（**7** 項目、`My Menu` 1 ページ目）、`ISO AUTO` 低速限界 `0x0164`、センチネル文字列 `0x02ff2000..09`＆`libOb5.so` 改名シンボル解決 |
-| [src/g4host_bridge_net.h](src/g4host_bridge_net.h) / [src/g4host_bridge_wireless.h](src/g4host_bridge_wireless.h) | 5GHz Wi-Fi NVRAM オーバーレイ、NetService `0x013e8402`、欠落 ODL 仮想化、BLE `0x01a00581` 許可、`GetMacAddress` bool + 3 段 MAC 取得＆Creators' App 維持 |
+| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Tab[0]` `Cokee` **7** 項目ネイティブ統合（`ISO AUTO` 低速限界 `0x0164`・`LIRO` `0x0116`・`Hi+` `0x0123`・`YAP` 粒子・LCD 較正/色温度・リセット）、ISO/ISO 範囲マスク解除（`0x0161`/`0x0162`）、106 項目 5 テーブルハードウェアメニュー、重複 `0x010c` 非表示、ピクセルマッピング `0x03b6`/`0x03b7` クラッシュ保護、センチネル文字列 `0x02ff2000..09`＆`libOb5.so` 改名シンボル解決 |
+| [src/g4host_bridge_net.h](src/g4host_bridge_net.h) / [src/g4host_bridge_wireless.h](src/g4host_bridge_wireless.h) | 5GHz Wi-Fi NVRAM オーバーレイ、NetService `0x013e8402`（`cmd=0x25` バイパス＆`0x013e0002` 切り詰め AP KV 保護）、欠落 ODL（`0x02d9` 含む）仮想化、`0x02bb6244` 5s 非同期待機上限、BLE `0x01a00581` 許可、`GetMacAddress` bool + 3 段 MAC 取得＆Creators' App 維持 |
 | [src/g4host_bridge_extras.h](src/g4host_bridge_extras.h)（[lang](src/g4host_bridge_lang.h)、[batt](src/g4host_bridge_batt.h)、[lcd_cal](src/g4host_bridge_lcd_cal.h)） | 拡張集約モジュール：34 言語解除（`cn_wIcon.ttf` リンク）、実バッテリー %（`0x01bb794c`）、VPH 背面 LCD 色較正（`/dev/mem`） |
 | [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | メディア管理、`AudioInfo` ストライド/WP スナップショット＆ShotMark フック。[fsys](src/g4host_bridge_fsys.h)（`mcmn_log_record_string` 保護、`Fsys_FormatV2`/`Combine`/`Lock`）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h)（`signalLock::wait` 上限＆`DecChangeSpeed`） |
 | [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Gen 5 `0x02cf`/`0x02f9` 隔離 KV（`GBK5` + CRC32 + 500ms デバウンス、OOBE 判定、Cokee 7 項目既定値＆5GHz NVRAM 仮想読込オーバーレイ） |
