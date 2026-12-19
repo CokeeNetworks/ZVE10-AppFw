@@ -1585,7 +1585,8 @@ static inline int g4menu_patch_iso_ui_masks(uintptr_t app_base)
 static inline int g4menu_hw_target_vis(uint32_t parent_sub, uint32_t id)
 {
     if (id == 0x0116u || id == 0x0123u) {
-        return -1;
+        /* 阶段3克隆项已换成自定义描述符；Tab[0] Cokee 融合组里要显示，不能再按原厂默认(隐藏)跳过 */
+        return (g4menu_cloned_desc_liro[0] != 0u || g4menu_cloned_desc_hiplus[0] != 0u) ? 1 : -1;
     }
     /* 0x010c 与 0x010d 同标题重复，隐藏旧 2 态 0x010c；0x03b6/0x03b7 像素映射触发四代 UPM 死机，强制隐藏 */
     if (id == 0x010cu || id == 0x02bcu || id == 0x02ddu || id == 0x0399u || id == 0x03bau ||
