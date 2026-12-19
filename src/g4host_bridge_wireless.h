@@ -1718,20 +1718,16 @@ static inline int  rl_r76_sync_hw_menu_maps(uintptr_t app_base);
 
 
 
-typedef struct { const char *label; } g4hg_label_like_t2;
-static g4hg_label_like_t2 g_rl_r40_sd_wavs[8];
 #define RL_R74_MINSS_IID 0x00000164u
 #define RL_R74_MINSS_FP_OFF 0x039538e4u
 
 /* r72/r38 依赖的 r39/r40 桩 (r40_snd/cal 尚未搬) */
 static volatile uint32_t g_rl_r39_sys_mode = 0u;
-static volatile uint32_t g_rl_r40_sd_cnt = 0u, g_rl_r40_snd_idx = 0u, g_rl_r40_cal_preset = 0u;
+static volatile uint32_t g_rl_r40_cal_preset = 0u;
 static volatile int32_t  g_rl_r40_cal_temp = 0;
 #define RL_R40_CAL_OFF 0
 static inline int32_t rl_r40_round(double v) { return (v >= 0.0) ? (int32_t)(v + 0.5) : (int32_t)(v - 0.5); }
-static inline void rl_r40_apply_shutter_sound(uint32_t i, int on) { (void)i; (void)on; }
 static inline void rl_r40_cal_apply_now(void) {}
-static inline void rl_r40_scan_sd_wavs(void) {}
 static inline void rl_r74_reset_minss_default(void) {}
 static inline int  rl_r74_sync_minss_maps(uintptr_t a, int q) { (void)a; (void)q; return 0; }
 static inline void rl_r70_mark_cfg_dirty(void) {}
@@ -1751,6 +1747,34 @@ static inline void rl_r70_mark_cfg_dirty(void) {}
 #ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER8
 #undef ZVE10_RAMLIVE
 #undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER8
+#endif
+#endif
+
+
+/* r40_snd/r75 依赖的 r78/r44 桩 (r78_shutter/r44未搬) */
+typedef void (*rl_r44_set_beep_cfg_fn_t)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const char *);
+static volatile uint32_t g_rl_r23_drive_mode = 0xffu;
+static rl_r44_set_beep_cfg_fn_t g_rl_r44_set_beep_cfg = NULL;
+static volatile uint32_t g_rl_r78_ready=0u, g_rl_r78_applied_cfg=0xffffffffu, g_rl_r78_loaded_vol=0xffffffffu, g_rl_r78_want_vol_reload=0u, g_rl_r44_want_sht_sync=0u;
+static inline uint32_t rl_r78_is_silent_mode_on(void) { return 0u; }
+static inline uint32_t rl_r78_get_menu_volume(void) { return 16u; }
+static inline uint32_t rl_r78_get_shutter_hw_cfg(uint8_t *a, uint8_t *b, uint8_t *c) { (void)a;(void)b;(void)c; return 0u; }
+static inline void rl_r78_apply_shutter_hw_now(const char *why) { (void)why; }
+static inline void rl_r78_scale_f0_inplace(uint8_t *buf, size_t n, uint32_t *out_vol) { (void)buf; (void)n; if (out_vol) *out_vol = 16u; }
+static inline void rl_r78_poll_tick(uint32_t done, uint32_t scr) { (void)done;(void)scr; }
+static inline void rl_r44_ensure_beep_slots_cfg(void) {}
+
+/* ==== hgong r40_snd / r43_sdwav / r75_touch_snd 自定义WAV快门音 ==== */
+#ifndef G4WLS_HGONG_R40SND_INCLUDED
+#define G4WLS_HGONG_R40SND_INCLUDED
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER9 1
+#endif
+#include "astra_ramlive_r40_snd.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER9
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER9
 #endif
 #endif
 
@@ -1821,7 +1845,7 @@ static inline int rl_ptr_ok(uintptr_t v) { return v >= 0x10000u && v < 0xc000000
 #ifndef G4WLS_HGONG_R77_INCLUDED
 #define G4WLS_HGONG_R77_INCLUDED
 typedef struct { uint32_t event_code; int16_t tp_y; int16_t tp_x; int32_t status; uint32_t prev_status; uint32_t ex_info; uint32_t repeat; } g5_infra_input_ev_t;
-static volatile uint32_t g_rl_vdf_force_once=0u, g_rl_ge_need_present=0u, g_rl_vdf_pcm_burst=0u, g_rl_vdf_last_scr=0u, g_rl_r40_s2_held=0u;
+static volatile uint32_t g_rl_vdf_force_once=0u, g_rl_ge_need_present=0u, g_rl_vdf_pcm_burst=0u, g_rl_vdf_last_scr=0u;
 static inline void g5_rearm_tp_hw(const char *s) { (void)s; }
 static inline void rl_r22_arm_ee_rebuild(void) {}
 static void *install_real_tramp8(uintptr_t ob5_base, uint32_t off, const unsigned char exp[8], void *hook_fn, const char *name);
