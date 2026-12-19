@@ -1691,11 +1691,51 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 /* r61/r64/r76 模块未搬：提供等价空桩，避免链接缺符号 */
 static inline int  rl_r61_bind_band_func_desc(uintptr_t app_base, uintptr_t fptr) { (void)app_base; (void)fptr; return 0; }
 static inline void rl_r61_force_band_model_enable(void) {}
-static inline int  rl_r64_sync_mymenu_maps(uintptr_t app_base) { (void)app_base; return 0; }
+static inline int  rl_r64_sync_mymenu_maps(uintptr_t app_base);
 static inline int  rl_r76_sync_hw_menu_maps(uintptr_t app_base) { (void)app_base; return 0; }
 #include "astra_ramlive_r62_net_menu.h"
 #ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER2
 #undef ZVE10_RAMLIVE
 #undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER2
+#endif
+#endif
+
+/* ==== hgong r64_mymenu: ★ 我的菜单 9 项拓展 (拷自 hgong) ==== */
+#ifndef G4WLS_HGONG_R64_INCLUDED
+#define G4WLS_HGONG_R64_INCLUDED
+/* --- r64 deps (r38/r40/r72/r74/r76 模块未搬，用最小桩) --- */
+#define RL_R38_OS_COUNT 8u
+#define RL_R38_OS_AUTO 0u
+#define RL_R40_CAL_OFF 0
+#define RL_R72_STYLE_COUNT 10u
+#define RL_R74_MINSS_IID 0x00000164u
+#define RL_R74_MINSS_FP_OFF 0x039538e4u
+typedef struct { const char *title; uint32_t look_cnt; const char *names[32]; } g4hg_r72_grp_like_t;
+static g4hg_r72_grp_like_t g_rl_r72_grps[12];
+typedef struct { const char *label; } g4hg_label_like_t;
+static g4hg_label_like_t k_rl_r72_styles[10];
+static g4hg_label_like_t g_rl_r40_sd_wavs[8];
+static uint32_t g_rl_r72_grp_cnt = 0u, g_rl_r72_cur_grp = 0u, g_rl_r72_cur_look = 0u, g_rl_r72_cur_style = 0u;
+static uint32_t g_rl_r40_sd_cnt = 0u, g_rl_r40_snd_idx = 0u, g_rl_r40_cal_preset = 0u;
+static int32_t  g_rl_r40_cal_temp = 0;
+static uint32_t g_rl_r38_oversample = 0u;
+static inline int  rl_r40_apply_oversample(uint32_t v) { (void)v; return 0; }
+static inline void rl_r40_apply_shutter_sound(uint32_t i, int on) { (void)i; (void)on; }
+static inline void rl_r40_cal_apply_now(void) {}
+static inline void rl_r40_scan_sd_wavs(void) {}
+static inline int  rl_r72_lut_apply_now(void) { return 0; }
+static inline void rl_r72_scan_lut_packs(void) {}
+static inline void rl_r74_reset_minss_default(void) {}
+static inline int  rl_r74_sync_minss_maps(uintptr_t a, int q) { (void)a; (void)q; return 0; }
+static inline const char *rl_r76_lookup_str(uint32_t id) { (void)id; return ""; }
+static inline void rl_r70_mark_cfg_dirty(void) {}
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER3 1
+#endif
+#include "astra_ramlive_r64_mymenu.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER3
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER3
 #endif
 #endif
