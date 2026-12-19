@@ -1139,13 +1139,13 @@ static int g4wls_remocon_common(const void *fixed_p, int *out_err, int was_avoid
 {
     const g4wls_start_remocon_fn_t orig_lo = was_avoid ? g4wls_orig_start_rem_av : g4wls_orig_start_remocon;
     if (!fixed_p || g4wls_orig_start_remocon == NULL) {
-        return orig_lo ? orig_lo(fixed_p, out_err) : 0;
+        return orig_lo ? orig_lo((void *)fixed_p, out_err) : 0;
     }
     uint32_t fixed_u32[7];
     memcpy(fixed_u32, fixed_p, 28u);
     uint8_t *fixed = (uint8_t *)fixed_u32;
     if (fixed[23] != 0u) {
-        return orig_lo ? orig_lo(fixed_p, out_err) : 0;
+        return orig_lo ? orig_lo((void *)fixed_p, out_err) : 0;
     }
     char ifbuf[16], ipbuf[16], mac_col[18];
     memset(ifbuf, 0, sizeof(ifbuf));
@@ -1474,6 +1474,7 @@ static int g4wls_hook_snprintf(char *buf, size_t sz, const char *fmt, ...)
     return rc;
 }
 
+static inline void rl_r65_install_sm_remote(uintptr_t app_base);
 static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 {
     if (__atomic_exchange_n(&g4wls_hooks_inited, 1, __ATOMIC_ACQ_REL) != 0) {
@@ -1645,6 +1646,8 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 #endif
     }
 
+    rl_r65_install_sm_remote(app_base);
+
     logf_("G4WLS_INIT: wifi5g=%d ble_u0=%d sync=%p reg_cb=%p valloc=%p dyn=%p wait=%d btc=(%d,%d) prm1038=%d rem=(%d,%d) band_txt=%d/2 relro=%d/9",
           enable_wifi_5ghz, g4wls_get_ble_spoof_u0(), (void *)g4wls_orig_sync,
           (void *)g4wls_orig_reg_sync_cb, (void *)g4wls_orig_valloc,
@@ -1657,3 +1660,21 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 #endif
 
 #endif /* G4HOST_BRIDGE_WIRELESS_H */
+
+
+/* ==== hgong r65/r67: 0x01b5->0x01b4 智能手机连接/W01 QR 屏绑定（拷自 hgong hgong-zve-10） ==== */
+#ifndef G4WLS_HGONG_SM_INCLUDED
+#define G4WLS_HGONG_SM_INCLUDED
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER 1
+#endif
+#define rl_r60_get_wifi_band g4wls_get_wifi_band
+#define rl_r60_sync_wireless_lib_gots g4wls_sync_wireless_lib_gots
+#define rl_r61_hook_band_confirm g4wls_hook_band_confirm
+#include "astra_ramlive_r65_sm_remote.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER
+#endif
+#endif
