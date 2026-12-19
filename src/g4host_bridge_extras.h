@@ -85,9 +85,88 @@ static inline void g4extras_set_lcd_cal_temp_idx(int idx)
     (void)g4cal_apply_now(g4extras_now_ms());
 }
 
+static inline int g4extras_get_lut_grp_cnt(void)
+{
+#ifdef G4HOST_BRIDGE_ISP_LIRO_PACKS_H
+    return g4liro_pack_get_grp_cnt();
+#else
+    return 1;
+#endif
+}
+
+static inline int g4extras_get_lut_grp(void)
+{
+#ifdef G4HOST_BRIDGE_ISP_LIRO_PACKS_H
+    return g4liro_pack_get_cur_grp();
+#else
+    return 0;
+#endif
+}
+
+static inline void g4extras_set_lut_grp(int grp)
+{
+#ifdef G4HOST_BRIDGE_ISP_LIRO_PACKS_H
+    (void)g4liro_pack_set_group(grp);
+#else
+    (void)grp;
+#endif
+}
+
+static inline const char *g4extras_get_lut_grp_name(int grp)
+{
+#ifdef G4HOST_BRIDGE_ISP_LIRO_PACKS_H
+    return g4liro_pack_get_grp_name(grp);
+#else
+    return (grp == 0) ? "原厂五代创意外观" : "未加载滤镜包";
+#endif
+}
+
+static inline int g4extras_get_lut_look_cnt(int grp)
+{
+#ifdef G4HOST_BRIDGE_ISP_LIRO_PACKS_H
+    return g4liro_pack_get_look_cnt(grp);
+#else
+    (void)grp;
+    return 12;
+#endif
+}
+
+static inline int g4extras_get_lut_look(void)
+{
+#ifdef G4HOST_BRIDGE_ISP_LIRO_PACKS_H
+    return g4liro_pack_get_cur_look();
+#else
+    return 0;
+#endif
+}
+
+static inline void g4extras_set_lut_look(int look_1based)
+{
+#ifdef G4HOST_BRIDGE_ISP_LIRO_PACKS_H
+    (void)g4liro_pack_set_look(look_1based);
+#else
+    (void)look_1based;
+#endif
+}
+
+static inline const char *g4extras_get_lut_look_name(int grp, int idx_0based)
+{
+#ifdef G4HOST_BRIDGE_ISP_LIRO_PACKS_H
+    return g4liro_pack_get_look_name(grp, idx_0based);
+#else
+    (void)grp;
+    (void)idx_0based;
+    return "未加载滤镜";
+#endif
+}
+
 static inline void g4extras_reset_defaults(void)
 {
     g4extras_set_yap_grain(0);
+#ifdef G4HOST_BRIDGE_ISP_LIRO_PACKS_H
+    (void)g4liro_pack_set_look(0);
+    (void)g4liro_pack_set_group(0);
+#endif
 #ifdef G4HOST_ASTRA_CONFIG_H
     g4astra_cfg_set_lcd_cal_preset(0);
     g4astra_cfg_set_lcd_cal_temp(0);

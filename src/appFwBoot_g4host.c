@@ -3411,7 +3411,7 @@ static void *astra_thread(void *unused)
         g4backup_set_write_cb(g5_backup_write_cb);
         g_astra_menu_app_base = app_base;
         g_astra_menu_ob5_base = v30_ob5_base;
-        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL, g4extras_get_yap_grain, g4extras_set_yap_grain, g4extras_get_lcd_cal_preset, g4extras_set_lcd_cal_preset, g4extras_get_lcd_cal_temp_idx, g4extras_set_lcd_cal_temp_idx, g4extras_reset_defaults }; g4menu_set_cokee_ops(&cops); }
+        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL, g4extras_get_yap_grain, g4extras_set_yap_grain, g4extras_get_lcd_cal_preset, g4extras_set_lcd_cal_preset, g4extras_get_lcd_cal_temp_idx, g4extras_set_lcd_cal_temp_idx, g4extras_reset_defaults, g4extras_get_lut_grp_cnt, g4extras_get_lut_grp, g4extras_set_lut_grp, g4extras_get_lut_grp_name, g4extras_get_lut_look_cnt, g4extras_get_lut_look, g4extras_set_lut_look, g4extras_get_lut_look_name }; g4menu_set_cokee_ops(&cops); }
         if (g4astra_sd_gate_enabled()) {
             g4menu_install_hooks(app_base, v30_ob5_base);
             g_astra_menu_hooks_installed = 1;
@@ -3440,6 +3440,7 @@ static void *astra_thread(void *unused)
         g4usb_set_uvc_streaming_enabled(g4astra_cfg_get_uvc_streaming());
         g4usb_set_usb_spoof_zv1m2(g4astra_cfg_get_usb_spoof_zv1m2());
         g4usb_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0());
+        g4usb_set_bt_debug(g4astra_cfg_get_bt_debug());
         init_bridge_usb(app_base, usb_base);
 
         /* OSAL IPC 跨代收发只读诊断探针 (观测 0x00030001 / 0x00020002 / 0x0059000e / 0x0061003c) */

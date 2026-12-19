@@ -122,6 +122,9 @@ static const g4liro_yap_cfg_t k_g4liro_yap[5] = {
 
 static g4liro_preset_t g_g4liro_presets[G4LIRO_PRESET_COUNT];
 static int g_g4liro_presets_inited = 0;
+static volatile int    g_g4liro_custom_active = 0;
+static g4liro_preset_t g_g4liro_custom_preset;
+static char            g_g4liro_custom_name[64];
 
 /* -------------------------------------------------------------------------
  * 基础无 libm 数学与编解码辅助
@@ -1107,7 +1110,8 @@ static inline int g4liro_apply_look_locked(
 {
     g4liro_ensure_presets_inited();
     int slot = g4liro_slot_from_g5_wire(g5_look_wire);
-    int want_active = (enabled != 0 && user_pp_active == 0 && slot >= 0);
+    int custom_on = __atomic_load_n(&g_g4liro_custom_active, __ATOMIC_ACQUIRE);
+    int want_active = (enabled != 0 && user_pp_active == 0 && (custom_on != 0 || slot >= 0));
 
     if (!want_active) {
         if (g_g4liro_ctx.last_valid && g_g4liro_ctx.last_mode_active == 0 &&
@@ -1148,7 +1152,7 @@ static inline int g4liro_apply_look_locked(
     zvp_color_bank_t *bank = (zvp_color_bank_t *)malloc(sizeof(*bank));
     if (!bank) return -ENOMEM;
 
-    const g4liro_preset_t *preset = &g_g4liro_presets[slot];
+    const g4liro_preset_t *preset = (custom_on != 0) ? &g_g4liro_custom_preset : &g_g4liro_presets[slot];
     g4liro_build_adjusted_bank(preset, adj, next_gen, bank);
 
     uint32_t bank_pa = ZVP_COLOR_SHM_PA + (uint32_t)offsetof(zvp_color_shm_t, banks) +
@@ -1376,7 +1380,7 @@ static inline int g4liro_parse_zplook_buf_locked(const uint8_t *buf, size_t size
     uint32_t ver    = g4liro_rd32(buf + 8u);
     uint32_t count  = g4liro_rd32(buf + 12u);
     uint32_t stride = g4liro_rd32(buf + 16u);
-    if (!((ver == 1u && stride == G4LIRO_ZPLOOK_ENTRY_V1) ||
+    if (!((ver == 1u && (stride == G4LIRO_ZPLOOK_ENTRY_V1 || stride == 2604u)) ||
           (ver == 2u && stride == G4LIRO_ZPLOOK_ENTRY_V2))) {
         return -EINVAL;
     }
@@ -1392,6 +1396,12 @@ static inline int g4liro_parse_zplook_buf_locked(const uint8_t *buf, size_t size
         const uint8_t *e = buf + G4LIRO_ZPLOOK_HDR_SIZE + (size_t)idx * (size_t)stride;
         if (ver >= 2u && g4liro_crc32(e, (size_t)stride - 4u) != g4liro_rd32(e + stride - 4u)) {
             return -EBADMSG;
+        }
+        if (ver == 1u && stride == 2604u) {
+            uint32_t ecrc = g4liro_rd32(e + 2600u);
+            if (ecrc != 0u && g4liro_crc32(e, 2600u) != ecrc) {
+                return -EBADMSG;
+            }
         }
         char ident[32];
         memcpy(ident, e, 32u);
@@ -1632,6 +1642,8 @@ static inline int g4liro_load_sd_overrides(const char *sd_root)
     pthread_mutex_unlock(&g_g4liro_ctx.mu);
     return total;
 }
+
+#include "g4host_bridge_isp_liro_packs.h"
 
 #ifdef __cplusplus
 }

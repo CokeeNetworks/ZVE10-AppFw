@@ -26,6 +26,7 @@ def test_phase3_red_lines():
         "g4host_bridge_lang.h",
         "g4host_bridge_batt.h",
         "g4host_bridge_extras.h",
+        "g4host_bridge_isp_liro_packs.h",
     ):
         stripped = _strip_c_comments((SRC_DIR / hdr).read_text(encoding="utf-8"))
         assert "__thread" not in stripped, f"__thread forbidden in {hdr}"

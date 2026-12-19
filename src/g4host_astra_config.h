@@ -66,6 +66,7 @@ typedef struct {
     int      uvc_streaming;
     int      usb_spoof_zv1m2;
     int      ble_spoof_u0;
+    int      bt_debug;
     int      hdmi_clean_output;
     int      hide_iem_nag;
     int      oobe_on_fresh_kv;
@@ -108,6 +109,7 @@ static g4astra_cfg_t   g4astra_cfg = {
     1,       /* uvc_streaming */
     1,       /* usb_spoof_zv1m2 */
     1,       /* ble_spoof_u0 */
+    0,       /* bt_debug */
     0,       /* hdmi_clean_output */
     1,       /* hide_iem_nag */
     1,       /* oobe_on_fresh_kv */
@@ -215,6 +217,7 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->uvc_streaming          = 1;
     cfg->usb_spoof_zv1m2        = 1;
     cfg->ble_spoof_u0           = 1;
+    cfg->bt_debug               = 0;
     cfg->hdmi_clean_output      = 0;
     cfg->hide_iem_nag           = 1;
     cfg->oobe_on_fresh_kv       = 1;
@@ -412,6 +415,8 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->usb_spoof_zv1m2 = g4astra_parse_bool(val, cfg->usb_spoof_zv1m2);
     } else if (g4astra_ascii_strieq(key, "ble_spoof_u0")) {
         cfg->ble_spoof_u0 = g4astra_parse_bool(val, cfg->ble_spoof_u0);
+    } else if (g4astra_ascii_strieq(key, "bt_debug")) {
+        cfg->bt_debug = g4astra_parse_bool(val, cfg->bt_debug);
     } else if (g4astra_ascii_strieq(key, "hdmi_clean_output")) {
         cfg->hdmi_clean_output = g4astra_parse_bool(val, cfg->hdmi_clean_output);
     } else if (g4astra_ascii_strieq(key, "hide_iem_nag")) {
@@ -578,7 +583,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d usb_spoof=%d ble_spoof=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d ui60=%d yap=%d wifi5g=%d wake_ori=%d batt_pct=%d lcd_cal=%d/%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d usb_spoof=%d ble_spoof=%d bt_debug=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d ui60=%d yap=%d wifi5g=%d wake_ori=%d batt_pct=%d lcd_cal=%d/%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.silent_shutter, snap.cont_hi_plus, snap.force_photo, snap.no_fallback,
@@ -589,7 +594,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
           snap.selfie_osd_xor, snap.selfie_tp_xor,
           snap.unlock_emount, snap.lens_comp_auto, snap.model_wait_ms,
           snap.allow_in_camera_format, snap.creative_look_pp, snap.creative_look_liro,
-          snap.anti_flicker, snap.uvc_streaming, snap.usb_spoof_zv1m2, snap.ble_spoof_u0, snap.hdmi_clean_output,
+          snap.anti_flicker, snap.uvc_streaming, snap.usb_spoof_zv1m2, snap.ble_spoof_u0, snap.bt_debug, snap.hdmi_clean_output,
           snap.hide_iem_nag, snap.oobe_on_fresh_kv, snap.ui60_touch_opt, snap.yap_grain,
           snap.wifi_5ghz_unlock, snap.wake_orient_fix, snap.battery_pct, snap.lcd_cal_preset, snap.lcd_cal_temp, snap.verbose_diag);
 }
@@ -659,8 +664,10 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "uvc_streaming=%d\n"
         "# 1=Spoof USB PTP/MTP Model as ZV-1M2 for Creators' App, 0=Native ZV-E10\n"
         "usb_spoof_zv1m2=%d\n"
-        "# 1=Spoof BLE 0x012D adv mModelCode=U0 + PairingSupported|Enabled(0xC0) for Creators' App, 0=Native Gen4\n"
+        "# 1=Spoof BLE 0x012D adv mModelCode=U0 + PairingSupported(0x80) (preserving native PairingEnabled 0x40) & ScanRsp ZV-1M2, 0=Native Gen4\n"
         "ble_spoof_u0=%d\n"
+        "# 1=Arm /tmp_bt/DEBUG before bsa_server start to capture /tmp_bt/snoop.cfa & bsa_log.txt, 0=Disabled\n"
+        "bt_debug=%d\n"
         "# 1=Default Clean HDMI output (BKID 0x02cf049a=0 HDMI Info Display OFF), 0=Factory default\n"
         "hdmi_clean_output=%d\n"
         "# 1=Suppress Creators'/Imaging Edge Mobile install nag (BKID 0x02cf0b71/0b8a=1), 0=Factory default\n"
@@ -690,7 +697,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         c.selfie_osd_xor, c.selfie_tp_xor,
         c.unlock_emount, c.lens_comp_auto, c.model_wait_ms,
         c.allow_in_camera_format, c.creative_look_pp, c.creative_look_liro, c.anti_flicker,
-        c.uvc_streaming, c.usb_spoof_zv1m2, c.ble_spoof_u0, c.hdmi_clean_output, c.hide_iem_nag,
+        c.uvc_streaming, c.usb_spoof_zv1m2, c.ble_spoof_u0, c.bt_debug, c.hdmi_clean_output, c.hide_iem_nag,
         c.oobe_on_fresh_kv, c.ui60_touch_opt, c.yap_grain, c.wifi_5ghz_unlock, c.wake_orient_fix,
         c.battery_pct, c.lcd_cal_preset, c.lcd_cal_temp, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
@@ -1147,6 +1154,14 @@ static inline void g4astra_cfg_set_ble_spoof_u0(int enabled)
     pthread_mutex_lock(&g4astra_cfg_lock);
     g4astra_cfg.ble_spoof_u0 = enabled ? 1 : 0;
     pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+static inline int g4astra_cfg_get_bt_debug(void)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.bt_debug;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
 }
 
 static inline int g4astra_cfg_get_hdmi_clean_output(void)

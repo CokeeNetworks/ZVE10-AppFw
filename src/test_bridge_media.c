@@ -4355,7 +4355,8 @@ static void test_cokee_menu_stage3_cloning(void)
     const g4menu_cokee_ops_t cops = {
         mock_cokee_get_liro, mock_cokee_set_liro,
         mock_cokee_get_hiplus, mock_cokee_set_hiplus, mock_cokee_notify,
-        NULL, NULL, NULL, NULL, NULL, NULL, NULL
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     g4menu_set_cokee_ops(&cops);
     g4menu_cokee_noop_seq();
@@ -4590,16 +4591,49 @@ static int mock_orig_bsa_dm_set_config(void *p_config)
     return g_mock_bsa_cfg_ret;
 }
 
+static int     g_mock_ble_se_reg_calls = 0;
+static g4usb_ble_se_cback_fn_t g_mock_ble_se_reg_seen_cb = NULL;
+static int     g_mock_ble_se_evt_calls = 0;
+static int     g_mock_ble_se_evt_last = -1;
+static int     g_mock_ble_se_rsp_calls = 0;
+
+static void mock_orig_ble_se_cback(int event, void *p_data)
+{
+    (void)p_data;
+    g_mock_ble_se_evt_calls++;
+    g_mock_ble_se_evt_last = event;
+}
+
+static int mock_orig_ble_se_app_reg(void *p_req)
+{
+    g_mock_ble_se_reg_calls++;
+    if (p_req != NULL) {
+        memcpy(&g_mock_ble_se_reg_seen_cb, (const uint8_t *)p_req + G4USB_BSA_SE_REG_OFF_CBACK,
+               sizeof(g_mock_ble_se_reg_seen_cb));
+    }
+    return 0;
+}
+
+static int mock_orig_ble_se_send_rsp(void *p_req)
+{
+    (void)p_req;
+    g_mock_ble_se_rsp_calls++;
+    return 0;
+}
+
 static void test_ble_adv_spoof_u0(void)
 {
-    /* (a) ble_spoof_u0 默认=1 及 INI 解析切换 */
+    /* (a) ble_spoof_u0 默认=1, bt_debug 默认=0 及 INI 解析切换 */
     g4astra_cfg_t cfg;
     g4astra_cfg_set_defaults(&cfg);
     TEST_ASSERT(cfg.ble_spoof_u0 == 1);
-    g4astra_cfg_parse_buf(&cfg, "[astra]\nble_spoof_u0=0\n", 23u);
+    TEST_ASSERT(cfg.bt_debug == 0);
+    g4astra_cfg_parse_buf(&cfg, "[astra]\nble_spoof_u0=0\nbt_debug=1\n", 34u);
     TEST_ASSERT(cfg.ble_spoof_u0 == 0);
-    g4astra_cfg_parse_buf(&cfg, "ble_spoof_u0=1\n", 15u);
+    TEST_ASSERT(cfg.bt_debug == 1);
+    g4astra_cfg_parse_buf(&cfg, "ble_spoof_u0=1\nbt_debug=0\n", 26u);
     TEST_ASSERT(cfg.ble_spoof_u0 == 1);
+    TEST_ASSERT(cfg.bt_debug == 0);
 
     /* (b) GOT[0x00042394] 安装与幂等性 */
     g4usb_reset_ptp_spoof_for_test();
@@ -4614,7 +4648,7 @@ static void test_ble_adv_spoof_u0(void)
     TEST_ASSERT(g_mock_ptp_got_recs[0].mod_base == (uintptr_t)0x66000000u);
     TEST_ASSERT(g_mock_ptp_got_recs[0].got_off == G4USB_BLE_GOT_SET_ADV_DATA);
 
-    /* (c) 22B 含 Tag 2 广播包 -> buf[6..7]="U0", Tag 2 |= 0xC0, 同步 SetPairingEnable(true), 不改原缓存 */
+    /* (c) 22B 含 Tag 2 广播包 -> buf[6..7]="U0", 仅置 PairingSupported(0x80) 保留原生 PairingEnabled(0x40), 不强开 SetPairingEnable */
     uint8_t fake_this[16];
     memset(fake_this, 0, sizeof(fake_this));
     uint8_t pkt22[22] = {
@@ -4629,11 +4663,11 @@ static void test_ble_adv_spoof_u0(void)
     TEST_ASSERT(g_mock_ble_adv_calls == 1);
     TEST_ASSERT(g_mock_ble_adv_len == 22u && g_mock_ble_adv_scan_rsp == false);
     TEST_ASSERT(g_mock_ble_adv_buf[6] == 'U' && g_mock_ble_adv_buf[7] == '0');
-    TEST_ASSERT(g_mock_ble_adv_buf[11] == 0x22u && g_mock_ble_adv_buf[12] == 0xC0u);
+    TEST_ASSERT(g_mock_ble_adv_buf[11] == 0x22u && g_mock_ble_adv_buf[12] == 0x80u);
     TEST_ASSERT(pkt22[6] == 'T' && pkt22[7] == '2' && pkt22[12] == 0x00u);
-    TEST_ASSERT(g_mock_ble_pair_calls == 1 && g_mock_ble_pair_last == true);
+    TEST_ASSERT(g_mock_ble_pair_calls == 0);
 
-    /* (d) 原 Tag 2 已置 bit6 (0x40) 时仅补 bit7 (0x80) 且不重复调用 SetPairingEnable */
+    /* (d) 原 Tag 2 各种 PairingEnabled(0x40) 组合均原样保留 */
     uint8_t pkt_paired[22] = {
         0x2du, 0x01u, 0x03u, 0x00u, 0x64u, 0x00u, 'T', '2',
         0x21u, 0x10u, 0x00u, 0x22u, 0x45u, 0x00u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
@@ -4641,42 +4675,65 @@ static void test_ble_adv_spoof_u0(void)
     TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt_paired, 22u, false) == 0);
     TEST_ASSERT(g_mock_ble_adv_calls == 2);
     TEST_ASSERT(g_mock_ble_adv_buf[12] == 0xC5u);
-    TEST_ASSERT(g_mock_ble_pair_calls == 1);
+    TEST_ASSERT(g_mock_ble_pair_calls == 0);
 
-    /* (e) 11B 紧凑 Sony 广播（无 Tag 2）-> 末尾追加 0x22,0xC0,0x00 并将 len 扩展至 14 */
+    pkt_paired[12] = 0xabu;
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt_paired, 22u, false) == 0);
+    TEST_ASSERT(g_mock_ble_adv_buf[12] == 0xabu);
+    pkt_paired[12] = 0xebu;
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt_paired, 22u, false) == 0);
+    TEST_ASSERT(g_mock_ble_adv_buf[12] == 0xebu);
+    TEST_ASSERT(g_mock_ble_pair_calls == 0);
+
+    /* (e) 11B 紧凑 Sony 广播（无 Tag 2）-> 末尾追加 0x22,0x80,0x00 并将 len 扩展至 14 */
     uint8_t pkt11[11] = {
         0x2du, 0x01u, 0x03u, 0x00u, 0x64u, 0x00u, 'K', '1',
         0x21u, 0x01u, 0x00u
     };
     TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt11, 11u, false) == 0);
-    TEST_ASSERT(g_mock_ble_adv_calls == 3);
+    TEST_ASSERT(g_mock_ble_adv_calls == 5);
     TEST_ASSERT(g_mock_ble_adv_len == 14u);
     TEST_ASSERT(g_mock_ble_adv_buf[6] == 'U' && g_mock_ble_adv_buf[7] == '0');
-    TEST_ASSERT(g_mock_ble_adv_buf[11] == 0x22u && g_mock_ble_adv_buf[12] == 0xC0u && g_mock_ble_adv_buf[13] == 0x00u);
-    TEST_ASSERT(g_mock_ble_pair_calls == 2);
+    TEST_ASSERT(g_mock_ble_adv_buf[11] == 0x22u && g_mock_ble_adv_buf[12] == 0x80u && g_mock_ble_adv_buf[13] == 0x00u);
+    TEST_ASSERT(g_mock_ble_pair_calls == 0);
 
-    /* (f) 22B 零填充无 Tag 2 广播 -> 在 buf[11..13] 补写 0x22,0xC0,0x00 并保持 len == 22 */
+    /* (f) 22B 零填充无 Tag 2 广播 -> 在 buf[11..13] 补写 0x22,0x80,0x00 并保持 len == 22 */
     uint8_t pkt22_notag2[22] = {
         0x2du, 0x01u, 0x03u, 0x00u, 0x64u, 0x00u, 'K', '1',
         0x21u, 0x01u, 0x00u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
     };
     TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt22_notag2, 22u, false) == 0);
     TEST_ASSERT(g_mock_ble_adv_len == 22u);
-    TEST_ASSERT(g_mock_ble_adv_buf[11] == 0x22u && g_mock_ble_adv_buf[12] == 0xC0u);
-    TEST_ASSERT(g_mock_ble_pair_calls == 3);
+    TEST_ASSERT(g_mock_ble_adv_buf[11] == 0x22u && g_mock_ble_adv_buf[12] == 0x80u);
+    TEST_ASSERT(g_mock_ble_pair_calls == 0);
 
-    /* (g) is_scan_rsp == true、非 Sony 头部、以及 ble_spoof_u0 == 0 均完全原样透传 */
+    /* (g) ScanRsp "ZV-E10" -> "ZV-1M2" 伪装；自定义名称/非 Sony/ble_spoof_u0=0 原样透传 */
+    uint8_t scan_zve10[31];
+    memset(scan_zve10, 0, sizeof(scan_zve10));
+    memcpy(scan_zve10, "ZV-E10", 6u);
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, scan_zve10, 31u, true) == 0);
+    TEST_ASSERT(g_mock_ble_adv_scan_rsp == true && memcmp(g_mock_ble_adv_buf, "ZV-1M2", 6u) == 0);
+    TEST_ASSERT(g_mock_ble_adv_buf[6] == 0u && memcmp(scan_zve10, "ZV-E10", 6u) == 0);
+
+    uint8_t scan_custom[31];
+    memset(scan_custom, 0, sizeof(scan_custom));
+    memcpy(scan_custom, "MyCam", 5u);
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, scan_custom, 31u, true) == 0);
+    TEST_ASSERT(memcmp(g_mock_ble_adv_buf, "MyCam", 5u) == 0);
+
     TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt22, 22u, true) == 0);
-    TEST_ASSERT(g_mock_ble_adv_scan_rsp == true && g_mock_ble_adv_buf[6] == 'T' && g_mock_ble_pair_calls == 3);
+    TEST_ASSERT(g_mock_ble_adv_scan_rsp == true && g_mock_ble_adv_buf[6] == 'T' && g_mock_ble_pair_calls == 0);
 
     uint8_t non_sony[10] = { 0x4cu, 0x00u, 0x02u, 0x15u, 1u, 2u, 3u, 4u, 5u, 6u };
     TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, non_sony, 10u, false) == 0);
-    TEST_ASSERT(g_mock_ble_adv_buf[0] == 0x4cu && g_mock_ble_adv_buf[6] == 3u && g_mock_ble_pair_calls == 3);
+    TEST_ASSERT(g_mock_ble_adv_buf[0] == 0x4cu && g_mock_ble_adv_buf[6] == 3u && g_mock_ble_pair_calls == 0);
 
     g4usb_set_ble_spoof_u0(0);
     TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, pkt22, 22u, false) == 0);
     TEST_ASSERT(g_mock_ble_adv_buf[6] == 'T' && g_mock_ble_adv_buf[7] == '2' && g_mock_ble_adv_buf[12] == 0x00u);
-    TEST_ASSERT(g_mock_ble_pair_calls == 3);
+    TEST_ASSERT(g4usb_hook_ble_set_adv_data(fake_this, scan_zve10, 31u, true) == 0);
+    TEST_ASSERT(memcmp(g_mock_ble_adv_buf, "ZV-E10", 6u) == 0);
+    TEST_ASSERT(g_mock_ble_pair_calls == 0);
 
     /* (h) 非零底层返回码原样透传 (spoof 与 passthrough 两条路径) */
     g4usb_set_ble_spoof_u0(1);
@@ -4711,10 +4768,22 @@ static void test_ble_adv_spoof_u0(void)
     TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_LEN] == 22u);
     TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 6u] == 'U');
     TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 7u] == '0');
-    TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 12u] == 0xC0u);
+    TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 12u] == 0x80u);
     TEST_ASSERT(bsa_cfg[G4USB_BSA_CFG_OFF_ADV_VAL + 6u] == 'T');
 
-    /* ScanRsp 与 ble_spoof_u0=0 原样透传 BSA_DmSetConfig */
+    /* BSA_DmSetConfig ScanRsp name "ZV-E10" -> "ZV-1M2", 自定义名透传 */
+    uint32_t scan_mask = 0x00008004u;
+    memcpy(bsa_cfg + G4USB_BSA_CFG_OFF_MASK, &scan_mask, sizeof(scan_mask));
+    bsa_cfg[G4USB_BSA_CFG_OFF_IS_SCAN_RSP] = 1u;
+    memcpy(bsa_cfg + G4USB_BSA_CFG_OFF_NAME, "ZV-E10", 7u);
+    TEST_ASSERT(g4usb_hook_ble_bsa_set_config(bsa_cfg) == 0);
+    TEST_ASSERT(memcmp(g_mock_bsa_cfg_last + G4USB_BSA_CFG_OFF_NAME, "ZV-1M2", 7u) == 0);
+    TEST_ASSERT(memcmp(bsa_cfg + G4USB_BSA_CFG_OFF_NAME, "ZV-E10", 7u) == 0);
+    memcpy(bsa_cfg + G4USB_BSA_CFG_OFF_NAME, "MyCam", 6u);
+    TEST_ASSERT(g4usb_hook_ble_bsa_set_config(bsa_cfg) == 0);
+    TEST_ASSERT(memcmp(g_mock_bsa_cfg_last + G4USB_BSA_CFG_OFF_NAME, "MyCam", 6u) == 0);
+
+    memcpy(bsa_cfg + G4USB_BSA_CFG_OFF_MASK, &adv_mask, sizeof(adv_mask));
     bsa_cfg[G4USB_BSA_CFG_OFF_IS_SCAN_RSP] = 1u;
     TEST_ASSERT(g4usb_hook_ble_bsa_set_config(bsa_cfg) == 0);
     TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 6u] == 'T');
@@ -4722,6 +4791,32 @@ static void test_ble_adv_spoof_u0(void)
     g4usb_set_ble_spoof_u0(0);
     TEST_ASSERT(g4usb_hook_ble_bsa_set_config(bsa_cfg) == 0);
     TEST_ASSERT(g_mock_bsa_cfg_last[G4USB_BSA_CFG_OFF_ADV_VAL + 6u] == 'T');
+
+    /* (j) GATT Server 注册回调包装、恢复与事件/响应追踪 */
+    g4usb_orig_ble_se_app_reg = mock_orig_ble_se_app_reg;
+    g4usb_orig_ble_se_send_rsp = mock_orig_ble_se_send_rsp;
+    g_mock_ble_se_reg_calls = 0;
+    g_mock_ble_se_reg_seen_cb = NULL;
+    g_mock_ble_se_evt_calls = 0;
+    g_mock_ble_se_evt_last = -1;
+    g_mock_ble_se_rsp_calls = 0;
+
+    uint8_t se_reg_req[0x20];
+    memset(se_reg_req, 0, sizeof(se_reg_req));
+    g4usb_ble_se_cback_fn_t orig_cb = mock_orig_ble_se_cback;
+    memcpy(se_reg_req + G4USB_BSA_SE_REG_OFF_CBACK, &orig_cb, sizeof(orig_cb));
+    TEST_ASSERT(g4usb_hook_ble_se_app_reg(se_reg_req) == 0);
+    TEST_ASSERT(g_mock_ble_se_reg_calls == 1);
+    TEST_ASSERT(g_mock_ble_se_reg_seen_cb == g4usb_hook_ble_se_cback);
+    g4usb_ble_se_cback_fn_t restored_cb = NULL;
+    memcpy(&restored_cb, se_reg_req + G4USB_BSA_SE_REG_OFF_CBACK, sizeof(restored_cb));
+    TEST_ASSERT(restored_cb == mock_orig_ble_se_cback);
+
+    uint32_t evt_payload[4] = { 0x11u, 0x22u, 0x33u, 0x44u };
+    g4usb_hook_ble_se_cback(7, evt_payload);
+    TEST_ASSERT(g_mock_ble_se_evt_calls == 1 && g_mock_ble_se_evt_last == 7);
+    TEST_ASSERT(g4usb_hook_ble_se_send_rsp(evt_payload) == 0);
+    TEST_ASSERT(g_mock_ble_se_rsp_calls == 1);
     g4usb_reset_ptp_spoof_for_test();
 }
 
@@ -7211,7 +7306,144 @@ int main(void)
     }
     printf("[PASS 67] 电量 0%% 回退 / panel_out mode=0 / ISO 32000 thunk+掩码 / FL2/FL3 回归通过\n");
 
+    /* 68. 多滤镜包流式扫描 (Dino ZVLOOK01 v2 + Nolan ZPLOOK01 v1 2604B 自动分页) 与 10+2 槽位映射 + Cokee 菜单切换 */
+    {
+        const char *sd_root  = "/tmp/test_liro_packs_68";
+        const char *dir_luts = "/tmp/test_liro_packs_68/ASTRA/luts";
+        const char *dir_zvc  = "/tmp/test_liro_packs_68/ZVC";
+        (void)mkdir(sd_root, 0755);
+        (void)mkdir("/tmp/test_liro_packs_68/ASTRA", 0755);
+        (void)mkdir(dir_luts, 0755);
+        (void)mkdir(dir_zvc, 0755);
+
+        /* (a) 构造 Dino ZVLOOK01 v2 3 款胶片包 */
+        const char *dino_path = "/tmp/test_liro_packs_68/ZVC/05-film-test.bin";
+        size_t dino_sz = G4LIRO_ZVLOOK_HDR_SIZE + 3u * G4LIRO_ZVLOOK_ENTRY_V2 + 4u;
+        uint8_t *dino_buf = (uint8_t *)calloc(1u, dino_sz);
+        TEST_ASSERT(dino_buf != NULL);
+        memcpy(dino_buf, "ZVLOOK01", 8u);
+        g4media_wr32(dino_buf + 8u, 2u);
+        g4media_wr32(dino_buf + 12u, 3u);
+        g4media_wr32(dino_buf + 16u, G4LIRO_ZVLOOK_ENTRY_V2);
+        const char *dino_ids[3] = { "film-classic-chrome", "film-portra-400", "film-leica-m11" };
+        const char *dino_nms[3] = { "Fuji CC", "Kodak Portra 400", "Leica M11" };
+        for (uint32_t i = 0u; i < 3u; i++) {
+            uint8_t *e = dino_buf + G4LIRO_ZVLOOK_HDR_SIZE + i * G4LIRO_ZVLOOK_ENTRY_V2;
+            (void)snprintf((char *)e, 32u, "%s", dino_ids[i]);
+            (void)snprintf((char *)(e + 32u), 64u, "%s", dino_nms[i]);
+            g4media_wr32(e + 100u, 1u);
+            int16_t diag = (int16_t)(1024 + (int)i * 40);
+            e[112u] = (uint8_t)(diag & 0xff); e[113u] = (uint8_t)((diag >> 8) & 0xff);
+            e[120u] = (uint8_t)(diag & 0xff); e[121u] = (uint8_t)((diag >> 8) & 0xff);
+            e[128u] = (uint8_t)(diag & 0xff); e[129u] = (uint8_t)((diag >> 8) & 0xff);
+            for (uint32_t g = 0u; g < 96u; g++) {
+                uint32_t y = (g * 1023u) / 95u;
+                g4media_wr32(e + 148u + g * 4u, y);
+            }
+            uint32_t ecrc = g4liro_crc32(e, G4LIRO_ZVLOOK_ENTRY_V2 - 4u);
+            g4media_wr32(e + G4LIRO_ZVLOOK_ENTRY_V2 - 4u, ecrc);
+        }
+        g4media_wr32(dino_buf + dino_sz - 4u, g4liro_crc32(dino_buf, dino_sz - 4u));
+        TEST_ASSERT(g4astra_write_atomic_buf(dino_path, dino_buf, dino_sz) == 0);
+        free(dino_buf);
+
+        /* (b) 构造 Nolan ZPLOOK01 v1 (2604B 含条目 CRC) 28 款 -> 自动分页 26 + 2 */
+        const char *zp_path = "/tmp/test_liro_packs_68/ASTRA/luts/01_mega.zplook";
+        uint32_t zp_cnt = 28u;
+        size_t zp_sz = G4LIRO_ZPLOOK_HDR_SIZE + (size_t)zp_cnt * G4LIRO_ZPLOOK_ENTRY_V1_CRC + 4u;
+        uint8_t *zp_buf = (uint8_t *)calloc(1u, zp_sz);
+        TEST_ASSERT(zp_buf != NULL);
+        memcpy(zp_buf, "ZPLOOK01", 8u);
+        g4media_wr32(zp_buf + 8u, 1u);
+        g4media_wr32(zp_buf + 12u, zp_cnt);
+        g4media_wr32(zp_buf + 16u, G4LIRO_ZPLOOK_ENTRY_V1_CRC);
+        static const uint8_t k_exps[9] = { 2u, 2u, 3u, 4u, 4u, 4u, 4u, 3u, 3u };
+        for (uint32_t i = 0u; i < zp_cnt; i++) {
+            uint8_t *e = zp_buf + G4LIRO_ZPLOOK_HDR_SIZE + (size_t)i * G4LIRO_ZPLOOK_ENTRY_V1_CRC;
+            (void)snprintf((char *)e, 32u, "zp-look-%02u", (unsigned)(i + 1u));
+            (void)snprintf((char *)(e + 32u), 64u, "Film %02u", (unsigned)(i + 1u));
+            g4media_wr32(e + 112u, 0x0fu);
+            int16_t diag = (int16_t)(1000 + (int)i);
+            e[120u] = (uint8_t)(diag & 0xff); e[121u] = (uint8_t)((diag >> 8) & 0xff);
+            e[128u] = (uint8_t)(diag & 0xff); e[129u] = (uint8_t)((diag >> 8) & 0xff);
+            e[136u] = (uint8_t)(diag & 0xff); e[137u] = (uint8_t)((diag >> 8) & 0xff);
+            memcpy(e + 138u, e + 120u, 18u);
+            e[188u] = 32u; e[189u] = 32u; e[190u] = 1u;
+            memcpy(e + 2580u, k_exps, 9u);
+            memcpy(e + 2589u, k_exps, 9u);
+            g4media_wr32(e + 2600u, g4liro_crc32(e, 2600u));
+        }
+        g4media_wr32(zp_buf + zp_sz - 4u, g4liro_crc32(zp_buf, zp_sz - 4u));
+        TEST_ASSERT(g4astra_write_atomic_buf(zp_path, zp_buf, zp_sz) == 0);
+        free(zp_buf);
+
+        /* (c) 扫描验证：grp0=原厂(12), grp1=01_mega(1/2)(26), grp2=01_mega(2/2)(2), grp3=05-film-test(3) */
+        g4liro_packs_reset_for_test();
+        TEST_ASSERT(g4liro_scan_sd_packs(sd_root) == 4);
+        TEST_ASSERT(g4liro_pack_get_grp_cnt() == 4);
+        TEST_ASSERT(g4liro_pack_get_look_cnt(0) == 12);
+        TEST_ASSERT(g4liro_pack_get_look_cnt(1) == 26);
+        TEST_ASSERT(g4liro_pack_get_look_cnt(2) == 2);
+        TEST_ASSERT(g4liro_pack_get_look_cnt(3) == 3);
+        TEST_ASSERT(strstr(g4liro_pack_get_grp_name(1), "(1/2)") != NULL);
+        TEST_ASSERT(strstr(g4liro_pack_get_grp_name(2), "(2/2)") != NULL);
+        TEST_ASSERT(strcmp(g4liro_pack_get_look_name(2, 1), "Film 28") == 0);
+        TEST_ASSERT(strcmp(g4liro_pack_get_look_name(3, 1), "Kodak Portra 400") == 0);
+
+        /* (d) 切到 Dino 包映射进 10+2 槽位、单款覆盖、回原厂恢复 */
+        (void)g4liro_pack_set_group(3);
+        TEST_ASSERT(g4liro_pack_get_cur_grp() == 3);
+        TEST_ASSERT(g_g4liro_presets[0].photo_mat[0] == 1024);
+        TEST_ASSERT(g_g4liro_presets[1].photo_mat[0] == 1064);
+        TEST_ASSERT(g_g4liro_presets[2].photo_mat[0] == 1104);
+        TEST_ASSERT(strcmp(g_g4liro_presets[1].name, "Kodak Portra 400") == 0);
+
+        (void)g4liro_pack_set_look(2);
+        TEST_ASSERT(g4liro_pack_get_cur_look() == 2);
+        TEST_ASSERT(g_g4liro_custom_active == 1);
+        TEST_ASSERT(g_g4liro_custom_preset.photo_mat[0] == 1064);
+        (void)g4liro_pack_set_look(0);
+        TEST_ASSERT(g_g4liro_custom_active == 0);
+
+        /* (e) Cokee 菜单 0x0069 / 0x0201 字符串与分发验证 */
+        g4menu_cokee_ops_t old_ops = g4menu_cokee_ops;
+        g4menu_cokee_ops_t p_ops;
+        memset(&p_ops, 0, sizeof(p_ops));
+        p_ops.get_lut_grp_cnt   = g4extras_get_lut_grp_cnt;
+        p_ops.get_lut_grp       = g4extras_get_lut_grp;
+        p_ops.set_lut_grp       = g4extras_set_lut_grp;
+        p_ops.get_lut_grp_name  = g4extras_get_lut_grp_name;
+        p_ops.get_lut_look_cnt  = g4extras_get_lut_look_cnt;
+        p_ops.get_lut_look      = g4extras_get_lut_look;
+        p_ops.set_lut_look      = g4extras_set_lut_look;
+        p_ops.get_lut_look_name = g4extras_get_lut_look_name;
+        g4menu_set_cokee_ops(&p_ops);
+
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff0014u) != NULL);
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff0015u) != NULL);
+        TEST_ASSERT(strcmp(g4menu_lookup_custom_str(0x02ff0203u), "05-film-test") == 0);
+        TEST_ASSERT(strcmp(g4menu_lookup_custom_str(0x02ff1000u + (3u << 6u) + 0u), "跟随创意外观 (10+2槽)") == 0);
+        TEST_ASSERT(strcmp(g4menu_lookup_custom_str(0x02ff1000u + (3u << 6u) + 3u), "Leica M11") == 0);
+
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x018fu + 2u) == 1 && g4liro_pack_get_cur_grp() == 2);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x0834u + 2u) == 1 && g4liro_pack_get_cur_look() == 2);
+        TEST_ASSERT(g_g4liro_custom_active == 1 && g_g4liro_custom_preset.photo_mat[0] == 1027);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x018fu + 0u) == 1 && g4liro_pack_get_cur_grp() == 0);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x0834u + 0u) == 1 && g4liro_pack_get_cur_look() == 0);
+        TEST_ASSERT(g_g4liro_custom_active == 0 && strcmp(g_g4liro_presets[0].name, "ST") == 0);
+
+        g4menu_set_cokee_ops(&old_ops);
+        g4liro_packs_reset_for_test();
+        (void)unlink(dino_path);
+        (void)unlink(zp_path);
+        (void)rmdir(dir_luts);
+        (void)rmdir("/tmp/test_liro_packs_68/ASTRA");
+        (void)rmdir(dir_zvc);
+        (void)rmdir(sd_root);
+    }
+    printf("[PASS 68] 多滤镜包流式扫描 (ZVLOOK01 v2 + ZPLOOK01 v1 自动分页) / 10+2 槽位映射 / Cokee 切换通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 67 项单元测试全部通过！===\n");
+    printf("=== 全部 68 项单元测试全部通过！===\n");
     return 0;
 }

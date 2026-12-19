@@ -192,6 +192,7 @@ def test_smoke_astra_config_keys_and_template_budget() -> None:
         "uvc_streaming",
         "usb_spoof_zv1m2",
         "ble_spoof_u0",
+        "bt_debug",
         "hdmi_clean_output",
         "hide_iem_nag",
         "oobe_on_fresh_kv",

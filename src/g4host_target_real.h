@@ -1176,6 +1176,7 @@ static void *real_heartbeat_thread(void *unused)
                         g4usb_set_uvc_streaming_enabled(g4astra_cfg_get_uvc_streaming());
                         g4usb_set_usb_spoof_zv1m2(g4astra_cfg_get_usb_spoof_zv1m2());
                         g4usb_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0());
+                        g4usb_set_bt_debug(g4astra_cfg_get_bt_debug());
                         g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
                         g4backup_set_disp_histogram_default(g4astra_cfg_get_disp_histogram());
                         g4backup_set_hdmi_clean_default(g4astra_cfg_get_hdmi_clean_output());
@@ -1191,6 +1192,11 @@ static void *real_heartbeat_thread(void *unused)
                         (void)g4isp_load_custom_look_recipes_from_sd("/mnt/sd");
                         if (g4liro_load_sd_overrides("/mnt/sd") > 0) {
                             (void)g4liro_resync_if_active("sd_override");
+                        }
+                        if (g4liro_scan_sd_packs("/mnt/sd") > 1 && g_astra_menu_app_base != 0u) {
+                            (void)g4menu_cokee_sync_donor_maps(g_astra_menu_app_base, 1);
+                            g4menu_cokee_notify_dirty(0x0455u);
+                            g4menu_cokee_notify_dirty(0x058bu);
                         }
                     }
                 }
