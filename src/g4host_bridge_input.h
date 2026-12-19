@@ -472,6 +472,97 @@ static inline int g4input_touch_wake_should_fire(g4input_touch_wake_state_t *st,
     return 0;
 }
 
+typedef struct {
+    uint64_t last_ms[3];
+    int      last_fam[3];
+} g4input_dial_debounce_t;
+
+/**
+ * @brief 将 ZV-E10 物理双拨轮对齐到五代 dial_config=3 (WHEEL2=顶转盘, WHEEL3=机背拨轮)
+ *        并执行同轴多族防抖与副槽去重
+ * @return  1=已输出拨轮事件, -1=同轴重复被抑制(已置 0x143), 0=非拨轮事件未改写
+ */
+static inline int g4input_remap_dual_dial_ev(
+    g4input_dial_debounce_t *db,
+    uint32_t code,
+    int32_t st,
+    uint64_t now_ms,
+    uint32_t *ev1,
+    uint32_t *ev2,
+    uint32_t *ev3,
+    unsigned *out_axis)
+{
+    if (!ev1) return 0;
+
+    uint32_t orig_ev1 = *ev1;
+    uint32_t mapped = orig_ev1;
+
+    if (code == 0x10000000u) {
+        if (st != 0) mapped = 0x02050003u; /* 顶转盘逆时针 -> WHEEL2_LEFT */
+    } else if (code == 0x02d2u || code == 0x10000001u) {
+        if (st != 0) mapped = 0x02050002u; /* 顶转盘顺时针 -> WHEEL2_RIGHT */
+    } else if (code == 0x02e1u || code == 0x10000011u || code == 0x02e9u || code == 0x10000017u) {
+        if (st != 0) mapped = (st > 0) ? 0x02050002u : 0x02050003u; /* 顶转盘 -> WHEEL2 */
+    } else if (code == 0x02d3u || code == 0x10000003u) {
+        if (st != 0) mapped = 0x02050005u; /* 机背拨轮逆时针 -> WHEEL3_LEFT */
+    } else if (code == 0x02d4u || code == 0x10000004u) {
+        if (st != 0) mapped = 0x02050004u; /* 机背拨轮顺时针 -> WHEEL3_RIGHT */
+    } else if (code == 0x02e7u || code == 0x10000016u) {
+        if (st != 0) mapped = (st > 0) ? 0x02050004u : 0x02050005u; /* 机背拨轮 -> WHEEL3 */
+    }
+
+    if ((mapped & 0xfffffff8u) == 0x02050000u) {
+        unsigned axis = (mapped >= 0x02050004u) ? 2u : ((mapped >= 0x02050002u) ? 1u : 0u);
+        if (out_axis) *out_axis = axis;
+        int fam = (code == 0x02e1u || code == 0x02e7u || code == 0x02e9u) ? 1 :
+                  ((code >= 0x10000010u) ? 2 : 3);
+        if (db) {
+            int prev_fam = __atomic_load_n(&db->last_fam[axis], __ATOMIC_ACQUIRE);
+            uint64_t prev_ms = __atomic_load_n(&db->last_ms[axis], __ATOMIC_ACQUIRE);
+            uint64_t dt = (now_ms >= prev_ms) ? (now_ms - prev_ms) : 0ULL;
+            if ((prev_fam != 0 && prev_fam != fam && dt < 45ULL) ||
+                (prev_fam == fam && dt < 18ULL)) {
+                *ev1 = 0x143u;
+                if (ev2) *ev2 = 0x143u;
+                if (ev3) *ev3 = 0x143u;
+                return -1;
+            }
+            __atomic_store_n(&db->last_ms[axis], now_ms, __ATOMIC_RELEASE);
+            __atomic_store_n(&db->last_fam[axis], fam, __ATOMIC_RELEASE);
+        }
+        *ev1 = mapped;
+        if (ev2 && (*ev2 & 0xfffffff8u) == 0x02050000u) *ev2 = 0x143u;
+        if (ev3 && (*ev3 & 0xfffffff8u) == 0x02050000u) *ev3 = 0x143u;
+        return 1;
+    }
+
+    return 0;
+}
+
+/**
+ * @brief 归一化五代拨轮事件步进值 out_evt[5]（偶=CW:+1, 奇=CCW:-1）
+ * @return 1=已修正, 0=无需修正或非拨轮事件
+ */
+static inline int g4input_fix_dial_step(
+    uint32_t *out_evt,
+    int32_t *out_old_step,
+    int32_t *out_new_step)
+{
+    if (!out_evt) return 0;
+    uint32_t ev = out_evt[2];
+    if (ev >= 0x02050000u && ev <= 0x02050007u) {
+        int32_t stp = (int32_t)out_evt[5];
+        int32_t want = (ev & 1u) ? -1 : 1;
+        if (stp != want) {
+            out_evt[5] = (uint32_t)want;
+            if (out_old_step) *out_old_step = stp;
+            if (out_new_step) *out_new_step = want;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

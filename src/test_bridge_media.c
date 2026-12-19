@@ -7443,7 +7443,97 @@ int main(void)
     }
     printf("[PASS 68] 多滤镜包流式扫描 (ZVLOOK01 v2 + ZPLOOK01 v1 自动分页) / 10+2 槽位映射 / Cokee 切换通过\n");
 
+    /* 69. 双拨轮 dial_config=3 对齐 (顶转盘->WHEEL2, 机背拨轮->WHEEL3) / 同轴防抖 / 步进归一化 */
+    {
+        g4input_dial_debounce_t db;
+        memset(&db, 0, sizeof(db));
+        uint32_t ev1 = 0x143u, ev2 = 0x02050000u, ev3 = 0x02050004u;
+        unsigned axis = 99u;
+
+        /* 顶转盘映射 -> WHEEL2 (0x02050002 CW / 0x02050003 CCW, axis=1) 并清理副槽 */
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000000u, -1, 1000ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050003u && ev2 == 0x143u && ev3 == 0x143u && axis == 1u);
+
+        ev1 = 0x143u; ev2 = 0x143u; ev3 = 0x143u;
+        /* 同族 <18ms 被抑制 */
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000001u, 1, 1010ULL, &ev1, &ev2, &ev3, &axis) == -1);
+        TEST_ASSERT(ev1 == 0x143u && ev2 == 0x143u && ev3 == 0x143u);
+
+        /* 同族 >=18ms 放行 */
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d2u, 1, 1020ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050002u && axis == 1u);
+
+        /* 跨族 <45ms 被抑制 */
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e1u, 1, 1050ULL, &ev1, &ev2, &ev3, &axis) == -1);
+        TEST_ASSERT(ev1 == 0x143u);
+
+        /* 跨族 >=45ms 放行 */
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e1u, -1, 1065ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050003u && axis == 1u);
+
+        /* 不同轴 (机背拨轮 -> WHEEL3, axis=2) 不受顶转盘防抖阻塞 */
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e7u, 1, 1066ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050004u && axis == 2u);
+
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d3u, -1, 1120ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050005u && axis == 2u);
+
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000016u, -1, 1200ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050005u && axis == 2u);
+
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d4u, 1, 1260ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050004u && axis == 2u);
+
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000003u, -1, 1300ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050005u && axis == 2u);
+
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000004u, 1, 1340ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050004u && axis == 2u);
+
+        /* 其余顶转盘码 0x10000011 / 0x02e9 / 0x10000017 */
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000011u, 1, 1400ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050002u && axis == 1u);
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e9u, -30, 1460ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050003u && axis == 1u);
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000017u, 30, 1520ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(ev1 == 0x02050002u && axis == 1u);
+
+        /* st==0 与非拨轮码透传 */
+        ev1 = 0x143u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e7u, 0, 1600ULL, &ev1, &ev2, &ev3, &axis) == 0);
+        TEST_ASSERT(ev1 == 0x143u);
+        ev1 = 0x02010000u;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x0003u, 1, 1600ULL, &ev1, &ev2, &ev3, &axis) == 0);
+        TEST_ASSERT(ev1 == 0x02010000u);
+
+        /* g4input_fix_dial_step: 偶=CW(+1), 奇=CCW(-1), 忽略非拨轮事件 */
+        uint32_t evt[6] = { 0u, 0u, 0x02050002u, 0u, 0u, 0u };
+        int32_t old_s = 99, new_s = 99;
+        TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 1);
+        TEST_ASSERT(old_s == 0 && new_s == 1 && (int32_t)evt[5] == 1);
+        TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 0);
+        evt[2] = 0x02050005u; evt[5] = 0u;
+        TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 1);
+        TEST_ASSERT(old_s == 0 && new_s == -1 && (int32_t)evt[5] == -1);
+        evt[2] = 0x0201000cu; evt[5] = 0u;
+        TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 0);
+        TEST_ASSERT(evt[5] == 0u);
+    }
+    printf("[PASS 69] 双拨轮 dial_config=3 对齐 (WHEEL2/WHEEL3 + 同轴防抖 + 步进归一化) 通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 68 项单元测试全部通过！===\n");
+    printf("=== 全部 69 项单元测试全部通过！===\n");
     return 0;
 }

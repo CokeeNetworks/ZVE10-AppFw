@@ -3935,34 +3935,15 @@ static void g5_hook_translate_3_evs(void *mgr, uint32_t *ev1, uint32_t *ev2, uin
     uint32_t orig_ev1 = *ev1;
     uint32_t code = raw_ev->event_code;
     int32_t  st   = raw_ev->status;
-    uint32_t mapped = orig_ev1;
-
-    /* 补充 ZV-E10 物理拨轮/转盘与电源拨片事件映射（解决命中 default->0x143 或仅发 WHEEL3 失效的问题） */
-    if (code == 0x10000000u) {
-        if (st != 0) mapped = 0x02050001u; /* KURU_LEFT -> WHEEL_LEFT */
-    } else if (code == 0x02d2u || code == 0x10000001u) {
-        if (st != 0) mapped = 0x02050000u; /* KURU_RIGHT -> WHEEL_RIGHT */
-    } else if (code == 0x02d3u || code == 0x10000003u) {
-        if (st != 0) mapped = 0x02050003u; /* KURU2_LEFT -> WHEEL2_LEFT */
-    } else if (code == 0x02d4u || code == 0x10000004u) {
-        if (st != 0) mapped = 0x02050002u; /* KURU2_RIGHT -> WHEEL2_RIGHT */
-    } else if (code == 0x02e1u || code == 0x10000011u) {
-        if (st != 0) mapped = (st > 0) ? 0x02050000u : 0x02050001u;
-    } else if (code == 0x02e7u || code == 0x10000016u) {
-        /* 0x02e7 原被译为 WHEEL3 (0x02050004/5)，但拍摄与菜单控制器监听 WHEEL2 (0x02050002/3) */
-        if (st != 0) mapped = (st > 0) ? 0x02050002u : 0x02050003u;
-    } else if (code == 0x02e9u || code == 0x10000017u) {
-        /* 0x02e9 原仅接受 st==±30 且只发 WHEEL3，统一兼容任意非零增量并映射为 WHEEL */
-        if (st != 0) mapped = (st > 0) ? 0x02050000u : 0x02050001u;
-    }
+    unsigned axis = 0u;
     /* 0x01d2 电源拨片统一由 g5_real_diag_input_cb 成对注入 0x0002 (PRESS->30ms->RELEASE)，此处不重复单边触发 0x020f0005 */
-
-    if (mapped != orig_ev1) {
-        *ev1 = mapped;
+    static g4input_dial_debounce_t s_tr3_dial_db = { { 0ULL, 0ULL, 0ULL }, { 0, 0, 0 } };
+    int rc = g4input_remap_dual_dial_ev(&s_tr3_dial_db, code, st, g5_msec_now(), ev1, ev2, ev3, &axis);
+    if (rc == 1) {
         uint32_t cnt = __sync_add_and_fetch(&g_g5_tr3_dial_log_cnt, 1u);
-        if (cnt <= 16u || (cnt % 100u) == 0u) {
-            logf_("G5_TR3_DIAL[#%u]: code=0x%08x st=%d orig=0x%08x -> mapped=0x%08x",
-                  cnt, code, st, orig_ev1, mapped);
+        if (cnt <= 32u || (cnt % 100u) == 0u) {
+            logf_("G5_TR3_DIAL[#%u]: code=0x%08x st=%d orig=0x%08x -> mapped=0x%08x axis=%u",
+                  cnt, code, st, orig_ev1, *ev1, axis);
         }
     }
 }
@@ -4004,6 +3985,14 @@ static void g5_hook_global_inhibit_filter(void *mgr, uint32_t *out_evt)
 {
     uint32_t orig_type = out_evt ? out_evt[0] : 0u;
     uint32_t orig_ev   = out_evt ? out_evt[2] : 0x143u;
+    int32_t old_stp = 0, new_stp = 0;
+    if (g4input_fix_dial_step(out_evt, &old_stp, &new_stp)) {
+        static volatile uint32_t s_dial_step_fix_cnt = 0u;
+        uint32_t fc = __sync_add_and_fetch(&s_dial_step_fix_cnt, 1u);
+        if (fc <= 16u) {
+            logf_("G5_DIAL_STEP_FIX[#%u]: ev=0x%08x step=%d->%d", fc, orig_ev, (int)old_stp, (int)new_stp);
+        }
+    }
     if (g_orig_global_inhibit) {
         g_orig_global_inhibit(mgr, out_evt);
     }
