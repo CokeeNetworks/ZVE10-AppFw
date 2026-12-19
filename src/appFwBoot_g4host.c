@@ -3183,17 +3183,6 @@ static void g5_sb_stub_cb(void *arg)
 }
 #endif
 
-/* 五代 libOb5:InfraInput 事件结构 (24B，QEMU 与真机共用) */
-typedef struct {
-    uint32_t event_code;  /* +0x00 (raw code 或 raw2id 转换后的 id) */
-    int16_t  tp_y;        /* +0x04 (libObj:callback_tp_raw 0x11cb84) */
-    int16_t  tp_x;        /* +0x06 (libObj:callback_tp_raw 0x11cb80) */
-    int32_t  status;      /* +0x08 (按键 1/0；拨轮有符号增量) */
-    uint32_t prev_status; /* +0x0c */
-    uint32_t ex_info;     /* +0x10 */
-    uint32_t repeat;      /* +0x14 */
-} g5_infra_input_ev_t;
-_Static_assert(sizeof(g5_infra_input_ev_t) == 24u, "g5_infra_input_ev_t must be 24 bytes");
 
 #define G4HOST_TARGET_REAL_PHASE_HANDOFF
 #include "g4host_target_real.h"
@@ -3415,6 +3404,8 @@ static void *astra_thread(void *unused)
         if (g4astra_sd_gate_enabled()) {
             g4menu_install_hooks(app_base, v30_ob5_base);
             rl_r64_install_mymenu(app_base, v30_ob5_base);
+            rl_r77_install_pwrsave(app_base, v30_ob5_base);
+            rl_r79_install_wake_orient(app_base, v30_ob5_base);
             g_astra_menu_hooks_installed = 1;
         } else {
             logf_("ASTRA_SDGATE: 安全模式：跳过 Cokee 菜单标题钩子（SD 开关未开），待心跳期 SD 可读时再试");

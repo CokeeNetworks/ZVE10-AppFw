@@ -1474,9 +1474,15 @@ static int g4wls_hook_snprintf(char *buf, size_t sz, const char *fmt, ...)
     return rc;
 }
 
+static void rl_r77_handoff_quiesce_g4_upm(uintptr_t g4base);
+static int rl_r77_filter_grm_chk(int orig_rc);
+static int rl_r79_on_infra_ev(void *ev_ptr);
+static void rl_r79_wake_fb_poll(void);
+static void rl_r79_on_diag_ev(const void *ev_ptr);
 static inline void rl_r65_install_sm_remote(uintptr_t app_base);
 static inline void rl_r62_install_net_menu(uintptr_t app_base);
 static inline void rl_r76_install_hw_menu(uintptr_t app_base);
+static inline void rl_r36_install_batt(uintptr_t app_base);
 static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 {
     if (__atomic_exchange_n(&g4wls_hooks_inited, 1, __ATOMIC_ACQ_REL) != 0) {
@@ -1651,6 +1657,9 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
     rl_r65_install_sm_remote(app_base);
     rl_r62_install_net_menu(app_base);
     rl_r76_install_hw_menu(app_base);
+    rl_r36_install_batt(app_base);
+    (void)rl_r77_handoff_quiesce_g4_upm; (void)rl_r77_filter_grm_chk;
+    (void)rl_r79_on_infra_ev; (void)rl_r79_wake_fb_poll; (void)rl_r79_on_diag_ev;
 
     logf_("G4WLS_INIT: wifi5g=%d ble_u0=%d sync=%p reg_cb=%p valloc=%p dyn=%p wait=%d btc=(%d,%d) prm1038=%d rem=(%d,%d) band_txt=%d/2 relro=%d/9",
           enable_wifi_5ghz, g4wls_get_ble_spoof_u0(), (void *)g4wls_orig_sync,
@@ -1776,5 +1785,47 @@ static inline int rl_r27_backup_write_attr_noop(uintptr_t a, uintptr_t s, uintpt
 #ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER5
 #undef ZVE10_RAMLIVE
 #undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER5
+#endif
+#endif
+
+/* ==== hgong r36_batt: 真实电量% ==== */
+#ifndef G4WLS_HGONG_R36_INCLUDED
+#define G4WLS_HGONG_R36_INCLUDED
+static inline int rl_ptr_ok(uintptr_t v) { return v >= 0x10000u && v < 0xc0000000u; }
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER6 1
+#endif
+#include "astra_ramlive_r36_batt.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER6
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER6
+#endif
+#endif
+
+/* ==== hgong r77_pwrsave + r79_wake_orient ==== */
+#ifndef G4WLS_HGONG_R77_INCLUDED
+#define G4WLS_HGONG_R77_INCLUDED
+typedef struct { uint32_t event_code; int16_t tp_y; int16_t tp_x; int32_t status; uint32_t prev_status; uint32_t ex_info; uint32_t repeat; } g5_infra_input_ev_t;
+static volatile uint32_t g_rl_vdf_force_once=0u, g_rl_ge_need_present=0u, g_rl_vdf_pcm_burst=0u, g_rl_vdf_last_scr=0u, g_rl_r40_s2_held=0u;
+static inline void g5_rearm_tp_hw(const char *s) { (void)s; }
+static inline void rl_r22_arm_ee_rebuild(void) {}
+static void *install_real_tramp8(uintptr_t ob5_base, uint32_t off, const unsigned char exp[8], void *hook_fn, const char *name);
+static void (*g_g4usb_wake_panel_cb)(const char *why) = NULL;
+static inline int rl_r35_is_menu_scr(uint32_t scr) { (void)scr; return 0; }
+static uint64_t g5_msec_now(void);
+static int g5_send_internal_event(uint32_t event_id);
+static int g5_inject_raw_infra_event(uint32_t raw_code, int32_t status, uint32_t prev_status);
+static void * volatile g_real_g5_in_obj;
+static volatile uint32_t g_rl_r38_panel_open = 0u;
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER7 1
+#endif
+#include "astra_ramlive_r77_pwrsave.h"
+#include "astra_ramlive_r79_wake_orient.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER7
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER7
 #endif
 #endif
