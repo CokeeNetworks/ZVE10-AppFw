@@ -1677,6 +1677,9 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 #define rl_r60_sync_wireless_lib_gots g4wls_sync_wireless_lib_gots
 #define rl_r61_hook_band_confirm g4wls_hook_band_confirm
 #include "astra_ramlive_r65_sm_remote.h"
+#undef rl_r60_get_wifi_band
+#undef rl_r60_sync_wireless_lib_gots
+#undef rl_r61_hook_band_confirm
 #ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER
 #undef ZVE10_RAMLIVE
 #undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER
@@ -1691,8 +1694,8 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 #define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER2 1
 #endif
 /* r61/r64/r76 模块未搬：提供等价空桩，避免链接缺符号 */
-static inline int  rl_r61_bind_band_func_desc(uintptr_t app_base, uintptr_t fptr) { (void)app_base; (void)fptr; return 0; }
-static inline void rl_r61_force_band_model_enable(void) {}
+static inline int  rl_r61_bind_band_func_desc(uintptr_t app_base, uintptr_t fptr);
+static inline void rl_r61_force_band_model_enable(void);
 static inline int  rl_r64_sync_mymenu_maps(uintptr_t app_base);
 static inline int  rl_r76_sync_hw_menu_maps(uintptr_t app_base);
 #include "astra_ramlive_r62_net_menu.h"
@@ -1753,5 +1756,25 @@ static inline void rl_r70_mark_cfg_dirty(void) {}
 #ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER4
 #undef ZVE10_RAMLIVE
 #undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER4
+#endif
+#endif
+
+/* ==== hgong r60_wifi5g + r60_ble_app + r61_wireless ==== */
+#ifndef G4WLS_HGONG_R60_INCLUDED
+#define G4WLS_HGONG_R60_INCLUDED
+static inline void rl_r73_sync_infraremote_ufw_backup_gots(void) {}
+static inline int  rl_r73_forward_016a_sync(void *msg) { return g4wls_forward_016a_sync(msg, g4wls_orig_sync); }
+static inline int rl_r27_backup_write_noop(uintptr_t s, uintptr_t i, uintptr_t p) { (void)s;(void)i;(void)p; return 0; }
+static inline int rl_r27_backup_write_attr_noop(uintptr_t a, uintptr_t s, uintptr_t i, uintptr_t p) { (void)a;(void)s;(void)i;(void)p; return 0; }
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER5 1
+#endif
+#include "astra_ramlive_r60_wifi5g.h"
+#include "astra_ramlive_r60_ble_app.h"
+#include "astra_ramlive_r61_wireless.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER5
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER5
 #endif
 #endif

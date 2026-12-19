@@ -5244,6 +5244,8 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     g4pwr_install_hooks(app_base, get_module_base_maps("libOb5.so"));
     g4ui60_install(app_base, g4astra_cfg_get_ui60_touch_opt());
     g4wls_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0()); g4wls_install_hooks(app_base, g4astra_cfg_get_wifi_5ghz_unlock());
+    rl_r60_install_ble_app(app_base, get_module_base_maps("libmp5.so"));
+    rl_r61_install_wireless(app_base);
     g4extras_install_hooks(app_base, g4astra_cfg_get_battery_pct(), g4astra_cfg_get_lcd_cal_preset(), g4astra_cfg_get_lcd_cal_temp());
 
     /* 拦截 im.elf 关机挂起分发器 (0xae1c) 与 /sys/power/state 写入器 (0x9548) */
