@@ -61,14 +61,15 @@ def test_phase2_wireless_preserves_creators_app_and_ptp_spoof():
         "0x0377b62cu",
         "0x0377b578u",
         "0x01690472u",
-        "0x013e0012u",
-        "0x013e0013u",
+        "g4wls_orig_bk_write",
         "G4WLS_MAX_BK_VAL_SZ",
         "g4hook_find_module_base_live",
         "g4wls_log_remocon_req",
     ):
         assert required in wls
     wls_code = _strip_c_comments(wls)
+    for bad_override in ("0x013e0012u", "0x013e0013u", "0x003e0005u"):
+        assert bad_override not in wls_code, f"wireless bridge must not override Gen4 key {bad_override}"
     assert "G4WLS_CCPF_INIT_FLAG_OFF" not in wls_code, "must not force CCPF init flag 0x082fa9c0=1"
     assert "g4wls_fixup_remocon_if_mac" not in wls_code, "must not mutate StartRemocon struct pointer fields"
 

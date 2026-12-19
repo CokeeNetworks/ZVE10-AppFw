@@ -92,6 +92,7 @@ extern "C" {
 #define G4WLS_WIFI_BAND_DST_OFF   0x0747cf7cu
 
 typedef int   (*g4wls_bk_read_fn_t)(uint32_t id, void *buf);
+typedef int   (*g4wls_bk_write_fn_t)(uintptr_t subsys, uint32_t id, const void *ptr);
 typedef int   (*g4wls_bk_nread_fn_t)(uint32_t id, void *buf, uint32_t size);
 typedef int   (*g4wls_bk_get_ds_fn_t)(uint32_t id);
 typedef int   (*g4wls_osal_dyn_id_fn_t)(uint32_t cmd, uint32_t prg_id, uintptr_t arg2);
@@ -111,6 +112,7 @@ typedef int   (*g4wls_reg_sync_cb_fn_t)(uint32_t qid, void **out_hdl, void *cb, 
 typedef int   (*g4wls_unreg_cb_fn_t)(uint32_t qid, void *hdl);
 typedef int   (*g4wls_sync_cb_fn_t)(void *msg, void *arg, uintptr_t a2, uintptr_t a3);
 typedef int   (*g4wls_ufw_bk_rd_fn_t)(uint32_t id, void *buf, int sz);
+typedef int   (*g4wls_ufw_bk_wr_fn_t)(uint32_t subsys, uint32_t id, const void *ptr, int sz);
 typedef uint32_t (*g4wls_objmsg_u32_fn_t)(const void *objmsg);
 typedef int   (*g4wls_start_remocon_fn_t)(void *fixed, int *out_err);
 typedef int   (*g4wls_gcm_init_fn_t)(void *self, int mode, uint32_t param);
@@ -124,8 +126,6 @@ typedef struct {
     uint8_t  data[G4WLS_MAX_BK_VAL_SZ];
 } g4wls_bk_slot_t;
 
-static pthread_mutex_t       g4wls_bk_mtx         = PTHREAD_MUTEX_INITIALIZER;
-static g4wls_bk_slot_t       g4wls_shadow[G4WLS_SHADOW_CAP];
 static volatile int          g4wls_wifi5g_enabled = 1;
 static volatile int          g4wls_ble_spoof_u0   = 1;
 static volatile uint8_t      g4wls_wifi_band      = 1u;   /* 默认 2.4GHz (1=2.4GHz, 2=5GHz) */
@@ -140,6 +140,7 @@ static uintptr_t             g4wls_ir_ufw_hooked_base = 0u;
 static struct { uintptr_t tid; uint32_t tag; uint32_t last_qid; uint32_t last_cmd; uintptr_t wait_caller; } g4wls_async_tbl[32];
 
 static g4wls_bk_read_fn_t       g4wls_orig_bk_read        = NULL;
+static g4wls_bk_write_fn_t      g4wls_orig_bk_write       = NULL;
 static g4wls_bk_nread_fn_t      g4wls_orig_bk_nread       = NULL;
 static g4wls_bk_get_ds_fn_t     g4wls_orig_bk_get_ds      = NULL;
 static g4wls_osal_dyn_id_fn_t   g4wls_orig_dyn_id         = NULL;
@@ -149,6 +150,7 @@ static g4wls_osal_sync_fn_t     g4wls_orig_sync           = NULL;
 static g4wls_reg_sync_cb_fn_t   g4wls_orig_reg_sync_cb    = NULL;
 static g4wls_sync_cb_fn_t       g4wls_g5_0169_cb          = NULL;
 static g4wls_ufw_bk_rd_fn_t     g4wls_orig_ufw_bk_rd      = NULL;
+static g4wls_ufw_bk_wr_fn_t     g4wls_orig_ufw_bk_wr      = NULL;
 static g4wls_objmsg_u32_fn_t    g4wls_msg_cat_fn          = NULL;
 static g4wls_objmsg_u32_fn_t    g4wls_msg_id_fn           = NULL;
 static g4wls_start_remocon_fn_t g4wls_orig_start_remocon  = NULL;
@@ -162,6 +164,7 @@ static g4wls_gcm_start_fn_t     g4wls_orig_gcm_start      = NULL;
 
 static volatile uint32_t g4wls_bk_hit_cnt     = 0u;
 static volatile uint32_t g4wls_bk_wr_cnt      = 0u;
+static volatile uint32_t g4wls_wlib_ov_cnt    = 0u;
 static volatile uint32_t g4wls_odl_virt_cnt   = 0u;
 static volatile uint32_t g4wls_odl_real_cnt   = 0u;
 static volatile uint32_t g4wls_ns_cnt         = 0u;
@@ -244,12 +247,10 @@ static inline void g4wls_reset_state_for_test(void)
     __atomic_store_n(&g4wls_ns_async_cnt, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4wls_ns_err_cnt, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4wls_bk_ap_log_cnt, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4wls_wlib_ov_cnt, 0u, __ATOMIC_RELEASE);
     g4wls_ir_ufw_hooked_base = 0u;
     memset(g4wls_hooked_bases, 0, sizeof(g4wls_hooked_bases));
     memset(g4wls_hooked_got_rd, 0, sizeof(g4wls_hooked_got_rd));
-    pthread_mutex_lock(&g4wls_bk_mtx);
-    memset(g4wls_shadow, 0, sizeof(g4wls_shadow));
-    pthread_mutex_unlock(&g4wls_bk_mtx);
     memset((void *)g4wls_async_tbl, 0, sizeof(g4wls_async_tbl));
 }
 
@@ -259,32 +260,17 @@ static inline void g4wls_reset_state_for_test(void)
 
 static inline int g4wls_lookup_nvram_override_ex(uint32_t id, void *buf, uint32_t max_len, int is_wlib_read)
 {
+    (void)is_wlib_read;
     if (!g4wls_buf_ok(buf) || max_len == 0u) {
         return 0;
     }
     uint8_t *dst = (uint8_t *)buf;
 
-    /* BLE Creators' App 机型码伪装 (mModelCode = "U0", ScanRsp 设备名 = "ZV-1M2") */
-    if (g4wls_get_ble_spoof_u0() != 0) {
-        if (id == 0x013e0012u) {
-            dst[0] = (uint8_t)'U';
-            return 1;
-        }
-        if (id == 0x013e0013u) {
-            dst[0] = (uint8_t)'0';
-            return 1;
-        }
-        if (is_wlib_read != 0 && id == 0x003e0005u && max_len >= 7u) {
-            int do_spoof = 1;
-#ifdef G4HOST_BRIDGE_USB_H
-            do_spoof = (g4usb_get_usb_spoof_zv1m2() != 0 || g4wls_get_ble_spoof_u0() != 0);
-#endif
-            if (do_spoof) {
-                memcpy(dst, "ZV-1M2", 7u);
-                return 7;
-            }
-        }
-    }
+    /* 注意: 严禁在此覆写四代机型码/名称键!
+     *   - libNetService.so (0x6198c..0x61a5e) 仅接受白名单 "ABCEHLQXR" (@ 0x8d44f), 'U' 返回 -1 (err 0x142e);
+     *   - libNetCommon.so::DeviceDescUtil::GetCategory (0x14298) 仅接受 C/H/Q/E/A/X/R, 'U' 返回 -1;
+     *   - libNetService.so (0x615b4..0x615ba) 对机型名严格校验长度 cmp r0, #0x10 (16B), 返回 7B 失败。
+     * Creators' App 的 BLE ADV ("U0"+0xC0)、ScanRsp ("ZV-1M2") 与 PTP 伪装均由 g4host_bridge_usb.h 独立完成。 */
 
     if (__atomic_load_n(&g4wls_wifi5g_enabled, __ATOMIC_ACQUIRE) != 0) {
         /* 门禁 1&2: 双频UI(0x02cf0005)、AP/WPS(0x02cf1844)、2.4G ch1..13(0x00a50001) 与 5G 信道(0x013e003a..4b) */
@@ -320,29 +306,8 @@ static inline int g4wls_lookup_nvram_override_ex(uint32_t id, void *buf, uint32_
         }
     }
 
-#ifdef G4HOST_BRIDGE_BACKUP_H
-    /* 避免对常规五代 0x02cf/0x02f9 键重复加锁查询 */
-    if (is_wlib_read != 0 || ((id >> 16) != 0x02cfu && (id >> 16) != 0x02f9u)) {
-        int kv_n = g4backup_wls_kv_get(id, dst, max_len);
-        if (kv_n > 0) {
-            return kv_n;
-        }
-    }
-#endif
-
-    int matched = 0;
-    pthread_mutex_lock(&g4wls_bk_mtx);
-    for (unsigned i = 0u; i < G4WLS_SHADOW_CAP; ++i) {
-        if (g4wls_shadow[i].used && g4wls_shadow[i].id == id) {
-            uint32_t n = g4wls_shadow[i].len;
-            if (n > max_len) n = max_len;
-            memcpy(dst, g4wls_shadow[i].data, n);
-            matched = (int)n;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g4wls_bk_mtx);
-    return matched;
+    /* 其余四代原生键 (0x013e0002/03/5c/5d、BT 键等) 一律透传原厂 libbackup.so，忽略旧版遗留的 g5_backup.kv 记录 */
+    return 0;
 }
 
 static inline int g4wls_lookup_nvram_override(uint32_t id, void *buf, uint32_t max_len)
@@ -353,12 +318,18 @@ static inline int g4wls_lookup_nvram_override(uint32_t id, void *buf, uint32_t m
 static inline int g4wls_record_band_or_shadow_write(
     uint32_t id, const void *ptr, uint32_t len_hint, int record_non_band_shadow)
 {
+    (void)len_hint;
+    (void)record_non_band_shadow;
     if (!g4wls_buf_ok(ptr)) {
         return 0;
     }
     const uint8_t *src = (const uint8_t *)ptr;
 
     if (__atomic_load_n(&g4wls_wifi5g_enabled, __ATOMIC_ACQUIRE) != 0) {
+        /* 保护出厂 NVRAM 索引不被虚拟化值 5 写入 /setting/BACKUP.BIN */
+        if (id == 0x00a5000bu || id == 0x00a5000cu) {
+            return 1;
+        }
         if (id == 0x013e0061u || id == 0x013e0022u) {
             uint8_t b = src[0], c = src[1];
             if (id == 0x013e0061u && (b == 1u || b == 2u)) {
@@ -387,45 +358,7 @@ static inline int g4wls_record_band_or_shadow_write(
         }
     }
 
-    if (!record_non_band_shadow) {
-        return 0;
-    }
-
-    uint32_t ds = len_hint;
-    if (ds == 0u && g4wls_orig_bk_get_ds != NULL) {
-        int q = g4wls_orig_bk_get_ds(id);
-        if (q > 0) ds = (uint32_t)q;
-    }
-    if (ds == 0u) ds = 4u;
-    if (ds > G4WLS_MAX_BK_VAL_SZ) ds = G4WLS_MAX_BK_VAL_SZ;
-
-#ifdef G4HOST_BRIDGE_BACKUP_H
-    if (g4backup_wls_kv_put(id, src, (uint16_t)ds) == 0) {
-        return 1;
-    }
-#endif
-
-    pthread_mutex_lock(&g4wls_bk_mtx);
-    int free_idx = -1;
-    for (unsigned i = 0u; i < G4WLS_SHADOW_CAP; ++i) {
-        if (g4wls_shadow[i].used && g4wls_shadow[i].id == id) {
-            g4wls_shadow[i].len = (uint16_t)ds;
-            memcpy(g4wls_shadow[i].data, src, ds);
-            free_idx = -2;
-            break;
-        }
-        if (!g4wls_shadow[i].used && free_idx == -1) {
-            free_idx = (int)i;
-        }
-    }
-    if (free_idx >= 0) {
-        g4wls_shadow[free_idx].used = 1u;
-        g4wls_shadow[free_idx].id   = id;
-        g4wls_shadow[free_idx].len  = (uint16_t)ds;
-        memcpy(g4wls_shadow[free_idx].data, src, ds);
-    }
-    pthread_mutex_unlock(&g4wls_bk_mtx);
-    return 1;
+    return 0;
 }
 
 static int g4wls_backup_read_overlay_cb(uint32_t id, void *buf, uint32_t size, int *out_rc)
@@ -471,13 +404,19 @@ static int g4wls_hook_wlib_backup_read(uint32_t id, void *buf)
     int is_ap_key = (id == 0x013e0002u || id == 0x013e0003u || id == 0x013e005cu || id == 0x013e005du);
     int ov = g4wls_lookup_nvram_override_ex(id, buf, max_len, 1);
     if (ov > 0) {
-        if (q > 0 && (uint32_t)ov < (uint32_t)q && id != 0x003e0005u) {
+        if (q > 0 && (uint32_t)ov < (uint32_t)q) {
             logf_("G4WLS_WLIB_BK_RD_SHORT: id=0x%08x ov=%d < ds=%d (fallback orig)", id, ov, q);
         } else {
+            uint32_t oc = __sync_add_and_fetch(&g4wls_wlib_ov_cnt, 1u);
+            if (oc <= 24u) {
+                const uint8_t *p = (const uint8_t *)buf;
+                logf_("G4WLS_WLIB_BK_OV #%u: id=0x%08x -> rc=%d b0=0x%02x b1=0x%02x",
+                      oc, id, ov, p[0], (ov >= 2) ? p[1] : 0u);
+            }
             if (is_ap_key) {
                 uint32_t n = __sync_add_and_fetch(&g4wls_bk_ap_log_cnt, 1u);
                 if (n <= 24u) {
-                    logf_("G4WLS_BK_AP_RD #%u: id=0x%08x ov=%d ds=%d (kv)", n, id, ov, q);
+                    logf_("G4WLS_BK_AP_RD #%u: id=0x%08x ov=%d ds=%d (virt)", n, id, ov, q);
                 }
             }
             return ov;
@@ -497,7 +436,7 @@ static int g4wls_hook_wlib_backup_nread(uint32_t id, void *buf, uint32_t size)
 {
     int ov = g4wls_lookup_nvram_override_ex(id, buf, size, 1);
     if (ov > 0) {
-        if (size > 0u && (uint32_t)ov < size && id != 0x003e0005u) {
+        if (size > 0u && (uint32_t)ov < size) {
             logf_("G4WLS_WLIB_BK_NRD_SHORT: id=0x%08x ov=%d < sz=%u (fallback orig)", id, ov, size);
         } else {
             return ov;
@@ -509,12 +448,19 @@ static int g4wls_hook_wlib_backup_nread(uint32_t id, void *buf, uint32_t size)
 static int g4wls_hook_wlib_backup_write(uintptr_t subsys, uint32_t id, const void *ptr)
 {
     int ds = g4wls_orig_bk_get_ds ? g4wls_orig_bk_get_ds(id) : 0;
-    uint32_t len_hint = (ds > 0) ? (uint32_t)ds : 0u;
-    (void)g4wls_record_band_or_shadow_write(id, ptr, len_hint, 1);
-    int rc = (ds > 0) ? ds : 1;
+    if (g4wls_record_band_or_shadow_write(id, ptr, 0u, 0) != 0) {
+        int rc = (ds > 0) ? ds : ((id == 0x013e0061u || id == 0x013e0022u) ? 2 : 1);
+        uint32_t seq = __sync_add_and_fetch(&g4wls_bk_wr_cnt, 1u);
+        if (seq <= 24u) {
+            logf_("G4WLS_WLIB_BK_WR #%u: sub=0x%lx id=0x%08x ds=%d -> rc=%d (virt-RAM)",
+                  seq, (unsigned long)subsys, id, ds, rc);
+        }
+        return rc;
+    }
+    int rc = g4wls_orig_bk_write ? g4wls_orig_bk_write(subsys, id, ptr) : -1;
     uint32_t seq = __sync_add_and_fetch(&g4wls_bk_wr_cnt, 1u);
     if (seq <= 24u) {
-        logf_("G4WLS_WLIB_BK_WR #%u: sub=0x%lx id=0x%08x ds=%d -> rc=%d (KV)",
+        logf_("G4WLS_WLIB_BK_WR #%u: sub=0x%lx id=0x%08x ds=%d -> rc=%d (pass)",
               seq, (unsigned long)subsys, id, ds, rc);
     }
     return rc;
@@ -534,20 +480,17 @@ static int g4wls_hook_ufw_bk_read(uint32_t id, void *buf, int sz)
 
 static int g4wls_hook_ufw_bk_write(uint32_t subsys, uint32_t id, const void *ptr, int sz)
 {
-    (void)subsys;
-    (void)g4wls_record_band_or_shadow_write(id, ptr, (sz > 0) ? (uint32_t)sz : 0u, 1);
-    return (sz > 0) ? sz : 1;
-}
-
-static int g4wls_hook_wlib_sync_noop(uintptr_t a0, uintptr_t a1)
-{
-    (void)a0;
-    (void)a1;
-    return 0;
+    if (g4wls_record_band_or_shadow_write(id, ptr, (sz > 0) ? (uint32_t)sz : 0u, 0) != 0) {
+        return (sz > 0) ? sz : 1;
+    }
+    return g4wls_orig_ufw_bk_wr ? g4wls_orig_ufw_bk_wr(subsys, id, ptr, sz) : -1;
 }
 
 static void g4wls_sync_wireless_lib_gots(void)
 {
+    if (__atomic_load_n(&g4wls_wifi5g_enabled, __ATOMIC_ACQUIRE) == 0) {
+        return;
+    }
     /* 严格保留 PTP/MTP 伪装模块独立 GOT 钩子，此处仅接管无线网络与蓝牙共享库 */
     static const struct {
         const char *so_name;
@@ -556,17 +499,17 @@ static void g4wls_sync_wireless_lib_gots(void)
         uintptr_t   got_nread;
         uintptr_t   got_sync;
     } k_libs[11] = {
-        { "libNetService.so",              0x000a865cu, 0x000a93ecu, 0x000a96d0u, 0u          },
-        { "libWlanResource.so",            0x00008208u, 0x000082ccu, 0u,          0u          },
-        { "libInfraBluetoothLowEnergy.so", 0x00042278u, 0x00042518u, 0u,          0u          },
-        { "libInfraBluetooth.so",          0x0001d754u, 0x0001d890u, 0u,          0x0001d7a0u },
-        { "libInfraBluetoothCore.so",      0x000305fcu, 0x00030910u, 0u,          0u          },
-        { "libInfraDlnaControl.so",        0x0005b364u, 0x0005b974u, 0u,          0u          },
-        { "libNetCommon.so",               0x00023638u, 0u,          0u,          0u          },
-        { "libInfraRemote.so",             0x0084afccu, 0u,          0u,          0u          },
-        { "libInfraNetDeviceInfo.so",      0x000098f0u, 0x0000991cu, 0u,          0u          },
-        { "libInfraNetworkServiceInfo.so", 0x0000fbf0u, 0x0000fd08u, 0u,          0u          },
-        { "libWlanAdjust.so",              0x000152f4u, 0x00015494u, 0u,          0u          },
+        { "libNetService.so",              0x000a865cu, 0x000a93ecu, 0x000a96d0u, 0u },
+        { "libWlanResource.so",            0x00008208u, 0x000082ccu, 0u,          0u },
+        { "libInfraBluetoothLowEnergy.so", 0x00042278u, 0x00042518u, 0u,          0u },
+        { "libInfraBluetooth.so",          0x0001d754u, 0x0001d890u, 0u,          0u }, /* 勿 NOOP 0x1d7a0 Backup_sync_subsystem */
+        { "libInfraBluetoothCore.so",      0x000305fcu, 0x00030910u, 0u,          0u },
+        { "libInfraDlnaControl.so",        0x0005b364u, 0x0005b974u, 0u,          0u },
+        { "libNetCommon.so",               0x00023638u, 0u,          0u,          0u },
+        { "libInfraRemote.so",             0x0084afccu, 0u,          0u,          0u },
+        { "libInfraNetDeviceInfo.so",      0x000098f0u, 0x0000991cu, 0u,          0u },
+        { "libInfraNetworkServiceInfo.so", 0x0000fbf0u, 0x0000fd08u, 0u,          0u },
+        { "libWlanAdjust.so",              0x000152f4u, 0x00015494u, 0u,          0u },
     };
     for (unsigned i = 0u; i < 11u; ++i) {
         uintptr_t base = g4hook_find_module_base_live(k_libs[i].so_name);
@@ -582,8 +525,6 @@ static void g4wls_sync_wireless_lib_gots(void)
             ? g4hook_resolve_got_or_fallback(base, "Backup_write", k_libs[i].got_write, 0) : 0u;
         uintptr_t nr_off = (k_libs[i].got_nread != 0u)
             ? g4hook_resolve_got_or_fallback(base, "Backup_nread", k_libs[i].got_nread, 0) : 0u;
-        uintptr_t sy_off = (k_libs[i].got_sync != 0u)
-            ? g4hook_resolve_got_or_fallback(base, "Backup_sync", k_libs[i].got_sync, 0) : 0u;
         if (g4wls_hooked_bases[i] == base && rd_off != 0u && g4wls_hooked_got_rd[i] == rd_off &&
             *(const volatile uintptr_t *)(base + rd_off) == (uintptr_t)g4wls_hook_wlib_backup_read) {
             continue;
@@ -599,16 +540,18 @@ static void g4wls_sync_wireless_lib_gots(void)
         if (nr_off != 0u) {
             hook_got_slot(base, nr_off, (void *)g4wls_hook_wlib_backup_nread, k_libs[i].so_name);
         }
-        if (sy_off != 0u) {
-            hook_got_slot(base, sy_off, (void *)g4wls_hook_wlib_sync_noop, k_libs[i].so_name);
-        }
         if (i == 7u && g4wls_ir_ufw_hooked_base != base) {
             g4wls_ir_ufw_hooked_base = base;
-            if (g4wls_orig_ufw_bk_rd == NULL) {
+            if (g4wls_orig_ufw_bk_rd == NULL || g4wls_orig_ufw_bk_wr == NULL) {
                 void *h_ufw = dlopen("libUFW.so", RTLD_NOLOAD | RTLD_LAZY);
                 if (h_ufw == NULL) h_ufw = dlopen("libInfraRemote.so", RTLD_NOLOAD | RTLD_LAZY);
                 if (h_ufw != NULL) {
-                    g4wls_orig_ufw_bk_rd = (g4wls_ufw_bk_rd_fn_t)dlsym(h_ufw, "_ZN3UFW6Backup4ReadEmPvi");
+                    if (g4wls_orig_ufw_bk_rd == NULL) {
+                        g4wls_orig_ufw_bk_rd = (g4wls_ufw_bk_rd_fn_t)dlsym(h_ufw, "_ZN3UFW6Backup4ReadEmPvi");
+                    }
+                    if (g4wls_orig_ufw_bk_wr == NULL) {
+                        g4wls_orig_ufw_bk_wr = (g4wls_ufw_bk_wr_fn_t)dlsym(h_ufw, "_ZN3UFW6Backup5WriteEtmPKvi");
+                    }
                     dlclose(h_ufw);
                 }
             }
@@ -1522,6 +1465,7 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
     void *h_bk = dlopen("libbackup.so", RTLD_NOLOAD | RTLD_LAZY);
     if (h_bk != NULL) {
         g4wls_orig_bk_read   = (g4wls_bk_read_fn_t)dlsym(h_bk, "Backup_read");
+        g4wls_orig_bk_write  = (g4wls_bk_write_fn_t)dlsym(h_bk, "Backup_write");
         g4wls_orig_bk_nread  = (g4wls_bk_nread_fn_t)dlsym(h_bk, "Backup_nread");
         g4wls_orig_bk_get_ds = (g4wls_bk_get_ds_fn_t)dlsym(h_bk, "Backup_get_datasize");
         dlclose(h_bk);

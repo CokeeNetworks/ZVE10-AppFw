@@ -5610,9 +5610,43 @@ static void t66_set_grain(int v) { s_t66_grain = v; }
 static void t66_set_cal(int v)   { s_t66_cal = v; }
 static void t66_set_tmp(int v)   { s_t66_tmp = v; }
 static void t66_reset_all(void)  { s_t66_rst++; }
+static uint8_t s_t66_ap_store[1500];
+static uint8_t s_t66_ap_cnt = 0u;
+static int s_t66_wr_calls = 0;
+static uint32_t s_t66_last_wr_id = 0u;
+static uintptr_t s_t66_last_wr_sub = 0u;
 static int t66_mock_ds_1500(uint32_t id)
 {
     return (id == 0x013e005du || id == 0x013e0002u) ? 1500 : ((id == 0x013e005cu) ? 1 : 0);
+}
+static int t66_mock_bk_write_store(uintptr_t subsys, uint32_t id, const void *ptr)
+{
+    s_t66_wr_calls++;
+    s_t66_last_wr_sub = subsys;
+    s_t66_last_wr_id = id;
+    if (ptr == NULL) return -1;
+    if (id == 0x013e005du) {
+        memcpy(s_t66_ap_store, ptr, 1500u);
+        return 1500;
+    }
+    if (id == 0x013e005cu) {
+        s_t66_ap_cnt = *(const uint8_t *)ptr;
+        return 1;
+    }
+    return -1;
+}
+static int t66_mock_bk_read_store(uint32_t id, void *buf)
+{
+    if (buf == NULL) return -1;
+    if (id == 0x013e005du) {
+        memcpy(buf, s_t66_ap_store, 1500u);
+        return 1500;
+    }
+    if (id == 0x013e005cu) {
+        *(uint8_t *)buf = s_t66_ap_cnt;
+        return 1;
+    }
+    return -1;
 }
 static int t66_mock_bk_read_1500(uint32_t id, void *buf)
 {
@@ -6949,9 +6983,16 @@ int main(void)
 
     /* 66. 六项真机问题回归: 1500B AP 持久化无截断 / BLE U0+ZV-1M2 覆写 / 0x016a8471 补齐 / Cokee 供体分发 */
     {
-        /* (a) 手动设置接入点 1500B (0x5dc) 经 g4wls_hook_wlib_backup_write -> read 无截断 */
+        /* (a) 手动设置接入点 1500B (0x5dc) 经 g4wls_hook_wlib_backup_write -> 直通原厂 libbackup.so 无截断; 5GHz 虚拟键仍留在 RAM */
         g4wls_reset_state_for_test();
+        memset(s_t66_ap_store, 0, sizeof(s_t66_ap_store));
+        s_t66_ap_cnt = 0u;
+        s_t66_wr_calls = 0;
+        s_t66_last_wr_id = 0u;
+        s_t66_last_wr_sub = 0u;
         g4wls_orig_bk_get_ds = t66_mock_ds_1500;
+        g4wls_orig_bk_write  = t66_mock_bk_write_store;
+        g4wls_orig_bk_read   = t66_mock_bk_read_store;
         uint8_t ap_wr[1500];
         uint8_t ap_rd[1500];
         for (size_t i = 0u; i < sizeof(ap_wr); i++) {
@@ -6960,26 +7001,30 @@ int main(void)
         memset(ap_rd, 0, sizeof(ap_rd));
         uint8_t ap_cnt_wr = 3u, ap_cnt_rd = 0u;
         TEST_ASSERT(g4wls_hook_wlib_backup_write(0x013eu, 0x013e005du, ap_wr) == 1500);
+        TEST_ASSERT(s_t66_wr_calls == 1 && s_t66_last_wr_sub == 0x013eu && s_t66_last_wr_id == 0x013e005du);
         TEST_ASSERT(g4wls_hook_wlib_backup_write(0x013eu, 0x013e005cu, &ap_cnt_wr) == 1);
+        TEST_ASSERT(s_t66_wr_calls == 2 && s_t66_last_wr_id == 0x013e005cu);
         int rd_n = g4wls_hook_wlib_backup_read(0x013e005du, ap_rd);
         TEST_ASSERT(rd_n == 1500);
         TEST_ASSERT(memcmp(ap_wr, ap_rd, 1500u) == 0);
         TEST_ASSERT(g4wls_hook_wlib_backup_read(0x013e005cu, &ap_cnt_rd) == 1 && ap_cnt_rd == 3u);
+        uint8_t band_wr[2] = { 2u, 149u };
+        uint8_t nvram_wr = 5u;
+        TEST_ASSERT(g4wls_hook_wlib_backup_write(0x013eu, 0x013e0061u, band_wr) == 2);
+        TEST_ASSERT(g4wls_hook_wlib_backup_write(0x00a5u, 0x00a5000bu, &nvram_wr) == 1);
+        TEST_ASSERT(s_t66_wr_calls == 2); /* 虚拟频段与保护 NVRAM 绝不穿透写回原厂 Backup */
+        g4wls_orig_bk_read   = NULL;
+        g4wls_orig_bk_write  = NULL;
         g4wls_orig_bk_get_ds = NULL;
 
-        /* (b) BLE U0 与无线库 ZV-1M2 读覆写 */
+        /* (b) 回归守卫: 严禁覆写 0x013e0012/13 或 0x003e0005 (防破坏 libNetService ABCEHLQXR / 16B 长度校验与 libNetCommon) */
         uint8_t mbuf[16];
         memset(mbuf, 0, sizeof(mbuf));
         g4wls_set_ble_spoof_u0(1);
         g4usb_set_usb_spoof_zv1m2(1);
-        TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x013e0012u, mbuf, 1u, 1) == 1 && mbuf[0] == 'U');
-        TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x013e0013u, mbuf, 1u, 1) == 1 && mbuf[0] == '0');
-        TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x003e0005u, mbuf, sizeof(mbuf), 1) == 7 &&
-                    memcmp(mbuf, "ZV-1M2", 7u) == 0);
-        g4wls_set_ble_spoof_u0(0);
         TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x013e0012u, mbuf, 1u, 1) == 0);
         TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x013e0013u, mbuf, 1u, 1) == 0);
-        g4wls_set_ble_spoof_u0(1);
+        TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x003e0005u, mbuf, sizeof(mbuf), 1) == 0);
 
         /* (c) 0x016a8471 转发补齐 msg[-1] = 0x01690472 */
         uint32_t rem_msg[8];
