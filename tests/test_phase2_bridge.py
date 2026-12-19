@@ -44,12 +44,11 @@ def test_phase2_wireless_preserves_creators_app_and_ptp_spoof():
     wls = (SRC_DIR / "g4host_bridge_wireless.h").read_text(encoding="utf-8")
     for forbidden in (
         "0x02fd489c",
-        "0x02b1da4c",
-        "0x02b1da70",
-        "0x016a8471",
         "libInfraPtpControl",
     ):
         assert forbidden not in wls, f"Creators' App blocker '{forbidden}' must not appear in wireless bridge"
+    # Ensure StartRemoconAndAvoidAdvertise is NOT redirected to StartRemocon (would force IEM SSDP mode)
+    assert "return g4wls_orig_start_rem_av ?" in wls
 
     for required in (
         "0x00a5000bu",
@@ -61,6 +60,11 @@ def test_phase2_wireless_preserves_creators_app_and_ptp_spoof():
         "0x0377b5e4u",
         "0x0377b62cu",
         "0x0377b578u",
+        "0x01690472u",
+        "0x082fa9c0u",
+        "0x013e0012u",
+        "0x013e0013u",
+        "G4WLS_MAX_BK_VAL_SZ",
     ):
         assert required in wls
 

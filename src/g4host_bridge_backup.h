@@ -1968,6 +1968,54 @@ static inline void g4backup_install_hooks(uintptr_t app_base, uintptr_t mp5_base
           (void *)app_base, (void *)mp5_base, g4backup_store_path, loaded_cnt, boot_present);
 }
 
+/* ========================================================================= */
+/* 7. 无线/蓝牙跨代隔离 KV 存取接口 (最长 4096B，绝不写 /setting/BACKUP.BIN)   */
+/* ========================================================================= */
+
+static inline int g4backup_wls_kv_put(uint32_t id, const void *data, uint16_t size)
+{
+    if (data == NULL || size == 0u || size > G4BACKUP_MAX_VAL_SIZE) {
+        return -1;
+    }
+    pthread_mutex_lock(&g4backup_lock);
+    if (!g4backup_loaded) {
+        (void)g4backup_load_locked();
+    }
+    g4backup_schema_record_locked(id, (uint32_t)size);
+    int rc = g4backup_kv_upsert_locked(0u, id, size, data);
+    int sync_flush = 0;
+    if (rc == 0 && g4backup_dirty != 0) {
+        if (g4backup_debounce_ms == 0u || g4backup_schedule_flush_locked() != 0) {
+            sync_flush = 1;
+        }
+    }
+    pthread_mutex_unlock(&g4backup_lock);
+    if (sync_flush) {
+        (void)g4backup_flush_if_dirty();
+    }
+    return rc;
+}
+
+static inline int g4backup_wls_kv_get(uint32_t id, void *out_buf, uint32_t max_len)
+{
+    if (out_buf == NULL || max_len == 0u) {
+        return 0;
+    }
+    pthread_mutex_lock(&g4backup_lock);
+    if (!g4backup_loaded) {
+        (void)g4backup_load_locked();
+    }
+    const g4backup_kv_entry_t *e = g4backup_kv_find_locked(0u, id);
+    if (e == NULL || e->size == 0u) {
+        pthread_mutex_unlock(&g4backup_lock);
+        return 0;
+    }
+    uint32_t n = ((uint32_t)e->size < max_len) ? (uint32_t)e->size : max_len;
+    memcpy(out_buf, g4backup_entry_data_const(e), (size_t)n);
+    pthread_mutex_unlock(&g4backup_lock);
+    return (int)n;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -4354,7 +4354,8 @@ static void test_cokee_menu_stage3_cloning(void)
     s_mock_cokee_last_nid = 0u;
     const g4menu_cokee_ops_t cops = {
         mock_cokee_get_liro, mock_cokee_set_liro,
-        mock_cokee_get_hiplus, mock_cokee_set_hiplus, mock_cokee_notify
+        mock_cokee_get_hiplus, mock_cokee_set_hiplus, mock_cokee_notify,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     g4menu_set_cokee_ops(&cops);
     g4menu_cokee_noop_seq();
@@ -5553,6 +5554,16 @@ static void test_phase3_extras_and_lcd_cal(void)
     (void)unlink(esc_safe); (void)unlink(esc_rst); (void)unlink(esc_ini);
     (void)rmdir(esc_logs); (void)rmdir(esc_root);
 }
+
+static int s_t66_grain = -1;
+static int s_t66_cal   = -1;
+static int s_t66_tmp   = -1;
+static int s_t66_rst   = 0;
+static void t66_set_grain(int v) { s_t66_grain = v; }
+static void t66_set_cal(int v)   { s_t66_cal = v; }
+static void t66_set_tmp(int v)   { s_t66_tmp = v; }
+static void t66_reset_all(void)  { s_t66_rst++; }
+static int t66_mock_ds_1500(uint32_t id) { return (id == 0x013e005du) ? 1500 : ((id == 0x013e005cu) ? 1 : 0); }
 
 int main(void)
 {
@@ -6859,10 +6870,13 @@ int main(void)
         TEST_ASSERT(*(uint32_t *)(opts + 0x38u) == 0x1111u && *(uint32_t *)(opts + 0x5cu) == 0x3333u && *(uint32_t *)(opts + 0x60u) == 0x3333u);
         TEST_ASSERT(*(uint32_t *)(opts + 1u * 0x70u + 0x5cu) == 0x4444u);
 
-        static const uint32_t k_en_ids[] = { 0x010cu, 0x010du, 0x010eu, 0x010fu, 0x0110u, 0x0114u, 0x0115u, 0x0118u };
+        static const uint32_t k_en_ids[] = { 0x010du, 0x010eu, 0x010fu, 0x0110u, 0x0114u, 0x0115u, 0x0118u };
         for (size_t i = 0u; i < sizeof(k_en_ids) / sizeof(k_en_ids[0]); i++) {
             TEST_ASSERT(g4menu_hw_target_vis(0u, k_en_ids[i]) == 1);
         }
+        TEST_ASSERT(g4menu_hw_target_vis(0u, 0x010cu) == 0);
+        TEST_ASSERT(g4menu_hw_target_vis(0u, 0x03b6u) == 0 && g4menu_hw_target_vis(0u, 0x03b7u) == 0);
+        TEST_ASSERT(g4menu_hw_target_vis(0u, 0x03b2u) == 1);
         TEST_ASSERT(g4menu_hw_target_vis(0u, 0x02bcu) == 0 && g4menu_hw_target_vis(0u, 0x02ddu) == 0);
         TEST_ASSERT(g4menu_hw_target_vis(0u, 0x0399u) == 0 && g4menu_hw_target_vis(0u, 0x03bau) == 0);
         TEST_ASSERT(g4menu_hw_target_vis(0u, 0x0116u) == -1 && g4menu_hw_target_vis(0u, 0x0123u) == -1);
@@ -6875,7 +6889,72 @@ int main(void)
     }
     printf("[PASS 65] 菜单解灰极性 (is_inhibited 1->0) / 描述项回调 / 五表硬件解锁 / 转盘标题映射通过\n");
 
+    /* 66. 六项真机问题回归: 1500B AP 持久化无截断 / BLE U0+ZV-1M2 覆写 / 0x016a8471 补齐 / Cokee 供体分发 */
+    {
+        /* (a) 手动设置接入点 1500B (0x5dc) 经 g4wls_hook_wlib_backup_write -> read 无截断 */
+        g4wls_reset_state_for_test();
+        g4wls_orig_bk_get_ds = t66_mock_ds_1500;
+        uint8_t ap_wr[1500];
+        uint8_t ap_rd[1500];
+        for (size_t i = 0u; i < sizeof(ap_wr); i++) {
+            ap_wr[i] = (uint8_t)((i * 37u + 11u) & 0xffu);
+        }
+        memset(ap_rd, 0, sizeof(ap_rd));
+        uint8_t ap_cnt_wr = 3u, ap_cnt_rd = 0u;
+        TEST_ASSERT(g4wls_hook_wlib_backup_write(0x013eu, 0x013e005du, ap_wr) == 1500);
+        TEST_ASSERT(g4wls_hook_wlib_backup_write(0x013eu, 0x013e005cu, &ap_cnt_wr) == 1);
+        int rd_n = g4wls_hook_wlib_backup_read(0x013e005du, ap_rd);
+        TEST_ASSERT(rd_n == 1500);
+        TEST_ASSERT(memcmp(ap_wr, ap_rd, 1500u) == 0);
+        TEST_ASSERT(g4wls_hook_wlib_backup_read(0x013e005cu, &ap_cnt_rd) == 1 && ap_cnt_rd == 3u);
+        g4wls_orig_bk_get_ds = NULL;
+
+        /* (b) BLE U0 与无线库 ZV-1M2 读覆写 */
+        uint8_t mbuf[16];
+        memset(mbuf, 0, sizeof(mbuf));
+        g4wls_set_ble_spoof_u0(1);
+        g4usb_set_usb_spoof_zv1m2(1);
+        TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x013e0012u, mbuf, 1u, 1) == 1 && mbuf[0] == 'U');
+        TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x013e0013u, mbuf, 1u, 1) == 1 && mbuf[0] == '0');
+        TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x003e0005u, mbuf, sizeof(mbuf), 1) == 7 &&
+                    memcmp(mbuf, "ZV-1M2", 7u) == 0);
+        g4wls_set_ble_spoof_u0(0);
+        TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x013e0012u, mbuf, 1u, 1) == 0);
+        TEST_ASSERT(g4wls_lookup_nvram_override_ex(0x013e0013u, mbuf, 1u, 1) == 0);
+        g4wls_set_ble_spoof_u0(1);
+
+        /* (c) 0x016a8471 转发补齐 msg[-1] = 0x01690472 */
+        uint32_t rem_msg[8];
+        memset(rem_msg, 0, sizeof(rem_msg));
+        TEST_ASSERT(g4wls_handle_osal_snd_sync_msg_with_orig(0x016a8471u, &rem_msg[1], NULL) == -1);
+        TEST_ASSERT(rem_msg[0] == 0x01690472u);
+
+        /* (d) Cokee Tab[0] 供体文案与 cid 分发 */
+        TEST_ASSERT(strcmp(g4menu_lookup_custom_str(0x02ff0001u), "Cokee") == 0);
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff0010u) != NULL);
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff0102u) != NULL);
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff0143u) != NULL);
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff0184u) != NULL);
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff01c1u) != NULL);
+        g4menu_cokee_ops_t old_ops = g4menu_cokee_ops;
+        g4menu_cokee_ops_t ck_ops;
+        memset(&ck_ops, 0, sizeof(ck_ops));
+        ck_ops.set_yap_grain = t66_set_grain;
+        ck_ops.set_lcd_cal_preset = t66_set_cal;
+        ck_ops.set_lcd_cal_temp_idx = t66_set_tmp;
+        ck_ops.reset_all_defaults = t66_reset_all;
+        s_t66_grain = -1; s_t66_cal = -1; s_t66_tmp = -1; s_t66_rst = 0;
+        g4menu_set_cokee_ops(&ck_ops);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x0119u + 3u) == 1 && s_t66_grain == 3);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01ebu + 2u) == 1 && s_t66_cal == 2);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x02deu + 5u) == 1 && s_t66_tmp == 5);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01f1u + 1u) == 1 && s_t66_rst == 1);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x0999u) == 0);
+        g4menu_set_cokee_ops(&old_ops);
+    }
+    printf("[PASS 66] 1500B AP 持久化 / BLE U0+ZV-1M2 / 0x016a8471 补齐 / Cokee 供体分发全部通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 65 项单元测试全部通过！===\n");
+    printf("=== 全部 66 项单元测试全部通过！===\n");
     return 0;
 }

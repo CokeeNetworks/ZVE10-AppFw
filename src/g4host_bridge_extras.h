@@ -5,9 +5,98 @@
  * g4host_bridge_extras.h —— Phase 3 扩展聚合入口（多语言/真实电量%/LCD VPH 校色）
  * ========================================================================= */
 
+#include <time.h>
 #include "g4host_bridge_lang.h"
 #include "g4host_bridge_batt.h"
 #include "g4host_bridge_lcd_cal.h"
+
+static inline uint64_t g4extras_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000l);
+}
+
+static inline int g4extras_get_yap_grain(void)
+{
+#ifdef G4HOST_ASTRA_CONFIG_H
+    int v = g4astra_cfg_get_yap_grain();
+    return (v < 0) ? 0 : (v > 4 ? 4 : v);
+#else
+    return 0;
+#endif
+}
+
+static inline void g4extras_set_yap_grain(int lv)
+{
+    int v = (lv < 0) ? 0 : (lv > 4 ? 4 : lv);
+#ifdef G4HOST_ASTRA_CONFIG_H
+    g4astra_cfg_set_yap_grain(v);
+    (void)g4astra_cfg_persist_key_to_internal("yap_grain", v);
+#endif
+#ifdef G4HOST_BRIDGE_ISP_LIRO_H
+    (void)g4liro_apply_yap_grain((uint8_t)v);
+#endif
+}
+
+static inline int g4extras_get_lcd_cal_preset(void)
+{
+#ifdef G4HOST_ASTRA_CONFIG_H
+    int v = g4astra_cfg_get_lcd_cal_preset();
+    return (v < 0) ? 0 : (v > 5 ? 5 : v);
+#else
+    return 0;
+#endif
+}
+
+static inline void g4extras_set_lcd_cal_preset(int preset)
+{
+    int p = (preset < 0) ? 0 : (preset > 5 ? 5 : preset);
+    int t = 0;
+#ifdef G4HOST_ASTRA_CONFIG_H
+    g4astra_cfg_set_lcd_cal_preset(p);
+    t = g4astra_cfg_get_lcd_cal_temp();
+    (void)g4astra_cfg_persist_key_to_internal("lcd_cal_preset", p);
+#endif
+    g4cal_set_config((uint32_t)p, (int32_t)t);
+    (void)g4cal_apply_now(g4extras_now_ms());
+}
+
+static inline int g4extras_get_lcd_cal_temp_idx(void)
+{
+    int t = 0;
+#ifdef G4HOST_ASTRA_CONFIG_H
+    t = g4astra_cfg_get_lcd_cal_temp();
+#endif
+    return (t <= -10) ? 0 : ((t >= 10) ? 6 : (int)((t + 14) / 4));
+}
+
+static inline void g4extras_set_lcd_cal_temp_idx(int idx)
+{
+    int k = (idx < 0) ? 0 : (idx > 6 ? 6 : idx);
+    int t = (k - 3) * 4;
+    int p = 0;
+#ifdef G4HOST_ASTRA_CONFIG_H
+    g4astra_cfg_set_lcd_cal_temp(t);
+    p = g4astra_cfg_get_lcd_cal_preset();
+    (void)g4astra_cfg_persist_key_to_internal("lcd_cal_temp", t);
+#endif
+    g4cal_set_config((uint32_t)p, (int32_t)t);
+    (void)g4cal_apply_now(g4extras_now_ms());
+}
+
+static inline void g4extras_reset_defaults(void)
+{
+    g4extras_set_yap_grain(0);
+#ifdef G4HOST_ASTRA_CONFIG_H
+    g4astra_cfg_set_lcd_cal_preset(0);
+    g4astra_cfg_set_lcd_cal_temp(0);
+    (void)g4astra_cfg_persist_key_to_internal("lcd_cal_preset", 0);
+    (void)g4astra_cfg_persist_key_to_internal("lcd_cal_temp", 0);
+#endif
+    g4cal_set_config(0u, 0);
+    (void)g4cal_apply_now(g4extras_now_ms());
+}
 
 static inline void g4extras_install_hooks(
     uintptr_t app_base, int enable_batt_pct, int lcd_preset, int lcd_temp)

@@ -3410,7 +3410,7 @@ static void *astra_thread(void *unused)
         g4backup_set_write_cb(g5_backup_write_cb);
         g_astra_menu_app_base = app_base;
         g_astra_menu_ob5_base = v30_ob5_base;
-        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL }; g4menu_set_cokee_ops(&cops); }
+        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL, g4extras_get_yap_grain, g4extras_set_yap_grain, g4extras_get_lcd_cal_preset, g4extras_set_lcd_cal_preset, g4extras_get_lcd_cal_temp_idx, g4extras_set_lcd_cal_temp_idx, g4extras_reset_defaults }; g4menu_set_cokee_ops(&cops); }
         if (g4astra_sd_gate_enabled()) {
             g4menu_install_hooks(app_base, v30_ob5_base);
             g_astra_menu_hooks_installed = 1;
@@ -5237,7 +5237,7 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     g4pwr_set_usb_connected_cb(g4usb_is_host_connected);
     g4pwr_install_hooks(app_base, get_module_base_maps("libOb5.so"));
     g4ui60_install(app_base, g4astra_cfg_get_ui60_touch_opt());
-    g4wls_install_hooks(app_base, g4astra_cfg_get_wifi_5ghz_unlock());
+    g4wls_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0()); g4wls_install_hooks(app_base, g4astra_cfg_get_wifi_5ghz_unlock());
     g4extras_install_hooks(app_base, g4astra_cfg_get_battery_pct(), g4astra_cfg_get_lcd_cal_preset(), g4astra_cfg_get_lcd_cal_temp());
 
     /* 拦截 im.elf 关机挂起分发器 (0xae1c) 与 /sys/power/state 写入器 (0x9548) */

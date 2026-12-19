@@ -1257,6 +1257,30 @@ static inline void g4astra_cfg_set_anti_flicker(int enabled)
     pthread_mutex_unlock(&g4astra_cfg_lock);
 }
 
+static inline void g4astra_cfg_set_yap_grain(int lv)
+{
+    int v = (lv < 0) ? 0 : (lv > 5 ? 5 : lv);
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg.yap_grain = v;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+static inline void g4astra_cfg_set_lcd_cal_preset(int preset)
+{
+    int v = (preset < 0) ? 0 : (preset > 5 ? 5 : preset);
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg.lcd_cal_preset = v;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+static inline void g4astra_cfg_set_lcd_cal_temp(int temp_adj)
+{
+    int v = (temp_adj < -30) ? -30 : (temp_adj > 30 ? 30 : temp_adj);
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg.lcd_cal_temp = v;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
 /* 原子覆写或追加单一布尔配置项到机身 internal astra.ini，供机内 Cokee 菜单即时持久化 */
 static inline int g4astra_cfg_persist_key_to_internal(const char *key, int val)
 {
