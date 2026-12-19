@@ -3406,6 +3406,7 @@ static void *astra_thread(void *unused)
             rl_r64_install_mymenu(app_base, v30_ob5_base);
             rl_r77_install_pwrsave(app_base, v30_ob5_base);
             rl_r79_install_wake_orient(app_base, v30_ob5_base);
+            rl_r72_install_mp5_hires_hook(v30_mp5_base);
             g_astra_menu_hooks_installed = 1;
         } else {
             logf_("ASTRA_SDGATE: 安全模式：跳过 Cokee 菜单标题钩子（SD 开关未开），待心跳期 SD 可读时再试");
