@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -70,6 +71,7 @@ extern "C" {
 #define G4WLS_PRM1038_INIT_OFF    0x02bbc57au
 #define G4WLS_START_REMOCON_OFF   0x02b1da4cu
 #define G4WLS_START_REM_AVOID_OFF 0x02b1da70u
+#define G4WLS_START_FUNC_MODE5_OFF 0x02fd489cu /* StartFunctionCmd(0x3a4a,0x1000) 映射表[5]: 5代模式4 -> 4代InfraRemoteIP模式1 */
 #define G4WLS_G4_OBJREM_UNREG_OFF 0x003a1d2cu
 #define G4WLS_REMOTE_GOT_UFW_RD   0x00850ec4u
 #define G4WLS_REMOTE_GOT_UFW_WR   0x00851c18u
@@ -1133,30 +1135,53 @@ static inline int g4wls_forward_016a_sync(void *msg, g4wls_osal_sync_fn_t orig_s
 /* appFw+0x02b1da4c/0x02b1da70 -> 0x02bb3d00/0x02bb39ac 反汇编实证:
  *   参数为 (fixed, out_err); fixed[+0]=const char* ifname, fixed[+4]=const char* mac,
  *   fixed[+0x16]/[+0x17] 为布尔标志。此处仅做只读诊断日志，严禁改写结构体字段。 */
-static inline void g4wls_log_remocon_req(const void *fixed_p, const char *tag)
+static int g4wls_remocon_common(const void *fixed_p, int *out_err, int was_avoid)
 {
-    if (!g4wls_buf_ok(fixed_p)) {
-        return;
+    const g4wls_start_remocon_fn_t orig_lo = was_avoid ? g4wls_orig_start_rem_av : g4wls_orig_start_remocon;
+    if (!fixed_p || g4wls_orig_start_remocon == NULL) {
+        return orig_lo ? orig_lo(fixed_p, out_err) : 0;
     }
-    const uint8_t *raw = (const uint8_t *)fixed_p;
-    const char *ifp  = *(const char *const *)(raw + 0x00u);
-    const char *macp = *(const char *const *)(raw + 0x04u);
-    const char *if_s  = g4wls_buf_ok(ifp)  ? ifp  : "(null)";
-    const char *mac_s = g4wls_buf_ok(macp) ? macp : "(null)";
-    logf_("G4WLS_%s: if='%.15s' mac='%.17s' f16=%u f17=%u",
-          tag ? tag : "REMOCON", if_s, mac_s, (unsigned)raw[0x16u], (unsigned)raw[0x17u]);
+    uint32_t fixed_u32[7];
+    memcpy(fixed_u32, fixed_p, 28u);
+    uint8_t *fixed = (uint8_t *)fixed_u32;
+    if (fixed[23] != 0u) {
+        return orig_lo ? orig_lo(fixed_p, out_err) : 0;
+    }
+    char ifbuf[16], ipbuf[16], mac_col[18];
+    memset(ifbuf, 0, sizeof(ifbuf));
+    memset(ipbuf, 0, sizeof(ipbuf));
+    memset(mac_col, 0, sizeof(mac_col));
+    int has_ip = g4wls_resolve_p2p_if_ip(ifbuf, ipbuf);
+    g4net_resolve_active_wifi_mac(NULL, mac_col);
+    const char *cur_if = *(const char *const *)(fixed + 0);
+    if (has_ip || fixed[22] != 0u || !cur_if || cur_if[0] == '\0' || strcmp(cur_if, "lo") == 0) {
+        *(const char **)(fixed + 0) = ifbuf;
+    }
+    if (mac_col[0] != '\0') {
+        *(const char **)(fixed + 4) = mac_col;
+    }
+    if (was_avoid) {
+        fixed_u32[3] = 1u;   /* fixed[0x0c] = 1 ; +0x14=0 */
+        fixed[0x14u] = 0u;
+    }
+    fixed[22] = 0u;
+    fixed[23] = 0u;
+    /* hgong r67: was_avoid 也转交 StartRemocon(0x02b1da4c) —— 让 SSDP ScalarWebAPI 广播开启 */
+    int rc = g4wls_orig_start_remocon ? g4wls_orig_start_remocon(fixed_u32, out_err) : 0;
+    logf_("G4WLS_START_REMOCON(avoid=%d->ssdp_on): if='%s' ip='%s'(ok=%d) mac='%s' rc=%d err=%d",
+          was_avoid, *(const char *const *)(fixed + 0), ipbuf, has_ip, mac_col,
+          rc, out_err ? *out_err : -1);
+    return rc;
 }
 
 static int g4wls_hook_start_remocon(void *fixed, int *out_err)
 {
-    g4wls_log_remocon_req(fixed, "START_REMOCON");
-    return g4wls_orig_start_remocon ? g4wls_orig_start_remocon(fixed, out_err) : 0;
+    return g4wls_remocon_common(fixed, out_err, 0);
 }
 
 static int g4wls_hook_start_remocon_avoid(void *fixed, int *out_err)
 {
-    g4wls_log_remocon_req(fixed, "START_REM_AVOID");
-    return g4wls_orig_start_rem_av ? g4wls_orig_start_rem_av(fixed, out_err) : 0;
+    return g4wls_remocon_common(fixed, out_err, 1);
 }
 
 static inline int g4wls_handle_osal_snd_sync_msg_with_orig(
@@ -1395,6 +1420,60 @@ static inline int g4wls_bind_band_func_desc(uintptr_t app_base, uintptr_t fptr)
     return cnt;
 }
 
+
+/* ===== hgong r67: W01 原厂二维码 snprintf GOT 0x0377b0e4 钩子 ===== */
+typedef int (*g4wls_snprintf_fn_t)(char *, size_t, const char *, ...);
+static g4wls_snprintf_fn_t g4wls_orig_snprintf = NULL;
+static volatile uint32_t   g4wls_w01_qr_cnt = 0u;
+
+static void g4wls_w01_extract_s4(const char *raw, char s4[8])
+{
+    memset(s4, 0, 8u);
+    if (!raw || raw[0] == '\0') return;
+    const char *p = (strncmp(raw, "DIRECT-", 7u) == 0) ? (raw + 7u) : raw;
+    size_t j = 0u;
+    while (p[j] != '\0' && p[j] != ':' && j < 4u) { s4[j] = p[j]; ++j; }
+    s4[j] = '\0';
+}
+
+static void g4wls_w01_escape(const char *src, char *dst, size_t cap)
+{
+    if (!cap) return;
+    size_t j = 0u;
+    for (size_t i = 0u; src && src[i] != '\0' && (j + 2u) < cap; ++i) {
+        char c = src[i];
+        if (c == '\\' || c == ';' || c == ',' || c == ':') dst[j++] = '\\';
+        dst[j++] = c;
+    }
+    dst[j] = '\0';
+}
+
+static int g4wls_hook_snprintf(char *buf, size_t sz, const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    if (!fmt || strcmp(fmt, "W01:S:%s;P:%s;C:%s;M:%s;") != 0) {
+        int rc = vsnprintf(buf, sz, fmt, ap); va_end(ap); return rc;
+    }
+    const char *s_in = va_arg(ap, const char *), *p_in = va_arg(ap, const char *);
+    const char *c_in = va_arg(ap, const char *), *m_in = va_arg(ap, const char *);
+    va_end(ap); (void)c_in;
+    if ((!s_in || s_in[0] == '\0') && g4wls_app_base) s_in = (const char *)(g4wls_app_base + 0x0742cfb8u);
+    if ((!p_in || p_in[0] == '\0') && g4wls_app_base) p_in = (const char *)(g4wls_app_base + 0x0742cffbu);
+    if (!s_in || s_in[0] == '\0') { if (buf && sz) buf[0] = '\0'; return 0; }
+    char s4[8], s_esc[16], p_esc[136], mac_col[18], mac12[13];
+    memset(mac_col, 0, sizeof(mac_col)); memset(mac12, 0, sizeof(mac12));
+    g4wls_w01_extract_s4(s_in, s4);
+    g4wls_w01_escape(s4, s_esc, sizeof(s_esc));
+    g4wls_w01_escape(p_in ? p_in : "", p_esc, sizeof(p_esc));
+    g4net_resolve_active_wifi_mac(NULL, mac_col);
+    { size_t j=0; for (size_t i=0; mac_col[i] && j<12u; ++i) { char c=mac_col[i]; if (c!=':') mac12[j++]=(c>='a'&&c<='f')?(char)(c-32):c; } mac12[j]='\0'; }
+    if (mac12[0] == '\0' && m_in && m_in[0] != '\0') { strncpy(mac12, m_in, 12u); mac12[12] = '\0'; }
+    int rc = snprintf(buf, sz, "W01:S:%s;P:%s;C:%s;M:%s;", s_esc, p_esc, "ZV-E10", mac12);
+    uint32_t n = __sync_add_and_fetch(&g4wls_w01_qr_cnt, 1u);
+    if (n <= 24u) logf_("G4WLS_W01_QR #%u: S='%s' pwd_len=%u M='%s' len=%d", n, s_esc, (unsigned)strlen(p_esc), mac12, rc);
+    return rc;
+}
+
 static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
 {
     if (__atomic_exchange_n(&g4wls_hooks_inited, 1, __ATOMIC_ACQ_REL) != 0) {
@@ -1448,6 +1527,25 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
     g4wls_sync_wireless_lib_gots();
     if (app_base == 0u) {
         return;
+    }
+
+    /* hgong r73: StartFunctionCmd(0x3a4a,0x1000) 映射表 0x02fd489c[5] 4->1
+     * (5代 Creators' App 模式 4 归一化为 4代 InfraRemoteIP 模式 1；set_ap_dns_type 链前置) */
+    {
+        uintptr_t fm_va = app_base + G4WLS_START_FUNC_MODE5_OFF + 5u;
+        uintptr_t fm_pg = fm_va & ~(uintptr_t)4095u;
+        if (*(const volatile uint8_t *)fm_va == 4u &&
+            mprotect((void *)fm_pg, 4096u, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+            *(volatile uint8_t *)fm_va = 1u;
+            (void)mprotect((void *)fm_pg, 4096u, PROT_READ | PROT_EXEC);
+            logf_("G4WLS_FM5_CLAMP: 0x02fd489c[5] 4 -> 1 (StartFunctionCmd mode)");
+        }
+    }
+
+    /* hgong r67: W01 原厂二维码 snprintf GOT 0x0377b0e4 钩子 */
+    if (g4wls_orig_snprintf == NULL && *(void *const volatile *)(app_base + 0x0377b0e4u) != NULL) {
+        g4wls_orig_snprintf = (g4wls_snprintf_fn_t)(*(void *const volatile *)(app_base + 0x0377b0e4u));
+        hook_got_slot(app_base, 0x0377b0e4u, (void *)g4wls_hook_snprintf, "appFw GOT[snprintf:W01]");
     }
 
     /* 3. 挂载 appFw.so 空闲 GOT (osal_snd_msg 0x0377b3b0 由 appFwBoot_g4host.c 前置分流) */
