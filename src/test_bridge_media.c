@@ -5610,7 +5610,18 @@ static void t66_set_grain(int v) { s_t66_grain = v; }
 static void t66_set_cal(int v)   { s_t66_cal = v; }
 static void t66_set_tmp(int v)   { s_t66_tmp = v; }
 static void t66_reset_all(void)  { s_t66_rst++; }
-static int t66_mock_ds_1500(uint32_t id) { return (id == 0x013e005du) ? 1500 : ((id == 0x013e005cu) ? 1 : 0); }
+static int t66_mock_ds_1500(uint32_t id)
+{
+    return (id == 0x013e005du || id == 0x013e0002u) ? 1500 : ((id == 0x013e005cu) ? 1 : 0);
+}
+static int t66_mock_bk_read_1500(uint32_t id, void *buf)
+{
+    if (id == 0x013e0002u && buf != NULL) {
+        memset(buf, 0xA5, 1500u);
+        return 1500;
+    }
+    return -1;
+}
 
 int main(void)
 {
@@ -6975,6 +6986,33 @@ int main(void)
         memset(rem_msg, 0, sizeof(rem_msg));
         TEST_ASSERT(g4wls_handle_osal_snd_sync_msg_with_orig(0x016a8471u, &rem_msg[1], NULL) == -1);
         TEST_ASSERT(rem_msg[0] == 0x01690472u);
+
+        /* (c2) 0x02d9 ODL 虚拟化 + 0x02bb6244 异步等待 5s 超时防死锁 + 截断旧 KV 防护 */
+        TEST_ASSERT(g4wls_is_missing_odl_prg(0x02d9u) == 1);
+        uintptr_t old_wls_base = g4wls_app_base;
+        g4wls_reset_state_for_test();
+        g4wls_app_base = 0x10000000u;
+        TEST_ASSERT(g4wls_adjust_async_rcv_tmo(0x10000000u + 0x02bb625eu, 0x013e8401u, -1) == 5000);
+        TEST_ASSERT(g4wls_adjust_async_rcv_tmo(0x10000000u + 0x02bb625eu, 0x013e8401u, 100) == 100);
+        TEST_ASSERT(g4wls_adjust_async_rcv_tmo(0x10000000u + 0x00100000u, 0x013e8401u, -1) == -1);
+        uint32_t tmo_msg[2] = { 0x1000u, 0u };
+        g4wls_record_thread_ipc(0x013e8401u, tmo_msg);
+        g4wls_on_async_rcv_tmo(0x10000000u + 0x02bb625eu, 0x013e8401u, 5000, -1);
+        TEST_ASSERT(__atomic_load_n(&g4wls_async_tmo_cnt, __ATOMIC_ACQUIRE) == 1u);
+        g4wls_app_base = old_wls_base;
+
+        uint8_t short_ap[128];
+        uint8_t full_ap[1500];
+        memset(short_ap, 0x33, sizeof(short_ap));
+        memset(full_ap, 0, sizeof(full_ap));
+        TEST_ASSERT(g4backup_wls_kv_put(0x013e0002u, short_ap, (uint16_t)sizeof(short_ap)) == 0);
+        g4wls_orig_bk_get_ds = t66_mock_ds_1500;
+        g4wls_orig_bk_read = t66_mock_bk_read_1500;
+        TEST_ASSERT(g4wls_hook_wlib_backup_read(0x013e0002u, full_ap) == 1500);
+        TEST_ASSERT(full_ap[0] == 0xA5u && full_ap[1499] == 0xA5u);
+        g4wls_orig_bk_read = NULL;
+        g4wls_orig_bk_get_ds = NULL;
+        g4wls_reset_state_for_test();
 
         /* (d) Cokee Tab[0] 供体文案与 cid 分发 */
         TEST_ASSERT(strcmp(g4menu_lookup_custom_str(0x02ff0001u), "Cokee") == 0);

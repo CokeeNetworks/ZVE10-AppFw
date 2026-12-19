@@ -1855,8 +1855,9 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
 {
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     g4pwr_check_wake_fallback_tick(g4pwr_mono_ms());
-    int32_t eff_tmo = g4ui60_adjust_rcv_tmo(lr, tmo);
+    int32_t eff_tmo = g4wls_adjust_async_rcv_tmo(lr, qid, g4ui60_adjust_rcv_tmo(lr, tmo));
     int rc = g_probe_osal_rcv_msg_tmo ? g_probe_osal_rcv_msg_tmo(qid, out_msg, eff_tmo, a3) : -1;
+    if (eff_tmo != tmo && rc != 0) g4wls_on_async_rcv_tmo(lr, qid, eff_tmo, rc);
     if (qid != 0x00020002u) {
         return rc;
     }
