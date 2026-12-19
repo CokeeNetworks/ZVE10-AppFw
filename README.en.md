@@ -107,7 +107,7 @@ flowchart TB
 
 | File | Responsibility |
 | :--- | :--- |
-| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | Main shim coordinator (<5,500 lines): spawns a **16 MB dedicated stack thread**, installs GOT/IPC hooks, and dispatches to bridge submodules |
+| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | Main shim coordinator: spawns a **16 MB dedicated stack thread**, installs GOT/IPC hooks, and dispatches to bridge submodules |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | Platform adapters: QEMU software rasterizer / UART input vs real-device `g4_handoff_real_device` display/WDT/WBI/log handling |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | Single-page W^X trampoline arena, Thumb-2 instruction/PC-rel validator, and `dl_iterate_phdr` module base cache |
 | [src/g4host_astra_config.h](src/g4host_astra_config.h) | 36-key `/ASTRA/astra.ini` hot-config parser (`ui60_touch_opt`, `wifi_5ghz_unlock`, `wake_orient_fix`, `yap_grain`, `battery_pct`, `lcd_cal_*`, `usb_spoof_zv1m2`, `ble_spoof_u0`, etc.), `ASTRA_SAFE`/`ASTRA_RESET` gates & auto log export |
@@ -181,7 +181,7 @@ ZVE10-AppFw/
 3. **ELF ABI & symbol isolation gates**:
    - **NEVER** use `__thread` / `_Thread_local` in `src/` (it emits `PT_TLS`, `__tls_get_addr`, and `R_ARM_TLS_DTPMOD32`, breaking Gen 4 `im.elf` / `glibc 2.4` boot; `tools/build/build_appfwboot.py` enforces assertions against this).
    - **NEVER** use `dlsym(RTLD_DEFAULT, ...)` for renamed `libOb5.so` symbols (check `manifests/rename_plan.json`, resolve on `libOb5.so` handle only, skip safely if incomplete).
-   - Built `.so` outputs must stay `e_flags=0x05000002` with `<= GLIBC_2.4`, and `src/appFwBoot_g4host.c` must remain `< 5500` lines.
+   - Built `.so` outputs must stay `e_flags=0x05000002` with `<= GLIBC_2.4` (prefer modular bridge headers for maintainability; no rigid 5,500-line hard cap).
 4. **Clean Git**: Never stage `firmware/`, `build_out/`, `release_builds/`, `.bin`, `.so`, or `.elf`.
 5. **Hardware flash authorization**: Before any `--flash`, `restore_*`, or device shell mutation, confirm with the user that factory `firmware/backup/nflasha15.bin` + `nflasha5.bin` exist and obtain explicit approval.
 

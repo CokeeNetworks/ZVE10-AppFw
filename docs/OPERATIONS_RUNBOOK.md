@@ -75,7 +75,7 @@ uv run --with pyusb --with libusb-package python -c "import usb.core, libusb_pac
 ```text
 ZVE10-AppFw\
 ├── src\                              # 跨代引导垫片、平台适配、热配置与协议桥接源码
-│   ├── appFwBoot_g4host.c            # 核心协调器 (<5,500 行) 与 16 MB 专属栈加载器
+│   ├── appFwBoot_g4host.c            # 核心协调器与 16 MB 专属栈加载器
 │   ├── g4host_target_qemu.h / _real.h# QEMU 与真机平台适配层
 │   ├── g4host_core_hook.h            # 单页 W^X 跳板池、Thumb-2 校验器与 dl_iterate_phdr 缓存
 │   ├── g4host_astra_config.h         # 26 项 /ASTRA/astra.ini 热配置解析与 SD 同步/导日志

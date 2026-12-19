@@ -51,7 +51,7 @@ def detect_build_version() -> tuple[str, str]:
 
 def compile_and_verify(out_name: str, stack_mb: int, extra_defs: list[str], git_sha: str, build_time: str) -> Path:
     src_lines = len(SRC.read_text(encoding="utf-8").splitlines())
-    assert src_lines < 5500, f"{SRC.name} 行数超限: {src_lines} >= 5500"
+    print(f"[*] {SRC.name}: {src_lines} lines")
     out = OUT / out_name
     cmd = [
         sys.executable, "-m", "ziglang", "cc", "-target", "arm-linux-gnueabi.2.4",

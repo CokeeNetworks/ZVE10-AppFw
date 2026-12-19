@@ -107,7 +107,7 @@ flowchart TB
 
 | 檔案 | 職責說明 |
 | :--- | :--- |
-| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | 核心引導墊片（<5,500 行）：建立 **16 MB 專屬堆疊執行緒**、掛載 GOT/IPC 鉤子並協調各橋接子模組與目標適配層 |
+| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | 核心引導墊片：建立 **16 MB 專屬堆疊執行緒**、掛載 GOT/IPC 鉤子並協調各橋接子模組與目標適配層 |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | 平台適配拆分：QEMU 軟體光柵 / UART 注入後端 與 實機 `g4_handoff_real_device` 顯存/看門狗/WBI/日誌採集後端 |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | 單頁 W^X 跳板池、Thumb-2 指令邊界與 PC 相對預檢校驗器、`dl_iterate_phdr` 模組基底位址快取 |
 | [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` **36** 項熱設定解析（`ui60_touch_opt`、`wifi_5ghz_unlock`、`wake_orient_fix`、`yap_grain`、`battery_pct`、`lcd_cal_*`、`usb_spoof_zv1m2`、`ble_spoof_u0` 等）、`ASTRA_SAFE`/`ASTRA_RESET` 逃生門禁與日誌匯出 |
@@ -179,7 +179,7 @@ ZVE10-AppFw/
 3. **ELF ABI 與符號隔離硬門禁**：
    - 嚴禁在 `src/` 使用 `__thread` / `_Thread_local`（會產生 `PT_TLS`、`__tls_get_addr` 與 `R_ARM_TLS_DTPMOD32` 導致無法開機，`build_appfwboot.py` 已強制攔截）；
    - 嚴禁以 `dlsym(RTLD_DEFAULT, ...)` 查找 `libOb5.so` 同 Hash 改名符號（須對照 `manifests/rename_plan.json` 僅於 `libOb5.so` 句柄解析）；
-   - 產物須滿足 `e_flags=0x05000002`、`<= GLIBC_2.4` 且 `src/appFwBoot_g4host.c < 5500` 行。
+   - 產物須滿足 `e_flags=0x05000002`、`<= GLIBC_2.4`（建議按職責拆分橋接標頭檔，不再設 5,500 行硬上限）。
 4. **Git 零污染 & 寫盤授權**：嚴禁 `git add` `firmware/`、`build_out/`、`release_builds/` 或任何專有二進位；任何 `--flash` 前須確認已備妥原廠 `nflasha15.bin` + `nflasha5.bin` 並取得人類批准。
 
 ### 2. 版本、分支與目標決策矩陣

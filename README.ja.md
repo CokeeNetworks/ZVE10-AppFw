@@ -107,7 +107,7 @@ flowchart TB
 
 | ファイル | 役割 |
 | :--- | :--- |
-| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | メインシムコーディネータ（<5,500 行）：**16 MB 専用スタックスレッド**生成、GOT/IPC フック統合、サブモジュール連携 |
+| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | メインシムコーディネータ：**16 MB 専用スタックスレッド**生成、GOT/IPC フック統合、サブモジュール連携 |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | プラットフォームアダプタ：QEMU ソフトラスタライザ／UART 入力 と 実機 `g4_handoff_real_device` 表示・WDT・WBI・ログ回収 |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | 単一ページ W^X トランポリンプール、Thumb-2 命令/PC 相対検証器、`dl_iterate_phdr` ベースキャッシュ |
 | [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` **36** キー設定パーサ（`ui60_touch_opt`/`wifi_5ghz_unlock`/`wake_orient_fix`/`yap_grain`/`battery_pct`/`lcd_cal_*`/`usb_spoof_zv1m2`/`ble_spoof_u0` 等）、`ASTRA_SAFE`/`ASTRA_RESET` 退避ゲート＆ログ出力 |
@@ -179,7 +179,7 @@ ZVE10-AppFw/
 3. **ELF ABI & シンボル分離ゲート**:
    - `src/` で `__thread` / `_Thread_local` 使用禁止（`PT_TLS` / `__tls_get_addr` / `R_ARM_TLS_DTPMOD32` が入り起動不能になるため `build_appfwboot.py` がビルド時強制検査）。
    - `libOb5.so` の同一 Hash 改名シンボルに `dlsym(RTLD_DEFAULT, ...)` を使わない（`manifests/rename_plan.json` を確認し `libOb5.so` ハンドルから解決）。
-   - `e_flags=0x05000002`、`<= GLIBC_2.4`、`src/appFwBoot_g4host.c < 5500` 行を維持する。
+   - `e_flags=0x05000002`、`<= GLIBC_2.4` を維持する（`appFwBoot_g4host.c` はモジュール分割を推奨するが 5,500 行の厳格な上限は設けない）。
 4. **Git 非汚染・書込許可**: `firmware/`、`build_out/`、`release_builds/` 等をステージしない。実機 `--flash` 前には純正 `nflasha15.bin` + `nflasha5.bin` バックアップ存在確認とユーザー承認を必須とする。
 
 ### 2. ブランチ・ファームウェア・ターゲット選択基準

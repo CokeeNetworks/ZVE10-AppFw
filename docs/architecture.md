@@ -97,7 +97,7 @@ flowchart LR
 
 | 路径 | 职责说明 |
 | :--- | :--- |
-| `src/appFwBoot_g4host.c` | 跨代引导器核心协调源码（<5,500 行）：16MB 栈线程调度、GOT/IPC 钩子路由与各子模块串联 |
+| `src/appFwBoot_g4host.c` | 跨代引导器核心协调源码：16MB 栈线程调度、GOT/IPC 钩子路由与各子模块串联 |
 | `src/g4host_target_qemu.h` / `src/g4host_target_real.h` | 平台适配层：QEMU 软光栅与 UART 触控/按键注入后端 vs 真机 `g4_handoff_real_device` 显存/WDT/WBI/日志后端 |
 | `src/g4host_core_hook.h` | 单页 W^X 跳板池、Thumb-2 指令边界/PC 相对预检与 `dl_iterate_phdr` 模块基址缓存 |
 | `src/g4host_astra_config.h` | `/ASTRA/astra.ini` 26 项热配置解析（`efcs`/`silent_shutter`/`cont_hi_plus`/`oobe_on_fresh_kv` 等）、SD 卡双向同步与自动日志导出 |

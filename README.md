@@ -112,23 +112,23 @@ flowchart TB
 
 | 文件 | 职责说明 |
 | :--- | :--- |
-| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | 核心引导垫片（<5,500 行）：创建 **16 MB 专属栈线程**、安装 GOT/IPC 钩子并协调各桥接子模块与目标适配层 |
+| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | 核心引导垫片：创建 **16 MB 专属栈线程**、安装 GOT/IPC 钩子并协调各桥接子模块与目标适配层 |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | 平台适配拆分：QEMU 软光栅 / UART 注入后端 与 真机 `g4_handoff_real_device` 显存/看门狗/WBI/日志采集后端 |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | 单页 W^X 跳板池、Thumb-2 指令边界与 PC 相对预检校验器、`dl_iterate_phdr` 模块基址缓存 |
 | [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` 36 项热配置解析、`creative_look_liro`/`yap_grain`/`ui60_touch_opt`/`wifi_5ghz_unlock`/`wake_orient_fix` 等开关、SD 卡 `ASTRA_SAFE`/`ASTRA_RESET` 与自动导日志 |
 | [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` 跨代消息改写器：`0x4074`（含 `0x4099` 极性/`0x0d4` 竞态锁/三元组）、`0x4049`、`0x401b`/`0x400e`/`0x412e`、`0x1006`、`0x2040`、`0x204e` |
-| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) / [src/g4host_bridge_isp_liro.h](src/g4host_bridge_isp_liro.h) | 色彩模式映射、Creative Look → `0x4066` PP 合成与 **BIONZ X 4 管线 LIRO** 硬件色彩引擎（12 槽、`ZPLOOK01/ZVLOOK01`、128 帧探活自愈与 YAP 五档硬件颗粒） |
+| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) / [src/g4host_bridge_isp_liro.h](src/g4host_bridge_isp_liro.h) / [src/g4host_bridge_isp_liro_packs.h](src/g4host_bridge_isp_liro_packs.h) | 色彩模式映射、Creative Look → `0x4066` PP 合成、**BIONZ X 4 管线 LIRO** 硬件色彩引擎（12 槽、`ZPLOOK01/ZVLOOK01`、128 帧探活自愈与 YAP 五档硬件颗粒），以及 SD 多滤镜包流式切换（10+2 槽位映射与自动分页） |
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E 卡口物理快门/镜头卡口解锁（PRM `0x0bd`/`0x235`）、双编码器/我的转盘矩阵、ISO 32000 与 `libMWF.so` 影子继承桥接 |
-| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) / [src/g4host_bridge_ui60.h](src/g4host_bridge_ui60.h) | Vlog 物理按键与 W/T 变焦、180° 自拍 OSD XOR、`osal_msg_size` 池适配，以及 **UI 60Hz PLL**、静态菜单防假死与单击直达触控 |
-| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Tab[0]` `Cokee` 7 项原生融合（`ISO AUTO` 最小快门 `0x0164`、LIRO `0x0116`、Hi+ `0x0123`、YAP 颗粒、屏幕校色/色温、一键恢复默认）、`FL2`/`FL3` 与 1" 以上慢门 UI、ISO/ISO 范围掩码解灰（`0x0161`/`0x0162`）、106 项五表硬件菜单解锁、`is_inhibited`（`1->0`）解灰、隐藏重复 `0x010c` 与像素映射防死机保护（`0x03b6`/`0x03b7`） |
+| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) / [src/g4host_bridge_ui60.h](src/g4host_bridge_ui60.h) | Vlog 物理按键与 W/T 变焦、ZV-E10 双拨轮 `WHEEL2`/`WHEEL3` 对齐（`dial_config=3` + 同轴防抖与步进归一化）、180° 自拍 OSD XOR、`osal_msg_size` 池适配，以及 **UI 60Hz PLL**、静态菜单防假死与单击直达触控 |
+| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Tab[0]` `Cokee` 9 项原生融合（`ISO AUTO` 最小快门 `0x0164`、LIRO `0x0116`、SD 滤镜包 `0x0069`、滤镜风格 `0x0201`、Hi+ `0x0123`、YAP 颗粒、屏幕校色/色温、一键恢复默认）、`FL2`/`FL3` 与 1" 以上慢门 UI、ISO/ISO 范围掩码解灰（`0x0161`/`0x0162`）、106 项五表硬件菜单解锁、`is_inhibited`（`1->0`）解灰、隐藏重复 `0x010c` 与像素映射防死机保护（`0x03b6`/`0x03b7`） |
 | [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | 媒体管理核心调度、`AudioInfo` 步长/WP 快照与 ShotMark 钩子；拆分 [fsys](src/g4host_bridge_fsys.h)（`Fsys_FormatV2`/`Fsys_Combine`/`Fsys_Lock`、`mcmn` 防越界）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) |
 | [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | 五代 `0x02cf`/`0x02f9` 隔离 KV（`GBK5` + CRC32 + 500ms 防抖、OOBE 启动态判定、Cokee 4B 虚拟默认值与 NVRAM 读覆写扩展接口） |
-| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP（`ZV-1M2` Creators' App 伪装）/ UVC 推流、BLE `U0` 广播伪装、按键缓存与 Micro-HDMI 同步 |
+| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP（`ZV-1M2` Creators' App 伪装）/ UVC 推流、BLE `U0` 广播伪装（保留原生 `PairingEnabled`、ScanRsp `ZV-1M2` 伪装）、`bt_debug` 与 GATT SE（`G4BLE_SE_EVT/RSP`）追踪、按键缓存与 Micro-HDMI 同步 |
 | [src/g4host_bridge_net.h](src/g4host_bridge_net.h) / [src/g4host_bridge_wireless.h](src/g4host_bridge_wireless.h) | `GOConnectionManager` `bool` MAC+BSSID 与三级原厂兜底、5GHz NVRAM 读覆写、缺失五代 ODL（含 `0x02d9`）虚拟化、`0x02bb6244` 5s 异步等待封顶、NetService `0x013e8402`（含 `cmd=0x25` 旁路与 `0x013e0002` 截断 AP KV 保护）与 BLE `0x01a00581` 桥接 |
 | [src/g4host_bridge_pwrsave.h](src/g4host_bridge_pwrsave.h) | `CondVar::wait_timed` & VDF 端口自愈、回放 SDF 绿边修复、休眠 S1/S2 防盲拍、重力 `0x13000001` 横竖屏双写与麦克风指向性 NOOP |
 | [src/g4host_bridge_extras.h](src/g4host_bridge_extras.h) | 扩展能力聚合模块：机背 LCD VPH 校色（[lcd_cal](src/g4host_bridge_lcd_cal.h)）、无刷写 34 国语言解锁（[lang](src/g4host_bridge_lang.h)）与 InfoLITHIUM 真实电量 %（[batt](src/g4host_bridge_batt.h)） |
 | [src/libObjShim.S](src/libObjShim.S) | 提供五代依赖的最小 ELF 符号兼容桩（仅导出必要入口） |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | 无专有依赖的宿主机 C 单元测试套件（65 项用例，全面覆盖 IPC、LIRO/YAP、菜单解灰、5GHz 无线、休眠重力、校色/语言/电量与 OOBE 等逻辑） |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | 无专有依赖的宿主机 C 单元测试套件（69 项用例，全面覆盖 IPC、LIRO/YAP、多滤镜包、菜单解灰、5GHz 无线、BLE/GATT 追踪、双拨轮对齐、休眠重力、校色/语言/电量与 OOBE 等逻辑） |
 
 ---
 
@@ -187,7 +187,7 @@ ZVE10-AppFw/
 3. **ELF ABI 与符号隔离硬门禁**：
    - 严禁在 `src/` 使用 `__thread` / `_Thread_local`：会引入 `PT_TLS`、`__tls_get_addr` 与 `R_ARM_TLS_DTPMOD32`，导致四代 `im.elf` / `glibc 2.4` 无法开机。`tools/build/build_appfwboot.py` 已内置断言强制拦截。
    - 严禁用 `dlsym(RTLD_DEFAULT, ...)` 查找五代 `libOb5.so` 中的已改名符号（须先对照 `manifests/rename_plan.json` 使用同 Hash 改名符号，仅在 `libOb5.so` 句柄上解析，失败则安全跳过）。
-   - 目标产物须满足 `e_flags=0x05000002` 且仅依赖 `<= GLIBC_2.4`；所有汇编/C/Python 改动必须保留 `src/appFwBoot_g4host.c < 5500` 行。
+   - 目标产物须满足 `e_flags=0x05000002` 且仅依赖 `<= GLIBC_2.4`；建议按职责拆分子模块头文件保持主入口清晰易测（不再设置 5,500 行硬上限）。
 4. **Git 零污染原则**：严禁 `git add` 任何 `firmware/`、`build_out/`、`.bin`、`.so`、`.elf` 或发布归档文件。
 5. **硬件操作授权门禁**：执行任何 `flash_robust.py --flash`、`restore_*` 或相机端 Shell 写入前，**必须向人类用户确认已备妥原厂 `firmware/backup/nflasha15.bin` + `nflasha5.bin` 且获得明确批准**。
 

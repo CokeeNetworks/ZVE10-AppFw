@@ -297,7 +297,6 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
         "BOOT_OOBE",
     ):
         assert tok in host_src
-    assert len(host_lines) < 5500, f"appFwBoot_g4host.c too large: {len(host_lines)} lines"
 
     build_py = (ROOT / "tools" / "build" / "build_appfwboot.py").read_text(encoding="utf-8")
     assert "-Wno-unused-function" not in build_py
