@@ -4422,7 +4422,7 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
 
         return rc;
     }
-    if (sym_name && g5_is_im_power_sym(sym_name)) {
+    if (sym_name && (g5_is_im_power_sym(sym_name) || __atomic_load_n(&g_in_poweroff_seq, __ATOMIC_ACQUIRE) != 0)) {
         const char *tag = (strstr(sym_name, "_res") != NULL || strstr(sym_name, "_Res") != NULL ||
                            strstr(sym_name, "Resume") != NULL || strstr(sym_name, "_act") != NULL ||
                            strstr(sym_name, "_Act") != NULL) ? "POWEROFF_IM_RES" : "POWEROFF_IM_SUS";

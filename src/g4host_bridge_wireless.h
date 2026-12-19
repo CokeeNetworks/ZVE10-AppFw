@@ -697,6 +697,11 @@ static inline int32_t g4wls_adjust_async_rcv_tmo(uintptr_t lr, uint32_t qid, int
 
 static inline void g4wls_on_async_rcv_tmo(uintptr_t lr, uint32_t qid, int32_t eff_tmo, int rc)
 {
+    if (g4wls_app_base == 0u ||
+        lr < (g4wls_app_base + G4WLS_ASYNC_WAIT_RCV_LO) ||
+        lr > (g4wls_app_base + G4WLS_ASYNC_WAIT_RCV_HI)) {
+        return;
+    }
     uintptr_t me = (uintptr_t)pthread_self();
     uint32_t last_qid = 0u, last_cmd = 0u;
     for (int i = 0; i < 32; ++i) {
@@ -906,6 +911,17 @@ static inline int g4wls_handle_netservice_013e8402(
         }
         return 0;
     }
+    if (cmd == 0x25u) {
+        u32[1] = 0u;
+        uint32_t n = __sync_add_and_fetch(&g4wls_ns_cnt, 1u);
+        if (n <= 32u) {
+            logf_("G4WLS_NS_BYPASS #%u: cmd=0x25 (set_ap_dns_type) dns=%u -> 0", n, (unsigned)b[8]);
+        }
+        return 0;
+    }
+    if (cmd >= 0x23u) {
+        u32[1] = 0u;
+    }
     if (cmd == 0x1fu) {
         u32[0] = 0x1bu;
     }
@@ -936,6 +952,10 @@ static inline int g4wls_handle_netservice_013e8402(
             g4_band = g4wls_get_wifi_band();
         }
         u32[3] = (uint32_t)g4_band;
+    }
+    if (cmd == 0x24u && rc == 0 && u32[1] != 0u) {
+        u32[1] = 0u;
+        b[8] = 0u;
     }
     if (cmd == 0x21u || cmd == 0x22u || cmd == 0x1bu || cmd == 0x1fu) {
         uint32_t n = __sync_add_and_fetch(&g4wls_ns_cnt, 1u);

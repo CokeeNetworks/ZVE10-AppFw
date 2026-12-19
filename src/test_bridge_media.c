@@ -6997,8 +6997,16 @@ int main(void)
         TEST_ASSERT(g4wls_adjust_async_rcv_tmo(0x10000000u + 0x00100000u, 0x013e8401u, -1) == -1);
         uint32_t tmo_msg[2] = { 0x1000u, 0u };
         g4wls_record_thread_ipc(0x013e8401u, tmo_msg);
+        g4wls_on_async_rcv_tmo(0x10000000u + 0x0054f49au, 0x005503e0u, 10, -1022);
+        TEST_ASSERT(__atomic_load_n(&g4wls_async_tmo_cnt, __ATOMIC_ACQUIRE) == 0u);
         g4wls_on_async_rcv_tmo(0x10000000u + 0x02bb625eu, 0x013e8401u, 5000, -1);
         TEST_ASSERT(__atomic_load_n(&g4wls_async_tmo_cnt, __ATOMIC_ACQUIRE) == 1u);
+        uint32_t ns25[4] = { 0x25u, 0x2a3ef948u, 1u, 0u };
+        TEST_ASSERT(g4wls_handle_osal_snd_sync_msg_with_orig(0x013e8402u, ns25, NULL) == 0);
+        TEST_ASSERT(ns25[1] == 0u);
+        uint32_t ns24[4] = { 0x24u, 0xdeadbeefu, 0u, 0u };
+        TEST_ASSERT(g4wls_handle_osal_snd_sync_msg_with_orig(0x013e8402u, ns24, mock_p2_ns_ble_sync) == 0);
+        TEST_ASSERT(ns24[1] == 0u);
         g4wls_app_base = old_wls_base;
 
         uint8_t short_ap[128];
