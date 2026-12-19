@@ -1719,18 +1719,39 @@ static inline int  rl_r76_sync_hw_menu_maps(uintptr_t app_base);
 
 
 
-#define RL_R74_MINSS_IID 0x00000164u
-#define RL_R74_MINSS_FP_OFF 0x039538e4u
 
 /* r72/r38 依赖的 r39/r40 桩 (r40_snd/cal 尚未搬) */
 static volatile uint32_t g_rl_r39_sys_mode = 0u;
-static volatile uint32_t g_rl_r40_cal_preset = 0u;
-static volatile int32_t  g_rl_r40_cal_temp = 0;
-#define RL_R40_CAL_OFF 0
-static inline int32_t rl_r40_round(double v) { return (v >= 0.0) ? (int32_t)(v + 0.5) : (int32_t)(v - 0.5); }
-static inline void rl_r40_cal_apply_now(void) {}
-static inline void rl_r74_reset_minss_default(void) {}
-static inline int  rl_r74_sync_minss_maps(uintptr_t a, int q) { (void)a; (void)q; return 0; }
+
+/* ==== hgong r74_minss ISO AUTO 最小快门 ==== */
+#ifndef G4WLS_HGONG_R74_INCLUDED
+#define G4WLS_HGONG_R74_INCLUDED
+static inline void rl_r70_mark_cfg_dirty(void);
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER11 1
+#endif
+#include "astra_ramlive_r74_minss.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER11
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER11
+#endif
+#endif
+
+/* ==== hgong r40_cal 机背 LCD 校色 ==== */
+#ifndef G4WLS_HGONG_R40CAL_INCLUDED
+#define G4WLS_HGONG_R40CAL_INCLUDED
+static int rl_r38_phys_rw(uint32_t pa, void *buf, size_t len, int is_wr);
+#ifndef ZVE10_RAMLIVE
+#define ZVE10_RAMLIVE 1
+#define G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER12 1
+#endif
+#include "astra_ramlive_r40_cal.h"
+#ifdef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER12
+#undef ZVE10_RAMLIVE
+#undef G4WLS_UNDEF_ZVE10_RAMLIVE_AFTER12
+#endif
+#endif
 
 /* ==== hgong r72_lut + r38_og + r72_hires_tbl ==== */
 #ifndef G4WLS_HGONG_R72_INCLUDED
@@ -1763,7 +1784,6 @@ static inline void rl_r78_apply_shutter_hw_now(const char *why) { (void)why; }
 static inline void rl_r78_scale_f0_inplace(uint8_t *buf, size_t n, uint32_t *out_vol) { (void)buf; (void)n; if (out_vol) *out_vol = 16u; }
 static inline void rl_r78_poll_tick(uint32_t done, uint32_t scr) { (void)done;(void)scr; }
 static inline void rl_r44_ensure_beep_slots_cfg(void) {}
-
 /* ==== hgong r40_snd / r43_sdwav / r75_touch_snd 自定义WAV快门音 ==== */
 #ifndef G4WLS_HGONG_R40SND_INCLUDED
 #define G4WLS_HGONG_R40SND_INCLUDED
@@ -1875,9 +1895,6 @@ static volatile int  g_rl_plugin_sb_sig = 0;
 static sigjmp_buf    g_rl_plugin_sb_jmp;
 static volatile uint32_t g_real_drawfb_done_cnt;
 static volatile uint32_t g_rl_r28_start_cnt = 0u, g_rl_r28_stop_cnt = 0u;
-static inline int  rl_r74_get_minss_val(void) { return 0; }
-static inline int  rl_r74_get_minss_auto(void) { return 0; }
-static inline void rl_r74_apply_minss(int v, int a) { (void)v; (void)a; }
 static inline int  rl_r78_is_phys_card_present(int force_probe) { (void)force_probe; return 1; }
 
 /* ==== hgong r70_sdcore / r70_seed SD资产调度 ==== */
