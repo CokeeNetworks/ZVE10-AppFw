@@ -6995,6 +6995,13 @@ int main(void)
         TEST_ASSERT(g4wls_adjust_async_rcv_tmo(0x10000000u + 0x02bb625eu, 0x013e8401u, -1) == 5000);
         TEST_ASSERT(g4wls_adjust_async_rcv_tmo(0x10000000u + 0x02bb625eu, 0x013e8401u, 100) == 100);
         TEST_ASSERT(g4wls_adjust_async_rcv_tmo(0x10000000u + 0x00100000u, 0x013e8401u, -1) == -1);
+        g4wls_set_thread_wait_caller(0x10000000u + 0x02b95eb4u);
+        TEST_ASSERT(g4wls_adjust_async_rcv_tmo(0x10000000u + 0x02bb625eu, 0x01480453u, -1) == -1);
+        g4wls_set_thread_wait_caller(0u);
+        TEST_ASSERT(g4wls_adjust_async_rcv_tmo(0x10000000u + 0x02bb625eu, 0x01480453u, -1) == 5000);
+        uint32_t mwf_msg[2] = { 0x830002u, 0u };
+        g4wls_record_thread_ipc(0x008f013au, mwf_msg);
+        TEST_ASSERT(g4wls_adjust_async_rcv_tmo(0x10000000u + 0x02bb625eu, 0x01480453u, -1) == -1);
         uint32_t tmo_msg[2] = { 0x1000u, 0u };
         g4wls_record_thread_ipc(0x013e8401u, tmo_msg);
         g4wls_on_async_rcv_tmo(0x10000000u + 0x0054f49au, 0x005503e0u, 10, -1022);

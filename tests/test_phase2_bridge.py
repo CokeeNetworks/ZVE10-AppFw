@@ -43,11 +43,12 @@ def test_phase2_zero_tls_and_rtld_default_guards():
 def test_phase2_wireless_preserves_creators_app_and_ptp_spoof():
     wls = (SRC_DIR / "g4host_bridge_wireless.h").read_text(encoding="utf-8")
     for forbidden in (
+        "0x02fd489c",
         "libInfraPtpControl",
     ):
         assert forbidden not in wls, f"Creators' App blocker '{forbidden}' must not appear in wireless bridge"
-    # hgong r67: StartRemoconAndAvoidAdvertise 归一化后转交 StartRemocon -> 打开 SSDP ScalarWebAPI
-    assert "g4wls_remocon_common" in wls
+    # Ensure StartRemoconAndAvoidAdvertise is NOT redirected to StartRemocon (would force IEM SSDP mode)
+    assert "return g4wls_orig_start_rem_av ?" in wls
 
     for required in (
         "0x00a5000bu",
@@ -64,8 +65,7 @@ def test_phase2_wireless_preserves_creators_app_and_ptp_spoof():
         "0x013e0013u",
         "G4WLS_MAX_BK_VAL_SZ",
         "g4hook_find_module_base_live",
-        "g4wls_remocon_common",
-        "G4WLS_START_FUNC_MODE5_OFF",
+        "g4wls_log_remocon_req",
     ):
         assert required in wls
     wls_code = _strip_c_comments(wls)

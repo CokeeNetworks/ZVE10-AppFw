@@ -405,8 +405,6 @@ static void real_ob5_draw_framebuffer(void *ge)
     uint32_t done = __sync_add_and_fetch(&g_real_drawfb_done_cnt, 1u);
     g4sched_on_frame_drawn(done);
     g4cal_poll_frame_tick(done, g5_msec_now());
-    rl_r70_ui_tick(done);
-    rl_r40_cal_tick(done);
 #ifndef ZVE10_USB_SANDBOX
     if (done >= 3u && g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
         if (__atomic_exchange_n(&g_poweroff_pending_before_main, 0, __ATOMIC_ACQ_REL) != 0) {

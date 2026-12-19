@@ -3183,6 +3183,17 @@ static void g5_sb_stub_cb(void *arg)
 }
 #endif
 
+/* 五代 libOb5:InfraInput 事件结构 (24B，QEMU 与真机共用) */
+typedef struct {
+    uint32_t event_code;  /* +0x00 (raw code 或 raw2id 转换后的 id) */
+    int16_t  tp_y;        /* +0x04 (libObj:callback_tp_raw 0x11cb84) */
+    int16_t  tp_x;        /* +0x06 (libObj:callback_tp_raw 0x11cb80) */
+    int32_t  status;      /* +0x08 (按键 1/0；拨轮有符号增量) */
+    uint32_t prev_status; /* +0x0c */
+    uint32_t ex_info;     /* +0x10 */
+    uint32_t repeat;      /* +0x14 */
+} g5_infra_input_ev_t;
+_Static_assert(sizeof(g5_infra_input_ev_t) == 24u, "g5_infra_input_ev_t must be 24 bytes");
 
 #define G4HOST_TARGET_REAL_PHASE_HANDOFF
 #include "g4host_target_real.h"
@@ -3403,16 +3414,6 @@ static void *astra_thread(void *unused)
         { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL, g4extras_get_yap_grain, g4extras_set_yap_grain, g4extras_get_lcd_cal_preset, g4extras_set_lcd_cal_preset, g4extras_get_lcd_cal_temp_idx, g4extras_set_lcd_cal_temp_idx, g4extras_reset_defaults }; g4menu_set_cokee_ops(&cops); }
         if (g4astra_sd_gate_enabled()) {
             g4menu_install_hooks(app_base, v30_ob5_base);
-            rl_r64_install_mymenu(app_base, v30_ob5_base);
-            rl_r77_install_pwrsave(app_base, v30_ob5_base);
-            rl_r79_install_wake_orient(app_base, v30_ob5_base);
-            rl_r72_install_mp5_hires_hook(v30_mp5_base);
-            rl_r75_install(app_base);
-            rl_r40_snd_install(app_base); (void)rl_r40_fire_phys_s2_snd;
-            rl_r70_install_sdcore(app_base, v30_ob5_base, v30_mp5_base);
-            rl_r74_install_minss(app_base);
-            rl_r44_install_pb_sht(app_base);
-            rl_r78_install_shutter(app_base);
             g_astra_menu_hooks_installed = 1;
         } else {
             logf_("ASTRA_SDGATE: 安全模式：跳过 Cokee 菜单标题钩子（SD 开关未开），待心跳期 SD 可读时再试");
@@ -5242,8 +5243,6 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     g4pwr_install_hooks(app_base, get_module_base_maps("libOb5.so"));
     g4ui60_install(app_base, g4astra_cfg_get_ui60_touch_opt());
     g4wls_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0()); g4wls_install_hooks(app_base, g4astra_cfg_get_wifi_5ghz_unlock());
-    rl_r60_install_ble_app(app_base, get_module_base_maps("libmp5.so"));
-    rl_r61_install_wireless(app_base);
     g4extras_install_hooks(app_base, g4astra_cfg_get_battery_pct(), g4astra_cfg_get_lcd_cal_preset(), g4astra_cfg_get_lcd_cal_temp());
 
     /* 拦截 im.elf 关机挂起分发器 (0xae1c) 与 /sys/power/state 写入器 (0x9548) */
