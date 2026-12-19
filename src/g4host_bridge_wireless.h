@@ -60,6 +60,8 @@ extern "C" {
 #define G4WLS_APPFW_GOT_CCPF_DEL  0x0377b110u
 #define G4WLS_APPFW_GOT_CERT_C1   0x0377b0b4u
 #define G4WLS_APPFW_GOT_CERT_D1   0x0377ad68u
+#define G4WLS_APPFW_GOT_GCM_INIT  0x0377b24cu /* _ZN4GCM_19GOConnectionManager10initializeEij */
+#define G4WLS_APPFW_GOT_GCM_START 0x0377acfcu /* _ZN4GCM_19GOConnectionManager7startGOEv */
 
 #define G4WLS_ASYNC_WAIT_OFF      0x02bb6244u
 #define G4WLS_ASYNC_WAIT_RCV_LO   0x02bb6254u
@@ -111,6 +113,8 @@ typedef int   (*g4wls_sync_cb_fn_t)(void *msg, void *arg, uintptr_t a2, uintptr_
 typedef int   (*g4wls_ufw_bk_rd_fn_t)(uint32_t id, void *buf, int sz);
 typedef uint32_t (*g4wls_objmsg_u32_fn_t)(const void *objmsg);
 typedef int   (*g4wls_start_remocon_fn_t)(void *fixed, int *out_err);
+typedef int   (*g4wls_gcm_init_fn_t)(void *self, int mode, uint32_t param);
+typedef int   (*g4wls_gcm_start_fn_t)(void *self);
 
 typedef struct {
     uint32_t id;
@@ -130,8 +134,8 @@ static volatile uint8_t      g4wls_go_ch_2g       = 6u;   /* 2.4GHz P2P GO 信�
 static volatile uint8_t      g4wls_go_ch_5g       = 149u; /* 5GHz P2P GO 信道 (5745MHz) */
 
 static uintptr_t             g4wls_app_base       = 0u;
-static uintptr_t             g4wls_hooked_bases[10];
-static uintptr_t             g4wls_hooked_got_rd[10];
+static uintptr_t             g4wls_hooked_bases[11];
+static uintptr_t             g4wls_hooked_got_rd[11];
 static uintptr_t             g4wls_ir_ufw_hooked_base = 0u;
 static struct { uintptr_t tid; uint32_t tag; uint32_t last_qid; uint32_t last_cmd; uintptr_t wait_caller; } g4wls_async_tbl[32];
 
@@ -153,6 +157,8 @@ static g4wls_pub_key_fn_t       g4wls_orig_pubkey         = NULL;
 static g4wls_async_wait_fn_t    g4wls_orig_async_wait     = NULL;
 static g4wls_get_int_fn_t       g4wls_orig_band_get       = NULL;
 static g4wls_set_int_fn_t       g4wls_orig_band_set       = NULL;
+static g4wls_gcm_init_fn_t      g4wls_orig_gcm_init       = NULL;
+static g4wls_gcm_start_fn_t     g4wls_orig_gcm_start      = NULL;
 
 static volatile uint32_t g4wls_bk_hit_cnt     = 0u;
 static volatile uint32_t g4wls_bk_wr_cnt      = 0u;
@@ -171,6 +177,7 @@ static volatile uint32_t g4wls_band_val_init  = 0u;
 static volatile uint32_t g4wls_016a_cmd_cnt   = 0u;
 static volatile uint32_t g4wls_0169_cb_cnt    = 0u;
 static volatile uint32_t g4wls_1052_poll_cnt  = 0u;
+static volatile uint32_t g4wls_gcm_log_cnt    = 0u;
 static volatile int      g4wls_g4_rem_rel     = 0;
 static volatile int      g4wls_hooks_inited   = 0;
 
@@ -490,7 +497,11 @@ static int g4wls_hook_wlib_backup_nread(uint32_t id, void *buf, uint32_t size)
 {
     int ov = g4wls_lookup_nvram_override_ex(id, buf, size, 1);
     if (ov > 0) {
-        return ov;
+        if (size > 0u && (uint32_t)ov < size && id != 0x003e0005u) {
+            logf_("G4WLS_WLIB_BK_NRD_SHORT: id=0x%08x ov=%d < sz=%u (fallback orig)", id, ov, size);
+        } else {
+            return ov;
+        }
     }
     return g4wls_orig_bk_nread ? g4wls_orig_bk_nread(id, buf, size) : -1;
 }
@@ -544,7 +555,7 @@ static void g4wls_sync_wireless_lib_gots(void)
         uintptr_t   got_write;
         uintptr_t   got_nread;
         uintptr_t   got_sync;
-    } k_libs[10] = {
+    } k_libs[11] = {
         { "libNetService.so",              0x000a865cu, 0x000a93ecu, 0x000a96d0u, 0u          },
         { "libWlanResource.so",            0x00008208u, 0x000082ccu, 0u,          0u          },
         { "libInfraBluetoothLowEnergy.so", 0x00042278u, 0x00042518u, 0u,          0u          },
@@ -555,8 +566,9 @@ static void g4wls_sync_wireless_lib_gots(void)
         { "libInfraRemote.so",             0x0084afccu, 0u,          0u,          0u          },
         { "libInfraNetDeviceInfo.so",      0x000098f0u, 0x0000991cu, 0u,          0u          },
         { "libInfraNetworkServiceInfo.so", 0x0000fbf0u, 0x0000fd08u, 0u,          0u          },
+        { "libWlanAdjust.so",              0x000152f4u, 0x00015494u, 0u,          0u          },
     };
-    for (unsigned i = 0u; i < 10u; ++i) {
+    for (unsigned i = 0u; i < 11u; ++i) {
         uintptr_t base = g4hook_find_module_base_live(k_libs[i].so_name);
         if (base == 0u) {
             g4wls_hooked_bases[i] = 0u;
@@ -936,11 +948,31 @@ static inline int g4wls_should_bypass_ble_01a00581(uint32_t ct_id, uint32_t info
 {
     if ((ct_id == 3u && info_type > 7u) ||
         ct_id == 9u ||
+        ct_id == 0x00010006u || /* CT_ID_DICAM_SERVER_REMOTE_SETTING_SUPPORT_INFO / NOTIFY_INFO */
         ct_id == 0x00020000u ||
         ct_id == 0x1000000cu) {
         return 1;
     }
     return 0;
+}
+
+static inline int g4wls_is_g4_netservice_sync_cmd(uint32_t cmd)
+{
+    if (cmd <= 0x01u) return 1;
+    if (cmd >= 0x04u && cmd <= 0x08u) return 1;
+    if (cmd >= 0x0bu && cmd <= 0x1du) return 1;
+    switch (cmd) {
+    case 0x21u: case 0x22u: case 0x30u:
+    case 0x200u: case 0x201u: case 0x202u:
+    case 0x300u: case 0x301u:
+    case 0x400u: case 0x401u:
+    case 0x500u:
+    case 0x600u: case 0x601u:
+    case 0x700u: case 0x800u:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static inline int g4wls_handle_netservice_013e8402(
@@ -970,7 +1002,7 @@ static inline int g4wls_handle_netservice_013e8402(
         }
         return 0;
     }
-    if (cmd >= 0x23u) {
+    if (!g4wls_is_g4_netservice_sync_cmd(cmd)) {
         u32[1] = 0u;
     }
     if (cmd == 0x1fu) {
@@ -1039,6 +1071,7 @@ static inline int g4wls_process_ble_01a00581(uint32_t *u32, g4wls_osal_sync_fn_t
         }
         return 0;
     }
+    u32[1] = 0u;
     int rc = orig_sync ? orig_sync(0x01a00581u, (void *)u32) : -1;
     uint32_t raw_err = u32[1];
     if (rc == 0 && raw_err != 0u && ct_id < 0x10000000u) {
@@ -1046,7 +1079,10 @@ static inline int g4wls_process_ble_01a00581(uint32_t *u32, g4wls_osal_sync_fn_t
         u32[1] = 0u;
     }
     uint32_t n = __sync_add_and_fetch(&g4wls_ble_cnt, 1u);
-    if (n <= 48u || rc != 0 || raw_err != 0u) {
+    if (ct_id == 3u && info_type == 6u && (n <= 48u || rc != 0 || raw_err != 0u)) {
+        logf_("G4WLS_BLE_REAL #%u: ct=0x%x info=%u -> rc=%d raw_err=0x%x p=[0x%x 0x%x 0x%x]",
+              n, ct_id, info_type, rc, raw_err, u32[4], u32[5], u32[6]);
+    } else if (n <= 48u || rc != 0 || raw_err != 0u) {
         logf_("G4WLS_BLE_REAL #%u: ct=0x%x info=%u -> rc=%d raw_err=0x%x",
               n, ct_id, info_type, rc, raw_err);
     }
@@ -1295,6 +1331,26 @@ static int g4wls_hook_publish_public_key(uint32_t arg0)
     return g4wls_orig_pubkey ? g4wls_orig_pubkey(arg0) : 0;
 }
 
+static int g4wls_hook_gcm_init(void *self, int mode, uint32_t param)
+{
+    int rc = g4wls_orig_gcm_init ? g4wls_orig_gcm_init(self, mode, param) : -1;
+    uint32_t n = __sync_add_and_fetch(&g4wls_gcm_log_cnt, 1u);
+    if (n <= 32u) {
+        logf_("G4WLS_GCM_INIT #%u: self=%p mode=%d param=%u -> rc=%d", n, self, mode, param, rc);
+    }
+    return rc;
+}
+
+static int g4wls_hook_gcm_start(void *self)
+{
+    int rc = g4wls_orig_gcm_start ? g4wls_orig_gcm_start(self) : -1;
+    uint32_t n = __sync_add_and_fetch(&g4wls_gcm_log_cnt, 1u);
+    if (n <= 32u) {
+        logf_("G4WLS_GCM_START #%u: self=%p -> rc=%d", n, self, rc);
+    }
+    return rc;
+}
+
 /* ========================================================================= */
 /* 3. 异步等待器 + BTClassic + Wi-Fi 频带菜单极性与确认回调                 */
 /* ========================================================================= */
@@ -1526,6 +1582,19 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
     hook_got_slot(app_base, G4WLS_APPFW_GOT_CCPF_DEL, (void *)g4wls_hook_ccpf_del_reg_info,  "appFw GOT[CCPF::DelRegInfo]");
     hook_got_slot(app_base, G4WLS_APPFW_GOT_CERT_C1,  (void *)g4wls_hook_cert_ctor_dtor,     "appFw GOT[CertificateManager::C1]");
     hook_got_slot(app_base, G4WLS_APPFW_GOT_CERT_D1,  (void *)g4wls_hook_cert_ctor_dtor,     "appFw GOT[CertificateManager::D1]");
+
+    void *h_gcm = dlopen("libGOConnectionManager.so", RTLD_NOLOAD | RTLD_LAZY);
+    if (h_gcm != NULL) {
+        g4wls_orig_gcm_init  = (g4wls_gcm_init_fn_t)dlsym(h_gcm, "_ZN4GCM_19GOConnectionManager10initializeEij");
+        g4wls_orig_gcm_start = (g4wls_gcm_start_fn_t)dlsym(h_gcm, "_ZN4GCM_19GOConnectionManager7startGOEv");
+        dlclose(h_gcm);
+    }
+    if (g4wls_orig_gcm_init != NULL) {
+        hook_got_slot(app_base, G4WLS_APPFW_GOT_GCM_INIT, (void *)g4wls_hook_gcm_init, "appFw GOT[GOConnectionManager::initialize]");
+    }
+    if (g4wls_orig_gcm_start != NULL) {
+        hook_got_slot(app_base, G4WLS_APPFW_GOT_GCM_START, (void *)g4wls_hook_gcm_start, "appFw GOT[GOConnectionManager::startGO]");
+    }
 
     /* 4. 异步等待、BTClassic、PRM1038 与 StartRemocon* (严格保持 Creators' App 模式 4 不变) */
     static const uint8_t sig_wait[8]    = { 0x2du, 0xe9u, 0xf0u, 0x41u, 0x84u, 0xb0u, 0x02u, 0xafu };

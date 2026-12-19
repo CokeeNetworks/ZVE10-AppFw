@@ -7014,6 +7014,14 @@ int main(void)
         uint32_t ns24[4] = { 0x24u, 0xdeadbeefu, 0u, 0u };
         TEST_ASSERT(g4wls_handle_osal_snd_sync_msg_with_orig(0x013e8402u, ns24, mock_p2_ns_ble_sync) == 0);
         TEST_ASSERT(ns24[1] == 0u);
+        TEST_ASSERT(g4wls_should_bypass_ble_01a00581(0x00010006u, 3u) == 1);
+        TEST_ASSERT(g4wls_is_g4_netservice_sync_cmd(0x21u) == 1);
+        TEST_ASSERT(g4wls_is_g4_netservice_sync_cmd(0x800u) == 1);
+        TEST_ASSERT(g4wls_is_g4_netservice_sync_cmd(0x20u) == 0);
+        TEST_ASSERT(g4wls_is_g4_netservice_sync_cmd(0x25u) == 0);
+        uint32_t ns20[4] = { 0x20u, 0xdeadbeefu, 0u, 0u };
+        (void)g4wls_handle_osal_snd_sync_msg_with_orig(0x013e8402u, ns20, mock_p2_ns_ble_sync);
+        TEST_ASSERT(ns20[1] == 0u);
         g4wls_app_base = old_wls_base;
 
         uint8_t short_ap[128];
