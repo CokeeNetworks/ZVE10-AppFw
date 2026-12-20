@@ -3981,6 +3981,25 @@ static void g5_hook_custom_key_remap(void *mgr, uint32_t *out_ev, uint32_t *out_
     }
 }
 
+static int g5_hook_shoot_dial_fn(void *self, uint32_t item_id, int32_t step, uint32_t dial_type);
+typedef int (*g5_shoot_dial_fn_t)(void *self, uint32_t item_id, int32_t step, uint32_t dial_type);
+static g5_shoot_dial_fn_t g_orig_shoot_dial_fn = NULL;
+static volatile uint32_t g_g5_shoot_dial_log_cnt = 0u;
+
+static int g5_hook_shoot_dial_fn(void *self, uint32_t item_id, int32_t step, uint32_t dial_type)
+{
+    uint32_t cnt = __sync_add_and_fetch(&g_g5_shoot_dial_log_cnt, 1u);
+    if (cnt <= 24u) {
+        uintptr_t base = g_appfw_base;
+        uint32_t gsm    = base ? *(const volatile uint32_t *)(base + 0x0743bf88u) : 0u;
+        uint32_t mydial = base ? *(const volatile uint32_t *)(base + 0x0743c88cu) : 0u;
+        uint32_t ee_en  = base ? *(const volatile uint32_t *)(base + 0x0742bd9cu) : 0u;
+        logf_("G5_SHOOT_DIAL_FN #%u: item_id=0x%x step=%d dial=%u gsm=%u mydial=%u ee_en=%u",
+              cnt, item_id, (int)step, dial_type, gsm, mydial, ee_en);
+    }
+    return g_orig_shoot_dial_fn ? g_orig_shoot_dial_fn(self, item_id, step, dial_type) : 0;
+}
+
 static void g5_hook_global_inhibit_filter(void *mgr, uint32_t *out_evt)
 {
     uint32_t orig_type = out_evt ? out_evt[0] : 0u;
@@ -5081,6 +5100,17 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     } else {
         logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 global_inhibit_filter 12B 跳板",
               (unsigned)APPFW_OFF_INHIBIT_FILTER_TGT);
+    }
+
+    static const uint8_t sig_shoot_dial_fn[8] = {
+        0x2du, 0xe9u, 0xf0u, 0x43u, 0xa1u, 0xb0u, 0x00u, 0xafu
+    };
+    uintptr_t shoot_dial_entry = app_base + 0x0112a438u;
+    if (memcmp((const void *)shoot_dial_entry, sig_shoot_dial_fn, sizeof(sig_shoot_dial_fn)) == 0) {
+        g_orig_shoot_dial_fn = (g5_shoot_dial_fn_t)make_thumb_trampoline_8(
+            shoot_dial_entry, (void *)g5_hook_shoot_dial_fn, "appFw.so execute_dial_function");
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 execute_dial_function 只读探针", 0x0112a438u);
     }
 
     /* 方案 B：接管 .data caution 表 PCM 0x2e3 (dlt25) 函数指针槽位 0x0388c8bc */

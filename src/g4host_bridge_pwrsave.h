@@ -833,24 +833,13 @@ static inline int g4pwr_filter_infra_ev_fields(
     uint64_t now_ms,
     int *out_trigger_wake)
 {
+    (void)prev_status;
+    (void)ex_info;
+    (void)repeat;
     if (out_trigger_wake != NULL) {
         *out_trigger_wake = 0;
     }
     if (__atomic_load_n(&g4pwr_wake_orient_enabled, __ATOMIC_ACQUIRE) == 0) {
-        return 0;
-    }
-
-    if (event_code == G4PWR_RAW_ROLL_CODE) {
-        int32_t st_in = status ? *status : 0;
-        uint32_t ex_in = ex_info ? *ex_info : 0u;
-        uint32_t q = g4pwr_pick_roll_q(st_in, ex_in);
-        if (q != 0u) {
-            g4pwr_record_roll_q(q);
-            if (status != NULL)      *status = (int32_t)q;
-            if (prev_status != NULL) *prev_status &= 0xfu;
-            if (ex_info != NULL)     *ex_info = q;
-            if (repeat != NULL)      *repeat = 0u;
-        }
         return 0;
     }
 
@@ -1056,32 +1045,6 @@ static void g4pwr_hook_end_menu_ps(void *self)
     }
 }
 
-static void g4pwr_hook_start_roll_notify(void *self, int *out_err)
-{
-    (void)self;
-    g4pwr_ensure_osal_syms();
-    int rc = 2;
-    if (g4pwr_osal_valloc != NULL && g4pwr_osal_snd != NULL) {
-        void *p = NULL;
-        if (g4pwr_osal_valloc(G4PWR_ROLL_START_QID, &p, 4u, 1u) == 0 && p != NULL) {
-            uint8_t *b = (uint8_t *)p;
-            b[0] = 0x64u; b[1] = 0x80u; b[2] = 0x05u; b[3] = 0x01u;
-            rc = g4pwr_osal_snd(G4PWR_ROLL_START_QID, p);
-            if (rc != 0 && g4pwr_osal_free != NULL) {
-                (void)g4pwr_osal_free(G4PWR_ROLL_START_QID, p);
-            }
-        }
-    } else if (g4pwr_orig_roll_st != NULL) {
-        g4pwr_orig_roll_st(self, out_err);
-        return;
-    }
-    if (out_err != NULL) {
-        *out_err = rc;
-    }
-    logf_("G4PWR_ROLL_NOTIFY_START: qid=0x%08x msg={64,80,05,01} rc=%d",
-          G4PWR_ROLL_START_QID, rc);
-}
-
 static inline void g4pwr_poll_wake_orient_tick(
     uint32_t done_cnt,
     uint32_t cur_scr,
@@ -1089,6 +1052,9 @@ static inline void g4pwr_poll_wake_orient_tick(
     void *in_obj,
     int (*inject_fn)(uint32_t, int32_t, uint32_t))
 {
+    (void)done_cnt;
+    (void)in_obj;
+    (void)inject_fn;
     if (g4pwr_is_poweroff_active_at(now_ms)) {
         return;
     }
@@ -1096,87 +1062,10 @@ static inline void g4pwr_poll_wake_orient_tick(
     if (__atomic_load_n(&g4pwr_wake_orient_enabled, __ATOMIC_ACQUIRE) == 0) {
         return;
     }
-    uintptr_t app = g4pwr_app_base;
-    if (done_cnt < 12u || app == 0u) {
-        return;
-    }
-
-    if (__atomic_load_n(&g4pwr_roll_valid, __ATOMIC_ACQUIRE) == 0u) {
-        uint32_t pn = __atomic_load_n(&g4pwr_roll_probed, __ATOMIC_ACQUIRE);
-        uint64_t lp = __atomic_load_n(&g4pwr_last_probe_ms, __ATOMIC_ACQUIRE);
-        if (pn < 10u && (pn == 0u || (now_ms >= lp && (now_ms - lp) >= 400ULL)) &&
-            __sync_bool_compare_and_swap(&g4pwr_roll_probed, pn, pn + 1u)) {
-            __atomic_store_n(&g4pwr_last_probe_ms, now_ms, __ATOMIC_RELEASE);
-            if (pn == 0u) {
-                int dummy_err = 0;
-                g4pwr_hook_start_roll_notify(NULL, &dummy_err);
-            }
-            if (g4pwr_get_ev_status != NULL && in_obj != NULL) {
-                uint8_t ev_buf[64];
-                memset(ev_buf, 0, sizeof(ev_buf));
-                int grc = g4pwr_get_ev_status(in_obj, 0, (int)G4PWR_RAW_ROLL_CODE, ev_buf);
-                const g4pwr_infra_ev_layout_t *pev = (const g4pwr_infra_ev_layout_t *)ev_buf;
-                uint32_t pq = (grc == 0 || grc == 1) ? g4pwr_pick_roll_q(pev->status, pev->ex_info) : 0u;
-                if (pq != 0u) {
-                    g4pwr_record_roll_q(pq);
-                }
-                logf_("G4PWR_ROLL_INIT_PROBE #%u: rc=%d raw_st=0x%08x ex=0x%08x q=%u",
-                      pn + 1u, grc, (uint32_t)pev->status, pev->ex_info,
-                      __atomic_load_n(&g4pwr_last_roll_q, __ATOMIC_ACQUIRE));
-            }
-        }
-    }
-
     uint32_t pscr = __atomic_exchange_n(&g4pwr_prev_scr, cur_scr, __ATOMIC_ACQ_REL);
-    if (cur_scr != pscr) {
-        if (cur_scr != 0u && cur_scr != 0xffffffffu) {
-            __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
-        }
-        if (cur_scr == 0xbbu || cur_scr == 0u) {
-            __atomic_store_n(&g4pwr_enter_bb_ms, now_ms, __ATOMIC_RELEASE);
-            __atomic_store_n(&g4pwr_sync_tries, 0u, __ATOMIC_RELEASE);
-        }
-        return;
+    if (cur_scr != pscr && cur_scr != 0u && cur_scr != 0xffffffffu) {
+        __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
     }
-    if ((cur_scr != 0xbbu && cur_scr != 0u) || g4pwr_is_sleeping()) {
-        return;
-    }
-    if (__atomic_load_n(&g4pwr_roll_valid, __ATOMIC_ACQUIRE) == 0u) {
-        return;
-    }
-    if (now_ms - __atomic_load_n(&g4pwr_enter_bb_ms, __ATOMIC_ACQUIRE) < 200ULL) {
-        return;
-    }
-    if (now_ms - __atomic_load_n(&g4pwr_wake_sent_ms, __ATOMIC_ACQUIRE) < 260ULL) {
-        return;
-    }
-
-    if (*(const volatile uint32_t *)(app + G4PWR_VERT_SET_OFF) == 1u) return;
-    if (*(const volatile uint32_t *)(app + G4PWR_ORI_LOCK_OFF) == 1u) return;
-    uint32_t subm = *(const volatile uint32_t *)(app + G4PWR_SUBMODE_OFF);
-    if (subm == 4u || subm == 5u) return;
-
-    uint32_t q = __atomic_load_n(&g4pwr_last_roll_q, __ATOMIC_ACQUIRE);
-    uint32_t want_ori = (q == 6u) ? 1u : ((q == 8u) ? 2u : 0u);
-    uint32_t cur_ori  = *(const volatile uint32_t *)(app + G4PWR_DISP_ORI_OFF);
-    if (cur_ori == want_ori) {
-        __atomic_store_n(&g4pwr_sync_tries, 0u, __ATOMIC_RELEASE);
-        return;
-    }
-    if (__atomic_load_n(&g4pwr_sync_target, __ATOMIC_ACQUIRE) != want_ori) {
-        __atomic_store_n(&g4pwr_sync_target, want_ori, __ATOMIC_RELEASE);
-        __atomic_store_n(&g4pwr_sync_tries, 0u, __ATOMIC_RELEASE);
-    }
-    uint32_t tries = __atomic_load_n(&g4pwr_sync_tries, __ATOMIC_ACQUIRE);
-    if (tries >= 4u || (now_ms - __atomic_load_n(&g4pwr_last_sync_ms, __ATOMIC_ACQUIRE)) < 420ULL) {
-        return;
-    }
-
-    __atomic_store_n(&g4pwr_last_sync_ms, now_ms, __ATOMIC_RELEASE);
-    __atomic_store_n(&g4pwr_sync_tries, tries + 1u, __ATOMIC_RELEASE);
-    int rc = inject_fn ? inject_fn(G4PWR_RAW_ROLL_CODE, (int32_t)q, (q == 1u) ? 6u : 1u) : -1;
-    logf_("G4PWR_ORIENT_RESYNC #%u: cur=%u->want=%u q=%u rc=%d",
-          tries + 1u, cur_ori, want_ori, q, rc);
 }
 
 static inline void *g4pwr_install_tramp8_checked(
@@ -1205,7 +1094,6 @@ static inline void g4pwr_install_appfw_pwrsave_hooks(uintptr_t app_base, uintptr
     static const uint8_t sig_rl8[8]  = { 0xb0u, 0xb5u, 0x05u, 0x46u, 0x00u, 0xafu, 0x0cu, 0x46u };
     static const uint8_t sig_po8[8]  = { 0xb0u, 0xb5u, 0x86u, 0xb0u, 0x05u, 0x46u, 0x00u, 0xafu };
     static const uint8_t sig_10d[8]  = { 0xb0u, 0xb5u, 0x88u, 0xb0u, 0x05u, 0x46u, 0x02u, 0xafu };
-    static const uint8_t sig_rs8[8]  = { 0xb0u, 0xb5u, 0x82u, 0xb0u, 0x00u, 0xafu, 0x01u, 0x23u };
     static const uint8_t sig_mps8[8] = { 0x2du, 0xe9u, 0xf0u, 0x41u, 0x8au, 0xb0u, 0x04u, 0xafu };
     static const uint8_t sig_mpe8[8] = { 0x2du, 0xe9u, 0xf0u, 0x41u, 0xa0u, 0xb0u, 0x04u, 0xafu };
     static const uint8_t sig_ge8[8]  = { 0x2du, 0xe9u, 0xf0u, 0x47u, 0x8eu, 0xb0u, 0x04u, 0xafu };
@@ -1224,8 +1112,7 @@ static inline void g4pwr_install_appfw_pwrsave_hooks(uintptr_t app_base, uintptr
             app_base, G4PWR_APPFW_OFF_DISP_ON, sig_rl8, (void *)g4pwr_hook_g5_disp_on, "appFw:disp_ps_on");
         g4pwr_orig_vdf_010d  = (g4pwr_g5_vdf_010d_fn_t)g4pwr_install_tramp8_checked(
             app_base, G4PWR_APPFW_OFF_VDF_010D, sig_10d, (void *)g4pwr_hook_g5_vdf_010d, "appFw:vdf_disp_ps_010d");
-        g4pwr_orig_roll_st   = (g4pwr_roll_start_fn_t)g4pwr_install_tramp8_checked(
-            app_base, G4PWR_APPFW_OFF_ROLL_START, sig_rs8, (void *)g4pwr_hook_start_roll_notify, "appFw:start_orientation_roll_notify");
+        /* 已回退屏幕旋转重写与 start_orientation_roll_notify hook，避免与原厂链路重复旋转 */
         g4pwr_orig_start_mps = (g4pwr_seq_mps_fn_t)g4pwr_install_tramp8_checked(
             app_base, G4PWR_APPFW_OFF_SEQ_MPS_START, sig_mps8, (void *)g4pwr_hook_start_menu_ps, "appFw:seq_start_ps_movie_menu");
         g4pwr_orig_end_mps   = (g4pwr_seq_mps_fn_t)g4pwr_install_tramp8_checked(

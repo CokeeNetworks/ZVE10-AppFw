@@ -5474,13 +5474,13 @@ static void test_phase2_port_fixes_and_enhancements(void)
     st = 1;
     TEST_ASSERT(g4pwr_filter_infra_ev_fields(0x00a7u, &st, &prev_st, &ex, &rep, 0x0u, 1550ULL, &trig) == 0);
 
-    /* 重力传感器 0x13000001: 过滤 0x7ffffff1 哨兵；合法四象限 {1,3,6,8} 同步双写 status & ex_info */
+    /* 重力传感器 0x13000001: 辅助归一化函数保留，但 filter 已回退为原厂透传（避免重复旋转） */
     TEST_ASSERT(g4pwr_normalize_roll_status(0x7ffffff1u) == 0u);
     TEST_ASSERT(g4pwr_normalize_roll_status(0x00060001u) == 1u);
     TEST_ASSERT(g4pwr_normalize_roll_status(0x00010006u) == 6u);
     st = (int32_t)0x00060008u; prev_st = 0x10001u; ex = 0x10006u; rep = 3u;
     TEST_ASSERT(g4pwr_filter_infra_ev_fields(0x13000001u, &st, &prev_st, &ex, &rep, 0xbbu, 2000ULL, &trig) == 0);
-    TEST_ASSERT(st == 8 && prev_st == 1u && ex == 8u && rep == 0u && g4pwr_last_roll_q == 8u);
+    TEST_ASSERT(st == (int32_t)0x00060008u && prev_st == 0x10001u && ex == 0x10006u && rep == 3u);
 
     /* 4b. callback_power_save 索引与合法值回归 + 关机态隔离护栏 */
     {
@@ -7549,7 +7549,62 @@ int main(void)
     }
     printf("[PASS 69] 双拨轮 dial_config=3 对齐 (WHEEL2/WHEEL3 + 同轴防抖 + 步进归一化) 通过\n");
 
+    /* Test 70: Gen5 BLE GATT UUID/Payload 生成 + USB wait_entry_active 完成态判定 */
+    {
+        static const uint8_t cc00_be[16] = {
+            0x80u, 0x00u, 0xccu, 0x00u, 0xffu, 0x00u, 0xffu, 0xffu,
+            0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu
+        };
+        static const uint8_t cc00_le[16] = {
+            0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu,
+            0xffu, 0xffu, 0x00u, 0xffu, 0x00u, 0xccu, 0x00u, 0x80u
+        };
+        static const uint8_t ee00_be[16] = {
+            0x80u, 0x00u, 0xeeu, 0x00u, 0xffu, 0x00u, 0xffu, 0xffu,
+            0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu
+        };
+        static const uint8_t ee00_le[16] = {
+            0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu,
+            0xffu, 0xffu, 0x00u, 0xffu, 0x00u, 0xeeu, 0x00u, 0x80u
+        };
+        static const uint8_t other[16] = { 0 };
+        TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(cc00_be, 16u) == 0xcc00u);
+        TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(cc00_le, 16u) == 0xcc00u);
+        TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(ee00_be, 16u) == 0xee00u);
+        TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(ee00_le, 16u) == 0xee00u);
+        TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(other, 16u) == 0u);
+        TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(cc00_be, 2u) == 0u);
+
+        uint8_t buf[80];
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xcc0au, buf, sizeof(buf)) == 4u);
+        TEST_ASSERT(memcmp(buf, "2.00", 4u) == 0);
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xcc0bu, buf, sizeof(buf)) == 6u);
+        TEST_ASSERT(memcmp(buf, "ZV-1M2", 6u) == 0);
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xcc0du, buf, sizeof(buf)) == 3u);
+        TEST_ASSERT(buf[0] == 0x01u && buf[1] == 0x00u && buf[2] == 0x10u);
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xcc09u, buf, sizeof(buf)) == 4u);
+        TEST_ASSERT(buf[0] == 0x01u && buf[1] == 0x01u && buf[2] == 0x01u && buf[3] == 0x00u);
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xcca2u, buf, sizeof(buf)) == 16u);
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xcca7u, buf, sizeof(buf)) == 66u);
+        TEST_ASSERT(buf[0] == 0x00u && buf[1] == 0x00u && buf[2] == '0' && buf[65] == 'f');
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xccabu, buf, sizeof(buf)) == 4u);
+        TEST_ASSERT(buf[0] == 0x01u && buf[2] == 0x01u);
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xcc99u, buf, sizeof(buf)) == 2u);
+        TEST_ASSERT(buf[0] == 0x00u && buf[1] == 0x00u);
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xee39u, buf, sizeof(buf)) == 2u);
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xee03u, buf, sizeof(buf)) == 2u);
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xee04u, buf, sizeof(buf)) == 2u);
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0x9999u, buf, sizeof(buf)) == 0u);
+
+        uint32_t fut_active[2] = { 0u, 0u };
+        uint32_t fut_done[2]   = { 0u, 1u };
+        TEST_ASSERT(g4usb_wait_entry_active(NULL) == 1);
+        TEST_ASSERT(g4usb_wait_entry_active(fut_active) == 1);
+        TEST_ASSERT(g4usb_wait_entry_active(fut_done) == 0);
+    }
+    printf("[PASS 70] Gen5 BLE GATT (8000CC00/8000EE00) 与 USB wait_entry_active 判定通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 69 项单元测试全部通过！===\n");
+    printf("=== 全部 70 项单元测试全部通过！===\n");
     return 0;
 }
