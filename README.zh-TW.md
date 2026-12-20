@@ -160,7 +160,7 @@ ZVE10-AppFw/
 | **基礎移植上游** | [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | 本儲存庫的原始開源上游基礎（GPLv3） |
 | **USB / Camtool 套件** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Jiritsu/MSC 線上除錯與修補注入（已整合至 `tools/flash/camtool/`） |
 | **RAM-Live 與底層逆向研究** | [hgong0505-cpu/zve-10](https://github.com/hgong0505-cpu/zve-10) | MIT 授權；移植借鏡 LIRO 矩陣同步/YAP 顆粒、60Hz UI 與單擊觸控、雙撥輪、5GHz Wi-Fi/BLE/ODL、休眠喚醒/重力方向、SDF/CondVar 自癒、LCD 校色、真實電量、中文解鎖、`re_probe.py` 與 `cn_wIcon.ttf` 字體合成 |
-| **ISO AUTO 最小快門參考** | [dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods) | `ISO AUTO` 最小快門速度（`0x0164`）功能機制參考（經由 `zve-10` 專案引入） |
+| **ISO AUTO 最小快門與 `ZVLOOK01` 參考** | [dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods) | `ISO AUTO` 最小快門速度（`0x0164`）功能機制參考（經由 `zve-10` 專案引入），以及 `ZVLOOK01`（v1/v2）多濾鏡包格式相容 |
 | **Fastboot 刷寫架構** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse 刷寫與 Darwin `0x16` 保活（整合至 `tools/flash/toolkit_fastboot/`） |
 | **QEMU / 逆向 / LUT 研究** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu) · [chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu) · [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) · [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | `-M zve10` 機器模型、韌體解包、自訂 LUT 與創意外觀橋接研究 |
 

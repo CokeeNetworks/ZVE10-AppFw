@@ -160,7 +160,7 @@ ZVE10-AppFw/
 | **ベース移植上流リポジトリ** | [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | 本プロジェクトが継承するオリジナルの GPLv3 上流基盤 |
 | **USB / Camtool スイート** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Jiritsu/MSC オンラインデバッグ＆パッチ注入（`tools/flash/camtool/` に同梱） |
 | **RAM-Live・低層逆解析研究** | [hgong0505-cpu/zve-10](https://github.com/hgong0505-cpu/zve-10) | MIT License。LIRO 行列同期・YAP 粒子、60Hz UI/ワンタップ、デュアルダイヤル、5GHz Wi-Fi/BLE/ODL、復帰/向き修正、SDF/CondVar 自己修復、LCD 較正、実残量、多言語解除、`re_probe.py`＆`cn_wIcon.ttf` 合成を移植参考 |
-| **ISO AUTO 低速限界参考** | [dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods) | `ISO AUTO` 低速限界シャッター速度（`0x0164`）機構の参考（`zve-10` 経由） |
+| **ISO AUTO 低速限界＆`ZVLOOK01` 参考** | [dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods) | `ISO AUTO` 低速限界シャッター速度（`0x0164`）機構の参考（`zve-10` 経由）＆`ZVLOOK01`（v1/v2）フィルタパック形式互換 |
 | **Fastboot 書き込みアーキテクチャ** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse 書き込み・Darwin `0x16` キープアライブ（`tools/flash/toolkit_fastboot/`） |
 | **QEMU / 解析 / LUT 研究** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu) · [chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu) · [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) · [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | `-M zve10` マシンモデル、ファーム展開、カスタム LUT・クリエイティブルック研究 |
 

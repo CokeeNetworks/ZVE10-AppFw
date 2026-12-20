@@ -165,7 +165,7 @@ ZVE10-AppFw/
 | **宿主机基础工具链** | [`uv`](https://docs.astral.sh/uv/)（自动拉取 `ziglang`、`pyelftools`、`pyusb` 等） | 宿主机安装 `uv` 与 WSL2 / Linux（提供 `e2fsck`/`debugfs`/QEMU） |
 | **基础移植上游** | [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | 本仓库的原始开源上游基础（GPLv3） |
 | **社区跨代逆向参考 & 移植来源** | [hgong0505-cpu/zve-10](https://github.com/hgong0505-cpu/zve-10)（MIT License） | 移植 UI 60Hz PLL 与单击直达触控、双编码器/五表硬件菜单解锁、5GHz Wi-Fi/ODL/BLE 桥接与 MAC 兜底、S1/S2 防盲拍与重力双写、VDF/SDF 绿边修复、LIRO 128 帧自愈与 YAP 颗粒、LCD VPH 校色、34 国语言/`cn_wIcon`、真实电量 %、`re_probe.py` 及刷机/QEMU 修复 |
-| **ISO AUTO 最小快门来源** | [dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods) | `ISO AUTO` 最小快门速度（`0x0164`）原生菜单表与回调解锁研究（经 `hgong0505-cpu/zve-10` 参考移植） |
+| **ISO AUTO 最小快门 & `ZVLOOK01` 来源** | [dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods) | `ISO AUTO` 最小快门速度（`0x0164`）原生菜单表与回调解锁研究（经 `hgong0505-cpu/zve-10` 参考移植），以及 `ZVLOOK01`（v1/v2）多滤镜包格式兼容 |
 | **USB / Camtool 套件** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Jiritsu/MSC 在线调试与补丁注入（已集成至 `tools/flash/camtool/`） |
 | **Fastboot 刷写架构** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse 刷写与 Darwin `0x16` 保活（集成至 `tools/flash/toolkit_fastboot/`） |
 | **QEMU / 逆向 / LUT 参考** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu) · [chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu) · [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) · [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | `-M zve10` 机器模型、固件解包、自定义 LUT 与创意外观桥接研究 |
