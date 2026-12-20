@@ -245,7 +245,7 @@ uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --
 # 2) 运行 Python 冒烟/诊断/构建单测 (Windows/Linux/WSL 通用)
 uv run --with pytest pytest tests -q
 
-# 3) 编译并运行 65 项宿主机 C 单测 (Linux / WSL2 下直接编译并执行；Windows 下亦可用 zig cc 交叉校验 0 警告)
+# 3) 编译并运行 70 项宿主机 C 单测 (Linux / WSL2 下直接编译并执行；Windows 下亦可用 zig cc 交叉校验 0 警告)
 wsl -e bash -c "cd \"$(wsl wslpath -a '$PWD')\" && gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media"
 ```
 > **Stage 1 门禁**：`build_appfwboot.py` 退出码 `0` 且输出 `GLIBC_2.4`、零 `PT_TLS`、零 `__tls_get_addr`；`pytest` 与 `test_bridge_media` 全部 PASS。**未通过则 STOP**。
@@ -368,7 +368,7 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 3. **运行测试验证（强烈推荐每次改动后执行）**：
    ```powershell
    uv run --with pytest pytest tests -q
-   # 在 Linux / WSL2 中编译并运行全部 65 项 C 单元测试：
+   # 在 Linux / WSL2 中编译并运行全部 70 项 C 单元测试：
    wsl -e bash -c "cd \"$(wsl wslpath -a '$PWD')\" && gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media"
    ```
 4. **（可选）QEMU (`-M zve10`) 本地仿真**：
@@ -424,12 +424,12 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 1. **插卡开机自动生成文件**：插 SD 卡开机后，相机自动同步生成 `/ASTRA/astra.ini` 并将 `/log/astra/*`（含 `version.txt`、`boot.log`）导出到 `/ASTRA/logs/`。
 2. **首次开机向导 (OOBE) 与 Cokee 页面**：
    - 若相机内尚未创建 `/setting/astra/g5_backup.kv`（全新设置），默认 `oobe_on_fresh_kv=1` 会展示五代开机向导；若不想进向导或遇到向导卡屏，只需在电脑上打开 SD 卡 `/ASTRA/astra.ini` 改为 **`oobe_on_fresh_kv=0`** 再开机即可直接进入主界面。
-   - 打开 `MENU -> 我的菜单`，第 1 页标题会显示为 **`Cokee`**（阶段 3 扩展共 7 槽位：静音模式、快门类型、电子前帘快门、无镜头释放快门、防闪烁拍摄、LIRO Creative Look、Hi+ Burst），支持在机内自由调整与覆盖保存。
-3. **常用热配置键速查**（完整 36 项说明见 [src/g4host_astra_config.h](src/g4host_astra_config.h) 与 [OPERATIONS_RUNBOOK.md](OPERATIONS_RUNBOOK.md)）：
+   - 打开 `MENU -> 我的菜单`，第 1 页标题会显示为 **`Cokee`**（原生融合 9 项：`ISO AUTO` 最小快门、`LIRO` 创意外观、SD 滤镜包、滤镜风格、`Hi+` 连拍、`YAP` 胶片颗粒、屏幕实时校色、屏幕色温微调、一键恢复默认），支持在机内自由调整与覆盖保存。
+3. **常用热配置键速查**（完整 37 项说明见 [src/g4host_astra_config.h](src/g4host_astra_config.h) 与 [OPERATIONS_RUNBOOK.md](OPERATIONS_RUNBOOK.md)）：
    - `efcs=1` / `silent_shutter=0/1` / `cont_hi_plus=0/1`：电子前帘快门、全局静音快门、8fps `Hi` 升级 11fps `Hi+`。
    - `creative_look_liro=1` / `yap_grain=0..5` / `creative_look_pp=1`：BIONZ X 4 管线 LIRO 硬件色彩引擎、五档 YAP 硬件颗粒与 PP 回退。
-   - `ui60_touch_opt=1` / `wake_orient_fix=1` / `wifi_5ghz_unlock=1`：60Hz PLL+单击直达触控、S1/S2 唤醒防盲拍与重力双写、5GHz Wi-Fi 频段与无线桥接。
-   - `usb_spoof_zv1m2=1` / `ble_spoof_u0=1`：Creators' App USB/BLE 机型配对伪装。
+   - `ui60_touch_opt=1` / `wake_orient_fix=1` / `wifi_5ghz_unlock=1`：60Hz PLL+单击直达触控、S1/S2 唤醒防盲拍（屏幕旋转已回退原厂透传）、5GHz Wi-Fi 频段与无线桥接。
+   - `usb_spoof_zv1m2=1` / `ble_spoof_u0=1` / `bt_debug=0/1`：Creators' App USB/BLE 伪装与蓝牙调试日志开关。
    - `battery_pct=1` / `lcd_cal_preset=0..5` / `lcd_cal_temp=-30..30`：真实电量百分比与机背 LCD 硬件校色。
    - `oobe_on_fresh_kv=1/0`：首次无 `g5_backup.kv` 时是否显示五代开机向导；另有 SD 卡 `/ASTRA/cfg/ASTRA_SAFE`（安全模式）与 `ASTRA_RESET`（复位 `fail_v2`）逃生开关。
 
