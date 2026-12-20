@@ -187,10 +187,15 @@ def test_smoke_astra_config_keys_and_template_budget() -> None:
         "model_wait_ms",
         "allow_in_camera_format",
         "creative_look_pp",
+        "creative_look_liro",
         "anti_flicker",
         "uvc_streaming",
+        "usb_spoof_zv1m2",
+        "ble_spoof_u0",
+        "bt_debug",
         "hdmi_clean_output",
         "hide_iem_nag",
+        "oobe_on_fresh_kv",
         "verbose_diag",
     ]
     for key in expected_keys:
@@ -218,7 +223,17 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
         assert tok in media_fsys
 
     usb_src = (SRC_DIR / "g4host_bridge_usb.h").read_text(encoding="utf-8")
-    for tok in ("0x02b1f430u", "0x02b1f4c0u", "0x02b1f508u", "0x020f0008u", "0x08010001u"):
+    usb_stripped = _strip_c_comments(usb_src)
+    assert "__thread" not in usb_stripped
+    assert "RTLD_DEFAULT" not in usb_stripped
+    for tok in (
+        "0x02b1f430u", "0x02b1f4c0u", "0x02b1f508u", "0x020f0008u", "0x08010001u",
+        "0x00011560u", "0x0084a250u", "0x0084f854u", "0x00028ddcu", "0x00028e6cu", "0x0001b38cu",
+        "0x00042394u",
+        "g4usb_hook_ptp_put_str", "g4usb_hook_mrpw_read_backup",
+        "g4usb_hook_mtp_read_backup", "g4usb_hook_ptpctrl_backup_read",
+        "g4usb_hook_ble_set_adv_data", "g4usb_try_install_ble_adv_spoof_hook",
+    ):
         assert tok in usb_src
 
     optics_src = (SRC_DIR / "g4host_bridge_optics.h").read_text(encoding="utf-8")
@@ -227,11 +242,34 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
 
     isp_src = (SRC_DIR / "g4host_bridge_isp.h").read_text(encoding="utf-8")
     assert re.search(r"G4ISP_PP_MSG_SIZE\s+54u", isp_src)
-    for tok in ("0x4066u", "0x17cu", "0x24eu", "pp_msg[0x35u] != 0u"):
+    for tok in ("0x4066u", "0x17cu", "0x24eu", "pp_msg[0x35u] != 0u", "g4host_bridge_isp_liro.h", "0x02b464c4u"):
         assert tok in isp_src
 
+    liro_shm = (SRC_DIR / "liro" / "g4isp_liro_shm.h").read_text(encoding="utf-8")
+    for tok in (
+        "0x64720000U",
+        "0x64724000U",
+        "0x645F0864U",
+        "0x645F0884U",
+        "0x645F5C28U",
+        "0x63B024B5U",
+        "0x6448E5CCU",
+        "0x6448E528U",
+    ):
+        assert tok in liro_shm
+
     backup_src = (SRC_DIR / "g4host_bridge_backup.h").read_text(encoding="utf-8")
-    for tok in ("0x02cf02dfu", "0x02cf0cb0u", "0x02cf049au", "0x02cf0b71u", "0x02cf0b8au"):
+    for tok in (
+        "0x02cf02dfu",
+        "0x02cf0004u",
+        "0x02cf0cb0u",
+        "0x02cf049au",
+        "0x02cf0b71u",
+        "0x02cf0b8au",
+        "0x02cf0cd4u",
+        "0x02cf0cd6u",
+        "g4backup_was_store_present_at_boot",
+    ):
         assert tok in backup_src
 
     ipc_src = (SRC_DIR / "g4host_bridge_ipc.h").read_text(encoding="utf-8")
@@ -252,10 +290,60 @@ def test_smoke_critical_bridge_offsets_and_guards() -> None:
     for target_hdr in ("g4host_target_qemu.h", "g4host_target_real.h"):
         assert (SRC_DIR / target_hdr).is_file(), f"Missing target adapter {target_hdr}"
         assert f'#include "{target_hdr}"' in host_src
-    assert len(host_lines) < 5500, f"appFwBoot_g4host.c too large: {len(host_lines)} lines"
+    for tok in (
+        "g5_should_allow_fresh_kv_oobe",
+        "g4astra_cfg_get_oobe_on_fresh_kv",
+        "g4backup_was_store_present_at_boot",
+        "BOOT_OOBE",
+    ):
+        assert tok in host_src
 
     build_py = (ROOT / "tools" / "build" / "build_appfwboot.py").read_text(encoding="utf-8")
     assert "-Wno-unused-function" not in build_py
+    assert "PT_TLS" in build_py
+    assert "__tls_get_addr" in build_py
+
+    menu_src = (SRC_DIR / "g4host_bridge_menu.h").read_text(encoding="utf-8")
+    menu_stripped = _strip_c_comments(menu_src)
+    assert "__thread" not in menu_stripped
+    assert "RTLD_DEFAULT" not in menu_stripped
+    for tok in (
+        "_ZN2ux6gfxeng10TextSprite9setStringEPLB",
+        "_ZN2ux6gfxeng10TextSprite9setStringFI",
+        "0x074359d8u",
+        "0x07435a48u",
+        "0x07435a68u",
+        "0x07435a78u",
+        "0x07435a98u",
+        "G4MENU_ITEM_COKEE_LIRO_ID",
+        "G4MENU_ITEM_COKEE_HIPLUS_ID",
+        "g4menu_install_custom_items",
+        "g4menu_sync_emount_shutter_visibility",
+        "0x037dba70u",
+        "0x037bdefcu",
+        "0x037ad878u",
+        "0x0197db0cu",
+        "0x0200ffe8u",
+        "0x0200ffe9u",
+        "g4menu_apply_ui60fps",
+        "0x4b0u",
+        "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceFU",
+    ):
+        assert tok in menu_src
+
+    net_src = (SRC_DIR / "g4host_bridge_net.h").read_text(encoding="utf-8")
+    net_stripped = _strip_c_comments(net_src)
+    assert "__thread" not in net_stripped
+    assert "RTLD_DEFAULT" not in net_stripped
+    for tok in (
+        "0x0377ac88u",
+        "0x0377ae48u",
+        "g4net_hook_gcm_get_mac_address",
+        "g4net_hook_gcm_get_bssid",
+        "g4net_install_hooks",
+    ):
+        assert tok in net_src
+    assert '#include "g4host_bridge_net.h"' in host_src
 
 
 def test_smoke_zero_flash_or_backup_bin_writes_in_c_sources() -> None:

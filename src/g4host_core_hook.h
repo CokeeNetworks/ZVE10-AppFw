@@ -32,6 +32,9 @@
 #include <link.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <elf.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -452,6 +455,154 @@ static inline uintptr_t g4hook_find_module_base(const char *name)
         pthread_mutex_unlock(&g4hook_mod_cache_lock);
     }
     return found;
+}
+
+/* 实时无缓存模块基址查询（用于 libOnDemandLoader 可卸载/重载的无线/蓝牙/PTP 动态库） */
+static inline uintptr_t g4hook_find_module_base_live(const char *name)
+{
+    if (!name || name[0] == '\0') {
+        return 0u;
+    }
+
+    char exe_copy[256];
+    pthread_mutex_lock(&g4hook_mod_cache_lock);
+    if (!g4hook_self_exe_loaded) {
+        ssize_t n = readlink("/proc/self/exe", g4hook_self_exe, sizeof(g4hook_self_exe) - 1u);
+        if (n > 0) {
+            g4hook_self_exe[n] = '\0';
+        } else {
+            g4hook_self_exe[0] = '\0';
+        }
+        g4hook_self_exe_loaded = 1;
+    }
+    memcpy(exe_copy, g4hook_self_exe, sizeof(exe_copy));
+    pthread_mutex_unlock(&g4hook_mod_cache_lock);
+
+    g4hook_dl_iter_ctx_t ctx;
+    ctx.query = name;
+    ctx.self_exe = exe_copy;
+    ctx.out_base = 0u;
+    (void)dl_iterate_phdr(g4hook_dl_phdr_cb, &ctx);
+
+    uintptr_t found = ctx.out_base;
+    if (found == 0u) {
+        found = g4hook_find_module_base_maps_fallback(name);
+    }
+    return found;
+}
+
+/* ========================================================================= */
+/* 运行时 ELF .rel.plt 动态 GOT 槽位解析器 (兼容 FW 2.01 / FW 2.03 偏移差异)  */
+/* ========================================================================= */
+
+static inline uintptr_t g4hook_find_got_offset(uintptr_t mod_base, const char *sym_name)
+{
+#if defined(__linux__)
+    if (mod_base < 0x10000u || sym_name == NULL || sym_name[0] == '\0') {
+        return 0u;
+    }
+    const ElfW(Ehdr) *ehdr = (const ElfW(Ehdr) *)mod_base;
+    if (ehdr->e_ident[EI_MAG0] != ELFMAG0 ||
+        ehdr->e_ident[EI_MAG1] != ELFMAG1 ||
+        ehdr->e_ident[EI_MAG2] != ELFMAG2 ||
+        ehdr->e_ident[EI_MAG3] != ELFMAG3 ||
+        ehdr->e_phnum == 0u || ehdr->e_phnum > 64u ||
+        ehdr->e_phentsize < sizeof(ElfW(Phdr))) {
+        return 0u;
+    }
+    const uint8_t *ph_base = (const uint8_t *)(mod_base + (uintptr_t)ehdr->e_phoff);
+    uintptr_t min_vaddr = (uintptr_t)-1;
+    const ElfW(Dyn) *dyn = NULL;
+    for (uint32_t i = 0u; i < (uint32_t)ehdr->e_phnum; ++i) {
+        const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(ph_base + (size_t)i * ehdr->e_phentsize);
+        if (ph->p_type == PT_LOAD) {
+            if ((uintptr_t)ph->p_vaddr < min_vaddr) {
+                min_vaddr = (uintptr_t)ph->p_vaddr;
+            }
+        } else if (ph->p_type == PT_DYNAMIC) {
+            dyn = (const ElfW(Dyn) *)ph;
+        }
+    }
+    if (min_vaddr == (uintptr_t)-1 || dyn == NULL) {
+        return 0u;
+    }
+    const ElfW(Phdr) *dyn_ph = (const ElfW(Phdr) *)dyn;
+    uintptr_t load_bias = mod_base - min_vaddr;
+    const ElfW(Dyn) *dyn_arr = (const ElfW(Dyn) *)(load_bias + (uintptr_t)dyn_ph->p_vaddr);
+    size_t dyn_cnt = (size_t)(dyn_ph->p_memsz / sizeof(ElfW(Dyn)));
+    if (dyn_cnt == 0u || dyn_cnt > 1024u) {
+        return 0u;
+    }
+
+    uintptr_t strtab_p = 0u;
+    uintptr_t symtab_p = 0u;
+    uintptr_t jmprel_p = 0u;
+    size_t    jmprel_sz = 0u;
+    uintptr_t pltrel_type = DT_REL;
+    for (size_t i = 0u; i < dyn_cnt; ++i) {
+        if (dyn_arr[i].d_tag == DT_NULL) {
+            break;
+        }
+        switch (dyn_arr[i].d_tag) {
+        case DT_STRTAB:   strtab_p = (uintptr_t)dyn_arr[i].d_un.d_ptr; break;
+        case DT_SYMTAB:   symtab_p = (uintptr_t)dyn_arr[i].d_un.d_ptr; break;
+        case DT_JMPREL:   jmprel_p = (uintptr_t)dyn_arr[i].d_un.d_ptr; break;
+        case DT_PLTRELSZ: jmprel_sz = (size_t)dyn_arr[i].d_un.d_val; break;
+        case DT_PLTREL:   pltrel_type = (uintptr_t)dyn_arr[i].d_un.d_val; break;
+        default: break;
+        }
+    }
+    if (strtab_p == 0u || symtab_p == 0u || jmprel_p == 0u || jmprel_sz == 0u) {
+        return 0u;
+    }
+    /* glibc 动态链接器可能已将 d_ptr 重定位为运行时 VA，也可能是未重定位偏移 */
+    if (strtab_p < mod_base) strtab_p += load_bias;
+    if (symtab_p < mod_base) symtab_p += load_bias;
+    if (jmprel_p < mod_base) jmprel_p += load_bias;
+
+    const char *strtab = (const char *)strtab_p;
+    const ElfW(Sym) *symtab = (const ElfW(Sym) *)symtab_p;
+    if (pltrel_type == DT_RELA) {
+        size_t n = jmprel_sz / sizeof(ElfW(Rela));
+        const ElfW(Rela) *rels = (const ElfW(Rela) *)jmprel_p;
+        for (size_t i = 0u; i < n; ++i) {
+            uint32_t si = (uint32_t)ELF32_R_SYM(rels[i].r_info);
+            if (si == 0u) continue;
+            const char *sname = strtab + symtab[si].st_name;
+            if (sname != NULL && strcmp(sname, sym_name) == 0) {
+                return (uintptr_t)rels[i].r_offset - min_vaddr;
+            }
+        }
+    } else {
+        size_t n = jmprel_sz / sizeof(ElfW(Rel));
+        const ElfW(Rel) *rels = (const ElfW(Rel) *)jmprel_p;
+        for (size_t i = 0u; i < n; ++i) {
+            uint32_t si = (uint32_t)ELF32_R_SYM(rels[i].r_info);
+            if (si == 0u) continue;
+            const char *sname = strtab + symtab[si].st_name;
+            if (sname != NULL && strcmp(sname, sym_name) == 0) {
+                return (uintptr_t)rels[i].r_offset - min_vaddr;
+            }
+        }
+    }
+    return 0u;
+#else
+    (void)mod_base;
+    (void)sym_name;
+    return 0u;
+#endif
+}
+
+static inline uintptr_t g4hook_resolve_got_or_fallback(
+    uintptr_t mod_base, const char *sym_name, uintptr_t fallback_off, int mock_mode)
+{
+    if (!mock_mode && mod_base >= 0x10000u && sym_name != NULL && sym_name[0] != '\0') {
+        uintptr_t dyn = g4hook_find_got_offset(mod_base, sym_name);
+        if (dyn != 0u) {
+            return dyn;
+        }
+    }
+    return fallback_off;
 }
 
 /* ========================================================================= */

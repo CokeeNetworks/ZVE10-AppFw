@@ -40,6 +40,7 @@ typedef struct {
     uint8_t  val_4099_before;
     uint8_t  val_4099_after;
     uint16_t pid_40e3;
+    uint8_t  val_40e3_before;
     uint8_t  val_40e3;
     uint16_t pid_4105;
     uint8_t  val_4105;
@@ -49,7 +50,34 @@ typedef struct {
     uint8_t  val_40a2;
     uint8_t  val_40a3;
     uint8_t  val_4116;
+    uint8_t  target_is_movie;
+    uint8_t  val_40de_before;
+    uint8_t  val_40de_after;
 } g5_4074_fix_info_t;
+
+/* 四代 libObj.so (+0x00b15950 SetFrontEShutterModeForLiro) 实证极性：0=ON(0x02b4), 1=OFF(0x02b5) */
+static inline uint8_t g5_ipc_efcs_wire_val(uint8_t efcs_on)
+{
+    return (efcs_on != 0u) ? 0u : 1u;
+}
+
+/* 合成四代 AV-CAM 快门硬件三元组 (0x4105, 0x4099, 0x40e3) */
+static inline void g5_ipc_shutter_hw_triplet(
+    uint8_t efcs_on, uint8_t want_silent, uint8_t g5_4105_val,
+    uint8_t *out_4105, uint8_t *out_4099, uint8_t *out_40e3)
+{
+    uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
+    if (want_silent != 0u || g5_4105_val == 2u) {
+        w05 = 2u; w99 = 0u; we3 = 1u;
+    } else if (efcs_on != 0u) {
+        w05 = 1u; w99 = 0u; we3 = 0u;
+    } else {
+        w05 = 0u; w99 = 1u; we3 = 0u;
+    }
+    if (out_4105) *out_4105 = w05;
+    if (out_4099) *out_4099 = w99;
+    if (out_40e3) *out_40e3 = we3;
+}
 
 /* PID 0x4074 跨代包原地改写 (兼容 osal_msg_size 池桶尺寸 sz >= 0x704):
  *   1) 补齐四代 0x4085 (SET_NO_LENS_RELEASE_MODE)=1 @+0x304，解锁手动镜头快门 (保持 0x40b8 @+0x3f1 为 0);
@@ -72,7 +100,13 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
     if (g5_ipc_u16le(&buf[0x63cu + 2u]) == 0x4131u) {
         return 0;
     }
+    /* 直接读取 0x4074 载荷内 fixed[0x0d4] (0=拍照, 1=视频) 原子锁定目标态，防止切模式竞态留存 0x40de */
+    uint8_t is_movie = (buf[0x0d4u] == 1u) ? 1u : 0u;
+    uint16_t pid_4105_tag = g5_ipc_u16le(&buf[0x567u + 2u]);
+    uint8_t g5_4105_raw = (pid_4105_tag == 0x4105u) ? buf[0x56fu] : 0u;
     if (info != NULL) {
+        info->target_is_movie = is_movie;
+        info->val_40de_before = buf[0x488u];
         info->pid_4099_before = g5_ipc_u16le(&buf[0x329u + 2u]);
         info->val_4099_before = buf[0x331u];
         info->val_40a1 = buf[0x369u];
@@ -80,15 +114,31 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
         info->val_40a3 = buf[0x37bu];
         info->val_4116 = buf[0x5e0u];
         info->pid_40e3 = g5_ipc_u16le(&buf[0x4b0u + 2u]);
+        info->val_40e3_before = buf[0x4b8u];
         info->val_40e3 = buf[0x4b8u];
-        info->pid_4105 = g5_ipc_u16le(&buf[0x567u + 2u]);
+        info->pid_4105 = pid_4105_tag;
         info->val_4105 = buf[0x56fu];
     }
-    /* 可选：强制 0x40e3 (SET_SILENT_SHUTTER_MODE)=1，走全电子快门（电子后帘）。 */
-    if (want_silent != 0u) {
-        buf[0x4b8u] = 1u;
+    if (!is_movie && g5_ipc_u16le(&buf[0x482u]) == 0x40deu) {
+        buf[0x488u] = 0u;
+    }
+    if (info != NULL) {
+        info->val_40de_after = buf[0x488u];
+    }
+    uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
+    (void)g5_4105_raw;
+    /* 不透传 ZV-1M2 原生包默认的 g5_4105_raw==2，由 want_silent 统一决定全电子静音分支 */
+    g5_ipc_shutter_hw_triplet(want_efcs, want_silent, 0u, &w05, &w99, &we3);
+    if (g5_ipc_u16le(&buf[0x4b0u + 2u]) == 0x40e3u) {
+        buf[0x4b8u] = we3;
         if (info != NULL) {
-            info->val_40e3 = 1u;
+            info->val_40e3 = we3;
+        }
+    }
+    if (pid_4105_tag == 0x4105u) {
+        buf[0x56fu] = w05;
+        if (info != NULL) {
+            info->val_4105 = w05;
         }
     }
     if (buf[0x304u] == 0u && buf[0x306u] == 0u && buf[0x307u] == 0u) {
@@ -102,15 +152,15 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
             info->nolens_filled = 1;
         }
     }
-    /* 补齐/覆写四代 0x4099 (SET_FRONT_ESHUTTER) @+0x329 (9B): 默认开启电子前帘(1)避免机械双响，存在 EFCS_OFF_PATH 时置 0 */
+    /* 补齐/覆写四代 0x4099 (SET_FRONT_ESHUTTER) @+0x329 (9B): 真值表 w99 (0=EFCS ON/静音, 1=双帘机械) */
     buf[0x329u] = 5u;
     buf[0x32au] = 0u;
     buf[0x32bu] = 0x99u;
     buf[0x32cu] = 0x40u;
     memcpy(&buf[0x32du], &buf[4], 4u);
-    buf[0x331u] = want_efcs;
+    buf[0x331u] = w99;
     if (info != NULL) {
-        info->val_4099_after = want_efcs;
+        info->val_4099_after = w99;
     }
     memmove(buf + 0x63cu, buf + 0x63du, 0x63u);
     memset(buf + 0x69fu, 0, 0x704u - 0x69fu);
@@ -212,7 +262,7 @@ static inline int g5_sanitize_pid_4049_nolens_lock(uint8_t *buf, uint32_t sz, ui
     return 1;
 }
 
-/* 规范化 NID 0x2040 (NID_GAIN): 越界 gain_idx 钳位至 [0x07, 0x2f] 且清零 mode_flag */
+/* 规范化 NID 0x2040 (NID_GAIN): 越界 gain_idx 钳位至 [0x07, 0x2f]；仅非法 mode_flag (>1) 时归零 */
 static inline int g5_normalize_nid_2040_gain_inplace(
     uint8_t *buf, uint32_t sz,
     uint8_t *out_raw_idx, uint8_t *out_raw_flag, uint8_t *out_norm_idx)
@@ -225,12 +275,12 @@ static inline int g5_normalize_nid_2040_gain_inplace(
     }
     uint8_t raw_idx = buf[8];
     uint8_t raw_flag = buf[9];
-    if (raw_idx >= 0x07u && raw_idx <= 0x2fu && raw_flag == 0u) {
+    if (raw_idx >= 0x07u && raw_idx <= 0x2fu && raw_flag <= 1u) {
         return 0;
     }
     uint8_t norm_idx = (raw_idx < 0x07u) ? 0x07u : ((raw_idx > 0x2fu) ? 0x2fu : raw_idx);
     buf[8] = norm_idx;
-    buf[9] = 0u;
+    buf[9] = (raw_flag <= 1u) ? raw_flag : 0u;
     if (out_raw_idx != NULL)  *out_raw_idx  = raw_idx;
     if (out_raw_flag != NULL) *out_raw_flag = raw_flag;
     if (out_norm_idx != NULL) *out_norm_idx = norm_idx;
@@ -275,7 +325,7 @@ static inline int g5_sanitize_pid_401b_cap_mode_inplace(
     uint8_t orig_spd = buf[9];
     uint8_t new_cap  = orig_cap;
     uint8_t new_spd  = orig_spd;
-    if (new_cap == 0x21u) {
+    if (new_cap == 0x21u || new_cap == 0x1au) {
         new_cap = 0x01u;
     }
     if (map_hi_to_hi_plus != 0 && new_cap == 0x01u && new_spd == 0u) {
@@ -365,6 +415,22 @@ static inline uint32_t g5_nid_1006_record_burst(
         st->peak_per_sec = st->win_cnt;
     }
     return st->peak_per_sec;
+}
+
+/* 独立 PID 0x412e 跨代清洗：五代发 10B（末尾多 1B），四代仅收 9B */
+static inline int g5_sanitize_pid_412e_inplace(uint8_t *buf, uint32_t sz, uint32_t *out_new_sz)
+{
+    if (buf == NULL || sz < 10u) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x412eu) {
+        return 0;
+    }
+    buf[9] = 0u;
+    if (out_new_sz != NULL) {
+        *out_new_sz = 9u;
+    }
+    return 1;
 }
 
 #ifdef __cplusplus

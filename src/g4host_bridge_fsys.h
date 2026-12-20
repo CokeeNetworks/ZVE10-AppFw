@@ -371,6 +371,8 @@ static inline int g4media_resolve_beep_sound_path(const char *orig_path,
             fb_name = "Dslr_Emnt_T_On.bin";
         } else if (strcmp(base, "Dsc_Shutdown.bin") == 0) {
             fb_name = "Dslr_Emnt_T_Off.bin";
+        } else if (strcmp(base, "20fps_KaSha.bin") == 0) {
+            fb_name = "Dslr_Emnt_10FPS_Kasha.bin";
         }
         if (fb_name != NULL) {
             int n2 = snprintf(cand2, cand2_cap, "%s%s", prefix, fb_name);
@@ -734,16 +736,23 @@ static int g4media_c_fsys_write_and_flush(uint32_t fd, const void *buf, uint32_t
 }
 
 /* 四代 libInfraFsys.so 缺失的 6 个五代 Fsys_* 符号适配器 */
-static int g4media_c_fsys_lock(const char *path, uint32_t mode)
+static int g4media_c_fsys_lock(void *fd, uint32_t mode)
 {
-    if (!g4media_is_plausible_cstr(path)) {
+    if (fd == NULL) {
         return (int)0x80000030u;
     }
-    if (path[1] == ':' && !g4media_is_drive_mounted_in_g4((uint8_t)path[0])) {
-        return (int)0x80010002u;
+    const char *maybe_path = (const char *)fd;
+    if (g4media_is_plausible_cstr(maybe_path)) {
+        if (maybe_path[1] == ':' && !g4media_is_drive_mounted_in_g4((uint8_t)maybe_path[0])) {
+            return (int)0x80010002u;
+        }
+        if (g4media_cfys_take_log_slot(0)) {
+            logf_("G4_MEDIA_CFYS: Fsys_Lock('%s', mode=0x%x) -> 0", maybe_path, mode);
+        }
+        return 0;
     }
     if (g4media_cfys_take_log_slot(0)) {
-        logf_("G4_MEDIA_CFYS: Fsys_Lock('%s', mode=0x%x) -> 0", path, mode);
+        logf_("G4_MEDIA_CFYS: Fsys_Lock(fd=%p, mode=0x%x) -> 0", fd, mode);
     }
     return 0;
 }
@@ -864,6 +873,34 @@ static int g4media_c_fsys_format_v2(uint8_t drv_letter, uint32_t opt)
     logf_("G4_MEDIA_CFYS: FormatV2(drv='%c', opt=%u) -> rc=0x%x",
           (int)drv_letter, opt, (unsigned)rc);
     return rc;
+}
+
+typedef void (*g4fsys_mcmn_log_str_fn_t)(uint32_t cat, uint32_t sub, uint32_t code, const char *str);
+static g4fsys_mcmn_log_str_fn_t g4fsys_orig_mcmn_log_str = NULL;
+
+/* 四代 mcmn_log_record_string(+0x1ccd4) 对第4参执行定长 44B memcpy，页面尾短字符串需安全转储防 SIGSEGV */
+static inline void g4fsys_copy_safe_log_str(const char *str, char out64[64])
+{
+    memset(out64, 0, 64u);
+#if UINTPTR_MAX == 0xffffffffu
+    int ptr_ok = (str != NULL && (uintptr_t)str >= 0x10000u && (uintptr_t)str < 0xc0000000u);
+#else
+    int ptr_ok = (str != NULL);
+#endif
+    if (ptr_ok) {
+        for (size_t i = 0u; i < 44u && str[i] != '\0'; ++i) {
+            out64[i] = str[i];
+        }
+    }
+}
+
+static void g4fsys_wrap_mcmn_log_str(uint32_t cat, uint32_t sub, uint32_t code, const char *str)
+{
+    char safe[64];
+    g4fsys_copy_safe_log_str(str, safe);
+    if (g4fsys_orig_mcmn_log_str != NULL) {
+        g4fsys_orig_mcmn_log_str(cat, sub, code, safe);
+    }
 }
 
 #ifdef __cplusplus

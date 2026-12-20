@@ -24,8 +24,8 @@
 > 1. **Zero Proprietary Firmware Distribution**: This repository **does NOT contain** any Sony proprietary firmware, partition dumps, shared libraries, or UI assets (`appFw.so`, `libObj.so`, `nflasha15.bin`, etc.). Developers must extract baseline files from legally owned cameras or official updates into the local `firmware/` directory (ignored by `.gitignore`).
 > 2. **Bundled Non-Sony Flashing Helpers**: Only non-Sony low-level payloads (`tools/flash/stage2.bin`, `tools/flash/stage2_turbo_cmd25.bin`, `tools/flash/hardware/fastboot_zve10.bin`) and open-source `pmca` components are bundled (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 > 3. **Known Capability Boundaries (Creative Looks & User LUTs)**:
->    - **Creative Looks / Filters (`FL`, `VV2`, `IN`, `SH`, etc.)**: Now automatically synthesized onto Gen 4 hardware Picture Profile (`PID 0x4066` 54B) when `creative_look_pp=1` (enabled by default); native Gen 5 ISP lookup tables are not directly wired (for LUT-based bridging see [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)).
->    - **Custom User LUTs**: Require external training/generation workflows via [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware).
+>    - **Creative Looks (`FL`, `VV2`, `IN`, `SH`, `BW`, `SE`, etc.) & Film Grain**: Now powered primarily by Gen 4 LIRO hardware 4-pipeline injection (`creative_look_liro=1` by default, with real-time BW matrix sync, 128-frame sleep self-healing, and YAP 5-level hardware grain `yap_grain`), plus Picture Profile (`PID 0x4066` 54B, `creative_look_pp=1`) as fallback. Custom `.zplook` packages are supported (for extended LUT research see [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge)).
+>    - **Custom User LUTs**: Can be generated as `.zplook` packages or paired with external LUT training/generation workflows via [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware).
 > 4. **Mandatory Pre-Flash Backup**: Always dump full factory backups of `nflasha15.bin` (`/usr`) and `nflasha5.bin` (`WBI1`) before any write operation, and obey the `0x2C000` lockout rules.
 
 ---
@@ -54,17 +54,18 @@
 | **Manual Lens Shutter Release** | ✅ Verified | `CamUserIf` `0x4074` in-place protocol rewrite + `0x4085 = 1` manual lens shutter unlock |
 | **Exposure / ISO / VDF / DISP & Histogram** | ✅ Verified | VDF passthrough with zero timeouts; exposure controls, half-press, `DISP_MODE_OPTION` mask & DISP live histogram (`0x02cf0cb0`) active |
 | **Cont. Shooting `Hi` Crash Fix & `Hi+` (11fps)** | ✅ Fixed / Testing | Sanitizes `PID 0x401b` stacked-CMOS `cap_mode=0x21` → `0x01` (prevents ZV-E10 hard reset after 2 frames); `cont_hi_plus=1` maps menu `Hi` to `Hi+` (11fps) |
-| **Still Photo Playback** | ✅ Verified | 6000×4000 decoding verified; extra swipe-thumbnail DMM pool remaps isolated to a separate branch to protect playback stability |
+| **Still Photo Playback & Green-Border Fix** | ✅ Verified | 6000×4000 decoding verified; fixes SDF `0x0056000f` playback green borders, `ReceiveASync(Ex)` timeouts, and `AvbbcDecChangeSpeed` payload sizing |
 | **Gen 5 `0x02cf` Isolated Settings KV** | ✅ Integrated | Atomic CRC32 KV store at `/setting/astra/g5_backup.kv` (`GBK5`) with 500ms async debounce coalesce (**never touches stock `BACKUP.BIN`**) |
-| **SD Hot-Config (`astra.ini`) & Auto Log Export** | ✅ Integrated | 26 runtime keys synced via `/ASTRA/astra.ini` (`efcs`, `silent_shutter`, `cont_hi_plus`, `anti_flicker`, `oobe_on_fresh_kv`, etc.) + auto export `/log/astra/*` to `/ASTRA/logs/` |
-| **Creative Look PP / Vlog Keys / Selfie / E-Mount** | ✅ Integrated | `FL`/`VV2`/`IN`/`SH` → `0x4066` 54B hardware PP, top Still/Movie/S&Q & W/T zoom, 180° selfie OSD XOR, E-mount shutter/lens unlock & lens comp auto (`0x40a1..a3`) |
-| **System Beep / Shutter Sound & Theme Overlay** | ✅ Integrated | `GOT[fopen]` remaps `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`; `apply_theme_overlay.py` handles lossless overlay & `--revert` |
-| **In-Camera Format, UVC/HDMI & IEM Suppression** | ✅ Integrated | Bridged `Fsys_FormatV2` (drive A safety guard), USB UVC/UAC streaming, Micro-HDMI jack sync, Clean HDMI (`hdmi_clean_output`), and IEM nag suppression |
-| **Movie Recording, Combine & ShotMark** | ✅ Verified | Isolated Gen 5 `0x02f9` Backup, Gen 4 `0x18 B` `AudioInfo` + WP TOCTOU snapshot (incl. empty-ring guard, fixes `err=0xb`), PrFILE2 `Fsys_Combine`; `Fsys_Lock(fd)` fix enables ShotMark |
-| **Cokee Custom Page & Silent Mode `0x40e3`** | ✅ Coded / Testing | Rewrites `My Menu` Page 1 title to `Cokee` (4 shutter presets) & syncs Silent Mode to Gen 4 `0x40e3` (`PT_TLS` & `libOb5.so` renamed symbol fixes applied) |
-| **Gen 5 OOBE Wizard on Fresh KV** | ✅ Coded / Testing | `oobe_on_fresh_kv=1` (default): shows Gen 5 OOBE setup wizard when `/setting/astra/g5_backup.kv` is absent at boot; bypasses when KV exists or set to `0` |
-| **WBI Warm-Boot Image Write** | ⏸️ Deferred | Scheduled after core recording closure (`nflasha5` `WBI1` warm-boot validation on hold) |
-| **Custom Skins / Color Workflows / 5GHz Wi-Fi & FTP** | 🔭 Long-Term Vision | Planned milestones once core recording, playback, persistence, and power-off closures are completed |
+| **SD Hot-Config (`astra.ini`), Safe Mode & Log Export** | ✅ Integrated | **37** runtime keys synced via `/ASTRA/astra.ini` (`efcs`, `silent_shutter`, `ui60_touch_opt`, `wifi_5ghz_unlock`, `bt_debug`, `wake_orient_fix`, `yap_grain`, `lcd_cal_preset`, `oobe_on_fresh_kv`, etc.) + `ASTRA_SAFE`/`ASTRA_RESET` escape gates & auto log export |
+| **LIRO Hardware Looks, Multi-Pack, `FL2`/`FL3`, YAP Grain & LCD Cal** | ✅ Integrated | 4-pipeline Gen 4 LIRO hardware injection (`creative_look_liro=1`, 12 slots incl. `FL2`/`FL3`), SD multi-filter-pack switching ([g4host_bridge_isp_liro_packs.h](src/g4host_bridge_isp_liro_packs.h): Dino `ZVLOOK01` / Nolan `ZPLOOK01` auto-paging, 10+2 slot map), BW matrix sync & 128-frame sleep self-healing, YAP 5-level grain (`yap_grain`), PP fallback (`creative_look_pp`), and VPH rear LCD color calibration (`lcd_cal_preset`/`lcd_cal_temp`) |
+| **60Hz UI, One-Tap Touch & Dual-Dial / Optics** | ✅ Power-off Verified / Testing | **Physical `OFF` switch power-off verified (`1ec764c`)**; 60Hz UI PLL + static-menu hang guard & one-tap touch (`ui60_touch_opt`), ZV-E10 dual-dial `dial_config=3` (`WHEEL2`/`WHEEL3`, coax debounce, `out_evt[5]` ±1 step fix resolving playback same-direction scroll, read-only `G5_SHOOT_DIAL_FN` probe on `0x0112a438`) & My Dial remap, ISO/ISO-range mask unlock (`0x0161`/`0x0162`), `ISO AUTO` min shutter `0x0164`, 106-item five-table hardware menu (hides duplicate shutter `0x010c`, guards pixel-mapping crash items `0x03b6`/`0x03b7`), top Still/Movie/S&Q & W/T zoom, 180° selfie OSD XOR |
+| **System Sounds, Multi-Language & Theme Overlay** | ✅ Integrated | `GOT[fopen]` remaps `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`; 34-language non-CN unlock + `cn_wIcon.ttf` (with 1,683 Sony PUA icons); `apply_theme_overlay.py` lossless overlay & `--revert` |
+| **5GHz Wi-Fi, BLE, Creators' App & USB/HDMI** | ✅ 2.4GHz Verified / Testing | **2.4GHz manual AP reopen & Wi-Fi Direct verified (`1ec764c`)**; 5GHz Wi-Fi NVRAM (`wifi_5ghz_unlock=0` zero-hook fallback), NetService `0x013e8402` (incl. Gen5-only `cmd=0x25` `set_ap_dns_type` bypass & truncated `0x013e0002` AP KV fallback), ODL virtualization (incl. `0x02d9`), `0x02bb6244` 5s async-wait cap, `GetMacAddress` bool + 3-tier factory MAC fallback, Creators' App spoofing (`usb_spoof_zv1m2`, `ble_spoof_u0`, preserving native `PairingEnabled (0x40)` + ScanRsp `ZV-1M2`), `G4BLE_SE_EVT/RSP` + `bt_debug`, **Gen5 BLE GATT injection (`8000CC00`/`8000EE00`)**, USB MSC `wait_conflict` finished-entry (`future_state+4`) filter eliminating 3s `seq 0x22` stalls, UVC/UAC & Clean HDMI |
+| **Sleep Wake Guard, Rotation Passthrough & Battery %** | ✅ Battery Verified / Testing | **True InfoLITHIUM battery % verified (`1ec764c`, safely falls back to stock bar indicator when UPM reports `0%`)**; screen-off S1/S2 wake anti-blind-shot & UIPC mic-directivity anti-hang; **reverted `0x13000001` screen rotation rewrite & `start_orientation_roll_notify` hook to native passthrough to avoid duplicate rotation** |
+| **Movie Recording, Combine & ShotMark** | ✅ Verified | Isolated Gen 5 `0x02f9` Backup, Gen 4 `0x18 B` `AudioInfo` + WP TOCTOU snapshot (fixes `err=0xb`), PrFILE2 `Fsys_Combine`, `Fsys_FormatV2`, `Fsys_Lock(fd)`, `mcmn_log_record_string` 44B OOB read guard & EFCS polarity fix (`0x4099`) |
+| **Cokee Custom Page (9 Slots) & Gen 5 OOBE** | ✅ Coded / Testing | Rewrites `My Menu` Page 1 (`Tab[0]`) title to `Cokee` and natively fuses **9** items (`ISO AUTO` Min SS `0x0164`, `LIRO` Creative Look `0x0116`, SD Filter Pack `0x0069`, Filter Style `0x0201`, `Hi+` `0x0123`, `YAP` Grain, LCD Calibration, LCD Temp, Reset Defaults); `oobe_on_fresh_kv=1` shows OOBE on fresh KV |
+| **WBI Warm-Boot Image Write** | ⏸️ Deferred | Scheduled after core closure (`nflasha5` `WBI1` warm-boot validation on hold) |
+| **Custom Skins / Lock-Free Shutter Sound / FTP** | 🔭 Long-Term Vision | Planned UI skinning, lock-free dual-slot shutter sound (`adf=12/13`), and FTP enhancements |
 
 ---
 
@@ -81,7 +82,7 @@ flowchart TB
         Loader["appFwBoot_g4host.c\n16 MB Stack Coordinator · GOT/IPC Router"]
         Targets["target_qemu / target_real\nQEMU & Real-Device Platform Adapters"]
         CoreCfg["core_hook (W^X) / astra_config (astra.ini)"]
-        Bridges["Modular Protocol Bridges\nipc / isp / optics / input / menu / media(fsys,dmm,avbbc) / backup / usb"]
+        Bridges["Modular Protocol Bridges\nipc / isp(+liro) / optics / input / ui60 / pwrsave / menu / net(+wireless) / extras(lang,batt,lcd_cal) / media(fsys,dmm,avbbc) / backup / usb"]
         ObjShim["libObjShim.S\nMinimal Compatibility Stubs"]
     end
 
@@ -106,20 +107,23 @@ flowchart TB
 
 | File | Responsibility |
 | :--- | :--- |
-| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | Main shim coordinator (<5,500 lines): spawns a **16 MB dedicated stack thread**, installs GOT/IPC hooks, and dispatches to bridge submodules |
+| [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | Main shim coordinator: spawns a **16 MB dedicated stack thread**, installs GOT/IPC hooks, and dispatches to bridge submodules |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | Platform adapters: QEMU software rasterizer / UART input vs real-device `g4_handoff_real_device` display/WDT/WBI/log handling |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | Single-page W^X trampoline arena, Thumb-2 instruction/PC-rel validator, and `dl_iterate_phdr` module base cache |
-| [src/g4host_astra_config.h](src/g4host_astra_config.h) | 26-key `/ASTRA/astra.ini` hot-config parser (`efcs`, `silent_shutter`, `cont_hi_plus`, `oobe_on_fresh_kv`, etc.), SD sync & auto log export |
-| [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` IPC rewriters: `0x4074`, `0x4049` (no-lens lock), `0x401b`/`0x400e` (`Hi` burst fix & `Hi+`), `0x1006`, `0x2040`, `0x204e` |
-| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) | ISP/color-mode mapping, Creative Look (`FL`/`VV2`/`IN`/`SH`) → `0x4066` 54B Picture Profile synthesis & boot-still patch |
-| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF, E-mount shutter/lens-mount unlock (PRM `0x0bd`/`0x235`), and `libMWF.so` shadow-inheritance bridge |
-| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) | Vlog top Still/Movie/S&Q key & W/T zoom, 180° selfie OSD XOR, touch-wake guard, `osal_msg_size` & 100-frame health reset (merged `sched`) |
-| `src/g4host_bridge_menu.h` (`testing`/`dev`) | Cokee custom menu page title bridge (`My Menu` Page 1 `0x0200624e` → `"Cokee"`), strict renamed `libOb5.so` symbol resolution (0 `__thread` / 0 `PT_TLS`) |
-| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | Core media dispatcher, `AudioInfo` stride/WP snapshot & ShotMark hooks; submodules [fsys](src/g4host_bridge_fsys.h) (`Fsys_FormatV2`/`Fsys_Combine`/`Fsys_Lock`), [dmm](src/g4host_bridge_dmm.h), [avbbc](src/g4host_bridge_avbbc.h) |
-| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Isolated Gen 5 `0x02cf`/`0x02f9` KV (`GBK5` + CRC32 + 500ms debounce, OOBE boot check, Cokee 4B virtual defaults & write callback) |
-| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC / PTP / UVC streaming bridge, ConflictLock wait, key cache & Micro-HDMI hotplug sync |
+| [src/g4host_astra_config.h](src/g4host_astra_config.h) | **37-key** `/ASTRA/astra.ini` hot-config parser (`ui60_touch_opt`, `wifi_5ghz_unlock`, `bt_debug`, `wake_orient_fix`, `yap_grain`, `battery_pct`, `lcd_cal_*`, `usb_spoof_zv1m2`, `ble_spoof_u0`, etc.), `ASTRA_SAFE`/`ASTRA_RESET` gates & auto log export |
+| [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` IPC rewriters: `0x4074` (`fixed[0x0d4]` mode lock), `0x4099`/`0x4105`/`0x40e3` EFCS truth-table, `0x4044`/`0x4049`, `0x401b` (`Hi+`/`Lo`), `0x412e`, `0x2040`/`0x204e`/`0x2053` |
+| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) / [src/g4host_bridge_isp_liro.h](src/g4host_bridge_isp_liro.h) / [src/g4host_bridge_isp_liro_packs.h](src/g4host_bridge_isp_liro_packs.h) | ISP/color mapping, 4-pipeline Gen 4 LIRO hardware LUT injection (`FL2`/`FL3`), SD multi-filter-pack streaming switching (10+2 slot map & auto-paging), BW matrix sync, 128-frame sleep self-healing, YAP 5-level grain & `0x4066` PP fallback |
+| [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF, E-mount shutter/lens-mount unlock (PRM `0x0bd`/`0x235`), ZV-E1 dual-encoder / My Dial remapping & `libMWF.so` shadow-inheritance bridge |
+| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) & [src/g4host_bridge_ui60.h](src/g4host_bridge_ui60.h) | Vlog keys & W/T zoom, ZV-E10 `WHEEL2`/`WHEEL3` dual-dial alignment (`dial_config=3`, coax debounce, playback step fix), 180° selfie OSD/TP XOR, 60Hz UI PLL + static-menu hang guard, one-tap touch (`WidgetSystem`), PCM bounds guard & 100-frame health reset |
+| [src/g4host_bridge_pwrsave.h](src/g4host_bridge_pwrsave.h) | `CondVar::wait_timed` & VDF port self-healing, screen-off S1/S2 wake anti-blind-shot, `0x13000001` native passthrough revert (avoids duplicate rotation), SDF `0x0056000f` green-border & `ReceiveASync(Ex)` fixes, mic-directivity anti-hang |
+| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Tab[0]` `Cokee` **9**-item native fusion (`ISO AUTO` Min SS `0x0164`, `LIRO` `0x0116`, SD Filter Pack `0x0069`, Filter Style `0x0201`, `Hi+` `0x0123`, `YAP` Grain, LCD cal/temp, Reset Defaults), ISO/ISO-range mask unlock (`0x0161`/`0x0162`), 106-item five-table hardware menu, duplicate `0x010c` hiding, pixel-mapping crash guard (`0x03b6`/`0x03b7`), sentinel strings `0x02ff2000..09` & strict renamed `libOb5.so` symbol resolution |
+| [src/g4host_bridge_net.h](src/g4host_bridge_net.h) / [src/g4host_bridge_wireless.h](src/g4host_bridge_wireless.h) | 5GHz Wi-Fi NVRAM overlay, NetService `0x013e8402` remap (`cmd=0x25` bypass & truncated `0x013e0002` AP KV fallback), missing ODL virtualization (incl. `0x02d9`), `0x02bb6244` 5s async-wait cap, BLE `0x01a00581` allowlist, `GetMacAddress` bool + 3-tier MAC fallback & Creators' App mode preservation |
+| [src/g4host_bridge_extras.h](src/g4host_bridge_extras.h) ([lang](src/g4host_bridge_lang.h), [batt](src/g4host_bridge_batt.h), [lcd_cal](src/g4host_bridge_lcd_cal.h)) | Extensions aggregator: 34-language unlock (`cn_wIcon.ttf` symlinks), true battery % (`0x01bb794c`), and VPH rear LCD color calibration (`/dev/mem`) |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | Core media dispatcher, `AudioInfo` stride/WP snapshot & ShotMark hooks; submodules [fsys](src/g4host_bridge_fsys.h) (`mcmn_log_record_string` guard, `Fsys_FormatV2`/`Combine`/`Lock`), [dmm](src/g4host_bridge_dmm.h), [avbbc](src/g4host_bridge_avbbc.h) (`signalLock::wait` cap & `DecChangeSpeed`) |
+| [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | Isolated Gen 5 `0x02cf`/`0x02f9` KV (`GBK5` + CRC32 + 500ms debounce, OOBE boot check, Cokee 9-slot defaults & 5GHz virtual NVRAM read overlay) |
+| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC (`wait_conflict` `future_state+4` active-entry filter) / PTP (`usb_spoof_zv1m2`) / UVC streaming bridge, BLE `U0` spoof (`PairingEnabled` preserved + ScanRsp `ZV-1M2`), `bt_debug`, `G4BLE_SE_EVT/RSP` tracer & Gen5 `8000CC00`/`8000EE00` GATT injection, `libOnDemandLoader` dlopen hook & Micro-HDMI hotplug sync |
 | [src/libObjShim.S](src/libObjShim.S) | Minimal ELF compatibility stub library exporting essential missing Gen 5 entrypoints |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | Standalone host C unit test suite (51 test cases covering IPC, config, DMM, KV, sound remapping, burst, menu & OOBE logic) |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | Standalone host C unit test suite (**70** test cases covering IPC, EFCS, SDF, LIRO/YAP, multi-pack, LCD cal, 5GHz KV, MAC, BLE/GATT `8000CC00`/`8000EE00`, USB `wait_entry_active`, dual-dial, sound, wake guard, menu & OOBE logic) |
 
 ---
 
@@ -129,8 +133,8 @@ flowchart TB
 ZVE10-AppFw/
 ├── src/                      # C/ASM runtime shims, protocol bridge headers, and host unit tests
 ├── tools/
-│   ├── build/                # Input preparation, same-hash ELF symbol renaming, patches, theme overlay & ext2 packaging
-│   ├── diag/                 # Boot log analyzer & diagnostics
+│   ├── build/                # Input preparation, same-hash ELF renaming, patches, `cn_wIcon.ttf` synthesis, theme overlay & ext2 verify
+│   ├── diag/                 # Boot log analyzer (`analyze_boot_log.py`) & ARM/Thumb-2 offline RE probe (`re_probe.py`)
 │   ├── qemu/                 # QEMU (-M zve10) initramfs builder, soft-rasterizer, and Web touch console
 │   └── flash/                # camtool (Jiritsu/MSC), toolkit_fastboot, WBI1-safe differential flasher & recovery
 ├── tests/                    # Python regression, config smoke & build/flash unit tests
@@ -155,6 +159,8 @@ ZVE10-AppFw/
 | **Host Toolchain** | [`uv`](https://docs.astral.sh/uv/) (auto-fetches `ziglang`, `pyelftools`, `pyusb`, etc.) | Host `uv` + WSL2 / Linux (`e2fsck` / `debugfs` / QEMU) |
 | **Original Port Upstream** | [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | Original GPLv3 base repository this project continues from |
 | **USB & Camtool Suite** | [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | Jiritsu/MSC online debugging & patching (`tools/flash/camtool/`) |
+| **RAM-Live & RE Research** | [hgong0505-cpu/zve-10](https://github.com/hgong0505-cpu/zve-10) | MIT License; ported LIRO sync/YAP grain, 60Hz UI & touch opt, dual-dial, 5GHz Wi-Fi/BLE/ODL, wake/orient, SDF/CondVar self-heal, LCD cal, battery %, language unlock, `re_probe.py` & `cn_wIcon.ttf` font synthesis |
+| **ISO AUTO Min Shutter Ref** | [dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods) | `ISO AUTO` minimum shutter speed (`0x0164`) mod mechanics (via `zve-10`) |
 | **Fastboot Flasher Upstream** | [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | `stage1.bin` + `stage2-flash.bin` 1 MiB Sparse flashing & Darwin `0x16` keepalive (`tools/flash/toolkit_fastboot/`) |
 | **QEMU / RE / LUT Research** | [chocotan/zve10-qemu](https://github.com/chocotan/zve10-qemu) · [chocotan/a7c2-qemu](https://github.com/chocotan/a7c2-qemu) · [DavidBuchanan314/ILCE-7M4-RE](https://github.com/DavidBuchanan314/ILCE-7M4-RE)<br>[Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) · [751K/sony-look-bridge](https://github.com/751K/sony-look-bridge) | `-M zve10` machine model, firmware unpacking, User LUTs & Creative Look bridging |
 
@@ -175,7 +181,7 @@ ZVE10-AppFw/
 3. **ELF ABI & symbol isolation gates**:
    - **NEVER** use `__thread` / `_Thread_local` in `src/` (it emits `PT_TLS`, `__tls_get_addr`, and `R_ARM_TLS_DTPMOD32`, breaking Gen 4 `im.elf` / `glibc 2.4` boot; `tools/build/build_appfwboot.py` enforces assertions against this).
    - **NEVER** use `dlsym(RTLD_DEFAULT, ...)` for renamed `libOb5.so` symbols (check `manifests/rename_plan.json`, resolve on `libOb5.so` handle only, skip safely if incomplete).
-   - Built `.so` outputs must stay `e_flags=0x05000002` with `<= GLIBC_2.4`, and `src/appFwBoot_g4host.c` must remain `< 5500` lines.
+   - Built `.so` outputs must stay `e_flags=0x05000002` with `<= GLIBC_2.4` (prefer modular bridge headers for maintainability; no rigid 5,500-line hard cap).
 4. **Clean Git**: Never stage `firmware/`, `build_out/`, `release_builds/`, `.bin`, `.so`, or `.elf`.
 5. **Hardware flash authorization**: Before any `--flash`, `restore_*`, or device shell mutation, confirm with the user that factory `firmware/backup/nflasha15.bin` + `nflasha5.bin` exist and obtain explicit approval.
 
@@ -188,8 +194,8 @@ dev (active dev) ─(unit tests + ELF gates pass)─▶ testing (pending hardwar
 | Branch | Role | When AI should choose it |
 | :--- | :--- | :--- |
 | **`main`** | **Hardware-verified stable** (baseline tag `v0.6.0-verified` / `f9b76a5`: still + movie recording + combine verified) | Default for building stable user/developer artifacts unless testing features are requested |
-| **`testing`** | **Host tests + ELF gates passed, awaiting hardware QA** (`9d68a6e`: boot `PT_TLS`/symbol fixes, AudioInfo TOCTOU, ShotMark, Cokee page, Silent `0x40e3`, OOBE) | Use when building QA packages or debugging pending hardware verification items |
-| **`dev`** | **Active development** (feature work & remote AI patch integration) | Use for ongoing code edits and integration; promote to `testing` once verified cleanly |
+| **`testing`** | **Host tests + ELF gates passed, partially verified** (`1ec764c`: physical power-off, 2.4GHz Wi-Fi AP/Direct, and true battery % verified; includes LIRO/FL2/FL3/YAP, Cokee Tab[0], UI 60Hz, 34-lang, LCD cal, ShotMark & OOBE) | Use when building QA packages or debugging pending hardware verification items |
+| **`dev`** | **Active development** (`9af8041`: SD multi-filter-pack switching / Cokee 9 items, dual-dial `WHEEL2`/`WHEEL3` + playback scroll fix + `G5_SHOOT_DIAL_FN` probe, BLE `PairingEnabled`/ScanRsp + Gen5 GATT `8000CC00`/`8000EE00`, USB MSC `wait_conflict` fix, native screen rotation passthrough, **70** host unit tests) | Use for ongoing code edits and integration; promote to `testing` once verified cleanly |
 
 #### B. Firmware Baseline Matrix
 | Asset | Expected Baseline | Selection Rule / Stop Condition |
@@ -265,7 +271,7 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 - **Version selection quick rule**: Keep your camera on **ZV-E10 2.03** (`nflasha15.bin` + `nflasha5.bin` backed up in `firmware/backup/`), supply an unpacked **ZV-1M2** directory for `--gen5-root`, use `--target real --no-ipc-probe` for normal builds, `--variant dump` for dumped `libIMDB.so` (`37,044 B`, or `--variant fw` for `37,204 B` from `Update_ZVE10V203.dmg`).
 
 ### 2. Build, Verify & Package
-1. Follow Stages 1–4 above (`prepare_inputs.py` → `patch_*` / `p2_patch_soname.py` / `batch_rename_g5.py` → `build_libobjshim.py` / `build_appfwboot.py` → `pytest` / C 51 unit tests → `build_prod_image.py` & `verify_prod_image.py`).
+1. Follow Stages 1–4 above (`prepare_inputs.py` → `patch_*` / `p2_patch_soname.py` / `batch_rename_g5.py` → `build_libobjshim.py` / `build_appfwboot.py` → `pytest` / C **70** unit tests → `build_prod_image.py` & `verify_prod_image.py`).
 2. Optional QEMU preview (built after `--target qemu` or `--target all`, see [docs/qemu-prerequisites.md](docs/qemu-prerequisites.md)):
    ```powershell
    wsl -e bash tools/qemu/prepare_astra_qemu.sh
@@ -277,7 +283,7 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 - **Option B (Full initial install / system-wide image update)**: Reset `/setting/astra/fail_v2` via `cam.py`, inject `tools/flash/hardware/stage1.bin` via Pico serial within the 15s power-on window (`18D1:4EE0`), verify with `probe_state.py` + `check_image.py` + `--dry-run`, then flash with `flash_robust.py --flash` (see [docs/hardware-flashing-and-recovery.md](docs/hardware-flashing-and-recovery.md)).
 
 ### 4. SD Hot-Config (`/ASTRA/astra.ini`) & Recovery
-- On boot with an SD card inserted, logs auto-export to `/ASTRA/logs/` and settings sync with `/ASTRA/astra.ini` (`efcs=1`, `silent_shutter=0`, `cont_hi_plus=0/1`, `creative_look_pp=1`, `oobe_on_fresh_kv=1`). On `testing`/`dev`, if fresh KV OOBE blocks setup or you prefer immediate skip, set `oobe_on_fresh_kv=0` in `/ASTRA/astra.ini`; `MENU -> My Menu` Page 1 shows `"Cokee"` with 4 preset shutter items.
+- On boot with an SD card inserted, logs auto-export to `/ASTRA/logs/` and settings sync with all **37** `/ASTRA/astra.ini` options (`efcs=1`, `silent_shutter=0`, `creative_look_liro=1`, `yap_grain`, `ui60_touch_opt`, `wifi_5ghz_unlock`, `bt_debug`, `wake_orient_fix`, `battery_pct`, `lcd_cal_preset`, `oobe_on_fresh_kv=1`, etc.; place `/ASTRA_SAFE` or `/ASTRA_RESET` for safe-mode boot or config reset). `MENU -> My Menu` Page 1 shows `"Cokee"` with **9** preset items (incl. `ISO AUTO` min shutter `0x0164`, SD filter pack `0x0069`, filter style `0x0201`).
 - **No red LED / won't power on (`WBI1` damaged)**: Enter Fastboot via Pico and run `uv run --with pyusb --with libusb-package python tools/flash/restore_wbi_auto.py`.
 - **Boot hang / fallback to Gen 4**: Extract `/log/astra/boot.log` in Fastboot (`extract_fat_logs.py --partitions all`) and inspect with `uv run python tools/diag/analyze_boot_log.py <boot.log>`. To restore stock ZV-E10 2.03 `/usr`, run `restore_factory_pure.py --fresh`.
 

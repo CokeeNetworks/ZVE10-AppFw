@@ -12,9 +12,16 @@
 #include <stdarg.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <errno.h>
+
+#ifndef RTLD_NOLOAD
+#define RTLD_NOLOAD 0x00004
+#endif
 
 /*
  * ============================================================================
@@ -191,11 +198,11 @@ static inline void *g4usb_make_thumb_trampoline_8(uintptr_t va, void *hook_fn, c
 #endif
 }
 
-/* 动态获取模块加载基址 (已引入 g4host_core_hook.h 时走 dl_iterate_phdr 缓存) */
+/* 动态获取模块加载基址 (实时无缓存查询，兼容 libOnDemandLoader 卸载/重载后基址变化) */
 static inline uintptr_t g4usb_get_module_base(const char *name)
 {
 #ifdef G4HOST_CORE_HOOK_H
-    return g4hook_find_module_base(name);
+    return g4hook_find_module_base_live(name);
 #else
     FILE *fp = fopen("/proc/self/maps", "r");
     if (!fp) return 0;
@@ -378,6 +385,12 @@ static inline int g4usb_query_g4_jack_status(uint32_t local_type)
         return __atomic_load_n(&g_g4usb_jack_state[local_type], __ATOMIC_ACQUIRE) ? 1 : 0;
     }
     return 0;
+}
+
+static inline int g4usb_is_host_connected(void)
+{
+    return (__atomic_load_n(&g_g4usb_jack_state[1], __ATOMIC_ACQUIRE) != 0 ||
+            g4usb_query_g4_jack_status(1u) != 0) ? 1 : 0;
 }
 
 /* 判断是否为 USB_JACK (623 / 0x07000001) 或 USB_CHARGER (626 / 0x07000004) 键码 */
@@ -709,6 +722,1335 @@ static g4usb_action_gadget_fn_t g4usb_orig_actionGStartGadget    = NULL;
 static g4usb_action_gadget_fn_t g4usb_orig_actionGConfigureFunc  = NULL;
 static g4usb_action_gadget_fn_t g4usb_orig_actionGStopGadget     = NULL;
 
+/* ----------------------------------------------------------------------------
+ * 6.5 Creators' App USB PTP/MTP 机型上报伪装层 ("ZV-E10" -> "ZV-1M2")
+ *     全部 GOT 偏移均从 ZV-E10 FW 2.03 /lib ELF .rel.plt 精确核实
+ * ---------------------------------------------------------------------------- */
+
+#define G4USB_ONDEMAND_GOT_DLOPEN          0x00011560u /* libOnDemandLoader.so GOT[dlopen] */
+#define G4USB_OBJ_GOT_DLOPEN               0x013d9a44u /* libObj.so GOT[dlopen] (FW 2.03 兜底) */
+#define G4USB_MWF_GOT_DLOPEN               0x00043464u /* libMWF.so GOT[dlopen] (FW 2.03 兜底) */
+#define G4USB_REMOTE_GOT_PTP_PUT_STR       0x0084a250u /* libInfraRemote.so GOT[ptp_put_str] */
+#define G4USB_REMOTE_GOT_MRPW_READ_BACKUP  0x0084f854u /* libInfraRemote.so GOT[MrpwDeviceManager::ReadBackup] */
+#define G4USB_MTP_GOT_PTP_PUT_STR          0x00028ddcu /* libInfraMtpServer.so GOT[ptp_put_str] */
+#define G4USB_MTP_GOT_READ_BACKUP          0x00028e6cu /* libInfraMtpServer.so GOT[read_backup] */
+#define G4USB_PTPCTRL_GOT_BACKUP_READ      0x0001b38cu /* libInfraPtpControl.so GOT[Backup_read] */
+#define G4USB_BLE_GOT_SET_ADV_DATA         0x00042394u /* libInfraBluetoothLowEnergy.so GOT[pvtCoreDmSetConfigAdvData] */
+#define G4USB_BTCORE_GOT_BSA_DM_SET_CONFIG 0x00030898u /* libInfraBluetoothCore.so GOT[BSA_DmSetConfig] */
+#define G4USB_BTCORE_GOT_BLE_SE_APP_REG    0x000305e0u /* libInfraBluetoothCore.so GOT[BSA_BleSeAppRegister] */
+#define G4USB_BTCORE_GOT_BLE_SE_ADD_CHAR   0x0003075cu /* libInfraBluetoothCore.so GOT[BSA_BleSeAddChar] */
+#define G4USB_BTCORE_GOT_START_PROC_IM     0x0003084cu /* libInfraBluetoothCore.so GOT[BTUtils_::CProcess::startProcessViaIM] */
+#define G4USB_BTCORE_GOT_BLE_SE_CREATE_SVC 0x00030a48u /* libInfraBluetoothCore.so GOT[BSA_BleSeCreateService] */
+#define G4USB_BTCORE_GOT_BLE_SE_SEND_RSP   0x00030ae4u /* libInfraBluetoothCore.so GOT[BSA_BleSeSendRsp] */
+#define G4USB_BTCORE_GOT_BLE_SE_START_SVC  0x00030bfcu /* libInfraBluetoothCore.so GOT[BSA_BleSeStartService] */
+#define G4USB_BSA_CFG_STRUCT_SZ            0x2d0u
+#define G4USB_BSA_CFG_OFF_MASK             0x000u
+#define G4USB_BSA_CFG_OFF_NAME             0x00du
+#define G4USB_BSA_CFG_OFF_ADV_LEN          0x214u
+#define G4USB_BSA_CFG_OFF_ADV_VAL          0x216u
+#define G4USB_BSA_CFG_OFF_IS_SCAN_RSP      0x283u
+#define G4USB_BSA_SE_REG_OFF_CBACK         0x018u
+#define G4USB_BT_DEBUG_SD_FLAG             "/mnt/sd/ASTRA/cfg/bt_debug"
+#define G4USB_BKID_MODEL_NAME              0x003e0005u
+#define G4USB_SPOOF_MODEL_SRC              "ZV-E10"
+#define G4USB_SPOOF_MODEL_DST              "ZV-1M2"
+
+typedef uint8_t *(*g4usb_ptp_put_str_fn_t)(uint8_t *dst, const char *src);
+typedef int      (*g4usb_read_backup3_fn_t)(unsigned long backup_id, void *buf, int max_len);
+typedef int      (*g4usb_backup_read2_fn_t)(unsigned long backup_id, void *buf);
+typedef int      (*g4usb_ble_set_adv_fn_t)(void *this_ptr, uint8_t *data, uint8_t len, bool is_scan_rsp);
+typedef void     (*g4usb_ble_set_pairing_fn_t)(void *this_ptr, bool enable);
+typedef int      (*g4usb_bsa_dm_set_config_fn_t)(void *p_config);
+typedef void     (*g4usb_ble_se_cback_fn_t)(int event, void *p_data);
+typedef int      (*g4usb_ble_se_app_reg_fn_t)(void *p_req);
+typedef int      (*g4usb_ble_se_send_rsp_fn_t)(void *p_req);
+typedef int      (*g4usb_ble_se_create_svc_fn_t)(void *p_req);
+typedef int      (*g4usb_ble_se_add_char_fn_t)(void *p_req);
+typedef int      (*g4usb_ble_se_start_svc_fn_t)(void *p_req);
+typedef int      (*g4usb_ble_se_init_fn_t)(void *p_req);
+typedef int      (*g4usb_bt_start_proc_im_fn_t)(void *this_ptr, uint16_t proc_id);
+typedef void     (*g4usb_ptp_got_hook_cb_t)(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label);
+
+static pthread_mutex_t        g_g4usb_ptp_spoof_mu       = PTHREAD_MUTEX_INITIALIZER;
+static int                    g_g4usb_usb_spoof_zv1m2    = 1;
+static int                    g_g4usb_ble_spoof_u0       = 1;
+static int                    g_g4usb_bt_debug           = 0;
+static int                    g_g4usb_ptp_ondemand_hooked = 0;
+static int                    g_g4usb_ptp_obj_dlopen_hooked = 0;
+static int                    g_g4usb_ptp_mwf_dlopen_hooked = 0;
+static int                    g_g4usb_ptp_remote_hooked   = 0;
+static int                    g_g4usb_ptp_mtp_hooked      = 0;
+static int                    g_g4usb_ptp_ptpctrl_hooked  = 0;
+static int                    g_g4usb_ble_adv_hooked      = 0;
+static int                    g_g4usb_ble_btcore_hooked   = 0;
+static uintptr_t              g_g4usb_ble_adv_base        = 0u;
+static uintptr_t              g_g4usb_ble_btcore_base     = 0u;
+static volatile uint32_t      g_g4usb_ptp_spoof_logs     = 0u;
+static volatile uint32_t      g_g4usb_ble_spoof_logs     = 0u;
+static volatile uint32_t      g_g4usb_ble_pass_logs      = 0u;
+static volatile uint32_t      g_g4usb_ble_scan_spoof_logs = 0u;
+static volatile uint32_t      g_g4usb_ble_wait_logs      = 0u;
+static volatile uint32_t      g_g4usb_ble_bsa_spoof_logs = 0u;
+static volatile uint32_t      g_g4usb_ble_bsa_scan_logs  = 0u;
+static volatile uint32_t      g_g4usb_ble_bsa_pass_logs  = 0u;
+static volatile uint32_t      g_g4usb_ble_se_evt_logs    = 0u;
+static volatile uint32_t      g_g4usb_ble_se_rsp_logs    = 0u;
+
+static g4usb_ptp_put_str_fn_t g4usb_orig_ptp_put_str     = NULL;
+static g4usb_read_backup3_fn_t g4usb_orig_mrpw_read_backup = NULL;
+static g4usb_read_backup3_fn_t g4usb_orig_mtp_read_backup  = NULL;
+static g4usb_backup_read2_fn_t g4usb_orig_ptpctrl_backup_read = NULL;
+static g4usb_ble_set_adv_fn_t  g4usb_orig_ble_set_adv_data = NULL;
+static g4usb_ble_set_pairing_fn_t g4usb_ble_set_pairing_enable = NULL;
+static g4usb_bsa_dm_set_config_fn_t g4usb_orig_bsa_dm_set_config = NULL;
+static g4usb_ble_se_cback_fn_t g4usb_orig_ble_se_cback    = NULL;
+static g4usb_ble_se_app_reg_fn_t g4usb_orig_ble_se_app_reg = NULL;
+static g4usb_ble_se_send_rsp_fn_t g4usb_orig_ble_se_send_rsp = NULL;
+static g4usb_ble_se_create_svc_fn_t g4usb_orig_ble_se_create_svc = NULL;
+static g4usb_ble_se_add_char_fn_t g4usb_orig_ble_se_add_char = NULL;
+static g4usb_ble_se_start_svc_fn_t g4usb_orig_ble_se_start_svc = NULL;
+static g4usb_ble_se_init_fn_t    g4usb_orig_ble_se_add_char_init = NULL;
+static g4usb_ble_se_init_fn_t    g4usb_orig_ble_se_send_rsp_init = NULL;
+
+typedef struct {
+    uint8_t  server_if;
+    uint16_t kind;       /* 0xCC00 or 0xEE00 */
+} g4ble_svc_create_item_t;
+
+typedef struct {
+    uint8_t  server_if;
+    uint16_t service_id;
+    uint16_t kind;       /* 0xCC00 or 0xEE00 */
+    uint8_t  injected;
+} g4ble_g5_svc_t;
+
+typedef struct {
+    uint16_t service_id;
+    uint16_t uuid_tag;
+    uint8_t  is_descr;
+} g4ble_inj_item_t;
+
+typedef struct {
+    uint8_t  valid;
+    uint8_t  server_if;
+    uint16_t service_id;
+    uint16_t attr_id;
+    uint16_t uuid_tag;
+} g4ble_g5_handle_t;
+
+static pthread_mutex_t   g_g4ble_g5_mu = PTHREAD_MUTEX_INITIALIZER;
+static g4ble_svc_create_item_t g_g4ble_svc_create_q[8];
+static uint32_t          g_g4ble_svc_create_head = 0u;
+static uint32_t          g_g4ble_svc_create_cnt  = 0u;
+static g4ble_g5_svc_t    g_g4ble_g5_svcs[4];
+static g4ble_inj_item_t  g_g4ble_inj_q[32];
+static uint32_t          g_g4ble_inj_head = 0u;
+static uint32_t          g_g4ble_inj_cnt  = 0u;
+static g4ble_g5_handle_t g_g4ble_g5_handles[24];
+static g4usb_bt_start_proc_im_fn_t g4usb_orig_bt_start_proc_im = NULL;
+static g4usb_ptp_got_hook_cb_t g4usb_ptp_got_hook_cb     = NULL;
+
+static inline void g4usb_set_usb_spoof_zv1m2(int enabled)
+{
+    __atomic_store_n(&g_g4usb_usb_spoof_zv1m2, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static inline int g4usb_get_usb_spoof_zv1m2(void)
+{
+    return (__atomic_load_n(&g_g4usb_usb_spoof_zv1m2, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+}
+
+static inline void g4usb_set_ble_spoof_u0(int enabled)
+{
+    __atomic_store_n(&g_g4usb_ble_spoof_u0, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static inline int g4usb_get_ble_spoof_u0(void)
+{
+    return (__atomic_load_n(&g_g4usb_ble_spoof_u0, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+}
+
+static inline void g4usb_set_bt_debug(int enabled)
+{
+    __atomic_store_n(&g_g4usb_bt_debug, enabled ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static inline int g4usb_get_bt_debug(void)
+{
+    return (__atomic_load_n(&g_g4usb_bt_debug, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+}
+
+static inline void g4usb_reset_ptp_spoof_for_test(void)
+{
+    pthread_mutex_lock(&g_g4usb_ptp_spoof_mu);
+    g_g4usb_ptp_ondemand_hooked = 0;
+    g_g4usb_ptp_obj_dlopen_hooked = 0;
+    g_g4usb_ptp_mwf_dlopen_hooked = 0;
+    g_g4usb_ptp_remote_hooked = 0;
+    g_g4usb_ptp_mtp_hooked = 0;
+    g_g4usb_ptp_ptpctrl_hooked = 0;
+    g_g4usb_ble_adv_hooked = 0;
+    g_g4usb_ble_btcore_hooked = 0;
+    g_g4usb_ble_adv_base = 0u;
+    g_g4usb_ble_btcore_base = 0u;
+    g4usb_orig_ptp_put_str = NULL;
+    g4usb_orig_mrpw_read_backup = NULL;
+    g4usb_orig_mtp_read_backup = NULL;
+    g4usb_orig_ptpctrl_backup_read = NULL;
+    g4usb_orig_ble_set_adv_data = NULL;
+    g4usb_ble_set_pairing_enable = NULL;
+    g4usb_orig_bsa_dm_set_config = NULL;
+    g4usb_orig_ble_se_cback = NULL;
+    g4usb_orig_ble_se_app_reg = NULL;
+    g4usb_orig_ble_se_send_rsp = NULL;
+    g4usb_orig_ble_se_create_svc = NULL;
+    g4usb_orig_ble_se_add_char = NULL;
+    g4usb_orig_ble_se_start_svc = NULL;
+    g4usb_orig_ble_se_add_char_init = NULL;
+    g4usb_orig_ble_se_send_rsp_init = NULL;
+    pthread_mutex_lock(&g_g4ble_g5_mu);
+    memset(g_g4ble_svc_create_q, 0, sizeof(g_g4ble_svc_create_q));
+    g_g4ble_svc_create_head = 0u;
+    g_g4ble_svc_create_cnt = 0u;
+    memset(g_g4ble_g5_svcs, 0, sizeof(g_g4ble_g5_svcs));
+    memset(g_g4ble_inj_q, 0, sizeof(g_g4ble_inj_q));
+    g_g4ble_inj_head = 0u;
+    g_g4ble_inj_cnt = 0u;
+    memset(g_g4ble_g5_handles, 0, sizeof(g_g4ble_g5_handles));
+    pthread_mutex_unlock(&g_g4ble_g5_mu);
+    g4usb_orig_bt_start_proc_im = NULL;
+    g4usb_ptp_got_hook_cb = NULL;
+    pthread_mutex_unlock(&g_g4usb_ptp_spoof_mu);
+    __atomic_store_n(&g_g4usb_usb_spoof_zv1m2, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_spoof_u0, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_bt_debug, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ptp_spoof_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_spoof_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_pass_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_scan_spoof_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_wait_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_bsa_spoof_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_bsa_scan_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_bsa_pass_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_se_evt_logs, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_ble_se_rsp_logs, 0u, __ATOMIC_RELEASE);
+}
+
+static uint8_t *g4usb_hook_ptp_put_str(uint8_t *dst, const char *src)
+{
+    const char *use_src = src;
+    if (g4usb_get_usb_spoof_zv1m2() && src != NULL && strcmp(src, G4USB_SPOOF_MODEL_SRC) == 0) {
+        use_src = G4USB_SPOOF_MODEL_DST;
+        uint32_t c = __atomic_add_fetch(&g_g4usb_ptp_spoof_logs, 1u, __ATOMIC_RELAXED);
+        if (c <= 20u || (c % 50u) == 0u) {
+            logf_("G4USB_PTP_SPOOF: ptp_put_str 'ZV-E10' -> 'ZV-1M2' (#%u)", c);
+        }
+    }
+    return g4usb_orig_ptp_put_str ? g4usb_orig_ptp_put_str(dst, use_src) : dst;
+}
+
+static int g4usb_hook_mrpw_read_backup(unsigned long backup_id, void *buf, int max_len)
+{
+    if (g4usb_get_usb_spoof_zv1m2() && backup_id == (unsigned long)G4USB_BKID_MODEL_NAME &&
+        buf != NULL && max_len >= 7) {
+        memcpy(buf, G4USB_SPOOF_MODEL_DST, 7u);
+        uint32_t c = __atomic_add_fetch(&g_g4usb_ptp_spoof_logs, 1u, __ATOMIC_RELAXED);
+        if (c <= 20u || (c % 50u) == 0u) {
+            logf_("G4USB_PTP_SPOOF: MrpwDeviceManager::ReadBackup(0x003e0005) -> 'ZV-1M2' (#%u)", c);
+        }
+        return 0;
+    }
+    return g4usb_orig_mrpw_read_backup ? g4usb_orig_mrpw_read_backup(backup_id, buf, max_len) : -1;
+}
+
+static int g4usb_hook_mtp_read_backup(unsigned long backup_id, void *buf, int max_len)
+{
+    if (g4usb_get_usb_spoof_zv1m2() && backup_id == (unsigned long)G4USB_BKID_MODEL_NAME &&
+        buf != NULL && max_len >= 7) {
+        memcpy(buf, G4USB_SPOOF_MODEL_DST, 7u);
+        uint32_t c = __atomic_add_fetch(&g_g4usb_ptp_spoof_logs, 1u, __ATOMIC_RELAXED);
+        if (c <= 20u || (c % 50u) == 0u) {
+            logf_("G4USB_PTP_SPOOF: mtp::read_backup(0x003e0005) -> 'ZV-1M2' (#%u)", c);
+        }
+        return 0;
+    }
+    return g4usb_orig_mtp_read_backup ? g4usb_orig_mtp_read_backup(backup_id, buf, max_len) : -1;
+}
+
+static int g4usb_hook_ptpctrl_backup_read(unsigned long backup_id, void *buf)
+{
+    int rc = g4usb_orig_ptpctrl_backup_read ? g4usb_orig_ptpctrl_backup_read(backup_id, buf) : -1;
+    if (rc >= 0 && g4usb_get_usb_spoof_zv1m2() && backup_id == (unsigned long)G4USB_BKID_MODEL_NAME &&
+        buf != NULL && memcmp(buf, G4USB_SPOOF_MODEL_SRC, 7u) == 0) {
+        memcpy(buf, G4USB_SPOOF_MODEL_DST, 7u);
+        uint32_t c = __atomic_add_fetch(&g_g4usb_ptp_spoof_logs, 1u, __ATOMIC_RELAXED);
+        if (c <= 20u || (c % 50u) == 0u) {
+            logf_("G4USB_PTP_SPOOF: PtpControl::Backup_read(0x003e0005) -> 'ZV-1M2' (#%u)", c);
+        }
+    }
+    return rc;
+}
+
+static inline void g4usb_fmt_hex(const uint8_t *buf, size_t len, char *out, size_t out_sz)
+{
+    static const char k_hex[] = "0123456789abcdef";
+    if (out == NULL || out_sz == 0u) {
+        return;
+    }
+    if (buf == NULL || len == 0u) {
+        out[0] = '\0';
+        return;
+    }
+    size_t max_bytes = (len > 31u) ? 31u : len;
+    size_t pos = 0u;
+    for (size_t i = 0u; i < max_bytes && pos + 3u < out_sz; i++) {
+        uint8_t b = buf[i];
+        out[pos++] = k_hex[(b >> 4) & 0x0fu];
+        out[pos++] = k_hex[b & 0x0fu];
+    }
+    out[pos] = '\0';
+}
+
+static inline int g4usb_rewrite_sony_ble_adv_payload(
+    const uint8_t *data,
+    uint8_t len,
+    uint8_t out_buf[32],
+    uint8_t *out_len,
+    uint8_t *out_orig_m0,
+    uint8_t *out_orig_m1,
+    int     *out_found_tag2,
+    uint8_t *out_orig_tag2,
+    uint8_t *out_new_tag2)
+{
+    if (data == NULL || len < 8u || len > 31u ||
+        data[0] != 0x2du || data[1] != 0x01u || data[2] != 0x03u || data[3] != 0x00u) {
+        return 0;
+    }
+    memset(out_buf, 0, 32u);
+    memcpy(out_buf, data, (size_t)len);
+    uint8_t new_len = len;
+    uint8_t orig_m0 = out_buf[6];
+    uint8_t orig_m1 = out_buf[7];
+    out_buf[6] = (uint8_t)'U';
+    out_buf[7] = (uint8_t)'0';
+
+    int found_tag2 = 0;
+    uint8_t orig_tag2 = 0u;
+    uint8_t new_tag2 = 0u;
+    size_t i = 8u;
+    while (i < (size_t)len) {
+        uint8_t hdr = out_buf[i];
+        if (hdr == 0u) {
+            break;
+        }
+        uint8_t tag = (uint8_t)(hdr & 0x0fu);
+        uint8_t tlen = (uint8_t)((hdr >> 4) & 0x0fu);
+        if (tlen == 0u || i + 1u + (size_t)tlen > (size_t)len) {
+            break;
+        }
+        if (tag == 2u) {
+            orig_tag2 = out_buf[i + 1u];
+            /* 仅补齐 PairingSupported (0x80)，保留相机原生 PairingEnabled (0x40) 状态以免配对完成后锁死广播 */
+            out_buf[i + 1u] = (uint8_t)(orig_tag2 | 0x80u);
+            new_tag2 = out_buf[i + 1u];
+            found_tag2 = 1;
+            break;
+        }
+        i += (size_t)(1u + tlen);
+    }
+    if (!found_tag2 && i + 3u <= 22u) {
+        out_buf[i] = 0x22u;
+        out_buf[i + 1u] = 0x80u;
+        out_buf[i + 2u] = 0x00u;
+        new_tag2 = 0x80u;
+        if (i + 3u > (size_t)new_len) {
+            new_len = (uint8_t)(i + 3u);
+        }
+    }
+    if (out_len)        *out_len = new_len;
+    if (out_orig_m0)    *out_orig_m0 = orig_m0;
+    if (out_orig_m1)    *out_orig_m1 = orig_m1;
+    if (out_found_tag2) *out_found_tag2 = found_tag2;
+    if (out_orig_tag2)  *out_orig_tag2 = orig_tag2;
+    if (out_new_tag2)   *out_new_tag2 = new_tag2;
+    return 1;
+}
+
+static inline int g4usb_rewrite_sony_ble_scan_rsp(const uint8_t *data, uint8_t len, uint8_t out_buf[32])
+{
+    if (data == NULL || len < 6u || len > 31u) {
+        return 0;
+    }
+    if (memcmp(data, G4USB_SPOOF_MODEL_SRC, 6u) != 0 || (len > 6u && data[6] != 0u)) {
+        return 0;
+    }
+    memset(out_buf, 0, 32u);
+    memcpy(out_buf, data, (size_t)len);
+    memcpy(out_buf, G4USB_SPOOF_MODEL_DST, 6u);
+    return 1;
+}
+
+static int g4usb_hook_ble_set_adv_data(void *this_ptr, uint8_t *data, uint8_t len, bool is_scan_rsp)
+{
+    uint8_t buf[32];
+    uint8_t new_len = len;
+    uint8_t orig_m0 = 0u, orig_m1 = 0u, orig_tag2 = 0u, new_tag2 = 0u;
+    int found_tag2 = 0;
+    if (g4usb_get_ble_spoof_u0() && is_scan_rsp &&
+        g4usb_rewrite_sony_ble_scan_rsp(data, len, buf) != 0) {
+        int ret = g4usb_orig_ble_set_adv_data ? g4usb_orig_ble_set_adv_data(this_ptr, buf, len, true) : 0;
+        uint32_t sc = __atomic_add_fetch(&g_g4usb_ble_scan_spoof_logs, 1u, __ATOMIC_RELAXED);
+        if (sc <= 16u || ret != 0) {
+            logf_("G4BLE_SCAN_RSP_SPOOF: len=%u 'ZV-E10'->'ZV-1M2' ret=%d (#%u)", (unsigned)len, ret, sc);
+        }
+        return ret;
+    }
+    if (g4usb_get_ble_spoof_u0() && !is_scan_rsp &&
+        g4usb_rewrite_sony_ble_adv_payload(data, len, buf, &new_len,
+                                           &orig_m0, &orig_m1,
+                                           &found_tag2, &orig_tag2, &new_tag2) != 0) {
+        int ret = g4usb_orig_ble_set_adv_data ? g4usb_orig_ble_set_adv_data(this_ptr, buf, new_len, false) : 0;
+        uint32_t c = __atomic_add_fetch(&g_g4usb_ble_spoof_logs, 1u, __ATOMIC_RELAXED);
+        if (c <= 20u || (c % 50u) == 0u || ret != 0) {
+            char raw_hex[64], out_hex[64];
+            g4usb_fmt_hex(data, (size_t)len, raw_hex, sizeof(raw_hex));
+            g4usb_fmt_hex(buf, (size_t)new_len, out_hex, sizeof(out_hex));
+            logf_("G4BLE_ADV_SPOOF: len=%u->%u model=%02x%02x->U0 tag2=%d(0x%02x->0x%02x) pair_en=0 ret=%d raw=[%s] out=[%s] (#%u)",
+                  (unsigned)len, (unsigned)new_len, (unsigned)orig_m0, (unsigned)orig_m1,
+                  found_tag2, (unsigned)orig_tag2, (unsigned)new_tag2, ret, raw_hex, out_hex, c);
+        }
+        return ret;
+    }
+    int spoof_en = g4usb_get_ble_spoof_u0();
+    int ret = g4usb_orig_ble_set_adv_data ? g4usb_orig_ble_set_adv_data(this_ptr, data, len, is_scan_rsp) : 0;
+    uint32_t pc = __atomic_add_fetch(&g_g4usb_ble_pass_logs, 1u, __ATOMIC_RELAXED);
+    if (pc <= 16u || (pc % 100u) == 0u || ret != 0) {
+        char raw_hex[64];
+        g4usb_fmt_hex(data, (size_t)len, raw_hex, sizeof(raw_hex));
+        logf_("G4BLE_ADV_PASS: spoof_en=%d scan_rsp=%d len=%u ret=%d raw=[%s] (#%u)",
+              spoof_en, is_scan_rsp ? 1 : 0, (unsigned)len, ret, raw_hex, pc);
+    }
+    return ret;
+}
+
+static int g4usb_hook_ble_bsa_set_config(void *p_config)
+{
+    if (p_config == NULL) {
+        return g4usb_orig_bsa_dm_set_config ? g4usb_orig_bsa_dm_set_config(NULL) : 0;
+    }
+    const uint8_t *cfg = (const uint8_t *)p_config;
+    uint32_t cfg_mask = 0u;
+    memcpy(&cfg_mask, cfg + G4USB_BSA_CFG_OFF_MASK, sizeof(cfg_mask));
+    uint8_t adv_len = cfg[G4USB_BSA_CFG_OFF_ADV_LEN];
+    uint8_t is_scan = cfg[G4USB_BSA_CFG_OFF_IS_SCAN_RSP];
+    const uint8_t *adv_val = cfg + G4USB_BSA_CFG_OFF_ADV_VAL;
+
+    uint8_t buf[32];
+    uint8_t new_len = adv_len;
+    uint8_t orig_m0 = 0u, orig_m1 = 0u, orig_tag2 = 0u, new_tag2 = 0u;
+    int found_tag2 = 0;
+
+    if (g4usb_get_ble_spoof_u0() && is_scan != 0u &&
+        (cfg_mask & 0x00000004u) != 0u &&
+        memcmp(cfg + G4USB_BSA_CFG_OFF_NAME, G4USB_SPOOF_MODEL_SRC, 6u) == 0 &&
+        cfg[G4USB_BSA_CFG_OFF_NAME + 6u] == 0u) {
+        uint8_t cfg_copy[G4USB_BSA_CFG_STRUCT_SZ];
+        memcpy(cfg_copy, cfg, G4USB_BSA_CFG_STRUCT_SZ);
+        memcpy(cfg_copy + G4USB_BSA_CFG_OFF_NAME, G4USB_SPOOF_MODEL_DST, 6u);
+        int ret = g4usb_orig_bsa_dm_set_config ? g4usb_orig_bsa_dm_set_config(cfg_copy) : 0;
+        uint32_t sc = __atomic_add_fetch(&g_g4usb_ble_bsa_scan_logs, 1u, __ATOMIC_RELAXED);
+        if (sc <= 16u || ret != 0) {
+            logf_("G4BLE_BSA_SCAN_SPOOF: mask=0x%x 'ZV-E10'->'ZV-1M2' ret=%d (#%u)", (unsigned)cfg_mask, ret, sc);
+        }
+        return ret;
+    }
+
+    if (g4usb_get_ble_spoof_u0() && is_scan == 0u &&
+        (cfg_mask & 0x00008000u) != 0u && adv_len >= 8u && adv_len <= 31u &&
+        g4usb_rewrite_sony_ble_adv_payload(adv_val, adv_len, buf, &new_len,
+                                           &orig_m0, &orig_m1,
+                                           &found_tag2, &orig_tag2, &new_tag2) != 0) {
+        uint8_t cfg_copy[G4USB_BSA_CFG_STRUCT_SZ];
+        memcpy(cfg_copy, cfg, G4USB_BSA_CFG_STRUCT_SZ);
+        cfg_copy[G4USB_BSA_CFG_OFF_ADV_LEN] = new_len;
+        memset(cfg_copy + G4USB_BSA_CFG_OFF_ADV_VAL, 0, 31u);
+        memcpy(cfg_copy + G4USB_BSA_CFG_OFF_ADV_VAL, buf, (size_t)new_len);
+
+        int ret = g4usb_orig_bsa_dm_set_config ? g4usb_orig_bsa_dm_set_config(cfg_copy) : 0;
+        uint32_t c = __atomic_add_fetch(&g_g4usb_ble_bsa_spoof_logs, 1u, __ATOMIC_RELAXED);
+        if (c <= 20u || (c % 50u) == 0u || ret != 0) {
+            char raw_hex[64], out_hex[64];
+            g4usb_fmt_hex(adv_val, (size_t)adv_len, raw_hex, sizeof(raw_hex));
+            g4usb_fmt_hex(buf, (size_t)new_len, out_hex, sizeof(out_hex));
+            logf_("G4BLE_BSA_SPOOF: mask=0x%x len=%u->%u model=%02x%02x->U0 tag2=%d(0x%02x->0x%02x) ret=%d raw=[%s] out=[%s] (#%u)",
+                  (unsigned)cfg_mask, (unsigned)adv_len, (unsigned)new_len,
+                  (unsigned)orig_m0, (unsigned)orig_m1, found_tag2,
+                  (unsigned)orig_tag2, (unsigned)new_tag2, ret, raw_hex, out_hex, c);
+        }
+        return ret;
+    }
+
+    int spoof_en = g4usb_get_ble_spoof_u0();
+    int ret = g4usb_orig_bsa_dm_set_config ? g4usb_orig_bsa_dm_set_config(p_config) : 0;
+    uint32_t pc = __atomic_add_fetch(&g_g4usb_ble_bsa_pass_logs, 1u, __ATOMIC_RELAXED);
+    if (pc <= 16u || (pc % 100u) == 0u || ret != 0) {
+        logf_("G4BLE_BSA_PASS: spoof_en=%d mask=0x%x scan=%u len=%u ret=%d (#%u)",
+              spoof_en, (unsigned)cfg_mask, (unsigned)is_scan, (unsigned)adv_len, ret, pc);
+    }
+    return ret;
+}
+
+static inline uint16_t g4usb_ble_g5_match_svc_uuid(const uint8_t *uu, uint16_t len)
+{
+    static const uint8_t k_cc00_be[16] = {
+        0x80u, 0x00u, 0xccu, 0x00u, 0xffu, 0x00u, 0xffu, 0xffu,
+        0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu
+    };
+    static const uint8_t k_ee00_be[16] = {
+        0x80u, 0x00u, 0xeeu, 0x00u, 0xffu, 0x00u, 0xffu, 0xffu,
+        0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu
+    };
+    static const uint8_t k_cc00_le[16] = {
+        0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu,
+        0xffu, 0xffu, 0x00u, 0xffu, 0x00u, 0xccu, 0x00u, 0x80u
+    };
+    static const uint8_t k_ee00_le[16] = {
+        0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu,
+        0xffu, 0xffu, 0x00u, 0xffu, 0x00u, 0xeeu, 0x00u, 0x80u
+    };
+    if (!uu || len != 16u) {
+        return 0u;
+    }
+    if (memcmp(uu, k_cc00_be, 16u) == 0 || memcmp(uu, k_cc00_le, 16u) == 0) {
+        return 0xcc00u;
+    }
+    if (memcmp(uu, k_ee00_be, 16u) == 0 || memcmp(uu, k_ee00_le, 16u) == 0) {
+        return 0xee00u;
+    }
+    return 0u;
+}
+
+static inline uint16_t g4usb_ble_g5_build_read_payload(uint16_t uuid_tag, uint8_t *out, uint16_t max_len)
+{
+    static const uint8_t k_cc0a[] = { '2', '.', '0', '0' };
+    static const uint8_t k_cc0b[] = { 'Z', 'V', '-', '1', 'M', '2' };
+    static const uint8_t k_cc0d[] = { 0x01u, 0x00u, 0x10u };
+    static const uint8_t k_cc09[] = { 0x01u, 0x01u, 0x01u, 0x00u };
+    static const uint8_t k_cca2[16] = {
+        0x5au, 0x56u, 0x31u, 0x4du, 0x32u, 0x2du, 0x41u, 0x53u,
+        0x54u, 0x52u, 0x41u, 0x2du, 0x00u, 0x01u, 0x02u, 0x03u
+    };
+    static const uint8_t k_ccab[] = { 0x01u, 0x00u, 0x01u, 0x00u };
+    static const uint8_t k_zero2[] = { 0x00u, 0x00u };
+    static const char k_hex[] = "0123456789abcdef";
+
+    if (!out || max_len == 0u) {
+        return 0u;
+    }
+    const uint8_t *src = NULL;
+    uint16_t n = 0u;
+    switch (uuid_tag) {
+    case 0xcc0au: src = k_cc0a;  n = (uint16_t)sizeof(k_cc0a);  break;
+    case 0xcc0bu: src = k_cc0b;  n = (uint16_t)sizeof(k_cc0b);  break;
+    case 0xcc0du: src = k_cc0d;  n = (uint16_t)sizeof(k_cc0d);  break;
+    case 0xcc09u: src = k_cc09;  n = (uint16_t)sizeof(k_cc09);  break;
+    case 0xcca2u: src = k_cca2;  n = (uint16_t)sizeof(k_cca2);  break;
+    case 0xccabu: src = k_ccab;  n = (uint16_t)sizeof(k_ccab);  break;
+    case 0xcc99u:
+    case 0xee39u:
+    case 0xee03u:
+    case 0xee04u: src = k_zero2; n = (uint16_t)sizeof(k_zero2); break;
+    case 0xcca7u: {
+        uint16_t total = (max_len < 66u) ? max_len : 66u;
+        out[0] = 0x00u;
+        if (total > 1u) {
+            out[1] = 0x00u;
+        }
+        for (uint16_t i = 2u; i < total; i++) {
+            out[i] = (uint8_t)k_hex[(i - 2u) & 0x0fu];
+        }
+        return total;
+    }
+    default:
+        return 0u;
+    }
+    if (n > max_len) {
+        n = max_len;
+    }
+    memcpy(out, src, n);
+    return n;
+}
+
+static void g4usb_ble_g5_send_rsp(uint16_t conn_id, uint16_t trans_id, uint16_t handle,
+                                  uint16_t offset, const uint8_t *val, uint16_t len)
+{
+    if (!g4usb_orig_ble_se_send_rsp) {
+        return;
+    }
+    uint8_t rsp[0x266];
+    if (g4usb_orig_ble_se_send_rsp_init) {
+        (void)g4usb_orig_ble_se_send_rsp_init(rsp);
+    } else {
+        memset(rsp, 0, sizeof(rsp));
+    }
+    uint16_t send_len = 0u;
+    if (val != NULL && offset < len) {
+        send_len = (uint16_t)(len - offset);
+        if (send_len > 0x258u) {
+            send_len = 0x258u;
+        }
+        memcpy(rsp + 0x0du, val + offset, send_len);
+    }
+    uint8_t status = 0u;
+    uint8_t auth_req = 0u;
+    memcpy(rsp + 0x00u, &conn_id, sizeof(conn_id));
+    memcpy(rsp + 0x02u, &trans_id, sizeof(trans_id));
+    memcpy(rsp + 0x04u, &status, sizeof(status));
+    memcpy(rsp + 0x06u, &handle, sizeof(handle));
+    memcpy(rsp + 0x08u, &offset, sizeof(offset));
+    memcpy(rsp + 0x0au, &send_len, sizeof(send_len));
+    memcpy(rsp + 0x0cu, &auth_req, sizeof(auth_req));
+    (void)g4usb_orig_ble_se_send_rsp(rsp);
+}
+
+static void g4usb_ble_g5_add_one(uint16_t service_id, uint8_t is_descr,
+                                 uint16_t uuid16, uint16_t uuid_tag,
+                                 uint16_t perm, uint8_t prop)
+{
+    if (!g4usb_orig_ble_se_add_char) {
+        return;
+    }
+    pthread_mutex_lock(&g_g4ble_g5_mu);
+    if (g_g4ble_inj_cnt >= 32u) {
+        pthread_mutex_unlock(&g_g4ble_g5_mu);
+        return;
+    }
+    uint32_t tail = (g_g4ble_inj_head + g_g4ble_inj_cnt) % 32u;
+    g_g4ble_inj_q[tail].service_id = service_id;
+    g_g4ble_inj_q[tail].uuid_tag = uuid_tag;
+    g_g4ble_inj_q[tail].is_descr = is_descr;
+    g_g4ble_inj_cnt++;
+    pthread_mutex_unlock(&g_g4ble_g5_mu);
+
+    uint8_t req[32];
+    if (g4usb_orig_ble_se_add_char_init) {
+        (void)g4usb_orig_ble_se_add_char_init(req);
+    } else {
+        memset(req, 0, sizeof(req));
+    }
+    uint16_t ulen = 2u;
+    req[0x00u] = is_descr;
+    memcpy(req + 0x02u, &service_id, sizeof(service_id));
+    memcpy(req + 0x04u, &ulen, sizeof(ulen));
+    memcpy(req + 0x08u, &uuid16, sizeof(uuid16));
+    memcpy(req + 0x18u, &perm, sizeof(perm));
+    req[0x1au] = prop;
+
+    int rc = g4usb_orig_ble_se_add_char(req);
+    if (rc != 0) {
+        pthread_mutex_lock(&g_g4ble_g5_mu);
+        if (g_g4ble_inj_cnt > 0u) {
+            uint32_t last = (g_g4ble_inj_head + g_g4ble_inj_cnt - 1u) % 32u;
+            if (g_g4ble_inj_q[last].service_id == service_id &&
+                g_g4ble_inj_q[last].uuid_tag == uuid_tag) {
+                g_g4ble_inj_cnt--;
+            }
+        }
+        pthread_mutex_unlock(&g_g4ble_g5_mu);
+        logf_("G4BLE_G5_ADDCHAR_ERR: svc=%u tag=0x%04x descr=%u rc=%d",
+              (unsigned)service_id, (unsigned)uuid_tag, (unsigned)is_descr, rc);
+    }
+}
+
+static int g4usb_hook_ble_se_create_service(void *p_req)
+{
+    if (p_req != NULL && g4usb_get_ble_spoof_u0() != 0) {
+        uint8_t *req = (uint8_t *)p_req;
+        uint8_t server_if = req[0x00u];
+        uint16_t ulen = 0u;
+        memcpy(&ulen, req + 0x04u, sizeof(ulen));
+        uint16_t kind = g4usb_ble_g5_match_svc_uuid(req + 0x08u, ulen);
+        if (kind != 0u) {
+            uint16_t num_handle = 0u;
+            memcpy(&num_handle, req + 0x1au, sizeof(num_handle));
+            uint16_t min_handles = (kind == 0xcc00u) ? 48u : 16u;
+            if (num_handle < min_handles) {
+                num_handle = min_handles;
+                memcpy(req + 0x1au, &num_handle, sizeof(num_handle));
+            }
+            pthread_mutex_lock(&g_g4ble_g5_mu);
+            if (g_g4ble_svc_create_cnt < 8u) {
+                uint32_t tail = (g_g4ble_svc_create_head + g_g4ble_svc_create_cnt) % 8u;
+                g_g4ble_svc_create_q[tail].server_if = server_if;
+                g_g4ble_svc_create_q[tail].kind = kind;
+                g_g4ble_svc_create_cnt++;
+            }
+            pthread_mutex_unlock(&g_g4ble_g5_mu);
+            logf_("G4BLE_G5_CREATE_SVC: kind=0x%04x server_if=%u num_handle=%u",
+                  (unsigned)kind, (unsigned)server_if, (unsigned)num_handle);
+        }
+    }
+    return g4usb_orig_ble_se_create_svc ? g4usb_orig_ble_se_create_svc(p_req) : 0;
+}
+
+static int g4usb_hook_ble_se_start_service(void *p_req)
+{
+    if (p_req != NULL && g4usb_get_ble_spoof_u0() != 0 && g4usb_orig_ble_se_add_char != NULL) {
+        const uint8_t *req = (const uint8_t *)p_req;
+        uint16_t service_id = 0u;
+        memcpy(&service_id, req + 0x00u, sizeof(service_id));
+        uint16_t kind = 0u;
+        pthread_mutex_lock(&g_g4ble_g5_mu);
+        for (uint32_t i = 0u; i < 4u; i++) {
+            if (g_g4ble_g5_svcs[i].service_id == service_id &&
+                g_g4ble_g5_svcs[i].kind != 0u &&
+                g_g4ble_g5_svcs[i].injected == 0u) {
+                g_g4ble_g5_svcs[i].injected = 1u;
+                kind = g_g4ble_g5_svcs[i].kind;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_g4ble_g5_mu);
+        if (kind == 0xcc00u) {
+            logf_("G4BLE_G5_INJECT: svc=%u kind=0xCC00 (CC0A/CC0B/CC0D/CC09+CCCD/CCA2/CCA7/CCAB)",
+                  (unsigned)service_id);
+            g4usb_ble_g5_add_one(service_id, 0u, 0xcc0au, 0xcc0au, 0x01u, 0x02u);
+            g4usb_ble_g5_add_one(service_id, 0u, 0xcc0bu, 0xcc0bu, 0x01u, 0x02u);
+            g4usb_ble_g5_add_one(service_id, 0u, 0xcc0du, 0xcc0du, 0x01u, 0x02u);
+            g4usb_ble_g5_add_one(service_id, 0u, 0xcc09u, 0xcc09u, 0x01u, 0x12u);
+            g4usb_ble_g5_add_one(service_id, 1u, 0x2902u, 0xcc99u, 0x11u, 0x00u);
+            g4usb_ble_g5_add_one(service_id, 0u, 0xcca2u, 0xcca2u, 0x01u, 0x02u);
+            g4usb_ble_g5_add_one(service_id, 0u, 0xcca7u, 0xcca7u, 0x01u, 0x02u);
+            g4usb_ble_g5_add_one(service_id, 0u, 0xccabu, 0xccabu, 0x01u, 0x02u);
+        } else if (kind == 0xee00u) {
+            logf_("G4BLE_G5_INJECT: svc=%u kind=0xEE00 (EE03+CCCD/EE04)", (unsigned)service_id);
+            g4usb_ble_g5_add_one(service_id, 0u, 0xee03u, 0xee03u, 0x01u, 0x12u);
+            g4usb_ble_g5_add_one(service_id, 1u, 0x2902u, 0xee39u, 0x11u, 0x00u);
+            g4usb_ble_g5_add_one(service_id, 0u, 0xee04u, 0xee04u, 0x11u, 0x0au);
+        }
+    }
+    return g4usb_orig_ble_se_start_svc ? g4usb_orig_ble_se_start_svc(p_req) : 0;
+}
+
+static void g4usb_hook_ble_se_cback(int event, void *p_data)
+{
+    uint32_t w[4] = { 0u, 0u, 0u, 0u };
+    if (p_data != NULL) {
+        memcpy(w, p_data, sizeof(w));
+    }
+    if (p_data != NULL && g4usb_get_ble_spoof_u0() != 0) {
+        const uint8_t *p = (const uint8_t *)p_data;
+        if (event == 13) { /* DEREGISTER */
+            uint8_t sif = p[0];
+            pthread_mutex_lock(&g_g4ble_g5_mu);
+            for (uint32_t i = 0u; i < 4u; i++) {
+                if (g_g4ble_g5_svcs[i].server_if == sif) {
+                    memset(&g_g4ble_g5_svcs[i], 0, sizeof(g_g4ble_g5_svcs[i]));
+                }
+            }
+            for (uint32_t i = 0u; i < 24u; i++) {
+                if (g_g4ble_g5_handles[i].valid && g_g4ble_g5_handles[i].server_if == sif) {
+                    memset(&g_g4ble_g5_handles[i], 0, sizeof(g_g4ble_g5_handles[i]));
+                }
+            }
+            pthread_mutex_unlock(&g_g4ble_g5_mu);
+        } else if (event == 14) { /* CREATE */
+            uint8_t sif = p[0];
+            uint16_t sid = 0u, status = 0u;
+            memcpy(&sid, p + 2u, sizeof(sid));
+            memcpy(&status, p + 4u, sizeof(status));
+            uint16_t matched_kind = 0u;
+            pthread_mutex_lock(&g_g4ble_g5_mu);
+            if (g_g4ble_svc_create_cnt > 0u &&
+                g_g4ble_svc_create_q[g_g4ble_svc_create_head].server_if == sif) {
+                matched_kind = g_g4ble_svc_create_q[g_g4ble_svc_create_head].kind;
+                g_g4ble_svc_create_head = (g_g4ble_svc_create_head + 1u) % 8u;
+                g_g4ble_svc_create_cnt--;
+                if (status == 0u && matched_kind != 0u) {
+                    uint32_t slot = (matched_kind == 0xcc00u) ? 0u : 1u;
+                    g_g4ble_g5_svcs[slot].server_if = sif;
+                    g_g4ble_g5_svcs[slot].service_id = sid;
+                    g_g4ble_g5_svcs[slot].kind = matched_kind;
+                    g_g4ble_g5_svcs[slot].injected = 0u;
+                }
+            }
+            pthread_mutex_unlock(&g_g4ble_g5_mu);
+            if (matched_kind != 0u) {
+                logf_("G4BLE_G5_SVC_READY: kind=0x%04x server_if=%u svc=%u status=%u",
+                      (unsigned)matched_kind, (unsigned)sif, (unsigned)sid, (unsigned)status);
+            }
+        } else if (event == 15) { /* ADDCHAR */
+            uint8_t sif = p[0];
+            uint16_t sid = 0u, attr_id = 0u, status = 0u;
+            memcpy(&sid, p + 2u, sizeof(sid));
+            memcpy(&attr_id, p + 4u, sizeof(attr_id));
+            memcpy(&status, p + 6u, sizeof(status));
+            int swallow = 0;
+            uint16_t tag = 0u;
+            uint8_t is_descr = 0u;
+            pthread_mutex_lock(&g_g4ble_g5_mu);
+            if (g_g4ble_inj_cnt > 0u &&
+                g_g4ble_inj_q[g_g4ble_inj_head].service_id == sid) {
+                tag = g_g4ble_inj_q[g_g4ble_inj_head].uuid_tag;
+                is_descr = g_g4ble_inj_q[g_g4ble_inj_head].is_descr;
+                g_g4ble_inj_head = (g_g4ble_inj_head + 1u) % 32u;
+                g_g4ble_inj_cnt--;
+                swallow = 1;
+                if (status == 0u && attr_id != 0u) {
+                    for (uint32_t i = 0u; i < 24u; i++) {
+                        if (!g_g4ble_g5_handles[i].valid ||
+                            g_g4ble_g5_handles[i].attr_id == attr_id) {
+                            g_g4ble_g5_handles[i].valid = 1u;
+                            g_g4ble_g5_handles[i].server_if = sif;
+                            g_g4ble_g5_handles[i].service_id = sid;
+                            g_g4ble_g5_handles[i].attr_id = attr_id;
+                            g_g4ble_g5_handles[i].uuid_tag = tag;
+                            break;
+                        }
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_g4ble_g5_mu);
+            if (swallow) {
+                logf_("G4BLE_G5_CHAR_READY: svc=%u tag=0x%04x descr=%u attr_id=%u status=%u",
+                      (unsigned)sid, (unsigned)tag, (unsigned)is_descr, (unsigned)attr_id, (unsigned)status);
+                return;
+            }
+        } else if (event == 17) { /* READ */
+            uint32_t trans_id = 0u;
+            uint16_t conn_id = 0u, attr_id = 0u, offset = 0u;
+            memcpy(&trans_id, p + 8u, sizeof(trans_id));
+            memcpy(&conn_id, p + 12u, sizeof(conn_id));
+            memcpy(&attr_id, p + 14u, sizeof(attr_id));
+            memcpy(&offset, p + 16u, sizeof(offset));
+            uint16_t tag = 0u;
+            pthread_mutex_lock(&g_g4ble_g5_mu);
+            for (uint32_t i = 0u; i < 24u; i++) {
+                if (g_g4ble_g5_handles[i].valid && g_g4ble_g5_handles[i].attr_id == attr_id) {
+                    tag = g_g4ble_g5_handles[i].uuid_tag;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_g4ble_g5_mu);
+            if (tag != 0u) {
+                uint8_t val[80];
+                uint16_t vlen = g4usb_ble_g5_build_read_payload(tag, val, (uint16_t)sizeof(val));
+                g4usb_ble_g5_send_rsp(conn_id, (uint16_t)trans_id, attr_id, offset, val, vlen);
+                logf_("G4BLE_G5_READ: tag=0x%04x attr=%u conn=%u trans=%u off=%u len=%u",
+                      (unsigned)tag, (unsigned)attr_id, (unsigned)conn_id, (unsigned)trans_id,
+                      (unsigned)offset, (unsigned)vlen);
+                return;
+            }
+        } else if (event == 18) { /* WRITE */
+            uint32_t trans_id = 0u;
+            uint16_t conn_id = 0u, attr_id = 0u;
+            uint8_t need_rsp = p[0x26cu];
+            memcpy(&trans_id, p + 8u, sizeof(trans_id));
+            memcpy(&conn_id, p + 12u, sizeof(conn_id));
+            memcpy(&attr_id, p + 14u, sizeof(attr_id));
+            uint16_t tag = 0u;
+            pthread_mutex_lock(&g_g4ble_g5_mu);
+            for (uint32_t i = 0u; i < 24u; i++) {
+                if (g_g4ble_g5_handles[i].valid && g_g4ble_g5_handles[i].attr_id == attr_id) {
+                    tag = g_g4ble_g5_handles[i].uuid_tag;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_g4ble_g5_mu);
+            if (tag != 0u) {
+                if (need_rsp != 0u) {
+                    g4usb_ble_g5_send_rsp(conn_id, (uint16_t)trans_id, attr_id, 0u, NULL, 0u);
+                }
+                logf_("G4BLE_G5_WRITE: tag=0x%04x attr=%u conn=%u trans=%u need_rsp=%u",
+                      (unsigned)tag, (unsigned)attr_id, (unsigned)conn_id, (unsigned)trans_id,
+                      (unsigned)need_rsp);
+                return;
+            }
+        }
+    }
+    uint32_t c = __atomic_add_fetch(&g_g4usb_ble_se_evt_logs, 1u, __ATOMIC_RELAXED);
+    if (c <= 120u || (c % 50u) == 0u) {
+        logf_("G4BLE_SE_EVT #%u: ev=%d w0..3=[0x%08x 0x%08x 0x%08x 0x%08x]",
+              c, event, w[0], w[1], w[2], w[3]);
+    }
+    g4usb_ble_se_cback_fn_t orig_cb = __atomic_load_n(&g4usb_orig_ble_se_cback, __ATOMIC_ACQUIRE);
+    if (orig_cb != NULL) {
+        orig_cb(event, p_data);
+    }
+}
+
+static int g4usb_hook_ble_se_app_reg(void *p_req)
+{
+    g4usb_ble_se_cback_fn_t orig_cb = NULL;
+    int wrapped = 0;
+    if (p_req != NULL) {
+        uint8_t *req = (uint8_t *)p_req;
+        memcpy(&orig_cb, req + G4USB_BSA_SE_REG_OFF_CBACK, sizeof(orig_cb));
+        if (orig_cb != NULL && orig_cb != g4usb_hook_ble_se_cback) {
+            __atomic_store_n(&g4usb_orig_ble_se_cback, orig_cb, __ATOMIC_RELEASE);
+            g4usb_ble_se_cback_fn_t wrap_cb = g4usb_hook_ble_se_cback;
+            memcpy(req + G4USB_BSA_SE_REG_OFF_CBACK, &wrap_cb, sizeof(wrap_cb));
+            wrapped = 1;
+        }
+    }
+    int ret = g4usb_orig_ble_se_app_reg ? g4usb_orig_ble_se_app_reg(p_req) : 0;
+    if (wrapped) {
+        uint8_t *req = (uint8_t *)p_req;
+        memcpy(req + G4USB_BSA_SE_REG_OFF_CBACK, &orig_cb, sizeof(orig_cb));
+        logf_("G4BLE_SE_REG: hooked p_cback=%p -> %p ret=%d",
+              (void *)orig_cb, (void *)g4usb_hook_ble_se_cback, ret);
+    }
+    return ret;
+}
+
+static int g4usb_hook_ble_se_send_rsp(void *p_req)
+{
+    uint32_t w[4] = { 0u, 0u, 0u, 0u };
+    if (p_req != NULL) {
+        memcpy(w, p_req, sizeof(w));
+    }
+    int ret = g4usb_orig_ble_se_send_rsp ? g4usb_orig_ble_se_send_rsp(p_req) : 0;
+    uint32_t c = __atomic_add_fetch(&g_g4usb_ble_se_rsp_logs, 1u, __ATOMIC_RELAXED);
+    if (c <= 120u || (c % 50u) == 0u || ret != 0) {
+        logf_("G4BLE_SE_RSP #%u: w0..3=[0x%08x 0x%08x 0x%08x 0x%08x] ret=%d",
+              c, w[0], w[1], w[2], w[3], ret);
+    }
+    return ret;
+}
+
+static inline int g4usb_arm_bt_debug_token(void)
+{
+    (void)mkdir("/tmp_bt", 0755);
+    int fd = open("/tmp_bt/DEBUG", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        close(fd);
+        return 1;
+    }
+    return 0;
+}
+
+static int g4usb_hook_bt_start_proc_im(void *this_ptr, uint16_t proc_id)
+{
+    if (g4usb_get_bt_debug() || access(G4USB_BT_DEBUG_SD_FLAG, F_OK) == 0) {
+        int armed = g4usb_arm_bt_debug_token();
+        logf_("G4BLE_BT_DEBUG: armed=%d /tmp_bt/DEBUG before startProcessViaIM(id=%u)",
+              armed, (unsigned)proc_id);
+    }
+    return g4usb_orig_bt_start_proc_im ? g4usb_orig_bt_start_proc_im(this_ptr, proc_id) : 0;
+}
+
+static inline void g4usb_ptp_apply_got_slot(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label)
+{
+    if (mod_base == 0u || new_fn == NULL) {
+        return;
+    }
+    if (g4usb_ptp_got_hook_cb != NULL) {
+        g4usb_ptp_got_hook_cb(mod_base, got_off, new_fn, label);
+        return;
+    }
+    uintptr_t slot = mod_base + got_off;
+    uintptr_t page = slot & ~(uintptr_t)4095u;
+    if (mprotect((void *)page, 4096u, PROT_READ | PROT_WRITE) != 0) {
+        logf_("G4USB_PTP_SPOOF_WARN: mprotect GOT %s (0x%lx) 失败 errno=%d",
+              label ? label : "?", (unsigned long)slot, errno);
+        return;
+    }
+    *(void **)slot = new_fn;
+}
+
+static inline void *g4usb_ptp_resolve_sym(const char *soname, const char *sym)
+{
+    if (!soname || !sym) return NULL;
+    void *h = dlopen(soname, RTLD_NOLOAD | RTLD_LAZY);
+    if (h == NULL) return NULL;
+    void *fn = dlsym(h, sym);
+    dlclose(h);
+    return fn;
+}
+
+static inline void g4usb_ptp_install_for_bases(uintptr_t remote_base, uintptr_t mtp_base, uintptr_t ptpctrl_base)
+{
+    pthread_mutex_lock(&g_g4usb_ptp_spoof_mu);
+    int mock_mode = (g4usb_ptp_got_hook_cb != NULL);
+
+    if (remote_base != 0u && !g_g4usb_ptp_remote_hooked) {
+        if (!mock_mode && !g4usb_orig_ptp_put_str) {
+            g4usb_orig_ptp_put_str = (g4usb_ptp_put_str_fn_t)g4usb_ptp_resolve_sym("libptp.so", "ptp_put_str");
+        }
+        if (!mock_mode && !g4usb_orig_mrpw_read_backup) {
+            g4usb_orig_mrpw_read_backup = (g4usb_read_backup3_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraRemote.so", "_ZN17MrpwDeviceManager10ReadBackupEmPvi");
+        }
+        int patched = 0;
+        if (mock_mode || g4usb_orig_ptp_put_str != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                remote_base, "ptp_put_str", G4USB_REMOTE_GOT_PTP_PUT_STR, mock_mode);
+            g4usb_ptp_apply_got_slot(remote_base, off,
+                                     (void *)g4usb_hook_ptp_put_str, "libInfraRemote.so GOT[ptp_put_str]");
+            patched++;
+        } else {
+            logf_("G4USB_PTP_SPOOF_WARN: 解析 libptp.so::ptp_put_str 失败，跳过 Remote GOT[0x%x]",
+                  G4USB_REMOTE_GOT_PTP_PUT_STR);
+        }
+        if (mock_mode || g4usb_orig_mrpw_read_backup != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                remote_base, "_ZN17MrpwDeviceManager10ReadBackupEmPvi",
+                G4USB_REMOTE_GOT_MRPW_READ_BACKUP, mock_mode);
+            g4usb_ptp_apply_got_slot(remote_base, off,
+                                     (void *)g4usb_hook_mrpw_read_backup,
+                                     "libInfraRemote.so GOT[MrpwDeviceManager::ReadBackup]");
+            patched++;
+        } else {
+            logf_("G4USB_PTP_SPOOF_WARN: 解析 libInfraRemote.so::ReadBackup 失败，跳过 GOT[0x%x]",
+                  G4USB_REMOTE_GOT_MRPW_READ_BACKUP);
+        }
+        if (patched > 0) {
+            g_g4usb_ptp_remote_hooked = 1;
+            logf_("G4USB_PTP_SPOOF: 已挂载 libInfraRemote.so (base=0x%lx)", (unsigned long)remote_base);
+        }
+    }
+
+    if (mtp_base != 0u && !g_g4usb_ptp_mtp_hooked) {
+        if (!mock_mode && !g4usb_orig_ptp_put_str) {
+            g4usb_orig_ptp_put_str = (g4usb_ptp_put_str_fn_t)g4usb_ptp_resolve_sym("libptp.so", "ptp_put_str");
+        }
+        if (!mock_mode && !g4usb_orig_mtp_read_backup) {
+            g4usb_orig_mtp_read_backup = (g4usb_read_backup3_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraMtpServer.so", "read_backup");
+        }
+        int patched = 0;
+        if (mock_mode || g4usb_orig_ptp_put_str != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                mtp_base, "ptp_put_str", G4USB_MTP_GOT_PTP_PUT_STR, mock_mode);
+            g4usb_ptp_apply_got_slot(mtp_base, off,
+                                     (void *)g4usb_hook_ptp_put_str, "libInfraMtpServer.so GOT[ptp_put_str]");
+            patched++;
+        } else {
+            logf_("G4USB_PTP_SPOOF_WARN: 解析 libptp.so::ptp_put_str 失败，跳过 MTP GOT[0x%x]",
+                  G4USB_MTP_GOT_PTP_PUT_STR);
+        }
+        if (mock_mode || g4usb_orig_mtp_read_backup != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                mtp_base, "read_backup", G4USB_MTP_GOT_READ_BACKUP, mock_mode);
+            g4usb_ptp_apply_got_slot(mtp_base, off,
+                                     (void *)g4usb_hook_mtp_read_backup,
+                                     "libInfraMtpServer.so GOT[read_backup]");
+            patched++;
+        } else {
+            logf_("G4USB_PTP_SPOOF_WARN: 解析 libInfraMtpServer.so::read_backup 失败，跳过 GOT[0x%x]",
+                  G4USB_MTP_GOT_READ_BACKUP);
+        }
+        if (patched > 0) {
+            g_g4usb_ptp_mtp_hooked = 1;
+            logf_("G4USB_PTP_SPOOF: 已挂载 libInfraMtpServer.so (base=0x%lx)", (unsigned long)mtp_base);
+        }
+    }
+
+    if (ptpctrl_base != 0u && !g_g4usb_ptp_ptpctrl_hooked) {
+        if (!mock_mode && !g4usb_orig_ptpctrl_backup_read) {
+            g4usb_orig_ptpctrl_backup_read = (g4usb_backup_read2_fn_t)g4usb_ptp_resolve_sym(
+                "libbackup.so", "Backup_read");
+        }
+        if (mock_mode || g4usb_orig_ptpctrl_backup_read != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                ptpctrl_base, "Backup_read", G4USB_PTPCTRL_GOT_BACKUP_READ, mock_mode);
+            g4usb_ptp_apply_got_slot(ptpctrl_base, off,
+                                     (void *)g4usb_hook_ptpctrl_backup_read,
+                                     "libInfraPtpControl.so GOT[Backup_read]");
+            g_g4usb_ptp_ptpctrl_hooked = 1;
+            logf_("G4USB_PTP_SPOOF: 已挂载 libInfraPtpControl.so (base=0x%lx, got_off=0x%lx)",
+                  (unsigned long)ptpctrl_base, (unsigned long)off);
+        } else {
+            logf_("G4USB_PTP_SPOOF_WARN: 解析 libbackup.so::Backup_read 失败，跳过 PtpControl GOT[0x%x]",
+                  G4USB_PTPCTRL_GOT_BACKUP_READ);
+        }
+    }
+
+    pthread_mutex_unlock(&g_g4usb_ptp_spoof_mu);
+}
+
+static inline void g4usb_try_install_ptp_model_spoof_hooks(void)
+{
+    if (!g_g4usb_real_host_ready) {
+        return;
+    }
+    if (__atomic_load_n(&g_g4usb_ptp_remote_hooked, __ATOMIC_RELAXED) != 0 &&
+        __atomic_load_n(&g_g4usb_ptp_mtp_hooked, __ATOMIC_RELAXED) != 0 &&
+        __atomic_load_n(&g_g4usb_ptp_ptpctrl_hooked, __ATOMIC_RELAXED) != 0) {
+        return;
+    }
+    uintptr_t r_base = g4usb_get_module_base("libInfraRemote.so");
+    uintptr_t m_base = g4usb_get_module_base("libInfraMtpServer.so");
+    uintptr_t c_base = g4usb_get_module_base("libInfraPtpControl.so");
+    if (r_base != 0u || m_base != 0u || c_base != 0u) {
+        g4usb_ptp_install_for_bases(r_base, m_base, c_base);
+    }
+}
+
+static inline void g4usb_ble_install_for_base(uintptr_t ble_base)
+{
+    if (ble_base == 0u) {
+        return;
+    }
+    pthread_mutex_lock(&g_g4usb_ptp_spoof_mu);
+    if (!g_g4usb_ble_adv_hooked || g_g4usb_ble_adv_base != ble_base) {
+        int mock_mode = (g4usb_ptp_got_hook_cb != NULL);
+        if (!mock_mode && !g4usb_orig_ble_set_adv_data) {
+            g4usb_orig_ble_set_adv_data = (g4usb_ble_set_adv_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothLowEnergy.so",
+                "_ZN29InfraBluetoothLowEnergyCommon25pvtCoreDmSetConfigAdvDataEPhhb");
+        }
+        if (!mock_mode && !g4usb_ble_set_pairing_enable) {
+            g4usb_ble_set_pairing_enable = (g4usb_ble_set_pairing_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothLowEnergy.so",
+                "_ZN29InfraBluetoothLowEnergyCommon16SetPairingEnableEb");
+        }
+        if (mock_mode || g4usb_orig_ble_set_adv_data != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                ble_base, "_ZN29InfraBluetoothLowEnergyCommon25pvtCoreDmSetConfigAdvDataEPhhb",
+                G4USB_BLE_GOT_SET_ADV_DATA, mock_mode);
+            g4usb_ptp_apply_got_slot(ble_base, off,
+                                     (void *)g4usb_hook_ble_set_adv_data,
+                                     "libInfraBluetoothLowEnergy.so GOT[pvtCoreDmSetConfigAdvData]");
+            g_g4usb_ble_adv_base = ble_base;
+            g_g4usb_ble_adv_hooked = 1;
+            logf_("G4BLE_ADV_SPOOF: 已挂载 libInfraBluetoothLowEnergy.so (base=0x%lx, got_off=0x%lx, pair_sym=%d)",
+                  (unsigned long)ble_base, (unsigned long)off, g4usb_ble_set_pairing_enable != NULL ? 1 : 0);
+        } else {
+            logf_("G4BLE_ADV_SPOOF_WARN: 解析 pvtCoreDmSetConfigAdvData 失败，跳过 GOT[0x%x]",
+                  G4USB_BLE_GOT_SET_ADV_DATA);
+        }
+    }
+    pthread_mutex_unlock(&g_g4usb_ptp_spoof_mu);
+}
+
+static inline void g4usb_ble_btcore_install_for_base(uintptr_t btcore_base)
+{
+    if (btcore_base == 0u) {
+        return;
+    }
+    pthread_mutex_lock(&g_g4usb_ptp_spoof_mu);
+    if (!g_g4usb_ble_btcore_hooked || g_g4usb_ble_btcore_base != btcore_base) {
+        int mock_mode = (g4usb_ptp_got_hook_cb != NULL);
+        if (!mock_mode && !g4usb_orig_bsa_dm_set_config) {
+            g4usb_orig_bsa_dm_set_config = (g4usb_bsa_dm_set_config_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothCore.so", "BSA_DmSetConfig");
+        }
+        if (!mock_mode && !g4usb_orig_bsa_dm_set_config) {
+            g4usb_orig_bsa_dm_set_config = (g4usb_bsa_dm_set_config_fn_t)g4usb_ptp_resolve_sym(
+                "libbsa.so", "BSA_DmSetConfig");
+        }
+        if (mock_mode || g4usb_orig_bsa_dm_set_config != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                btcore_base, "BSA_DmSetConfig", G4USB_BTCORE_GOT_BSA_DM_SET_CONFIG, mock_mode);
+            g4usb_ptp_apply_got_slot(btcore_base, off,
+                                     (void *)g4usb_hook_ble_bsa_set_config,
+                                     "libInfraBluetoothCore.so GOT[BSA_DmSetConfig]");
+            g_g4usb_ble_btcore_base = btcore_base;
+            g_g4usb_ble_btcore_hooked = 1;
+            logf_("G4BLE_BSA_SPOOF: 已挂载 libInfraBluetoothCore.so (base=0x%lx, got_off=0x%lx, orig=%p)",
+                  (unsigned long)btcore_base, (unsigned long)off, (void *)g4usb_orig_bsa_dm_set_config);
+        } else {
+            logf_("G4BLE_BSA_SPOOF_WARN: 解析 BSA_DmSetConfig 失败，跳过 GOT[0x%x]",
+                  G4USB_BTCORE_GOT_BSA_DM_SET_CONFIG);
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_app_reg) {
+            g4usb_orig_ble_se_app_reg = (g4usb_ble_se_app_reg_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothCore.so", "BSA_BleSeAppRegister");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_app_reg) {
+            g4usb_orig_ble_se_app_reg = (g4usb_ble_se_app_reg_fn_t)g4usb_ptp_resolve_sym(
+                "libbsa.so", "BSA_BleSeAppRegister");
+        }
+        if (g4usb_orig_ble_se_app_reg != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                btcore_base, "BSA_BleSeAppRegister", G4USB_BTCORE_GOT_BLE_SE_APP_REG, mock_mode);
+            g4usb_ptp_apply_got_slot(btcore_base, off,
+                                     (void *)g4usb_hook_ble_se_app_reg,
+                                     "libInfraBluetoothCore.so GOT[BSA_BleSeAppRegister]");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_send_rsp) {
+            g4usb_orig_ble_se_send_rsp = (g4usb_ble_se_send_rsp_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothCore.so", "BSA_BleSeSendRsp");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_send_rsp) {
+            g4usb_orig_ble_se_send_rsp = (g4usb_ble_se_send_rsp_fn_t)g4usb_ptp_resolve_sym(
+                "libbsa.so", "BSA_BleSeSendRsp");
+        }
+        if (g4usb_orig_ble_se_send_rsp != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                btcore_base, "BSA_BleSeSendRsp", G4USB_BTCORE_GOT_BLE_SE_SEND_RSP, mock_mode);
+            g4usb_ptp_apply_got_slot(btcore_base, off,
+                                     (void *)g4usb_hook_ble_se_send_rsp,
+                                     "libInfraBluetoothCore.so GOT[BSA_BleSeSendRsp]");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_add_char) {
+            g4usb_orig_ble_se_add_char = (g4usb_ble_se_add_char_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothCore.so", "BSA_BleSeAddChar");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_add_char) {
+            g4usb_orig_ble_se_add_char = (g4usb_ble_se_add_char_fn_t)g4usb_ptp_resolve_sym(
+                "libbsa.so", "BSA_BleSeAddChar");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_add_char_init) {
+            g4usb_orig_ble_se_add_char_init = (g4usb_ble_se_init_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothCore.so", "BSA_BleSeAddCharInit");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_add_char_init) {
+            g4usb_orig_ble_se_add_char_init = (g4usb_ble_se_init_fn_t)g4usb_ptp_resolve_sym(
+                "libbsa.so", "BSA_BleSeAddCharInit");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_send_rsp_init) {
+            g4usb_orig_ble_se_send_rsp_init = (g4usb_ble_se_init_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothCore.so", "BSA_BleSeSendRspInit");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_send_rsp_init) {
+            g4usb_orig_ble_se_send_rsp_init = (g4usb_ble_se_init_fn_t)g4usb_ptp_resolve_sym(
+                "libbsa.so", "BSA_BleSeSendRspInit");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_create_svc) {
+            g4usb_orig_ble_se_create_svc = (g4usb_ble_se_create_svc_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothCore.so", "BSA_BleSeCreateService");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_create_svc) {
+            g4usb_orig_ble_se_create_svc = (g4usb_ble_se_create_svc_fn_t)g4usb_ptp_resolve_sym(
+                "libbsa.so", "BSA_BleSeCreateService");
+        }
+        if (g4usb_orig_ble_se_create_svc != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                btcore_base, "BSA_BleSeCreateService", G4USB_BTCORE_GOT_BLE_SE_CREATE_SVC, mock_mode);
+            g4usb_ptp_apply_got_slot(btcore_base, off,
+                                     (void *)g4usb_hook_ble_se_create_service,
+                                     "libInfraBluetoothCore.so GOT[BSA_BleSeCreateService]");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_start_svc) {
+            g4usb_orig_ble_se_start_svc = (g4usb_ble_se_start_svc_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothCore.so", "BSA_BleSeStartService");
+        }
+        if (!mock_mode && !g4usb_orig_ble_se_start_svc) {
+            g4usb_orig_ble_se_start_svc = (g4usb_ble_se_start_svc_fn_t)g4usb_ptp_resolve_sym(
+                "libbsa.so", "BSA_BleSeStartService");
+        }
+        if (g4usb_orig_ble_se_start_svc != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                btcore_base, "BSA_BleSeStartService", G4USB_BTCORE_GOT_BLE_SE_START_SVC, mock_mode);
+            g4usb_ptp_apply_got_slot(btcore_base, off,
+                                     (void *)g4usb_hook_ble_se_start_service,
+                                     "libInfraBluetoothCore.so GOT[BSA_BleSeStartService]");
+        }
+        if (!mock_mode && !g4usb_orig_bt_start_proc_im) {
+            g4usb_orig_bt_start_proc_im = (g4usb_bt_start_proc_im_fn_t)g4usb_ptp_resolve_sym(
+                "libBTUtils.so", "_ZN8BTUtils_8CProcess17startProcessViaIMEt");
+        }
+        if (g4usb_orig_bt_start_proc_im != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                btcore_base, "_ZN8BTUtils_8CProcess17startProcessViaIMEt",
+                G4USB_BTCORE_GOT_START_PROC_IM, mock_mode);
+            g4usb_ptp_apply_got_slot(btcore_base, off,
+                                     (void *)g4usb_hook_bt_start_proc_im,
+                                     "libInfraBluetoothCore.so GOT[startProcessViaIM]");
+        }
+    }
+    pthread_mutex_unlock(&g_g4usb_ptp_spoof_mu);
+}
+
+static inline void g4usb_try_install_ble_adv_spoof_hook(void)
+{
+    if (!g_g4usb_real_host_ready) {
+        return;
+    }
+    uintptr_t c_base = g4usb_get_module_base("libInfraBluetoothCore.so");
+    if (c_base != 0u &&
+        (__atomic_load_n(&g_g4usb_ble_btcore_hooked, __ATOMIC_RELAXED) == 0 ||
+         __atomic_load_n(&g_g4usb_ble_btcore_base, __ATOMIC_RELAXED) != c_base)) {
+        g4usb_ble_btcore_install_for_base(c_base);
+    }
+    uintptr_t b_base = g4usb_get_module_base("libInfraBluetoothLowEnergy.so");
+    if (b_base != 0u) {
+        if (__atomic_load_n(&g_g4usb_ble_adv_hooked, __ATOMIC_RELAXED) == 0 ||
+            __atomic_load_n(&g_g4usb_ble_adv_base, __ATOMIC_RELAXED) != b_base) {
+            g4usb_ble_install_for_base(b_base);
+        }
+    } else if (__atomic_load_n(&g_g4usb_ble_adv_hooked, __ATOMIC_RELAXED) == 0) {
+        uint32_t wc = __atomic_add_fetch(&g_g4usb_ble_wait_logs, 1u, __ATOMIC_RELAXED);
+        if (wc <= 4u) {
+            logf_("G4BLE_ADV_SPOOF_WAIT: libInfraBluetoothLowEnergy.so 未在 /proc/self/maps 中 (#%u)", wc);
+        }
+    }
+}
+
+typedef void (*g4usb_ondemand_dlopen_cb_t)(const char *filename);
+static g4usb_ondemand_dlopen_cb_t g4usb_on_ondemand_dlopen_cb = NULL;
+static inline void g4usb_set_ondemand_dlopen_cb(g4usb_ondemand_dlopen_cb_t cb)
+{
+    g4usb_on_ondemand_dlopen_cb = cb;
+}
+
+static void *g4usb_hook_ondemand_dlopen(const char *filename, int flags)
+{
+    void *h = dlopen(filename, flags);
+    if (h != NULL && filename != NULL) {
+        if (strstr(filename, "libInfraRemote.so") != NULL ||
+            strstr(filename, "libInfraMtpServer.so") != NULL ||
+            strstr(filename, "libInfraPtpControl.so") != NULL) {
+            g4usb_try_install_ptp_model_spoof_hooks();
+        }
+        if (strstr(filename, "libInfraBluetoothLowEnergy.so") != NULL ||
+            strstr(filename, "libInfraBluetoothCore.so") != NULL) {
+            g4usb_try_install_ble_adv_spoof_hook();
+        }
+        if (g4usb_on_ondemand_dlopen_cb != NULL) {
+            g4usb_on_ondemand_dlopen_cb(filename);
+        }
+    }
+    return h;
+}
+
+static inline void g4usb_install_ondemand_dlopen_hook(uintptr_t ondemand_base)
+{
+    int mock_mode = (g4usb_ptp_got_hook_cb != NULL);
+    pthread_mutex_lock(&g_g4usb_ptp_spoof_mu);
+    if (ondemand_base != 0u && !g_g4usb_ptp_ondemand_hooked) {
+        uintptr_t off = g4hook_resolve_got_or_fallback(
+            ondemand_base, "dlopen", G4USB_ONDEMAND_GOT_DLOPEN, mock_mode);
+        g4usb_ptp_apply_got_slot(ondemand_base, off,
+                                 (void *)g4usb_hook_ondemand_dlopen,
+                                 "libOnDemandLoader.so GOT[dlopen]");
+        g_g4usb_ptp_ondemand_hooked = 1;
+        logf_("G4USB_PTP_SPOOF: 已挂钩 libOnDemandLoader.so GOT[dlopen] (base=0x%lx, got_off=0x%lx)",
+              (unsigned long)ondemand_base, (unsigned long)off);
+    }
+    if (!mock_mode) {
+        if (!g_g4usb_ptp_obj_dlopen_hooked) {
+            uintptr_t obj_base = g4usb_get_module_base("libObj.so");
+            if (obj_base != 0u) {
+                uintptr_t off = g4hook_resolve_got_or_fallback(
+                    obj_base, "dlopen", G4USB_OBJ_GOT_DLOPEN, 0);
+                g4usb_ptp_apply_got_slot(obj_base, off,
+                                         (void *)g4usb_hook_ondemand_dlopen,
+                                         "libObj.so GOT[dlopen]");
+                g_g4usb_ptp_obj_dlopen_hooked = 1;
+                logf_("G4USB_PTP_SPOOF: 已挂钩 libObj.so GOT[dlopen] (base=0x%lx, got_off=0x%lx)",
+                      (unsigned long)obj_base, (unsigned long)off);
+            }
+        }
+        if (!g_g4usb_ptp_mwf_dlopen_hooked) {
+            uintptr_t mwf_base = g4usb_get_module_base("libMWF.so");
+            if (mwf_base != 0u) {
+                uintptr_t off = g4hook_resolve_got_or_fallback(
+                    mwf_base, "dlopen", G4USB_MWF_GOT_DLOPEN, 0);
+                g4usb_ptp_apply_got_slot(mwf_base, off,
+                                         (void *)g4usb_hook_ondemand_dlopen,
+                                         "libMWF.so GOT[dlopen]");
+                g_g4usb_ptp_mwf_dlopen_hooked = 1;
+                logf_("G4USB_PTP_SPOOF: 已挂钩 libMWF.so GOT[dlopen] (base=0x%lx, got_off=0x%lx)",
+                      (unsigned long)mwf_base, (unsigned long)off);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_g4usb_ptp_spoof_mu);
+}
+
 static int g4usb_hook_actionGConfigureFunc(void *fsm, int ev, void *param)
 {
     void *ctrl = g_g4usb_usb_ctrl_this;
@@ -720,13 +2062,16 @@ static int g4usb_hook_actionGConfigureFunc(void *fsm, int ev, void *param)
     uint32_t st_after  = ctrl ? *(uint32_t *)((uintptr_t)ctrl + 0x98u) : g_g4usb_last_started_mask;
     g4usb_log("actionGConfigureFunc(ev=%d): mask before=(exp=0x%x,st=0x%x) after=(exp=0x%x,st=0x%x) rc=%d",
               ev, exp_before, st_before, exp_after, st_after, rc);
+    g4usb_try_install_ptp_model_spoof_hooks();
     return rc;
 }
 
 static int g4usb_hook_actionGStartGadget(void *fsm, int ev, void *param)
 {
     g4usb_log("actionGStartGadget 触发: fsm=%p ev=%d param=%p", fsm, ev, param);
+    g4usb_try_install_ptp_model_spoof_hooks();
     int rc = g4usb_orig_actionGStartGadget ? g4usb_orig_actionGStartGadget(fsm, ev, param) : 0;
+    g4usb_try_install_ptp_model_spoof_hooks();
     g4usb_log("actionGStartGadget 执行完毕: rc=%d", rc);
     return rc;
 }
@@ -750,7 +2095,9 @@ static g4usb_if_start_gadget_fn_t g4usb_orig_IfStartGadget = NULL;
 
 static int g4usb_hook_IfStartGadget(void *this_ptr, int mask, int param)
 {
+    g4usb_try_install_ptp_model_spoof_hooks();
     int rc = g4usb_orig_IfStartGadget ? g4usb_orig_IfStartGadget(this_ptr, mask, param) : 0;
+    g4usb_try_install_ptp_model_spoof_hooks();
     g4usb_log("UsbIfWrapper::StartGadget(mask=0x%x, param=%d) -> rc=%d", mask, param, rc);
     return rc;
 }
@@ -1392,25 +2739,55 @@ static inline int g4usb_is_usb_seq_id(uint32_t sid)
     return (sid == 0x297u || sid == 0x294u || sid == 0x298u);
 }
 
-/* 读取 seq_obj + 0xec/0xf0 的 12B 结构体 wait_list (stride=0xc，+8 直接为 conflict_seq_id) */
-static inline uint32_t g4usb_read_wait_list(const void *seq_obj, uint32_t *out_cids, uint32_t max_cids)
+/* 检查 future_state+4 完成标记：非零表示冲突序列已结束（静态 vector 不会缩容） */
+static inline int g4usb_wait_entry_active(const void *future_state)
 {
+    if (future_state != NULL &&
+        *(const volatile uint32_t *)((const uint8_t *)future_state + 4u) != 0u) {
+        return 0;
+    }
+    return 1;
+}
+
+/* 读取 seq_obj + 0xec/0xf0 的 12B 结构体 wait_list (stride=0xc，+0 future_ptr，+8 conflict_seq_id) */
+static inline uint32_t g4usb_read_active_wait_list(
+    const void *seq_obj, uint32_t *out_cids, uint32_t max_cids, uint32_t *out_total)
+{
+    if (out_total) {
+        *out_total = 0u;
+    }
     if (!seq_obj) {
         return 0u;
     }
-    uintptr_t beg = *(const volatile uintptr_t *)((uintptr_t)seq_obj + 0xecu);
-    uintptr_t end = *(const volatile uintptr_t *)((uintptr_t)seq_obj + 0xf0u);
+    uintptr_t beg = (uintptr_t)(*(const volatile uint32_t *)((uintptr_t)seq_obj + 0xecu));
+    uintptr_t end = (uintptr_t)(*(const volatile uint32_t *)((uintptr_t)seq_obj + 0xf0u));
     if (beg <= 0x10000u || end <= beg || (end - beg) > 0x1000u || ((end - beg) % 12u) != 0u) {
         return 0u;
     }
     uint32_t cnt = (uint32_t)((end - beg) / 12u);
-    if (out_cids && max_cids > 0u) {
-        uint32_t show = (cnt > max_cids) ? max_cids : cnt;
-        for (uint32_t i = 0u; i < show; i++) {
-            out_cids[i] = *(const volatile uint32_t *)(beg + (uintptr_t)i * 12u + 8u);
-        }
+    if (out_total) {
+        *out_total = cnt;
     }
-    return cnt;
+    uint32_t active = 0u;
+    for (uint32_t i = 0u; i < cnt; i++) {
+        uintptr_t e = beg + (uintptr_t)i * 12u;
+        uint32_t fptr_raw = *(const volatile uint32_t *)(e + 0u);
+        if (fptr_raw > 0x10000u && (sizeof(uintptr_t) != 4u || fptr_raw < 0xc0000000u)) {
+            if (!g4usb_wait_entry_active((const void *)(uintptr_t)fptr_raw)) {
+                continue;
+            }
+        }
+        if (out_cids && active < max_cids) {
+            out_cids[active] = *(const volatile uint32_t *)(e + 8u);
+        }
+        active++;
+    }
+    return active;
+}
+
+static inline uint32_t g4usb_read_wait_list(const void *seq_obj, uint32_t *out_cids, uint32_t max_cids)
+{
+    return g4usb_read_active_wait_list(seq_obj, out_cids, max_cids, NULL);
 }
 
 /* appFw.so @ 0x02a0e4f0 -> 完整 5 参数 add_runq(mgr, seq_obj, seq_id, arg3, arg4) */
@@ -1419,14 +2796,15 @@ static int g4usb_hook_add_runq(void *mgr, void *seq_obj, uint32_t seq_id, uintpt
     int rc = g4usb_orig_add_runq ? g4usb_orig_add_runq(mgr, seq_obj, seq_id, arg3, arg4) : 0;
     if (g4usb_is_usb_seq_id(seq_id)) {
         uint32_t cids[4] = { 0u, 0u, 0u, 0u };
-        uint32_t wcnt = g4usb_read_wait_list(seq_obj, cids, 4u);
-        g4usb_log("add_runq(0x02a0e4f0): seq_id=0x%x seq_obj=%p arg3=0x%lx arg4=%u -> wait_list_cnt=%u [0x%x,0x%x] rc=%d",
-                  seq_id, seq_obj, (unsigned long)arg3, arg4, wcnt, cids[0], cids[1], rc);
+        uint32_t total = 0u;
+        uint32_t wcnt = g4usb_read_active_wait_list(seq_obj, cids, 4u, &total);
+        g4usb_log("add_runq(0x02a0e4f0): seq_id=0x%x seq_obj=%p arg3=0x%lx arg4=%u -> active=%u/%u [0x%x,0x%x] rc=%d",
+                  seq_id, seq_obj, (unsigned long)arg3, arg4, wcnt, total, cids[0], cids[1], rc);
     }
     return rc;
 }
 
-/* appFw.so @ 0x028747a8 -> wait_conflict(seq_obj)：优先等待真实写卡序列释放 (<=3s)，超时仅对僵死伪冲突兜底放行 */
+/* appFw.so @ 0x028747a8 -> wait_conflict(seq_obj)：跳过已完成冲突条目，仅等待活跃冲突 (<=3s) */
 static int g4usb_hook_wait_conflict(void *seq_obj)
 {
     uint32_t sid = seq_obj ? *(const volatile uint32_t *)((uintptr_t)seq_obj + 4u) : 0u;
@@ -1439,9 +2817,10 @@ static int g4usb_hook_wait_conflict(void *seq_obj)
     }
 
     uint32_t cids[4] = { 0u, 0u, 0u, 0u };
-    uint32_t wcnt = g4usb_read_wait_list(seq_obj, cids, 4u);
+    uint32_t total = 0u;
+    uint32_t wcnt = g4usb_read_active_wait_list(seq_obj, cids, 4u, &total);
     if (wcnt == 0u) {
-        g4usb_log("wait_conflict(0x028747a8): seq_id=0x%x 无冲突等待，直接放行 run()", sid);
+        g4usb_log("wait_conflict(0x028747a8): seq_id=0x%x 无活跃冲突等待 (total=%u)，直接放行 run()", sid, total);
         return g4usb_orig_wait_conflict ? g4usb_orig_wait_conflict(seq_obj) : 0;
     }
 
@@ -1450,24 +2829,24 @@ static int g4usb_hook_wait_conflict(void *seq_obj)
     if (step_ms < 10u) step_ms = 10u;
     if (max_ms < step_ms) max_ms = step_ms;
 
-    g4usb_log("wait_conflict(0x028747a8): seq_id=0x%x 被 %u 个冲突序列阻塞 [0x%x,0x%x,0x%x,0x%x]，开始轮询等待释放 (max=%u ms step=%u ms)",
-              sid, wcnt, cids[0], cids[1], cids[2], cids[3], max_ms, step_ms);
+    g4usb_log("wait_conflict(0x028747a8): seq_id=0x%x 被 %u/%u 个活跃冲突序列阻塞 [0x%x,0x%x,0x%x,0x%x]，开始轮询等待释放 (max=%u ms step=%u ms)",
+              sid, wcnt, total, cids[0], cids[1], cids[2], cids[3], max_ms, step_ms);
 
     uint32_t waited_ms = 0u;
     while (waited_ms < max_ms) {
         usleep((useconds_t)step_ms * 1000u);
         waited_ms += step_ms;
         memset(cids, 0, sizeof(cids));
-        wcnt = g4usb_read_wait_list(seq_obj, cids, 4u);
+        wcnt = g4usb_read_active_wait_list(seq_obj, cids, 4u, &total);
         if (wcnt == 0u) {
-            g4usb_log("wait_conflict(0x028747a8): seq_id=0x%x 冲突序列已在 %u ms 后自然清空，放行 run()",
-                      sid, waited_ms);
+            g4usb_log("wait_conflict(0x028747a8): seq_id=0x%x 活跃冲突已在 %u ms 后释放 (total=%u)，放行 run()",
+                      sid, waited_ms, total);
             return g4usb_orig_wait_conflict ? g4usb_orig_wait_conflict(seq_obj) : 0;
         }
     }
 
-    g4usb_log("wait_conflict_WARN(0x028747a8): seq_id=0x%x 等待 %u ms 后仍余 %u 个冲突序列 [0x%x,0x%x,0x%x,0x%x]，判定跨代僵死冲突并兜底放行",
-              sid, waited_ms, wcnt, cids[0], cids[1], cids[2], cids[3]);
+    g4usb_log("wait_conflict_WARN(0x028747a8): seq_id=0x%x 等待 %u ms 后仍余 %u/%u 个活跃冲突序列 [0x%x,0x%x,0x%x,0x%x]，判定跨代僵死冲突并兜底放行",
+              sid, waited_ms, wcnt, total, cids[0], cids[1], cids[2], cids[3]);
     return 0;
 }
 
@@ -1609,6 +2988,10 @@ static inline void init_bridge_usb(uintptr_t app_base, uintptr_t usb_base)
             g4usb_orig_ob5_GetPhyKeyStatusCache = (g4usb_ob5_get_phy_key_fn_t)g4usb_install_tramp8_checked(
                 g_g4usb_ob5_base + 0x00208d30u, sig_phy_key_cache, (void *)g4usb_hook_ob5_GetPhyKeyStatusCache, "libOb5:GetPhyKeyStatusCache");
         }
+
+        g4usb_install_ondemand_dlopen_hook(g4usb_get_module_base("libOnDemandLoader.so"));
+        g4usb_try_install_ptp_model_spoof_hooks();
+        g4usb_try_install_ble_adv_spoof_hook();
     } else {
         g4usb_log("当前为非真机宿主模式 (usb_base=0)，GetMedia/UPM 将走 QEMU 安全路径");
     }

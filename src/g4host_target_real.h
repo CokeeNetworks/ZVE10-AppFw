@@ -385,6 +385,14 @@ static void g4_handoff_real_device(void)
 }
 #endif /* !ZVE10_USB_SANDBOX */
 
+static void * volatile g_real_g5_in_obj = NULL;
+static volatile int    g_poweroff_pending_before_main = 0;
+static volatile int    g_boot_power_sw_checked = 0;
+#ifndef ZVE10_USB_SANDBOX
+static int g5_inject_raw_infra_event(uint32_t raw_code, int32_t status, uint32_t prev_status);
+static void g5_trigger_poweroff_bridge(uint32_t prev_st, const char *reason);
+#endif
+
 static void real_ob5_draw_framebuffer(void *ge)
 {
     static volatile uint32_t s_enter = 0;
@@ -396,6 +404,31 @@ static void real_ob5_draw_framebuffer(void *ge)
     g_real_orig_ob5_drawfb(ge);
     uint32_t done = __sync_add_and_fetch(&g_real_drawfb_done_cnt, 1u);
     g4sched_on_frame_drawn(done);
+    g4cal_poll_frame_tick(done, g5_msec_now());
+#ifndef ZVE10_USB_SANDBOX
+    if (done >= 3u && g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
+        if (__atomic_exchange_n(&g_poweroff_pending_before_main, 0, __ATOMIC_ACQ_REL) != 0) {
+            g5_trigger_poweroff_bridge(0u, "deferred_boot_01d2");
+        } else if (__atomic_exchange_n(&g_boot_power_sw_checked, 1, __ATOMIC_ACQ_REL) == 0 &&
+                   g4pwr_get_ev_status != NULL && g_real_g5_in_obj != NULL) {
+            uint8_t off_buf[64], on_buf[64];
+            memset(off_buf, 0, sizeof(off_buf));
+            memset(on_buf, 0, sizeof(on_buf));
+            int off_rc = g4pwr_get_ev_status(g_real_g5_in_obj, 0, 0x01d2, off_buf);
+            int on_rc  = g4pwr_get_ev_status(g_real_g5_in_obj, 0, 0x01d1, on_buf);
+            const g4pwr_infra_ev_layout_t *off_ev = (const g4pwr_infra_ev_layout_t *)off_buf;
+            const g4pwr_infra_ev_layout_t *on_ev  = (const g4pwr_infra_ev_layout_t *)on_buf;
+            logf_("G5_BOOT_PWR_SW_CHECK: off_rc=%d off_st=%d on_rc=%d on_st=%d",
+                  off_rc, (int)off_ev->status, on_rc, (int)on_ev->status);
+            if ((off_rc == 0 || off_rc == 1) && off_ev->status == 1 &&
+                (on_rc == 0 || on_rc == 1) && on_ev->status == 0) {
+                g5_trigger_poweroff_bridge(0u, "boot_switch_already_off");
+            }
+        }
+    }
+    g4pwr_poll_wake_orient_tick(done, g4ui60_get_cur_scr(), g5_msec_now(),
+                                g_real_g5_in_obj, g5_inject_raw_infra_event);
+#endif
     if (done <= 3u || (done % 2000u) == 0u) {
         logf_("REAL_OB5_DRAWFB #%u EXIT: done=%u (native GPU steady)", c, done);
     }
@@ -530,6 +563,9 @@ static void real_appfw_post_mouse_press(void *ws, uint8_t id, uint8_t btn, const
     if (cnt <= 10u) {
         logf_("G5_APPFW_TOUCH #%u: postMousePress(ws=%p, id=%u, btn=%u)", cnt, ws, (unsigned)id, (unsigned)btn);
     }
+    if (g4astra_cfg_get_ui60_touch_opt() != 0) {
+        g4ui60_prep_ws_touch(ws, id, g4ui60_get_cur_scr(), 1);
+    }
     if (g_pPress) g_pPress(ws, id, btn, tm);
 }
 
@@ -538,6 +574,9 @@ static void real_appfw_post_mouse_release(void *ws, uint8_t id, uint8_t btn, con
     uint32_t cnt = __sync_add_and_fetch(&g_g5_mouse_rel_cnt, 1u);
     if (cnt <= 10u) {
         logf_("G5_APPFW_TOUCH #%u: postMouseRelease(ws=%p, id=%u, btn=%u)", cnt, ws, (unsigned)id, (unsigned)btn);
+    }
+    if (g4astra_cfg_get_ui60_touch_opt() != 0) {
+        g4ui60_prep_ws_touch(ws, id, g4ui60_get_cur_scr(), 0);
     }
     if (g_pRel) g_pRel(ws, id, btn, tm);
 }
@@ -554,7 +593,6 @@ static int g5_send_internal_event(uint32_t event_id);
 static g5_infra_set_cb_fn_t          g_orig_g5_in_set_cb = NULL;
 static g5_infra_set_keylist_fn_t     g_orig_g5_in_set_keylist = NULL;
 static g5_infra_set_keylist_all_fn_t g_g5_in_set_keylist_all = NULL;
-static void * volatile               g_real_g5_in_obj = NULL;
 static int                           g_real_g5_diag_cb_id = -1;
 static volatile uint32_t             g_g5_in_raw_cnt = 0;
 
@@ -564,6 +602,8 @@ static int                           g_g5_appfw_in_cb_ids[G5_APPFW_IN_MAX_SLOTS]
 static volatile uint32_t             g_g5_appfw_in_slot_cnt = 0;
 static volatile uint32_t             g_g5_appfw_in_ev_cnt = 0;
 static volatile int                  g_g5_appfw_has_kuru_left = 0;
+static volatile uint32_t             g_g5_appfw_dial_sub_mask = 0u;
+static volatile uint32_t             g_g5_in_dial_raw_cnt = 0u;
 static volatile int                  g_g5_appfw_has_mode_key = 0;
 static volatile int                  g_g5_appfw_has_tele_key = 0;
 static volatile int                  g_g5_appfw_has_wide_key = 0;
@@ -611,10 +651,46 @@ static inline int g5_is_high_freq_dial_code(uint32_t code)
             code == 0x02e1u || code == 0x02e7u || code == 0x02e9u);
 }
 
+static inline uint32_t g5_dial_sub_bit(uint32_t code)
+{
+    switch (code) {
+    case 0x10000000u: return (1u << 0);
+    case 0x10000001u: return (1u << 1);
+    case 0x10000002u: return (1u << 2);
+    case 0x10000003u: return (1u << 3);
+    case 0x10000004u: return (1u << 4);
+    case 0x10000011u: return (1u << 5);
+    case 0x10000016u: return (1u << 6);
+    case 0x10000017u: return (1u << 7);
+    case 0x02d2u:     return (1u << 8);
+    case 0x02d3u:     return (1u << 9);
+    case 0x02d4u:     return (1u << 10);
+    case 0x02e1u:     return (1u << 11);
+    case 0x02e7u:     return (1u << 12);
+    case 0x02e9u:     return (1u << 13);
+    default:          return 0u;
+    }
+}
+
+static __attribute__((unused)) void g4real_wake_refresh_cb(void)
+{
+    (void)g5_send_internal_event(0x5a564551u);
+}
+
 static void g5_appfw_in_dispatch(unsigned slot, int ch, void *ev_ptr)
 {
     if (ev_ptr) {
-        const g5_infra_input_ev_t *ev = (const g5_infra_input_ev_t *)ev_ptr;
+        g5_infra_input_ev_t *ev = (g5_infra_input_ev_t *)ev_ptr;
+        int need_wake = 0;
+        int swallow = g4pwr_filter_infra_ev_fields(
+            ev->event_code, &ev->status, &ev->prev_status, &ev->ex_info, &ev->repeat,
+            g4ui60_get_cur_scr(), g5_msec_now(), &need_wake);
+        if (need_wake) {
+            g4pwr_send_upm_wake_20b(ev->event_code, g5_msec_now());
+        }
+        if (swallow != 0) {
+            return;
+        }
         /* 屏蔽 10Hz 传感器事件 (0x18000001)、高频拨轮与触摸移动 (0x06000001/0x80000001)，保留全部低频物理键与电源开关追踪 */
         int is_sensor = (ev->event_code == 0x18000001u);
         int is_dial = g5_is_high_freq_dial_code(ev->event_code);
@@ -687,6 +763,10 @@ static int g5_hook_appfw_in_set_keylist(void *self, int cb_id, const void *list,
         int pos = 0;
         for (int i = 0; i < count; i++) {
             const uint32_t *ent = (const uint32_t *)((const uint8_t *)list + (size_t)i * 12u);
+            uint32_t db = g5_dial_sub_bit(ent[0]);
+            if (db != 0u) {
+                __sync_fetch_and_or(&g_g5_appfw_dial_sub_mask, db);
+            }
             if (ent[0] == 0x10000000u) {
                 g_g5_appfw_has_kuru_left = 1;
             } else if (ent[0] == 0x01c0u) {
@@ -706,6 +786,8 @@ static int g5_hook_appfw_in_set_keylist(void *self, int cb_id, const void *list,
                 }
             }
         }
+        logf_("G5_IN_DIAL_SUBMASK: cb=%d mask=0x%x", cb_id,
+              (unsigned)__atomic_load_n(&g_g5_appfw_dial_sub_mask, __ATOMIC_RELAXED));
     }
     return g_orig_g5_in_set_keylist ? g_orig_g5_in_set_keylist(self, cb_id, list, count) : 0;
 }
@@ -746,6 +828,18 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
         logf_("G5_IN_ALL_RAW[#%u ch=%d]: code=0x%08x st=%d prev=0x%x ex=0x%x rep=%u tp=(%d,%d)",
               cnt, ch, ev->event_code, ev->status, ev->prev_status, ev->ex_info, ev->repeat,
               (int)ev->tp_x, (int)ev->tp_y);
+    } else {
+        uint32_t db = g5_dial_sub_bit(ev->event_code);
+        int is_sub = (db != 0u) && ((__atomic_load_n(&g_g5_appfw_dial_sub_mask, __ATOMIC_RELAXED) & db) != 0u);
+        uint32_t dcnt = __sync_add_and_fetch(&g_g5_in_dial_raw_cnt, 1u);
+        if (dcnt <= 24u || (dcnt % 200u) == 0u) {
+            logf_("G5_IN_DIAL_RAW[#%u ch=%d]: code=0x%08x st=%d prev=0x%x sub=%d",
+                  dcnt, ch, ev->event_code, ev->status, ev->prev_status, is_sub);
+        }
+        if (db != 0u && !is_sub &&
+            g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
+            g5_inject_raw_infra_event(ev->event_code, ev->status, ev->prev_status);
+        }
     }
 
     if (g4disp_update_panel_flip_flags(&g_real_osd_rot, ev->event_code, ev->status)) {
@@ -756,12 +850,6 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
               ev->event_code, ev->status, g_real_osd_rot.flip_flags,
               g_real_osd_rot.baseline_rot, g_real_osd_rot.last_out_rot,
               (unsigned)d0, (unsigned)d1);
-    }
-
-    /* 若 appFw 原生 SetEventKeyList 未订阅 KURU_LEFT (0x10000000)，由诊断全键回调转发至 appFw */
-    if (!g_g5_appfw_has_kuru_left && ev->event_code == 0x10000000u &&
-        g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
-        g5_inject_raw_infra_event(ev->event_code, ev->status, ev->prev_status);
     }
 
     /* ZV-E10 顶部 Still/Movie/S&Q 模式键与 W/T 变焦杆转发 */
@@ -784,22 +872,39 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
     }
 
     /* ZV-E10 二段电源拨片 OFF (0x01d2): 异步交由工作线程刷盘 KV 并发送 0x0002 st=1->0，避免在输入回调内阻塞休眠 */
-    if (ev->event_code == 0x01d2u && ev->status == 1 && ev->prev_status != 1u &&
-        g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
-        if (__atomic_exchange_n(&g_poweroff_pulse_inflight, 1, __ATOMIC_ACQ_REL) == 0) {
-            logf_("G5_IN_POWER_OFF_BRIDGE: 检测到电源拨片拨至 OFF (0x01d2 st=1 prev=%u)，异步唤醒 poweroff_pulse 注入 KEY_TACT_POWER (0x0002)",
+    if (ev->event_code == 0x01d1u && ev->status == 1 && ev->prev_status != 1u) {
+        __atomic_store_n(&g_poweroff_pending_before_main, 0, __ATOMIC_RELEASE);
+        g4pwr_set_poweroff_active(0, g5_msec_now());
+    }
+    if (ev->event_code == 0x01d2u && ev->status == 1 && ev->prev_status != 1u) {
+        if (g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
+            g5_trigger_poweroff_bridge(ev->prev_status, "edge_01d2");
+        } else {
+            __atomic_store_n(&g_poweroff_pending_before_main, 1, __ATOMIC_RELEASE);
+            logf_("G5_IN_POWER_OFF_DEFER: 启动期检测到电源拨片 OFF (0x01d2 st=1 prev=%u)，待进入主循环后关机",
                   ev->prev_status);
-            if (spawn(g5_poweroff_pulse_thread, 64u * 1024u, "poweroff_pulse") != 0) {
-                __atomic_store_n(&g_poweroff_pulse_inflight, 0, __ATOMIC_RELEASE);
-                if (g5_inject_raw_infra_event(0x0002u, 1, 0u) == 0) {
-                    g5_inject_raw_infra_event(0x0002u, 0, 1u);
-                } else {
-                    g5_send_internal_event(0x020f0005u);
-                }
+        }
+    }
+}
+
+#ifndef ZVE10_USB_SANDBOX
+static void g5_trigger_poweroff_bridge(uint32_t prev_st, const char *reason)
+{
+    g4pwr_set_poweroff_active(1, g5_msec_now());
+    if (__atomic_exchange_n(&g_poweroff_pulse_inflight, 1, __ATOMIC_ACQ_REL) == 0) {
+        logf_("G5_IN_POWER_OFF_BRIDGE [%s]: 触发关机桥接 (prev=%u)，异步唤醒 poweroff_pulse 注入 KEY_TACT_POWER (0x0002)",
+              reason ? reason : "?", prev_st);
+        if (spawn(g5_poweroff_pulse_thread, 64u * 1024u, "poweroff_pulse") != 0) {
+            __atomic_store_n(&g_poweroff_pulse_inflight, 0, __ATOMIC_RELEASE);
+            if (g5_inject_raw_infra_event(0x0002u, 1, 0u) == 0) {
+                g5_inject_raw_infra_event(0x0002u, 0, 1u);
+            } else {
+                g5_send_internal_event(0x020f0005u);
             }
         }
     }
 }
+#endif
 
 static void g5_init_real_g5_input_probe(uintptr_t ob5_base)
 {
@@ -1008,6 +1113,7 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
             logf_("REAL_INPUT_WARN: libOb5 InfraTp::GetInstance (+0x201218) 前言字节不匹配，跳过开关激活");
         }
     }
+    g4pwr_set_wake_refresh_cb(g4real_wake_refresh_cb);
     g5_init_real_g5_input_probe(ob5_base);
     g_real_in_init_done = 1;
     g_real_handoff_stage = "g5_input_ready";
@@ -1036,6 +1142,25 @@ static void *real_heartbeat_thread(void *unused)
     for (unsigned i = 0; i < 3; i++) {
         sleep(points[i].wait_s);
         if (!g_astra_running) break;
+        /* SD 卡在 +3s 的 Application_System_Init 阶段尚未就绪，SD 开关迟到的重试判定在这里做 */
+        if (!__atomic_load_n(&g_astra_menu_hooks_installed, __ATOMIC_ACQUIRE) &&
+            g_astra_menu_app_base != 0u) {
+            if (g4astra_sd_gate_enabled() == 0) {
+                (void)g4astra_sd_gate_init();
+            }
+            if (g4astra_sd_gate_enabled() != 0) {
+                logf_("ASTRA_SDGATE: HB 重试判定 SD 开关已可读 -> 安装 Cokee 菜单标题钩子");
+                g4menu_install_hooks(g_astra_menu_app_base, g_astra_menu_ob5_base);
+                __atomic_store_n(&g_astra_menu_hooks_installed, 1, __ATOMIC_RELEASE);
+            } else {
+                logf_("ASTRA_SDGATE: HB 重试 SD 开关仍不可用，保持安全模式");
+            }
+        }
+        if (g_astra_menu_app_base != 0u) {
+            g4menu_sync_emount_shutter_visibility(g_astra_menu_app_base, g4astra_cfg_get_unlock_emount());
+        }
+        g4usb_try_install_ptp_model_spoof_hooks();
+        g4usb_try_install_ble_adv_spoof_hook();
         if (__atomic_load_n(&g4astra_sd_synced, __ATOMIC_ACQUIRE) == 0 &&
             access("/mnt/sd", R_OK | X_OK) == 0) {
             struct stat st_sd, st_mnt;
@@ -1049,6 +1174,9 @@ static void *real_heartbeat_thread(void *unused)
                     } else {
                         g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
                         g4usb_set_uvc_streaming_enabled(g4astra_cfg_get_uvc_streaming());
+                        g4usb_set_usb_spoof_zv1m2(g4astra_cfg_get_usb_spoof_zv1m2());
+                        g4usb_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0());
+                        g4usb_set_bt_debug(g4astra_cfg_get_bt_debug());
                         g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
                         g4backup_set_disp_histogram_default(g4astra_cfg_get_disp_histogram());
                         g4backup_set_hdmi_clean_default(g4astra_cfg_get_hdmi_clean_output());
@@ -1056,7 +1184,20 @@ static void *real_heartbeat_thread(void *unused)
                         g4optics_set_unlock_emount(g4astra_cfg_get_unlock_emount());
                         g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
                         g4media_set_allow_in_camera_format(g4astra_cfg_get_allow_in_camera_format());
+                        g4wls_set_wifi5g_enabled(g4astra_cfg_get_wifi_5ghz_unlock());
+                        g4pwr_set_wake_orient_enabled(g4astra_cfg_get_wake_orient_fix());
+                        g4batt_set_enabled(g4astra_cfg_get_battery_pct());
+                        g4cal_set_config((uint32_t)g4astra_cfg_get_lcd_cal_preset(), g4astra_cfg_get_lcd_cal_temp());
+                        (void)g4cal_apply_now(g5_msec_now());
                         (void)g4isp_load_custom_look_recipes_from_sd("/mnt/sd");
+                        if (g4liro_load_sd_overrides("/mnt/sd") > 0) {
+                            (void)g4liro_resync_if_active("sd_override");
+                        }
+                        if (g4liro_scan_sd_packs("/mnt/sd") > 1 && g_astra_menu_app_base != 0u) {
+                            (void)g4menu_cokee_sync_donor_maps(g_astra_menu_app_base, 1);
+                            g4menu_cokee_notify_dirty(0x0455u);
+                            g4menu_cokee_notify_dirty(0x058bu);
+                        }
                     }
                 }
             }
