@@ -490,7 +490,8 @@ static inline int g4input_remap_dual_dial_ev(
     uint32_t *ev1,
     uint32_t *ev2,
     uint32_t *ev3,
-    unsigned *out_axis)
+    unsigned *out_axis,
+    int32_t *ev1_step)
 {
     if (!ev1) return 0;
 
@@ -531,6 +532,15 @@ static inline int g4input_remap_dual_dial_ev(
             __atomic_store_n(&db->last_fam[axis], fam, __ATOMIC_RELEASE);
         }
         *ev1 = mapped;
+        if (ev1_step) {
+            int32_t want_dir = (mapped & 1u) ? -1 : 1;
+            int32_t cur_stp = *ev1_step;
+            if (orig_ev1 == 0x143u || cur_stp == 0 || cur_stp > 64 || cur_stp < -64) {
+                *ev1_step = want_dir;
+            } else if ((want_dir < 0 && cur_stp > 0) || (want_dir > 0 && cur_stp < 0)) {
+                *ev1_step = -cur_stp;
+            }
+        }
         if (ev2 && (*ev2 & 0xfffffff8u) == 0x02050000u) *ev2 = 0x143u;
         if (ev3 && (*ev3 & 0xfffffff8u) == 0x02050000u) *ev3 = 0x143u;
         return 1;
@@ -540,7 +550,8 @@ static inline int g4input_remap_dual_dial_ev(
 }
 
 /**
- * @brief 归一化五代拨轮事件步进值 out_evt[5]（偶=CW:+1, 奇=CCW:-1）
+ * @brief 仅修复五代拨轮事件无效步进值 out_evt[5]（0 或越界 [-64, 64] 之外时按奇偶补 -1/+1）
+ *        必须保留 [-64, 64] 内非零有符号步进值，以免覆盖回放二次派发的偶 ID 逆时针事件 (ev=0x02050004, step=-1)
  * @return 1=已修正, 0=无需修正或非拨轮事件
  */
 static inline int g4input_fix_dial_step(
@@ -552,8 +563,8 @@ static inline int g4input_fix_dial_step(
     uint32_t ev = out_evt[2];
     if (ev >= 0x02050000u && ev <= 0x02050007u) {
         int32_t stp = (int32_t)out_evt[5];
-        int32_t want = (ev & 1u) ? -1 : 1;
-        if (stp != want) {
+        if (stp == 0 || stp > 64 || stp < -64) {
+            int32_t want = (ev & 1u) ? -1 : 1;
             out_evt[5] = (uint32_t)want;
             if (out_old_step) *out_old_step = stp;
             if (out_new_step) *out_new_step = want;

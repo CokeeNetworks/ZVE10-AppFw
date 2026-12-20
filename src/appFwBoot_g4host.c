@@ -3938,7 +3938,7 @@ static void g5_hook_translate_3_evs(void *mgr, uint32_t *ev1, uint32_t *ev2, uin
     unsigned axis = 0u;
     /* 0x01d2 电源拨片统一由 g5_real_diag_input_cb 成对注入 0x0002 (PRESS->30ms->RELEASE)，此处不重复单边触发 0x020f0005 */
     static g4input_dial_debounce_t s_tr3_dial_db = { { 0ULL, 0ULL, 0ULL }, { 0, 0, 0 } };
-    int rc = g4input_remap_dual_dial_ev(&s_tr3_dial_db, code, st, g5_msec_now(), ev1, ev2, ev3, &axis);
+    int rc = g4input_remap_dual_dial_ev(&s_tr3_dial_db, code, st, g5_msec_now(), ev1, ev2, ev3, &axis, (int32_t *)&ev1[3]);
     if (rc == 1) {
         uint32_t cnt = __sync_add_and_fetch(&g_g5_tr3_dial_log_cnt, 1u);
         if (cnt <= 32u || (cnt % 100u) == 0u) {

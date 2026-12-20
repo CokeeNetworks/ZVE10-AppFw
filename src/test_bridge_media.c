@@ -7449,84 +7449,100 @@ int main(void)
         memset(&db, 0, sizeof(db));
         uint32_t ev1 = 0x143u, ev2 = 0x02050000u, ev3 = 0x02050004u;
         unsigned axis = 99u;
+        int32_t ev1_step = 0;
 
         /* 顶转盘映射 -> WHEEL2 (0x02050002 CW / 0x02050003 CCW, axis=1) 并清理副槽 */
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000000u, -1, 1000ULL, &ev1, &ev2, &ev3, &axis) == 1);
-        TEST_ASSERT(ev1 == 0x02050003u && ev2 == 0x143u && ev3 == 0x143u && axis == 1u);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000000u, -1, 1000ULL, &ev1, &ev2, &ev3, &axis, &ev1_step) == 1);
+        TEST_ASSERT(ev1 == 0x02050003u && ev2 == 0x143u && ev3 == 0x143u && axis == 1u && ev1_step == -1);
 
-        ev1 = 0x143u; ev2 = 0x143u; ev3 = 0x143u;
+        ev1 = 0x143u; ev2 = 0x143u; ev3 = 0x143u; ev1_step = 0;
         /* 同族 <18ms 被抑制 */
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000001u, 1, 1010ULL, &ev1, &ev2, &ev3, &axis) == -1);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000001u, 1, 1010ULL, &ev1, &ev2, &ev3, &axis, &ev1_step) == -1);
         TEST_ASSERT(ev1 == 0x143u && ev2 == 0x143u && ev3 == 0x143u);
 
         /* 同族 >=18ms 放行 */
-        ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d2u, 1, 1020ULL, &ev1, &ev2, &ev3, &axis) == 1);
-        TEST_ASSERT(ev1 == 0x02050002u && axis == 1u);
+        ev1 = 0x143u; ev1_step = 0;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d2u, 1, 1020ULL, &ev1, &ev2, &ev3, &axis, &ev1_step) == 1);
+        TEST_ASSERT(ev1 == 0x02050002u && axis == 1u && ev1_step == 1);
 
         /* 跨族 <45ms 被抑制 */
         ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e1u, 1, 1050ULL, &ev1, &ev2, &ev3, &axis) == -1);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e1u, 1, 1050ULL, &ev1, &ev2, &ev3, &axis, NULL) == -1);
         TEST_ASSERT(ev1 == 0x143u);
 
         /* 跨族 >=45ms 放行 */
-        ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e1u, -1, 1065ULL, &ev1, &ev2, &ev3, &axis) == 1);
-        TEST_ASSERT(ev1 == 0x02050003u && axis == 1u);
+        ev1 = 0x143u; ev1_step = 0;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e1u, -1, 1065ULL, &ev1, &ev2, &ev3, &axis, &ev1_step) == 1);
+        TEST_ASSERT(ev1 == 0x02050003u && axis == 1u && ev1_step == -1);
 
         /* 不同轴 (机背拨轮 -> WHEEL3, axis=2) 不受顶转盘防抖阻塞 */
-        ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e7u, 1, 1066ULL, &ev1, &ev2, &ev3, &axis) == 1);
-        TEST_ASSERT(ev1 == 0x02050004u && axis == 2u);
+        ev1 = 0x143u; ev1_step = 0;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e7u, 1, 1066ULL, &ev1, &ev2, &ev3, &axis, &ev1_step) == 1);
+        TEST_ASSERT(ev1 == 0x02050004u && axis == 2u && ev1_step == 1);
+
+        /* 原生已识别码保留多格步进幅值 (-2) */
+        ev1 = 0x02050005u; ev1_step = -2;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e7u, -48, 1090ULL, &ev1, &ev2, &ev3, &axis, &ev1_step) == 1);
+        TEST_ASSERT(ev1 == 0x02050005u && axis == 2u && ev1_step == -2);
 
         ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d3u, -1, 1120ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d3u, -1, 1120ULL, &ev1, &ev2, &ev3, &axis, NULL) == 1);
         TEST_ASSERT(ev1 == 0x02050005u && axis == 2u);
 
         ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000016u, -1, 1200ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000016u, -1, 1200ULL, &ev1, &ev2, &ev3, &axis, NULL) == 1);
         TEST_ASSERT(ev1 == 0x02050005u && axis == 2u);
 
         ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d4u, 1, 1260ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d4u, 1, 1260ULL, &ev1, &ev2, &ev3, &axis, NULL) == 1);
         TEST_ASSERT(ev1 == 0x02050004u && axis == 2u);
 
         ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000003u, -1, 1300ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000003u, -1, 1300ULL, &ev1, &ev2, &ev3, &axis, NULL) == 1);
         TEST_ASSERT(ev1 == 0x02050005u && axis == 2u);
 
         ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000004u, 1, 1340ULL, &ev1, &ev2, &ev3, &axis) == 1);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000004u, 1, 1340ULL, &ev1, &ev2, &ev3, &axis, NULL) == 1);
         TEST_ASSERT(ev1 == 0x02050004u && axis == 2u);
 
-        /* 其余顶转盘码 0x10000011 / 0x02e9 / 0x10000017 */
-        ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000011u, 1, 1400ULL, &ev1, &ev2, &ev3, &axis) == 1);
-        TEST_ASSERT(ev1 == 0x02050002u && axis == 1u);
-        ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e9u, -30, 1460ULL, &ev1, &ev2, &ev3, &axis) == 1);
-        TEST_ASSERT(ev1 == 0x02050003u && axis == 1u);
-        ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000017u, 30, 1520ULL, &ev1, &ev2, &ev3, &axis) == 1);
-        TEST_ASSERT(ev1 == 0x02050002u && axis == 1u);
+        /* 其余顶转盘码 0x10000011 / 0x02e9 / 0x10000017，orig==0x143 时自动填充步进方向 */
+        ev1 = 0x143u; ev1_step = 0;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000011u, 1, 1400ULL, &ev1, &ev2, &ev3, &axis, &ev1_step) == 1);
+        TEST_ASSERT(ev1 == 0x02050002u && axis == 1u && ev1_step == 1);
+        ev1 = 0x143u; ev1_step = 0;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e9u, -30, 1460ULL, &ev1, &ev2, &ev3, &axis, &ev1_step) == 1);
+        TEST_ASSERT(ev1 == 0x02050003u && axis == 1u && ev1_step == -1);
+        ev1 = 0x143u; ev1_step = 0;
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x10000017u, 30, 1520ULL, &ev1, &ev2, &ev3, &axis, &ev1_step) == 1);
+        TEST_ASSERT(ev1 == 0x02050002u && axis == 1u && ev1_step == 1);
 
         /* st==0 与非拨轮码透传 */
         ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e7u, 0, 1600ULL, &ev1, &ev2, &ev3, &axis) == 0);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02e7u, 0, 1600ULL, &ev1, &ev2, &ev3, &axis, NULL) == 0);
         TEST_ASSERT(ev1 == 0x143u);
         ev1 = 0x02010000u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x0003u, 1, 1600ULL, &ev1, &ev2, &ev3, &axis) == 0);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x0003u, 1, 1600ULL, &ev1, &ev2, &ev3, &axis, NULL) == 0);
         TEST_ASSERT(ev1 == 0x02010000u);
 
-        /* g4input_fix_dial_step: 偶=CW(+1), 奇=CCW(-1), 忽略非拨轮事件 */
-        uint32_t evt[6] = { 0u, 0u, 0x02050002u, 0u, 0u, 0u };
+        /* g4input_fix_dial_step: 保留 [-64, 64] 有效有符号步进值，仅修复 0 或越界值 */
+        uint32_t evt[6] = { 0u, 0u, 0x02050004u, 0u, 0u, (uint32_t)-1 };
         int32_t old_s = 99, new_s = 99;
+        /* 回放二次派发偶 ID 逆时针事件 (ev=0x02050004, step=-1) 必须保留 -1 */
+        TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 0);
+        TEST_ASSERT((int32_t)evt[5] == -1);
+        evt[2] = 0x02050004u; evt[5] = 1u;
+        TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 0);
+        TEST_ASSERT((int32_t)evt[5] == 1);
+        evt[2] = 0x02050002u; evt[5] = 0u;
         TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 1);
         TEST_ASSERT(old_s == 0 && new_s == 1 && (int32_t)evt[5] == 1);
         TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 0);
         evt[2] = 0x02050005u; evt[5] = 0u;
         TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 1);
         TEST_ASSERT(old_s == 0 && new_s == -1 && (int32_t)evt[5] == -1);
+        evt[2] = 0x02050005u; evt[5] = 0x7fffffffu;
+        TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 1);
+        TEST_ASSERT(old_s == 0x7fffffff && new_s == -1 && (int32_t)evt[5] == -1);
         evt[2] = 0x0201000cu; evt[5] = 0u;
         TEST_ASSERT(g4input_fix_dial_step(evt, &old_s, &new_s) == 0);
         TEST_ASSERT(evt[5] == 0u);
