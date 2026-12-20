@@ -7604,7 +7604,44 @@ int main(void)
     }
     printf("[PASS 70] Gen5 BLE GATT (8000CC00/8000EE00) 与 USB wait_entry_active 判定通过\n");
 
+    /* Test 71: 拍照页 Shoot_controller::execute_dial_function P/A/S/M 双拨轮 item_id 映射 */
+    {
+        static const uint32_t k_ok_modes[] = {
+            1u, 2u, 3u, 4u,         /* Still P/A/S/M */
+            14u, 15u, 16u,          /* Movie A/S/M */
+            19u, 20u, 21u,          /* S&Q A/S/M */
+            24u, 25u, 26u           /* Timelapse A/S/M */
+        };
+        static const uint32_t k_skip_modes[] = { 0u, 12u, 13u, 17u, 18u, 22u, 23u };
+
+        for (size_t i = 0; i < sizeof(k_ok_modes) / sizeof(k_ok_modes[0]); i++) {
+            uint32_t m = k_ok_modes[i];
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, m, 0u, 0u, 1u) == 0x452u);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -1, 1u, m, 0u, 0u, 1u) == 0x452u);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  3, 1u, m, 0u, 0u, 1u) == 0x452u);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 4u, m, 0u, 0u, 1u) == 0x453u);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -1, 4u, m, 0u, 0u, 1u) == 0x453u);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  3, 4u, m, 0u, 0u, 1u) == 0x453u);
+        }
+        for (size_t i = 0; i < sizeof(k_skip_modes) / sizeof(k_skip_modes[0]); i++) {
+            uint32_t m = k_skip_modes[i];
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 1, 1u, m, 0u, 0u, 1u) == 0x49cu);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 1, 4u, m, 0u, 0u, 1u) == 0x49cu);
+        }
+        /* 保护已有自定义分配、非实时取景/菜单/我的转盘、异常步进与其他拨轮 */
+        TEST_ASSERT(g4input_remap_shoot_dial_item(0x161u,  1, 1u, 4u, 0u, 0u, 1u) == 0x161u);
+        TEST_ASSERT(g4input_remap_shoot_dial_item(0x456u,  1, 4u, 4u, 0u, 0u, 1u) == 0x456u);
+        TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, 4u, 1u, 0u, 1u) == 0x49cu);
+        TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, 4u, 0u, 1u, 1u) == 0x49cu);
+        TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, 4u, 0u, 0u, 0u) == 0x49cu);
+        TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  0, 1u, 4u, 0u, 0u, 1u) == 0x49cu);
+        TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 65, 1u, 4u, 0u, 0u, 1u) == 0x49cu);
+        TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 0u, 4u, 0u, 0u, 1u) == 0x49cu);
+        TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 3u, 4u, 0u, 0u, 1u) == 0x49cu);
+    }
+    printf("[PASS 71] 拍照页 P/A/S/M 双拨轮 item_id 映射 (0x49c -> 0x452/0x453) 通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 70 项单元测试全部通过！===\n");
+    printf("=== 全部 71 项单元测试全部通过！===\n");
     return 0;
 }

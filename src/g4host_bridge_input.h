@@ -574,6 +574,46 @@ static inline int g4input_fix_dial_step(
     return 0;
 }
 
+/**
+ * 拍照页 Shoot_controller::execute_dial_function (0x0112a438) 双拨轮功能映射修复：
+ * ZV-1M2 在 dial_config=3 且未定制转盘时默认传入未分配 item_id=0x49c（直接空返回）。
+ * 仅在静态 P/A/S/M (1..4)、视频 A/S/M (14..16)、S&Q A/S/M (19..21)、延时 A/S/M (24..26)
+ * 且非菜单 (gsm=0)、非我的转盘 (mydial=0)、实时取景开启 (ee_en=1) 时：
+ *   dial_type=1 (顶转盘 WHEEL2) -> 0x452 (主曝光参数)
+ *   dial_type=4 (机背拨轮 WHEEL3) -> 0x453 (副曝光参数)
+ * 自动模式 (0/12/17/22/23) 与视频/S&Q P 档 (13/18) 原样保留，避免弹出无效提示。
+ */
+static inline uint32_t g4input_remap_shoot_dial_item(
+    uint32_t item_id,
+    int32_t step,
+    uint32_t dial_type,
+    uint32_t shoot_mode,
+    uint32_t gsm,
+    uint32_t mydial,
+    uint32_t ee_en)
+{
+    if (item_id != 0x49cu || gsm != 0u || mydial != 0u || ee_en != 1u) {
+        return item_id;
+    }
+    if (step == 0 || step < -64 || step > 64) {
+        return item_id;
+    }
+    int mode_ok = (shoot_mode >= 1u && shoot_mode <= 4u) ||
+                  (shoot_mode >= 14u && shoot_mode <= 16u) ||
+                  (shoot_mode >= 19u && shoot_mode <= 21u) ||
+                  (shoot_mode >= 24u && shoot_mode <= 26u);
+    if (!mode_ok) {
+        return item_id;
+    }
+    if (dial_type == 1u) {
+        return 0x452u;
+    }
+    if (dial_type == 4u) {
+        return 0x453u;
+    }
+    return item_id;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -3988,16 +3988,20 @@ static volatile uint32_t g_g5_shoot_dial_log_cnt = 0u;
 
 static int g5_hook_shoot_dial_fn(void *self, uint32_t item_id, int32_t step, uint32_t dial_type)
 {
+    uintptr_t base = g_appfw_base;
+    uint32_t shoot_mode = base ? *(const volatile uint32_t *)(base + 0x0743c498u) : 0u;
+    uint32_t gsm        = base ? *(const volatile uint32_t *)(base + 0x0743bf88u) : 0u;
+    uint32_t mydial     = base ? *(const volatile uint32_t *)(base + 0x0743c88cu) : 0u;
+    uint32_t ee_en      = base ? *(const volatile uint32_t *)(base + 0x0742bd9cu) : 0u;
+    uint32_t mapped     = base ? g4input_remap_shoot_dial_item(
+                                     item_id, step, dial_type, shoot_mode, gsm, mydial, ee_en)
+                               : item_id;
     uint32_t cnt = __sync_add_and_fetch(&g_g5_shoot_dial_log_cnt, 1u);
-    if (cnt <= 24u) {
-        uintptr_t base = g_appfw_base;
-        uint32_t gsm    = base ? *(const volatile uint32_t *)(base + 0x0743bf88u) : 0u;
-        uint32_t mydial = base ? *(const volatile uint32_t *)(base + 0x0743c88cu) : 0u;
-        uint32_t ee_en  = base ? *(const volatile uint32_t *)(base + 0x0742bd9cu) : 0u;
-        logf_("G5_SHOOT_DIAL_FN #%u: item_id=0x%x step=%d dial=%u gsm=%u mydial=%u ee_en=%u",
-              cnt, item_id, (int)step, dial_type, gsm, mydial, ee_en);
+    if (cnt <= 40u) {
+        logf_("G5_SHOOT_DIAL_FN #%u: mode=%u dial=%u step=%d item=0x%x->0x%x gsm=%u mydial=%u ee_en=%u",
+              cnt, shoot_mode, dial_type, (int)step, item_id, mapped, gsm, mydial, ee_en);
     }
-    return g_orig_shoot_dial_fn ? g_orig_shoot_dial_fn(self, item_id, step, dial_type) : 0;
+    return g_orig_shoot_dial_fn ? g_orig_shoot_dial_fn(self, mapped, step, dial_type) : 0;
 }
 
 static void g5_hook_global_inhibit_filter(void *mgr, uint32_t *out_evt)
