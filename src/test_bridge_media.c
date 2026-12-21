@@ -5348,6 +5348,104 @@ static void test_phase01_port_fixes_and_enhancements(void)
     const char *ini2 = "yap_grain=9\n";
     g4astra_cfg_parse_buf(&cfg, ini2, strlen(ini2));
     TEST_ASSERT(cfg.yap_grain == 5);
+
+    /* 9. A9M10 移植：ISO 100 原生归正 / 50..51200 能力块 / 运行时 inhibit 清零 / 4K QFHD LCD 上限 */
+    {
+        uint32_t blk[72];
+        memset(blk, 0, sizeof(blk));
+        blk[0] = blk[1] = G4OPTICS_ISO_ENUM_12800;
+        blk[14] = blk[15] = G4OPTICS_ISO_ENUM_125;
+        blk[56] = blk[57] = 4u;
+        blk[70] = blk[71] = G4OPTICS_ISO_ENUM_12800;
+        TEST_ASSERT(g4optics_sync_iso_bounds_block(blk, 0u) == 1);
+        TEST_ASSERT(g4optics_iso_bounds_are_promoted(blk, 0u) == 1);
+        TEST_ASSERT(blk[0] == G4OPTICS_ISO_ENUM_32000 && blk[14] == G4OPTICS_ISO_ENUM_100);
+        TEST_ASSERT(blk[56] == G4OPTICS_ISO_ENUM_50 && blk[70] == G4OPTICS_ISO_ENUM_51200);
+        TEST_ASSERT(g4optics_sync_iso_bounds_block(blk, 0u) == 0);
+
+        memset(blk, 0, sizeof(blk));
+        blk[0] = blk[1] = G4OPTICS_ISO_ENUM_12800;
+        blk[14] = blk[15] = G4OPTICS_ISO_ENUM_125;
+        blk[56] = blk[57] = G4OPTICS_ISO_ENUM_125;
+        blk[70] = blk[71] = G4OPTICS_ISO_ENUM_12800;
+        TEST_ASSERT(g4optics_sync_iso_bounds_block(blk, 1u) == 1);
+        TEST_ASSERT(g4optics_iso_bounds_are_promoted(blk, 1u) == 1);
+        TEST_ASSERT(blk[56] == G4OPTICS_ISO_ENUM_100 && blk[70] == G4OPTICS_ISO_ENUM_32000);
+
+        uint8_t inh[40];
+        memset(inh, 0, sizeof(inh));
+        inh[2] = 1u; inh[3] = 1u; inh[4] = 2u; inh[5] = 1u; inh[6] = 0u;
+        inh[0x1a] = 0u; inh[0x1b] = 1u; inh[0x1e] = 1u; inh[0x1f] = 2u; inh[0x20] = 1u;
+        TEST_ASSERT(g4optics_clear_iso_inhibit_array(inh, G4OPTICS_ISO_ENUM_12800, 6u, 0u) == 6);
+        TEST_ASSERT(inh[2] == 0u && inh[3] == 0u && inh[4] == 2u && inh[5] == 0u);
+        TEST_ASSERT(inh[0x1b] == 0u && inh[0x1e] == 0u && inh[0x1f] == 2u && inh[0x20] == 0u);
+
+        memset(inh, 0, sizeof(inh));
+        inh[2] = 1u; inh[5] = 1u; inh[0x1e] = 1u; inh[0x20] = 1u;
+        TEST_ASSERT(g4optics_clear_iso_inhibit_array(inh, G4OPTICS_ISO_ENUM_12800, 6u, 1u) == 2);
+        TEST_ASSERT(inh[2] == 1u && inh[5] == 0u && inh[0x1e] == 0u && inh[0x20] == 1u);
+
+        uint32_t qfhd[2] = { 2u, 2u };
+        TEST_ASSERT(g4optics_apply_qfhd_lcd_cap(qfhd, 2u, 0u, 7u) == 0);
+        TEST_ASSERT(g4optics_apply_qfhd_lcd_cap(qfhd, 3u, 1u, 5u) == 0);
+        TEST_ASSERT(g4optics_apply_qfhd_lcd_cap(qfhd, 3u, 1u, 7u) == 1);
+        TEST_ASSERT(qfhd[0] == 4u && qfhd[1] == 4u);
+        TEST_ASSERT(g4optics_apply_qfhd_lcd_cap(qfhd, 3u, 1u, 7u) == 0);
+    }
+
+    /* 10. A9M10 移植：PID 0x4032 ISO 下发线码修正 & AF 合焦提示音判定 & 低感 ISO 50/64 菜单同步 */
+    {
+        uint8_t pkt[16], ow = 0u, nw = 0u;
+        memset(pkt, 0, sizeof(pkt));
+        pkt[0] = 5u; pkt[2] = 0x32u; pkt[3] = 0x40u;
+        pkt[8] = 0x20u; pkt[11] = 0x0cu; pkt[12] = 0x20u;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 0x20u, 0x20u, 0x1au, 6u, 0u, 2u, 0u, &ow, &nw) == 1);
+        TEST_ASSERT(ow == 0x20u && nw == 0x26u && pkt[8] == 0x26u && pkt[11] == 0x0bu && pkt[12] == 0x24u);
+
+        pkt[8] = 0x20u; pkt[11] = 0x0cu; pkt[12] = 0x20u;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 0x20u, 0x20u, 0x1au, 6u, 0u, 3u, 1u, &ow, &nw) == 0);
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 0x1eu, 0x1eu, 0x1au, 6u, 0u, 3u, 1u, &ow, &nw) == 1);
+        TEST_ASSERT(nw == 0x24u);
+
+        pkt[8] = 0x0au; pkt[11] = 0x0cu; pkt[12] = 0x20u;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 2u, 2u, 0x1au, 6u, 0u, 2u, 0u, &ow, &nw) == 1);
+        TEST_ASSERT(nw == 0x08u && pkt[11] == 0x0bu && pkt[12] == 0x24u);
+        pkt[8] = 0x0au;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 3u, 3u, 0x1au, 6u, 0u, 2u, 0u, &ow, &nw) == 1);
+        TEST_ASSERT(nw == 0x09u);
+        pkt[8] = 0x0au;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 2u, 2u, 0x1au, 6u, 0u, 3u, 1u, &ow, &nw) == 0);
+        pkt[8] = 0x0cu;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 5u, 5u, 0x1au, 6u, 0u, 3u, 1u, &ow, &nw) == 1);
+        TEST_ASSERT(nw == 0x0bu);
+        pkt[8] = 0x20u;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 0x20u, 0x20u, 0x1au, 6u, 1u, 2u, 0u, &ow, &nw) == 0);
+
+        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 1u, 0u, 3u, 0, 0) == 1);
+        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 1u, 2u, 5u, 1, 0) == 2);
+        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 1u, 2u, 5u, 0, 0) == 0);
+        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 1u, 0u, 2u, 0u, 1u, 0u, 3u, 0, 0) == 0);
+        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 1u, 1u, 3u, 0, 0) == 0); /* AF-C 静音 */
+        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 0u, 0u, 3u, 0, 0) == 0); /* 音频信号关闭 */
+        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 3u, 1u, 1u, 0u, 3u, 0, 0) == 0); /* 视频模式 */
+        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 1u, 0u, 3u, 0, 1) == 0); /* 原生已播 */
+
+        uint8_t low_rows[6 * G4MENU_ISO_OPT_STRIDE];
+        memset(low_rows, 0, sizeof(low_rows));
+        for (uint32_t i = 2u; i <= 5u; ++i) {
+            uint8_t *r = low_rows + i * G4MENU_ISO_OPT_STRIDE;
+            uint32_t id = 0x04d9u + i, val = (i <= 3u) ? 2u : 3u;
+            memcpy(r, &id, sizeof(id));
+            memcpy(r + G4MENU_ISO_OPT_VAL_OFF, &val, sizeof(val));
+            r[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u] = 1u;
+        }
+        TEST_ASSERT(g4menu_sync_low_iso_rows(low_rows, 6u, 0x04d9u, 4u, 0) == 4);
+        TEST_ASSERT(low_rows[2 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+        TEST_ASSERT(low_rows[4 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+        TEST_ASSERT(g4menu_sync_low_iso_rows(low_rows, 6u, 0x04d9u, 16u, 0) == 4);
+        TEST_ASSERT(low_rows[2 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
+        TEST_ASSERT(low_rows[4 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
+    }
 }
 
 static int mock_p2_ns_ble_sync(uint32_t qid, void *msg)

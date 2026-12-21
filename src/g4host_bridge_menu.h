@@ -96,7 +96,8 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_ISO_NOPT                           71u
 #define G4MENU_ISO_OPT_STRIDE                     0x70u
 #define G4MENU_ISO_OPT_VAL_OFF                    0x3cu
-#define G4MENU_ISO_MAX_ENUM_UNLOCK                0x1eu       /* ISO 32000 */
+#define G4MENU_ISO_MAX_ENUM_UNLOCK                0x1eu       /* ISO 32000 (视频/默认) */
+#define G4MENU_ISO_MAX_ENUM_STILL_UNLOCK          0x20u       /* ISO 51200 (拍照扩展上限) */
 #define G4MENU_APPFW_OFF_CL_ITEM_VIS_BYTE         0x074363ccu /* 创意外观 DESC cb68 (0x074363c4 + 0x08) */
 #define G4MENU_APPFW_OFF_CL_ST_VIS_BYTE           0x074363cdu /* 创意外观 opt[0] ST cb5c (0x074363c4 + 0x09) */
 #define G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE          0x074363dbu /* 创意外观 opt[14] FL2/Box5 cb5c (0x074363c4 + 0x17) */
@@ -1487,6 +1488,20 @@ static inline int g4menu_patch_emount_and_flash_model_masks(uintptr_t app_base)
     g4menu_patch_menu_item_slot2(app_base, G4MENU_APPFW_OFF_RED_EYE_DESC, 0x02008e58u, 2u, 0x0524u,
                                  G4MENU_APPFW_OFF_RED_EYE_OPTS, 0x0000067cu, &par_cnt, &opt_cnt);
 
+    /* 隐藏 ZV-1M2 专属内置 ND 滤镜描述符本身 (0x038aeb64, setting_nd_filter=0x050f)，覆盖主菜单/Fn/自定义键 */
+    {
+        uint8_t *d_nd = (uint8_t *)(app_base + 0x038aeb64u);
+        uint32_t nd_uxc = 0u, nd_nid = 0u;
+        memcpy(&nd_uxc, d_nd + 0x00u, sizeof(nd_uxc));
+        memcpy(&nd_nid, d_nd + 0x44u, sizeof(nd_nid));
+        if (nd_uxc == 0x02008cf6u && nd_nid == 0x050fu &&
+            d_nd[G4MENU_DESC_OFF_MODEL_SLOT2] != 0u &&
+            g4menu_minss_unprot((uintptr_t)(d_nd + G4MENU_DESC_OFF_MODEL_SLOT2), 1u)) {
+            d_nd[G4MENU_DESC_OFF_MODEL_SLOT2] = 0u;
+            par_cnt++;
+        }
+    }
+
     if (par_cnt > 0 || opt_cnt > 0) {
         __atomic_store_n(&g4menu_emount_model_masks_patched, 1, __ATOMIC_RELEASE);
         logf_("G4_MENU: 补丁 E卡口/闪光灯 ZV-1M2 机型掩码 (+0x2d/+0x1d: parents=%d opts=%d)",
@@ -1568,9 +1583,11 @@ static inline int g4menu_patch_iso_opt_table_slot2(
         uint8_t *opt = opts + (size_t)i * stride;
         uint32_t val = 0u;
         memcpy(&val, opt + G4MENU_ISO_OPT_VAL_OFF, sizeof(val));
-        if (opt[G4MENU_OPT_OFF_MODEL_SLOT0] != 0u &&
-            opt[G4MENU_OPT_OFF_MODEL_SLOT2] == 0u &&
-            val <= max_val) {
+        int allow_high = (opt[G4MENU_OPT_OFF_MODEL_SLOT0] != 0u &&
+                          val <= max_val &&
+                          (val <= G4MENU_ISO_MAX_ENUM_UNLOCK || opt[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u] != 0u));
+        int allow_low_native = (val >= 4u && val <= 5u && opt[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u] != 0u);
+        if (opt[G4MENU_OPT_OFF_MODEL_SLOT2] == 0u && (allow_high || allow_low_native)) {
             opt[G4MENU_OPT_OFF_MODEL_SLOT2] = 1u;
             ++patched;
         }
@@ -1578,26 +1595,37 @@ static inline int g4menu_patch_iso_opt_table_slot2(
     return patched;
 }
 
-/* Only the still P/A/S/M modes may expose extended ISO 50. The two
- * descriptors have different native callbacks. Keep both callbacks intact. */
-static inline int g4menu_sync_iso50_rows(uint8_t *opts, uint32_t first_id,
-                                         uint32_t mode, int protect)
+/* Only the still P/A/S/M modes may expose extended ISO 50 (rows 2..3, val=2)
+ * and ISO 64 (rows 4..5, val=3). Keep each row's native callback intact. */
+static inline int g4menu_sync_low_iso_rows(uint8_t *opts, uint32_t nopt, uint32_t first_id,
+                                           uint32_t mode, int protect)
 {
+    if (opts == NULL || nopt < 4u) {
+        return 0;
+    }
+    uint32_t hi = (nopt >= 6u) ? 5u : 3u;
     int changed = 0;
-    for (uint32_t i = 2; i <= 3; ++i) {
+    for (uint32_t i = 2u; i <= hi; ++i) {
         uint8_t *row = opts + i * G4MENU_ISO_OPT_STRIDE;
         uint32_t id, val;
         memcpy(&id, row, sizeof(id));
         memcpy(&val, row + G4MENU_ISO_OPT_VAL_OFF, sizeof(val));
-        if (id != first_id + i || val != 2u ||
+        uint32_t exp_val = (i <= 3u) ? 2u : 3u;
+        if (id != first_id + i || val != exp_val ||
             !row[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u]) continue;
         uint8_t *flag = row + G4MENU_OPT_OFF_MODEL_SLOT2;
-        uint8_t want = (mode >= 1u && mode <= 4u);
+        uint8_t want = (mode >= 1u && mode <= 4u) ? 1u : 0u;
         if (*flag == want || (protect && !g4menu_minss_unprot((uintptr_t)flag, 1u))) continue;
         *flag = want;
         ++changed;
     }
     return changed;
+}
+
+static inline int g4menu_sync_iso50_rows(uint8_t *opts, uint32_t first_id,
+                                         uint32_t mode, int protect)
+{
+    return g4menu_sync_low_iso_rows(opts, 4u, first_id, mode, protect);
 }
 
 static inline int g4menu_patch_iso_ui_masks(uintptr_t app_base)
@@ -1606,8 +1634,8 @@ static inline int g4menu_patch_iso_ui_masks(uintptr_t app_base)
         return 0;
     }
     uint32_t mode = *(const volatile uint32_t *)(app_base + 0x0743c498u);
-    int ext = g4menu_sync_iso50_rows((uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_OPTS), 0x04d9u, mode, 1);
-    ext += g4menu_sync_iso50_rows((uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_LIMIT_OPTS), 0x0520u, mode, 1);
+    int ext = g4menu_sync_low_iso_rows((uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_OPTS), G4MENU_ISO_NOPT, 0x04d9u, mode, 1);
+    ext += g4menu_sync_low_iso_rows((uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_LIMIT_OPTS), G4MENU_ISO_NOPT, 0x0520u, mode, 1);
     if (ext) logf_("G5_ISO50: mode=%u changed=%d", mode, ext);
     if (__atomic_load_n(&g4menu_iso_ui_patched, __ATOMIC_ACQUIRE) != 0) {
         return 1;
@@ -1621,7 +1649,7 @@ static inline int g4menu_patch_iso_ui_masks(uintptr_t app_base)
     uint8_t *o_iso = (uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_OPTS);
     memcpy(&id0_1, o_iso, sizeof(id0_1));
     if (nopt1 == G4MENU_ISO_NOPT && nid1 == 0x0502u && id0_1 == 0x04d9u) {
-        iso_opts_p = g4menu_patch_iso_opt_table_slot2(o_iso, G4MENU_ISO_NOPT, G4MENU_ISO_MAX_ENUM_UNLOCK, 1);
+        iso_opts_p = g4menu_patch_iso_opt_table_slot2(o_iso, G4MENU_ISO_NOPT, G4MENU_ISO_MAX_ENUM_STILL_UNLOCK, 1);
     }
 
     uint8_t *d_lim = (uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_LIMIT_DESC);
@@ -1635,7 +1663,7 @@ static inline int g4menu_patch_iso_ui_masks(uintptr_t app_base)
             d_lim[G4MENU_DESC_OFF_MODEL_SLOT2] = 1u;
             lim_par_p = 1;
         }
-        lim_opts_p = g4menu_patch_iso_opt_table_slot2(o_lim, G4MENU_ISO_NOPT, G4MENU_ISO_MAX_ENUM_UNLOCK, 1);
+        lim_opts_p = g4menu_patch_iso_opt_table_slot2(o_lim, G4MENU_ISO_NOPT, G4MENU_ISO_MAX_ENUM_STILL_UNLOCK, 1);
     }
 
     if (iso_opts_p > 0 || lim_par_p > 0 || lim_opts_p > 0) {

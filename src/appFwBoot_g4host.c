@@ -802,23 +802,10 @@ static void patch_adf_error_translator(uintptr_t app_base) {
     }
 }
 
-/* 防线 2：内联 Patch sequence_boot::run_i 直调的模式查询封装，写回 0 并返回 0 (8字节) */
-static void patch_sequence_boot_adf_query(uintptr_t app_base) {
+/* 保留五代原生系统音频通路 0202 (app_base + 0x02b15842 -> 0x02b28554)，不再误作 ADF 查询旁路 */
+static void log_keep_native_audio_path_0202(uintptr_t app_base) {
     uintptr_t target = app_base + 0x02b15842u;
-    uintptr_t page = target & ~0xfffu;
-    if (mprotect((void *)page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-        static const uint8_t bypass_code[8] = {
-            0x00, 0x22,             /* movs r2, #0 */
-            0x0a, 0x60,             /* str  r2, [r1] (*out_err = 0) */
-            0x00, 0x20,             /* movs r0, #0 */
-            0x70, 0x47              /* bx   lr */
-        };
-        memcpy((void *)target, bypass_code, sizeof(bypass_code));
-        __builtin___clear_cache((char *)target, (char *)target + 8);
-        logf_("PATCH: 成功 Inline Patch sequence_boot adf query (0x%lx -> *r1=0, ret 0)", (unsigned long)target);
-    } else {
-        logf_("PATCH: mprotect 失败 sequence_boot adf query (0x%lx) errno=%d", (unsigned long)target, errno);
-    }
+    logf_("G5_AUDIO: keep native system audio path 0202 at 0x%lx", (unsigned long)target);
 }
 
 /* 防线 3：appFw.so GOT[adf_ext_type] 槽位安全归零 (偏移 0x0377b5d8) */
@@ -1273,6 +1260,73 @@ static volatile uint32_t g_probe_g5_rxpad_fix_cnt = 0;
 static volatile uint32_t g_probe_g5_1006_fix_cnt  = 0;
 static volatile uint32_t g_g5_beep_fopen_hit_cnt  = 0;
 static volatile uint32_t g_g5_beep_fopen_miss_cnt = 0;
+static volatile uint8_t  g_g5_af_beep_prev_state  = 0xffu;
+static volatile uint8_t  g_g5_af_beep_native_seen = 0u;
+static volatile uint8_t  g_g5_af_beep_synth_active = 0u;
+
+static void g5_handle_nid_2006_af_beep(const uint8_t *msg_rw, uint32_t msz)
+{
+    uintptr_t base = g_appfw_base;
+    if (!base || !msg_rw || msz < 0x84u) {
+        return;
+    }
+    uint8_t af_state = msg_rw[8];
+    if (af_state > 4u) {
+        return;
+    }
+    uint8_t prev = __atomic_exchange_n(&g_g5_af_beep_prev_state, af_state, __ATOMIC_ACQ_REL);
+    if (prev == af_state) {
+        return;
+    }
+    uint32_t hold       = *(const volatile uint32_t *)(base + 0x07436474u);
+    uint32_t audio_sig  = *(const volatile uint32_t *)(base + 0x074359ccu);
+    uint32_t app_mode   = *(const volatile uint32_t *)(base + 0x0742cc60u);
+    uint32_t shoot_fam  = *(const volatile uint32_t *)(base + 0x0743bf88u);
+    uint32_t focus_mode = *(const volatile uint32_t *)(base + 0x07437a70u);
+    uint32_t volume     = *(const volatile uint32_t *)(base + 0x07437a94u);
+    uint32_t audio_flag = *(const volatile uint32_t *)(base + 0x07483684u);
+    uint8_t  native_seen = __atomic_load_n(&g_g5_af_beep_native_seen, __ATOMIC_ACQUIRE);
+
+    static volatile uint32_t s_af_state_log_cnt = 0u;
+    uint32_t sc = __sync_add_and_fetch(&s_af_state_log_cnt, 1u);
+    if (sc <= 32u) {
+        logf_("G5_AF_BEEP_STATE #%u: af=%u hold=%u sig=%u focus=%u vol=%u native=%u",
+              sc, (unsigned)af_state, hold, audio_sig, focus_mode, volume, (unsigned)native_seen);
+    }
+
+    int vol_need_init = (audio_flag == 1u && g4backup_has_persisted_key_trylock(0x02cf12c4u) == 0) ? 1 : 0;
+    int act = g5_audio_af_beep_should_play(af_state, prev, hold, app_mode, shoot_fam,
+                                           audio_sig, focus_mode, volume,
+                                           vol_need_init, (int)native_seen);
+    if (act <= 0) {
+        return;
+    }
+
+    __atomic_store_n(&g_g5_af_beep_synth_active, 1u, __ATOMIC_RELEASE);
+    uint32_t out_rc = 0u;
+#if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
+    typedef void (*g5_audio_ipc_fn_t)(const uint32_t *in_p, uint32_t *out_p);
+    if (act == 2) {
+        uint32_t vol_in[2] = { 4u, 3u };
+        ((g5_audio_ipc_fn_t)(base + 0x02b28735u))(vol_in, &out_rc);
+    }
+    {
+        uint32_t route_in[4] = { 0u, 3u, 0u, 0u };
+        ((g5_audio_ipc_fn_t)(base + 0x02b27f99u))(route_in, &out_rc);
+    }
+    {
+        uint32_t play_in[4] = { 4u, 1u, 0u, 0u };
+        ((g5_audio_ipc_fn_t)(base + 0x02b2ca59u))(play_in, &out_rc);
+    }
+#endif
+    __atomic_store_n(&g_g5_af_beep_synth_active, 0u, __ATOMIC_RELEASE);
+
+    static volatile uint32_t s_af_play_log_cnt = 0u;
+    uint32_t pc = __sync_add_and_fetch(&s_af_play_log_cnt, 1u);
+    if (pc <= 16u) {
+        logf_("G5_AF_BEEP_PLAY #%u: slot=4 act=%d vol=%u rc=0x%x", pc, act, volume, out_rc);
+    }
+}
 
 static FILE *g5_hook_appfw_fopen(const char *path, const char *mode)
 {
@@ -1750,6 +1804,49 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                           fc, qid, from_kv);
                 }
             }
+        } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x4032u && msz >= 14u &&
+                   g_appfw_base != 0u && !g4astra_is_safe_mode()) {
+            uintptr_t ab = g_appfw_base;
+            uint32_t iso_set = *(const volatile uint32_t *)(ab + 0x07435f80u);
+            uint8_t  iso_sav = *(const volatile uint8_t  *)(ab + 0x07a3f1a8u);
+            uint32_t lim_max = *(const volatile uint32_t *)(ab + 0x07481a58u);
+            uint32_t lim_min = *(const volatile uint32_t *)(ab + 0x07481b00u);
+            uint32_t pp_mode = *(const volatile uint32_t *)(ab + G4OPTICS_APPFW_PP_MODE_OFF);
+            uint32_t app_m   = *(const volatile uint32_t *)(ab + G4OPTICS_APPFW_APP_MODE_OFF);
+            uint32_t s_fam   = *(const volatile uint32_t *)(ab + G4OPTICS_APPFW_SHOOT_FAMILY_OFF);
+            uint8_t orig_w = 0u, new_w = 0u;
+            int fixed = g5_patch_pid_4032_iso_tx_inplace(msg_rw, msz, iso_set, iso_sav,
+                                                         lim_max, lim_min, pp_mode, app_m, s_fam,
+                                                         &orig_w, &new_w);
+            static volatile uint32_t s_iso_tx_cnt = 0u;
+            uint32_t ic = __sync_add_and_fetch(&s_iso_tx_cnt, 1u);
+            if (fixed || ic <= 16u) {
+                if (ic <= 48u || (fixed && (ic % 25u) == 0u)) {
+                    logf_("G5_ISO_TX #%u: setting=%u save=%u wire=0x%02x->0x%02x auto=%04x std=%04x fixed=%d",
+                          ic, iso_set, (unsigned)iso_sav, (unsigned)orig_w, (unsigned)new_w,
+                          (unsigned)g5_probe_u16le(&msg_rw[9]), (unsigned)g5_probe_u16le(&msg_rw[11]), fixed);
+                }
+            }
+        }
+    }
+
+    if (msg != NULL && qid == 0x0058003fu) {
+        uint32_t amsz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
+        if (amsz >= 12u) {
+            const uint8_t *ap = (const uint8_t *)msg;
+            uint16_t acmd = g5_probe_u16le(&ap[2]);
+            if (acmd == 0x0203u && amsz == 0x10u && ap[0x0au] == 4u) {
+                if (__atomic_load_n(&g_g5_af_beep_synth_active, __ATOMIC_ACQUIRE) == 0u) {
+                    __atomic_store_n(&g_g5_af_beep_native_seen, 1u, __ATOMIC_RELEASE);
+                }
+            } else if (acmd == 0x0201u && amsz == 0x28u) {
+                static volatile uint32_t s_audio_slot_cnt = 0u;
+                uint32_t sc = __sync_add_and_fetch(&s_audio_slot_cnt, 1u);
+                if (sc <= 32u) {
+                    logf_("G5_AUDIO_SLOT #%u: slot=%u load=%u option=%u",
+                          sc, (unsigned)ap[0x18u], (unsigned)ap[0x1au], (unsigned)ap[0x19u]);
+                }
+            }
         }
     }
 
@@ -1933,6 +2030,9 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
 #endif /* ASTRA_ENABLE_IPC_PROBE */
 
         g4optics_diag_log_nid_2014_2040(mtype, mid, msg_rw, msz);
+        if (mtype == 6u && mid == 0x2006u && msz >= 0x84u && !g4astra_is_safe_mode()) {
+            g5_handle_nid_2006_af_beep(msg_rw, msz);
+        }
         if (mtype == 6u && mid == 0x2040u) {
             uint8_t raw_idx = 0u, raw_flag = 0u, norm_idx = 0u;
             if (g5_normalize_nid_2040_gain_inplace(msg_rw, msz, &raw_idx, &raw_flag, &norm_idx)) {
@@ -1947,6 +2047,9 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
                 if (fc <= 20u || (fc % 50u) == 0u) {
                     logf_("G5_CAM_RX_FIX_204E #%u: aligned (sz=%u, 0x2037 +1B, 0x20b4->0x20b5)", fc, msz);
                 }
+            }
+            if (!g4astra_is_safe_mode()) {
+                g4optics_sync_iso_and_qfhd_runtime(g_appfw_base, 1);
             }
         } else if (mtype == 6u && (mid == 0x2014u || mid == 0x2037u)) {
             uint32_t pad_off = (mid == 0x2014u) ? 35u : 13u;
@@ -3391,9 +3494,9 @@ static void *astra_thread(void *unused)
         patch_thumb_jump((void *)(app_base + 0x02ce5f24u + 1u), (void *)g5_hook_appfw_dbglog, "appFw.so dbglog_sink");
         g_orig_seqlog_send = (seqlog_send_fn_t)make_thumb_trampoline_8(app_base + 0x02c2af70u, (void *)g5_hook_appfw_seqlog, "appFw.so seqlog_send");
 
-        /* ADF 模式查询与错误阻断 */
+        /* ADF 错误阻断与原生系统音频通路 0202 保留 */
         patch_adf_error_translator(app_base);
-        patch_sequence_boot_adf_query(app_base);
+        log_keep_native_audio_path_0202(app_base);
         hook_got_slot(app_base, 0x0377b5d8u, (void *)stub_adf_ext_type, "appFw.so GOT[adf_ext_type]");
 
         /* DISP_MODE_OPTION 错误打印旁路与 model::get_model_name / 开机拍照模式钳位修复 */
@@ -4021,16 +4124,16 @@ static void g5_trace_iso_options(uintptr_t base)
     static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
     static uint32_t s_iso_trace_cnt = 0u;
     static uint32_t s_last_mode = 0xffffffffu;
-    static uint8_t  s_last_snap[12];
+    static uint8_t  s_last_snap[16];
     if (!base || g4astra_is_safe_mode() ||
         memcmp((const void *)(base + 0x121cf70u), iso_sig, sizeof(iso_sig)) ||
         memcmp((const void *)(base + 0x121c93cu), iso_sig, sizeof(iso_sig))) return;
     uint32_t mode = *(const volatile uint32_t *)(base + 0x0743c498u);
     const volatile uint8_t *iso = (const volatile uint8_t *)(base + 0x07435f84u);
     const volatile uint8_t *lim = (const volatile uint8_t *)(base + 0x07435fbcu);
-    uint8_t cur[12] = {
-        iso[11], iso[35], iso[36], iso[37], iso[38], iso[39],
-        lim[11], lim[35], lim[36], lim[37], lim[38], lim[39]
+    uint8_t cur[16] = {
+        iso[11], iso[12], iso[14], iso[35], iso[36], iso[39], iso[40], iso[41],
+        lim[11], lim[12], lim[14], lim[35], lim[36], lim[39], lim[40], lim[41]
     };
     /* Screen, dial and heartbeat callbacks can sample concurrently. */
     if (pthread_mutex_trylock(&trace_lock) != 0) return;
@@ -4043,10 +4146,10 @@ static void g5_trace_iso_options(uintptr_t base)
     memcpy(s_last_snap, cur, sizeof(cur));
     uint32_t trace_no = ++s_iso_trace_cnt;
     pthread_mutex_unlock(&trace_lock);
-    logf_("G5_ISO_FLAGS #%u: mode=%u ISO[50,12800,16000,20000,25600,32000]=%u,%u,%u,%u,%u,%u limit=%u,%u,%u,%u,%u,%u",
+    logf_("G5_ISO_FLAGS #%u: mode=%u ISO[50,64,100,12800,16000,32000,40000,51200]=%u,%u,%u,%u,%u,%u,%u,%u limit=%u,%u,%u,%u,%u,%u,%u,%u",
           trace_no, mode,
-          cur[0], cur[1], cur[2], cur[3], cur[4], cur[5],
-          cur[6], cur[7], cur[8], cur[9], cur[10], cur[11]);
+          cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], cur[7],
+          cur[8], cur[9], cur[10], cur[11], cur[12], cur[13], cur[14], cur[15]);
 }
 
 static int g5_hook_shoot_dial_fn(void *self, uint32_t item_id, int32_t step, uint32_t dial_type)
@@ -4060,6 +4163,7 @@ static int g5_hook_shoot_dial_fn(void *self, uint32_t item_id, int32_t step, uin
         static uint32_t s_last_dial_mode = 0xffffffffu;
         if (__atomic_exchange_n(&s_last_dial_mode, shoot_mode, __ATOMIC_RELAXED) != shoot_mode) {
             (void)g4menu_patch_iso_ui_masks(base);
+            g4optics_sync_iso_and_qfhd_runtime(base, 0);
         }
     }
     uint32_t mapped     = base ? g4input_remap_shoot_dial_item(
@@ -4946,6 +5050,7 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
     }
     if (!g4astra_is_safe_mode()) {
         g4menu_sync_emount_shutter_visibility(g_appfw_base, g4astra_cfg_get_unlock_emount());
+        g4optics_sync_iso_and_qfhd_runtime(g_appfw_base, 0);
         g5_trace_iso_options(g_appfw_base);
     }
     int ret = 0;
@@ -4954,6 +5059,7 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
     }
     if (!g4astra_is_safe_mode()) {
         g4menu_sync_emount_shutter_visibility(g_appfw_base, g4astra_cfg_get_unlock_emount());
+        g4optics_sync_iso_and_qfhd_runtime(g_appfw_base, 0);
         g5_trace_iso_options(g_appfw_base);
     }
     uint32_t top = ASTRA_SCR_INVALID;

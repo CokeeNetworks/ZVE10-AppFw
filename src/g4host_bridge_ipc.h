@@ -440,6 +440,113 @@ static inline int g5_sanitize_pid_412e_inplace(uint8_t *buf, uint32_t sz, uint32
     return 1;
 }
 
+/* PID 0x4032 (PID_SET_ISO) 下行线码修正 (G5 -> G4):
+ * 五代 ZV-1M2 会把高感钳位在 wire=0x20 (ISO 12800)，把低感钳位在 wire=0x0a..0x0c (ISO 80..125)。
+ * 当图片配置关闭且处于有效拍照(app_mode=2,fam=0)/视频(app_mode=3,fam=1)模式时，
+ * 按四代 ZV-E10 线码 (wire = setting + 6) 还原拍照 ISO 50..51200、视频 ISO 100..32000。
+ */
+static inline int g5_patch_pid_4032_iso_tx_inplace(
+    uint8_t *buf, uint32_t sz,
+    uint32_t iso_setting, uint8_t iso_save,
+    uint32_t iso_lim_max, uint32_t iso_lim_min,
+    uint32_t pp_mode, uint32_t app_mode, uint32_t shoot_family,
+    uint8_t *out_orig_wire, uint8_t *out_new_wire)
+{
+    if (buf == NULL || sz < 14u || buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4032u) {
+        return 0;
+    }
+    uint8_t wire = buf[8];
+    if (out_orig_wire != NULL) *out_orig_wire = wire;
+    if (out_new_wire != NULL)  *out_new_wire = wire;
+
+    if (iso_setting < 0x1bu && iso_setting != (uint32_t)iso_save) {
+        return 0;
+    }
+    if (iso_lim_max != 0x1au && iso_setting > iso_lim_max) {
+        return 0;
+    }
+    if (iso_lim_min > 6u && iso_setting < iso_lim_min) {
+        return 0;
+    }
+    if (wire == 0u || pp_mode != 0u) {
+        return 0;
+    }
+    uint32_t fam = app_mode - 2u;
+    if (fam > 1u || fam != shoot_family) {
+        return 0;
+    }
+
+    int changed = 0;
+    if (iso_setting >= 0x1bu) {
+        uint32_t max_iso = (fam == 0u) ? 0x20u : 0x1eu;
+        if (iso_setting > max_iso) {
+            return 0;
+        }
+        uint8_t want_wire = (uint8_t)(iso_setting + 6u);
+        if (wire != want_wire) {
+            if (wire != 0x20u) {
+                return 0;
+            }
+            buf[8] = want_wire;
+            changed = 1;
+        }
+        if (buf[12] == 0x20u && (buf[11] == 0x0bu || buf[11] == 0x0cu)) {
+            buf[11] = 0x0bu;
+            buf[12] = 0x24u;
+            changed = 1;
+        }
+    } else if (iso_setting >= 2u && iso_setting <= 5u) {
+        if (fam != 0u && iso_setting != 5u) {
+            return 0;
+        }
+        if (wire < 0x0au || wire > 0x0cu) {
+            return 0;
+        }
+        uint8_t want_wire = (uint8_t)(iso_setting + 6u);
+        if (want_wire < wire) {
+            buf[8] = want_wire;
+            changed = 1;
+        }
+        if (buf[12] == 0x20u && (buf[11] == 0x0bu || buf[11] == 0x0cu)) {
+            buf[11] = 0x0bu;
+            buf[12] = 0x24u;
+            changed = 1;
+        }
+    }
+
+    if (out_new_wire != NULL) {
+        *out_new_wire = buf[8];
+    }
+    return changed;
+}
+
+/* AF 合焦提示音 (BEEP_ID_FORCUSLOCK=4) 兜底触发判定:
+ * 返回 0=不播, 1=直接播放, 2=先初始化默认音量(slot=4,lvl=3)再播放
+ */
+static inline int g5_audio_af_beep_should_play(
+    uint8_t af_state, uint8_t prev_af_state,
+    uint32_t hold_state, uint32_t app_mode, uint32_t shoot_family,
+    uint32_t audio_signal, uint32_t focus_mode, uint32_t volume,
+    int vol_need_init, int native_seen)
+{
+    if (af_state != 1u || prev_af_state == 1u) {
+        return 0;
+    }
+    if (hold_state > 1u || app_mode != 2u || shoot_family != 0u || audio_signal != 1u) {
+        return 0;
+    }
+    if (focus_mode != 0u && focus_mode != 2u) {
+        return 0;
+    }
+    if (volume > 5u || native_seen != 0) {
+        return 0;
+    }
+    if (volume == 5u) {
+        return vol_need_init ? 2 : 0;
+    }
+    return 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

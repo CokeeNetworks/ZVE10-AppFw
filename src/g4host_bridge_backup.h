@@ -548,6 +548,20 @@ static inline int g4backup_has_persisted_key(uint32_t id)
     return found;
 }
 
+/* 非阻塞检查持久化 KV 是否包含指定 BKID (attr=0)；锁忙或未加载时保守返回 1 */
+static inline int g4backup_has_persisted_key_trylock(uint32_t id)
+{
+    if (pthread_mutex_trylock(&g4backup_lock) != 0) {
+        return 1;
+    }
+    int found = 1;
+    if (g4backup_loaded) {
+        found = (g4backup_kv_find_locked(0u, id) != NULL) ? 1 : 0;
+    }
+    pthread_mutex_unlock(&g4backup_lock);
+    return found;
+}
+
 static inline int g4backup_kv_upsert_locked(uint32_t attr, uint32_t id, uint16_t size, const void *data)
 {
     if (data == NULL || size == 0u || size > G4BACKUP_MAX_VAL_SIZE) {
