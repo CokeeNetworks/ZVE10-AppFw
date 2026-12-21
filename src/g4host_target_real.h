@@ -560,8 +560,11 @@ static int real_g5tp_vt4_hook(void *self, uint32_t msg0)
 static void real_appfw_post_mouse_press(void *ws, uint8_t id, uint8_t btn, const uint64_t *tm)
 {
     uint32_t cnt = __sync_add_and_fetch(&g_g5_mouse_press_cnt, 1u);
-    if (cnt <= 10u) {
-        logf_("G5_APPFW_TOUCH #%u: postMousePress(ws=%p, id=%u, btn=%u)", cnt, ws, (unsigned)id, (unsigned)btn);
+    if (cnt <= 32u && id < 4u && (uintptr_t)ws >= 0x10000u &&
+        (uintptr_t)ws < 0xc0000000u && ((uintptr_t)ws & 3u) == 0u) {
+        const volatile int16_t *xy = (const volatile int16_t *)((uintptr_t)ws + 0x4dcu + id * 0x14u);
+        logf_("G5_APPFW_TOUCH #%u: postMousePress(ws=%p, id=%u, btn=%u) screen=0x%x last_xy=(%d,%d)",
+              cnt, ws, (unsigned)id, (unsigned)btn, g4ui60_get_cur_scr(), (int)xy[0], (int)xy[1]);
     }
     if (g4astra_cfg_get_ui60_touch_opt() != 0) {
         g4ui60_prep_ws_touch(ws, id, g4ui60_get_cur_scr(), 1);
@@ -572,13 +575,17 @@ static void real_appfw_post_mouse_press(void *ws, uint8_t id, uint8_t btn, const
 static void real_appfw_post_mouse_release(void *ws, uint8_t id, uint8_t btn, const uint64_t *tm)
 {
     uint32_t cnt = __sync_add_and_fetch(&g_g5_mouse_rel_cnt, 1u);
-    if (cnt <= 10u) {
-        logf_("G5_APPFW_TOUCH #%u: postMouseRelease(ws=%p, id=%u, btn=%u)", cnt, ws, (unsigned)id, (unsigned)btn);
+    if (cnt <= 32u && id < 4u && (uintptr_t)ws >= 0x10000u &&
+        (uintptr_t)ws < 0xc0000000u && ((uintptr_t)ws & 3u) == 0u) {
+        const volatile int16_t *xy = (const volatile int16_t *)((uintptr_t)ws + 0x4dcu + id * 0x14u);
+        logf_("G5_APPFW_TOUCH #%u: postMouseRelease(ws=%p, id=%u, btn=%u) screen=0x%x last_xy=(%d,%d)",
+              cnt, ws, (unsigned)id, (unsigned)btn, g4ui60_get_cur_scr(), (int)xy[0], (int)xy[1]);
     }
+    /* 先放行原厂抬手分发（确保命中检测读到真实抬手坐标），完成后再将 last_xy 置 0x7fff 哨兵防下次同点去重 */
+    if (g_pRel) g_pRel(ws, id, btn, tm);
     if (g4astra_cfg_get_ui60_touch_opt() != 0) {
         g4ui60_prep_ws_touch(ws, id, g4ui60_get_cur_scr(), 0);
     }
-    if (g_pRel) g_pRel(ws, id, btn, tm);
 }
 
 /* 五代 libOb5:InfraInput <-> appFw.so 按键回调探针与电源拨片桥接 */
@@ -1142,21 +1149,14 @@ static void *real_heartbeat_thread(void *unused)
     for (unsigned i = 0; i < 3; i++) {
         sleep(points[i].wait_s);
         if (!g_astra_running) break;
-        /* SD 卡在 +3s 的 Application_System_Init 阶段尚未就绪，SD 开关迟到的重试判定在这里做 */
-        if (!__atomic_load_n(&g_astra_menu_hooks_installed, __ATOMIC_ACQUIRE) &&
-            g_astra_menu_app_base != 0u) {
-            if (g4astra_sd_gate_enabled() == 0) {
-                (void)g4astra_sd_gate_init();
-            }
-            if (g4astra_sd_gate_enabled() != 0) {
-                logf_("ASTRA_SDGATE: HB 重试判定 SD 开关已可读 -> 安装 Cokee 菜单标题钩子");
-                g4menu_install_hooks(g_astra_menu_app_base, g_astra_menu_ob5_base);
-                __atomic_store_n(&g_astra_menu_hooks_installed, 1, __ATOMIC_RELEASE);
-            } else {
-                logf_("ASTRA_SDGATE: HB 重试 SD 开关仍不可用，保持安全模式");
-            }
+        /* Late media must still be probed independently of Cokee installation. */
+        if (!__atomic_load_n(&g4astra_sd_synced, __ATOMIC_ACQUIRE)) {
+            (void)g4astra_sd_gate_init();
+            g4astra_check_safe_flag("/mnt/sd");
+            g4usb_set_bt_debug(g4astra_cfg_get_bt_debug());
         }
-        if (g_astra_menu_app_base != 0u) {
+        if (g_astra_menu_app_base != 0u && !g4astra_is_safe_mode()) {
+            g5_trace_iso_options(g_astra_menu_app_base);
             g4menu_sync_emount_shutter_visibility(g_astra_menu_app_base, g4astra_cfg_get_unlock_emount());
         }
         g4usb_try_install_ptp_model_spoof_hooks();
@@ -1193,7 +1193,7 @@ static void *real_heartbeat_thread(void *unused)
                         if (g4liro_load_sd_overrides("/mnt/sd") > 0) {
                             (void)g4liro_resync_if_active("sd_override");
                         }
-                        if (g4liro_scan_sd_packs("/mnt/sd") > 1 && g_astra_menu_app_base != 0u) {
+                        if (!g4astra_is_safe_mode() && g4liro_scan_sd_packs("/mnt/sd") > 1 && g_astra_menu_app_base != 0u) {
                             (void)g4menu_cokee_sync_donor_maps(g_astra_menu_app_base, 1);
                             g4menu_cokee_notify_dirty(0x0455u);
                             g4menu_cokee_notify_dirty(0x058bu);

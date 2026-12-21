@@ -88,10 +88,10 @@ static inline void patch_thumb_jump(void *target, void *replacement, const char 
 #define G4OPTICS_APPFW_FM_DIAL_TYPE_TBL_OFF       0x02cebbf0u /* uint32_t[11] = [4,1,1,3,1,2,3,1,4,4,1] */
 #define G4OPTICS_APPFW_FM_DIAL_EXP_MODE_RET1      0x0113f822u /* process_EXPOSURE_MODE_ON 调用返回点 1 */
 #define G4OPTICS_APPFW_FM_DIAL_EXP_MODE_RET2      0x0113fd62u /* process_EXPOSURE_MODE_ON 调用返回点 2 */
-#define G4OPTICS_APPFW_STILL_ISO_MAX_THUNK_OFF    0x01f4b3ccu /* still normal_iso_max (0x07460aa0, 0x0161 opt sup) thunk */
+#define G4OPTICS_APPFW_STILL_ISO_MAX_THUNK_OFF    0x01f4b3ccu /* 0xf62 normal_iso_range_max (0x07460aa0, 0x0161 opt sup) thunk */
 #define G4OPTICS_APPFW_STILL_ISO_MAX_BSS_OFF      0x07460aa0u /* uint32_t still normal_iso_max BSS */
 #define G4OPTICS_APPFW_STILL_ISO_MAX_WRITER_RET   0x023a019eu /* 0x023a019a BL 返回点 */
-#define G4OPTICS_APPFW_NORMAL_ISO_MAX_THUNK_OFF   0x01f4b4bcu /* normal_iso_range_max (0x07460bb8) 读地址 thunk (4B对齐) */
+#define G4OPTICS_APPFW_NORMAL_ISO_MAX_THUNK_OFF   0x01f4b4bcu /* 0xf67 expand_iso_range_max (0x07460bb8) 读地址 thunk (4B对齐) */
 #define G4OPTICS_APPFW_NORMAL_ISO_MAX_BSS_OFF     0x07460bb8u /* uint32_t normal_iso_range_max BSS */
 #define G4OPTICS_APPFW_ISO_LIMIT_MAX_BSS_OFF      0x07481a58u /* uint32_t iso_range_limit_max BSS */
 #define G4OPTICS_APPFW_ISO_LIMIT_MAX_THUNK_OFF    0x01f51934u /* iso_range_limit_max (0x07481a58) 读地址 thunk (4B对齐) */
@@ -455,6 +455,52 @@ static inline uint32_t *g4optics_resolve_still_iso_max_slot(uint32_t *real_slot,
     return real_slot;
 }
 
+/* Saved common, still and movie ceilings override the donor default. */
+static uint32_t g4optics_saved_limit_mask;
+
+static inline void g4optics_note_iso_limit(uint32_t id)
+{
+    uint32_t bit = id == 0x02cf0b61u ? 1u : id == 0x02cf0b65u ? 2u :
+                   id == 0x02cf0b69u ? 4u : 0u;
+    if (bit) __atomic_fetch_or(&g4optics_saved_limit_mask, bit, __ATOMIC_RELEASE);
+}
+
+static inline int g4optics_has_user_ceiling(uintptr_t base)
+{
+    uint32_t mask = __atomic_load_n(&g4optics_saved_limit_mask, __ATOMIC_ACQUIRE);
+    if (!base || !mask) return 0;
+    uint32_t mode = *(const volatile uint32_t *)(base + 0x0743c498u);
+    return (mask & (mode <= 11u ? 3u : 5u)) != 0;
+}
+
+/* f66 is the expanded range, separate from normal ISO and user limits.
+ * Use a read shadow only, so switching into movie never retains ISO 50. */
+static uint32_t g4optics_iso50_shadow = 2u;
+static inline int g4optics_offer_iso50(uint32_t mode, uint32_t minimum)
+{
+    return mode >= 1u && mode <= 4u && (minimum == 4u || minimum == 5u);
+}
+
+static uint32_t *g4optics_hook_expand_iso_min(void)
+{
+    uintptr_t base = g4optics_saved_app_base;
+    if (!base) return &g4optics_iso50_shadow;
+    uint32_t *slot = (uint32_t *)(base + 0x07460b80u);
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
+    if (caller != base + 0x023a025eu && __atomic_load_n(&g4optics_unlock_emount_enabled, __ATOMIC_ACQUIRE) &&
+        g4optics_offer_iso50(*(const volatile uint32_t *)(base + 0x0743c498u),
+                             *(const volatile uint32_t *)slot))
+        return &g4optics_iso50_shadow;
+    return slot;
+}
+
+static inline void g4optics_promote_iso_ceiling(uint32_t *slot)
+{
+    uint32_t expected = G4OPTICS_ISO_ENUM_12800;
+    (void)__atomic_compare_exchange_n(slot, &expected, G4OPTICS_ISO_ENUM_32000,
+                                      0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
 static uint32_t *g4optics_hook_still_iso_range_max(void)
 {
     uintptr_t app_base = g4optics_saved_app_base;
@@ -464,9 +510,10 @@ static uint32_t *g4optics_hook_still_iso_range_max(void)
     uint32_t *real_slot = (uint32_t *)(app_base + G4OPTICS_APPFW_STILL_ISO_MAX_BSS_OFF);
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     uint32_t *ret = g4optics_resolve_still_iso_max_slot(real_slot, lr);
-    if (ret == &g4optics_still_iso_max_shadow &&
-        *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_BSS_OFF) == G4OPTICS_ISO_ENUM_12800) {
-        *(volatile uint32_t *)(app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_BSS_OFF) = G4OPTICS_ISO_ENUM_32000;
+    if (ret == &g4optics_still_iso_max_shadow) {
+        g4optics_promote_iso_ceiling(real_slot);
+        if (!g4optics_has_user_ceiling(app_base))
+            g4optics_promote_iso_ceiling((uint32_t *)(app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_BSS_OFF));
     }
     return ret;
 }
@@ -512,9 +559,10 @@ static uint32_t *g4optics_hook_normal_iso_range_max(void)
     uint32_t *real_slot = (uint32_t *)(app_base + G4OPTICS_APPFW_NORMAL_ISO_MAX_BSS_OFF);
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     uint32_t *ret = g4optics_resolve_normal_iso_max_slot(real_slot, lr);
-    if (ret == &g4optics_normal_iso_max_shadow &&
-        *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_BSS_OFF) == G4OPTICS_ISO_ENUM_12800) {
-        *(volatile uint32_t *)(app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_BSS_OFF) = G4OPTICS_ISO_ENUM_32000;
+    if (ret == &g4optics_normal_iso_max_shadow) {
+        g4optics_promote_iso_ceiling(real_slot);
+        if (!g4optics_has_user_ceiling(app_base))
+            g4optics_promote_iso_ceiling((uint32_t *)(app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_BSS_OFF));
     }
     return ret;
 }
@@ -525,7 +573,7 @@ static inline uint32_t *g4optics_resolve_iso_limit_max_slot(uint32_t *real_slot,
         return &g4optics_iso_limit_max_shadow;
     }
     uintptr_t app_base = g4optics_saved_app_base;
-    if (app_base != 0u && caller_va == app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_WRITER_RET) {
+    if (g4optics_has_user_ceiling(app_base) || (app_base != 0u && caller_va == app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_WRITER_RET)) {
         return real_slot;
     }
     uint32_t cur = *(const volatile uint32_t *)real_slot;
@@ -552,7 +600,7 @@ static uint32_t *g4optics_hook_iso_limit_max(void)
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     uint32_t *ret = g4optics_resolve_iso_limit_max_slot(real_slot, lr);
     if (ret == &g4optics_iso_limit_max_shadow && lr != app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_WRITER_RET) {
-        *(volatile uint32_t *)real_slot = G4OPTICS_ISO_ENUM_32000;
+        g4optics_promote_iso_ceiling(real_slot);
     }
     return ret;
 }
@@ -887,6 +935,15 @@ static inline void g4optics_install_emount_unlock_hooks(uintptr_t app_base)
     } else {
         g4optics_log("[G4OPTICS_WARN] normal_iso_range_max (+0x%x) 序言不匹配，跳过解锁",
                      G4OPTICS_APPFW_NORMAL_ISO_MAX_THUNK_OFF);
+    }
+
+    static const uint8_t exp_min[16] = {
+        0x04,0x48,0x80,0xb5,0x78,0x44,0x00,0xf5,0x76,0x30,0x00,0xaf,0x00,0xf5,0x5c,0x70
+    };
+    void *min_entry = (void *)(app_base + 0x01f4b48cu);
+    if (memcmp(min_entry, exp_min, sizeof(exp_min)) == 0) {
+        patch_thumb_jump(min_entry, (void *)g4optics_hook_expand_iso_min,
+                         "appFw:expand_iso_range_min(0x01f4b48c)");
     }
 
     const void *p_isolim = (const void *)(app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_THUNK_OFF);

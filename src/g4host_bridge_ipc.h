@@ -55,6 +55,13 @@ typedef struct {
     uint8_t  val_40de_after;
 } g5_4074_fix_info_t;
 
+/* #18: ZV-1M2 UI selection, separate from the G4 wire polarity.
+ * Recheck 1/2 against G5_MENU_EFCS_WR on the target camera. */
+static inline uint8_t g5_menu_efcs_enabled(uint8_t selection)
+{
+    return selection == 1u;
+}
+
 /* 四代 libObj.so (+0x00b15950 SetFrontEShutterModeForLiro) 实证极性：0=ON(0x02b4), 1=OFF(0x02b5) */
 static inline uint8_t g5_ipc_efcs_wire_val(uint8_t efcs_on)
 {
@@ -70,9 +77,9 @@ static inline void g5_ipc_shutter_hw_triplet(
     if (want_silent != 0u || g5_4105_val == 2u) {
         w05 = 2u; w99 = 0u; we3 = 1u;
     } else if (efcs_on != 0u) {
-        w05 = 1u; w99 = 0u; we3 = 0u;
+        w05 = 1u; w99 = g5_ipc_efcs_wire_val(1u); we3 = 0u;
     } else {
-        w05 = 0u; w99 = 1u; we3 = 0u;
+        w05 = 0u; w99 = g5_ipc_efcs_wire_val(0u); we3 = 0u;
     }
     if (out_4105) *out_4105 = w05;
     if (out_4099) *out_4099 = w99;
@@ -81,7 +88,7 @@ static inline void g5_ipc_shutter_hw_triplet(
 
 /* PID 0x4074 跨代包原地改写 (兼容 osal_msg_size 池桶尺寸 sz >= 0x704):
  *   1) 补齐四代 0x4085 (SET_NO_LENS_RELEASE_MODE)=1 @+0x304，解锁手动镜头快门 (保持 0x40b8 @+0x3f1 为 0);
- *   2) 补齐/覆写四代 0x4099 (SET_FRONT_ESHUTTER) @+0x329 (9B)，默认 1 (开启电子前帘) 或受 EFCS_OFF_PATH 置 0，并观测 0x40e3/0x4105;
+ *   2) SET_FRONT_ESHUTTER @+0x329: see g5_ipc_shutter_hw_triplet.
  *   3) 剔除 buf[0x63c] (0x412e 五代第 2 字节)，左移 0x4131..0x416f (0x63 B) 到 +0x63c..+0x69e;
  *   4) 清零尾部 0x69f..0x703 (0x65 B，清除残余及 8 条五代独有字段 0x4171..0x417a)。
  */

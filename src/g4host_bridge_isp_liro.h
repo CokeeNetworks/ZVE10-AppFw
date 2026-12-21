@@ -1212,6 +1212,8 @@ static inline int g4liro_resync_if_active(const char *reason)
     pthread_mutex_lock(&g_g4liro_ctx.mu);
     int rc = 0;
     if (g_g4liro_ctx.last_valid && g_g4liro_ctx.last_mode_active) {
+        /* The ISP loses its bank on resume even if the saved selection is unchanged. */
+        g_g4liro_ctx.last_preset_rev = g_g4liro_ctx.preset_revision - 1u;
         rc = g4liro_apply_look_locked(
             g_g4liro_ctx.last_wire, g_g4liro_ctx.last_adj, 0, 1, reason ? reason : "resync");
     }
@@ -1280,35 +1282,74 @@ static inline int g4liro_apply_yap_grain(uint8_t lv)
     return rc;
 }
 
-/* 128 帧只读 SHM 探活自愈：休眠唤醒后若 LIRO SHM 掉电清零则自动重建并同步 YAP 颗粒 */
+/* 128 帧只读 SHM 探活自愈：休眠唤醒后若 LIRO SHM 掉电清零或强制重放则自动重建并同步 YAP 颗粒 */
+static uint32_t g4liro_resume_pending;
+
+static inline void g4liro_request_resume(void)
+{
+    /* 保留有限重试预算，避免首帧后端未就绪或 SHM 读失败时直接吞掉唤醒重放请求 */
+    __atomic_store_n(&g4liro_resume_pending, 16u, __ATOMIC_RELEASE);
+}
+
+static inline void g4liro_retry_resume(uint32_t budget)
+{
+    uint32_t empty = 0u;
+    if (budget > 1u)
+        (void)__atomic_compare_exchange_n(&g4liro_resume_pending, &empty, budget - 1u,
+                                          0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 static inline int g4liro_poll_frame_tick(uint32_t frame_cnt, uint8_t want_yap_grain)
 {
-    if ((frame_cnt & 127u) != 0u) {
-        return 0;
-    }
+    uint32_t resume = __atomic_load_n(&g4liro_resume_pending, __ATOMIC_ACQUIRE);
+    if ((frame_cnt & 127u) != 0u && !resume) return 0;
     pthread_mutex_lock(&g_g4liro_ctx.mu);
+    /* Own this request only. A concurrent wake retains its full budget. */
+    resume = __atomic_exchange_n(&g4liro_resume_pending, 0u, __ATOMIC_ACQ_REL);
     int healed = 0;
-    if (g4liro_backend_available_locked()) {
-        if (g_g4liro_ctx.last_valid && g_g4liro_ctx.last_mode_active) {
-            zvp_color_shm_t hdr;
-            if (g4liro_phys_read_locked(ZVP_COLOR_SHM_PA, &hdr, offsetof(zvp_color_shm_t, orig_cap_fn)) == 0 &&
-                (hdr.magic != ZVP_COLOR_MAGIC || hdr.mode != ZVP_COLOR_MODE_ACTIVE || hdr.generation == 0u)) {
-                g_g4liro_ctx.installed = 0;
-                g_g4liro_ctx.cur_yap_grain = 0u;
-                int rc = g4liro_apply_look_locked(
-                    g_g4liro_ctx.last_wire, g_g4liro_ctx.last_adj, 0, 1, "wake_heal");
-                if (want_yap_grain > 0u) {
-                    (void)g4liro_apply_yap_grain_locked(want_yap_grain);
-                }
-                g_g4liro_ctx.wake_heal_count++;
-                logf_("G4LIRO: wake_heal #%u restored active look (rc=%d yap=%u)",
-                      g_g4liro_ctx.wake_heal_count, rc, (unsigned)want_yap_grain);
-                healed = 1;
-            }
-        }
-        if (want_yap_grain != g_g4liro_ctx.cur_yap_grain) {
+    if (!g_g4liro_ctx.last_valid || !g_g4liro_ctx.last_mode_active) {
+        if (g4liro_backend_available_locked() && want_yap_grain != g_g4liro_ctx.cur_yap_grain) {
             (void)g4liro_apply_yap_grain_locked(want_yap_grain);
         }
+        pthread_mutex_unlock(&g_g4liro_ctx.mu);
+        return 0;
+    }
+    if (!g4liro_backend_available_locked()) {
+        g4liro_retry_resume(resume);
+        pthread_mutex_unlock(&g_g4liro_ctx.mu);
+        return 0;
+    }
+    zvp_color_shm_t hdr;
+    int read_rc = g4liro_phys_read_locked(ZVP_COLOR_SHM_PA, &hdr, offsetof(zvp_color_shm_t, orig_cap_fn));
+    if (read_rc != 0) {
+        g4liro_retry_resume(resume);
+        pthread_mutex_unlock(&g_g4liro_ctx.mu);
+        return 0;
+    }
+    int lost = (hdr.magic != ZVP_COLOR_MAGIC ||
+                hdr.mode != ZVP_COLOR_MODE_ACTIVE || hdr.generation == 0u);
+    if (lost || resume) {
+        if (lost) g_g4liro_ctx.installed = 0;
+        g_g4liro_ctx.cur_yap_grain = 0u;
+        g_g4liro_ctx.last_preset_rev = g_g4liro_ctx.preset_revision - 1u;
+        int rc = g4liro_apply_look_locked(
+            g_g4liro_ctx.last_wire, g_g4liro_ctx.last_adj, 0, 1, "wake_heal");
+        if (rc != 1) {
+            g4liro_retry_resume(resume);
+            logf_("G4LIRO: wake replay failed rc=%d (retries_left=%u)", rc, resume > 0u ? (resume - 1u) : 0u);
+            pthread_mutex_unlock(&g_g4liro_ctx.mu);
+            return 0;
+        }
+        if (want_yap_grain > 0u) {
+            (void)g4liro_apply_yap_grain_locked(want_yap_grain);
+        }
+        g_g4liro_ctx.wake_heal_count++;
+        logf_("G4LIRO: wake_heal #%u restored active look (rc=%d yap=%u)",
+              g_g4liro_ctx.wake_heal_count, rc, (unsigned)want_yap_grain);
+        healed = 1;
+    }
+    if (want_yap_grain != g_g4liro_ctx.cur_yap_grain) {
+        (void)g4liro_apply_yap_grain_locked(want_yap_grain);
     }
     pthread_mutex_unlock(&g_g4liro_ctx.mu);
     return healed;

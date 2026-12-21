@@ -391,46 +391,59 @@ static inline void init_bridge_input(uintptr_t libobj_base, uintptr_t app_base)
  * ========================================================================= */
 
 static volatile uint32_t g4sched_fail_cleared = 0u;
+static volatile int      g4sched_boot_fail_accounted = 0;
+static volatile uint32_t g4sched_fail_clear_err_logs = 0u;
+
+/* 标记本次启动已向 FAILCNT_PATH 记入 1 次失败，防止早期主线程崩溃重复计次 */
+static inline void g4sched_mark_boot_fail_accounted(void)
+{
+    __atomic_store_n(&g4sched_boot_fail_accounted, 1, __ATOMIC_RELEASE);
+}
+
+/* 异步信号安全抢占一次崩溃计次名额：仅在健康清零后（未记次状态）返回 1 允许 +1 */
+static inline int g4sched_claim_crash_fail_slot(void)
+{
+    return (__atomic_exchange_n(&g4sched_boot_fail_accounted, 1, __ATOMIC_ACQ_REL) == 0) ? 1 : 0;
+}
 
 /**
  * @brief 冷启动安全计数保护：稳定渲染满 100 帧后，单次覆写容灾标记清除故障累积
  */
-static inline void g4sched_clear_fail_v2_if_healthy(uint32_t frame_idx)
+static inline int g4sched_clear_fail_path(uint32_t frame_idx, const char *fail_path)
 {
-    if (frame_idx < 100u) {
-        return;
+    if (frame_idx < 100u) return 0;
+    /* 0 pending, 1 writing, 2 successfully replaced. */
+    if (!__sync_bool_compare_and_swap(&g4sched_fail_cleared, 0u, 1u))
+        return __atomic_load_n(&g4sched_fail_cleared, __ATOMIC_ACQUIRE) == 2u;
+    int ok = g4astra_write_atomic_buf(fail_path, "0\n", 2u) == 0;
+    if (ok) __atomic_store_n(&g4sched_boot_fail_accounted, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4sched_fail_cleared, ok ? 2u : 0u, __ATOMIC_RELEASE);
+    if (ok || __sync_add_and_fetch(&g4sched_fail_clear_err_logs, 1u) <= 8u) {
+        logf_("[G4SCHED] fail counter reset path=%s ok=%d", fail_path, ok);
     }
-    if (!__sync_bool_compare_and_swap(&g4sched_fail_cleared, 0u, 1u)) {
-        return;
-    }
+    return ok;
+}
 
+static inline int g4sched_clear_fail_v2_if_healthy(uint32_t frame_idx)
+{
 #ifdef FAILCNT_PATH
-    const char *fail_path = FAILCNT_PATH;
+    return g4sched_clear_fail_path(frame_idx, FAILCNT_PATH);
 #else
-    const char *fail_path = "/setting/astra/fail_v2";
+    return g4sched_clear_fail_path(frame_idx, "/setting/astra/fail_v2");
 #endif
-
-    int success_cnt = 0;
-    int fd = open(fail_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd >= 0) {
-        ssize_t nw = write(fd, "0\n", 2);
-        if (nw == 2) {
-            (void)fsync(fd);
-            success_cnt++;
-        }
-        close(fd);
-    }
-
-    logf_("[G4SCHED] 稳定渲染满 100 帧，单次复位启动故障标记 (%s -> 0, ok=%d)",
-          fail_path, success_cnt);
 }
 
 /**
- * @brief 真实 drawFramebuffer 完成回调：驱动冷启动健康计数清零
+ * @brief 真实 drawFramebuffer 完成回调：驱动冷启动健康计数清零（写失败时每 128 帧节流重试，避免 60fps 刷盘）
  */
 static inline void g4sched_on_frame_drawn(uint32_t frame_idx)
 {
-    g4sched_clear_fail_v2_if_healthy(frame_idx);
+    if (frame_idx < 100u || __atomic_load_n(&g4sched_fail_cleared, __ATOMIC_ACQUIRE) == 2u) {
+        return;
+    }
+    if (frame_idx == 100u || (frame_idx & 127u) == 0u) {
+        (void)g4sched_clear_fail_v2_if_healthy(frame_idx);
+    }
 }
 
 /**
@@ -601,17 +614,16 @@ static inline uint32_t g4input_remap_shoot_dial_item(
     int mode_ok = (shoot_mode >= 1u && shoot_mode <= 4u) ||
                   (shoot_mode >= 14u && shoot_mode <= 16u) ||
                   (shoot_mode >= 19u && shoot_mode <= 21u) ||
-                  (shoot_mode >= 24u && shoot_mode <= 26u);
-    if (!mode_ok) {
+                  (shoot_mode >= 24u && shoot_mode <= 26u) ||
+                  (shoot_mode >= 27u && shoot_mode <= 29u); /* MOVIE/S&Q/TIMELAPSE FLEXIBLE */
+    if (!mode_ok || (dial_type != 1u && dial_type != 4u)) {
         return item_id;
     }
-    if (dial_type == 1u) {
-        return 0x452u;
-    }
-    if (dial_type == 4u) {
-        return 0x453u;
-    }
-    return item_id;
+    /* Movie/S&Q/Timelapse priority modes have only one adjustable exposure parameter.
+     * Keep the native manual locks and all explicit user assignments. */
+    if (shoot_mode == 14u || shoot_mode == 19u || shoot_mode == 24u) return 0x452u;
+    if (shoot_mode == 15u || shoot_mode == 20u || shoot_mode == 25u) return 0x453u;
+    return dial_type == 1u ? 0x452u : 0x453u;
 }
 
 #ifdef __cplusplus

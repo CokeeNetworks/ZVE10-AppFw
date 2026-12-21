@@ -63,12 +63,12 @@ static void hook_got_slot(uintptr_t fbase, uintptr_t got_off, void *new_fn, cons
 #include "g4host_bridge_media.h"
 #include "g4host_bridge_usb.h"
 #include "g4host_bridge_backup.h"
+#include "g4host_astra_config.h"
 #include "g4host_bridge_menu.h"
 #include "g4host_bridge_net.h"
 #include "g4host_bridge_wireless.h"
 #define G4HOST_TOOL_DECLS
 #include "g4host_bridge_isp.h"
-#include "g4host_astra_config.h"
 #include "g4host_bridge_pwrsave.h"
 #include "g4host_bridge_ui60.h"
 #include "g4host_bridge_extras.h"
@@ -3741,7 +3741,7 @@ static int test_net_mac_provider(void *gcm_this, char out_mac[18])
 static void test_cokee_menu_stage2_and_creators_net(void)
 {
     /* (a) 菜单阶段 2/3：不再因 silent_vis=0 空转；按 silent_vis -> cl_st_vis -> cl_item_vis -> 1 同步解锁快门/闪光/FL2/FL3，并补丁 shutter_type mode_mask */
-    size_t vis_sz = (size_t)(G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE + 0x1000u);
+    size_t vis_sz = 0x0743c498u + 0x1000u; /* exposure mode read by ISO menu */
     uint8_t *fake_app_vis = (uint8_t *)mmap(NULL, vis_sz, PROT_READ | PROT_WRITE,
                                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     TEST_ASSERT(fake_app_vis != MAP_FAILED);
@@ -4130,6 +4130,9 @@ static void test_creative_look_liro_engine(void)
     /* 5. 滑块实时运算校验（Contrast / Negative Highlight / Shadow / Fade / Saturation） */
     g4liro_adjust_t heavy_adj = { 4, -7, 6, 5, -3 };
     TEST_ASSERT(g4liro_apply_look((uint8_t)G4ISP_G5_WIRE_FL, heavy_adj, 0, 1, "sliders") == 1);
+    uint32_t before_resume = shm->generation;
+    TEST_ASSERT(g4liro_resync_if_active("test_resume") == 1);
+    TEST_ASSERT(shm->generation == before_resume + 1u);
     const zvp_color_bank_t *hb = &shm->banks[shm->active_bank & 1u];
     TEST_ASSERT(hb->ec_rec_sub0.y[0] >= 3500u); /* fade=5 lifted shadow black level */
     for (uint32_t k = 1u; k < 96u; k++) {
@@ -4967,7 +4970,7 @@ static void test_creative_look_fl2_fl3_expansion(void)
 static void test_dual_dial_iso32000_and_rx_probe(void)
 {
     /* (a) FM 0x0054e194: unlock_emount=1 时常规返回 2，EXPOSURE_MODE_ON 两返回点返回 3；关闭时查原表 */
-    const size_t fake_app_sz = 0x03800000u;
+    const size_t fake_app_sz = 0x07500000u;
     uint8_t *fake_app = (uint8_t *)mmap(NULL, fake_app_sz, PROT_READ | PROT_WRITE,
                                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     TEST_ASSERT(fake_app != MAP_FAILED);
@@ -4990,6 +4993,24 @@ static void test_dual_dial_iso32000_and_rx_probe(void)
     g4optics_set_unlock_emount(1);
 
     /* (b) normal_iso_range_max (0x01f4b4bc) 与 iso_limit_max (0x01f51934): 0x1a 读者重定向到 shadow(0x1e=32000)，写者与更低上限透传 */
+    {
+        uint32_t ceiling = 26u;
+        g4optics_promote_iso_ceiling(&ceiling);
+        TEST_ASSERT(ceiling == 30u);
+        ceiling = 20u;
+        g4optics_promote_iso_ceiling(&ceiling);
+        TEST_ASSERT(ceiling == 20u);
+        uint8_t rows[4 * G4MENU_ISO_OPT_STRIDE] = {0};
+        uint32_t id = 0x4dbu, iso50 = 2u;
+        uint8_t *row = rows + 2 * G4MENU_ISO_OPT_STRIDE;
+        memcpy(row, &id, sizeof(id));
+        memcpy(row + G4MENU_ISO_OPT_VAL_OFF, &iso50, sizeof(iso50));
+        row[G4MENU_OPT_OFF_MODEL_SLOT0 + 3] = 1;
+        TEST_ASSERT(g4menu_sync_iso50_rows(rows, 0x4d9u, 4u, 0) == 1);
+        TEST_ASSERT(row[G4MENU_OPT_OFF_MODEL_SLOT2] == 1);
+        TEST_ASSERT(g4menu_sync_iso50_rows(rows, 0x4d9u, 16u, 0) == 1);
+        TEST_ASSERT(row[G4MENU_OPT_OFF_MODEL_SLOT2] == 0);
+    }
     uint32_t real_iso_max = G4OPTICS_ISO_ENUM_12800;
     uint32_t *p_slot = g4optics_resolve_normal_iso_max_slot(&real_iso_max, fbase + 0x01203990u);
     TEST_ASSERT(p_slot == &g4optics_normal_iso_max_shadow && *p_slot == G4OPTICS_ISO_ENUM_32000);
@@ -4999,6 +5020,17 @@ static void test_dual_dial_iso32000_and_rx_probe(void)
     real_iso_max = G4OPTICS_ISO_ENUM_12800;
 
     uint32_t real_iso_limit = G4OPTICS_ISO_ENUM_12800;
+    TEST_ASSERT(g4optics_offer_iso50(4u, 5u) && !g4optics_offer_iso50(16u, 5u));
+    TEST_ASSERT(!g4optics_offer_iso50(4u, 7u));
+    uint32_t *test_mode = (uint32_t *)(fake_app + 0x0743c498u);
+    *test_mode = 16u;
+    g4optics_note_iso_limit(0x02cf0b69u);
+    TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(&real_iso_limit, fbase) == &real_iso_limit);
+    *test_mode = 4u;
+    TEST_ASSERT(!g4optics_has_user_ceiling(fbase));
+    g4optics_note_iso_limit(0x02cf0b61u);
+    TEST_ASSERT(g4optics_has_user_ceiling(fbase));
+    g4optics_saved_limit_mask = 0;
     uint32_t *p_lslot = g4optics_resolve_iso_limit_max_slot(&real_iso_limit, fbase + 0x0110a1bau);
     TEST_ASSERT(p_lslot == &g4optics_iso_limit_max_shadow && *p_lslot == G4OPTICS_ISO_ENUM_32000);
     TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(&real_iso_limit, fbase + G4OPTICS_APPFW_ISO_LIMIT_MAX_WRITER_RET) == &real_iso_limit);
@@ -5075,12 +5107,17 @@ static void mock_mcmn_record_str(uint32_t cat, uint32_t sub, uint32_t code, cons
 typedef struct {
     test_liro_mock_mem_t base;
     uint8_t              yap_buf[G4LIRO_YAP_BLK_SZ];
+    int                  fail_next_reads;
 } test_p01_liro_yap_mem_t;
 
 static int test_p01_liro_yap_read(void *ud, uint32_t paddr, void *out, size_t len)
 {
     test_p01_liro_yap_mem_t *m = (test_p01_liro_yap_mem_t *)ud;
     if (!m || !out) return -14;
+    if (m->fail_next_reads > 0) {
+        m->fail_next_reads--;
+        return -5;
+    }
     if (paddr >= G4LIRO_YAP_BASE_PA && paddr + (uint32_t)len <= G4LIRO_YAP_BASE_PA + G4LIRO_YAP_BLK_SZ) {
         memcpy(out, m->yap_buf + (paddr - G4LIRO_YAP_BASE_PA), len);
         return 0;
@@ -5103,6 +5140,8 @@ static int test_p01_liro_yap_write(void *ud, uint32_t paddr, const void *data, s
 static void test_phase01_port_fixes_and_enhancements(void)
 {
     /* 1. 0x4099 极性 + 三元组 (0x4105, 0x4099, 0x40e3) + 0x4074[0x0d4] 防竞态 + 0x401b 0x1a + 0x412e 10B->9B */
+    TEST_ASSERT(g5_menu_efcs_enabled(1u) == 1u);
+    TEST_ASSERT(g5_menu_efcs_enabled(2u) == 0u);
     TEST_ASSERT(g5_ipc_efcs_wire_val(1u) == 0u);
     TEST_ASSERT(g5_ipc_efcs_wire_val(0u) == 1u);
     uint8_t w05 = 0xffu, w99 = 0xffu, we3 = 0xffu;
@@ -5261,7 +5300,31 @@ static void test_phase01_port_fixes_and_enhancements(void)
     shm->magic = 0u;
     TEST_ASSERT(g4liro_poll_frame_tick(127u, 0u) == 0);
     TEST_ASSERT(g4liro_poll_frame_tick(128u, 0u) == 1);
+    uint32_t saved_gen = shm->generation;
+    g4liro_request_resume();
+    TEST_ASSERT(g4liro_poll_frame_tick(129u, 0u) == 1);
+    TEST_ASSERT(shm->generation == saved_gen + 1u);
+    TEST_ASSERT(g4liro_poll_frame_tick(130u, 0u) == 0);
     TEST_ASSERT(shm->magic == ZVP_COLOR_MAGIC && shm->mode == ZVP_COLOR_MODE_ACTIVE);
+
+    /* Pitfall #4: 暖启动首帧读 SHM 失败时不得丢弃重放请求，第 2 帧恢复后必须重放一次，第 128 帧不得重复写 */
+    uint32_t heals_before = g_g4liro_ctx.wake_heal_count;
+    uint32_t gen_before = shm->generation;
+    ly->fail_next_reads = 1;
+    g4liro_request_resume();
+    TEST_ASSERT(g4liro_poll_frame_tick(131u, 0u) == 0);
+    TEST_ASSERT(g_g4liro_ctx.wake_heal_count == heals_before);
+    TEST_ASSERT(shm->generation == gen_before);
+    TEST_ASSERT(g4liro_poll_frame_tick(132u, 0u) == 1);
+    TEST_ASSERT(g_g4liro_ctx.wake_heal_count == heals_before + 1u);
+    TEST_ASSERT(shm->generation == gen_before + 1u);
+    TEST_ASSERT(g4liro_poll_frame_tick(256u, 0u) == 0);
+    g4liro_request_resume();
+    g4liro_retry_resume(3u);
+    TEST_ASSERT(g4liro_resume_pending == 16u);
+    TEST_ASSERT(g4liro_poll_frame_tick(257u, 0u) == 1);
+    TEST_ASSERT(g4liro_resume_pending == 0u);
+    TEST_ASSERT(shm->generation == gen_before + 2u);
 
     TEST_ASSERT(g4liro_apply_yap_grain(3u) == -2); /* 缺少 8B 硬件特征字节必须安全拒绝 */
     ly->yap_buf[0x26] = 1u; ly->yap_buf[0x27] = 1u; ly->yap_buf[0x2c] = 1u; ly->yap_buf[0x2d] = 1u;
@@ -5676,25 +5739,63 @@ static void test_phase3_extras_and_lcd_cal(void)
     TEST_ASSERT(p3cfg.lcd_cal_temp == 30);
 
     char esc_root[128], esc_safe[160], esc_rst[160], esc_ini[160], esc_logs[160], esc_fail[180];
+    char esc_state_fail_v2[180], esc_state_fail_cnt[180], esc_astra_dir[160], esc_sd_ini[180];
     snprintf(esc_root, sizeof(esc_root), "/tmp/test_p3_esc_%d", (int)getpid());
     (void)mkdir(esc_root, 0755);
     snprintf(esc_safe, sizeof(esc_safe), "%s/ASTRA_SAFE", esc_root);
     snprintf(esc_rst,  sizeof(esc_rst),  "%s/ASTRA_RESET", esc_root);
     snprintf(esc_ini,  sizeof(esc_ini),  "%s/int.ini", esc_root);
     snprintf(esc_logs, sizeof(esc_logs), "%s/logs", esc_root);
+    snprintf(esc_astra_dir, sizeof(esc_astra_dir), "%s/ASTRA", esc_root);
+    snprintf(esc_sd_ini, sizeof(esc_sd_ini), "%s/ASTRA/astra.ini", esc_root);
     (void)mkdir(esc_logs, 0755);
+    (void)mkdir(esc_astra_dir, 0755);
     snprintf(esc_fail, sizeof(esc_fail), "%s/failcnt", esc_logs);
+    snprintf(esc_state_fail_v2, sizeof(esc_state_fail_v2), "%s/fail_v2", esc_root);
+    snprintf(esc_state_fail_cnt, sizeof(esc_state_fail_cnt), "%s/fail_count", esc_root);
 
     FILE *f1 = fopen(esc_safe, "w"); TEST_ASSERT(f1 != NULL); fclose(f1);
     FILE *f2 = fopen(esc_rst,  "w"); TEST_ASSERT(f2 != NULL); fclose(f2);
     FILE *f3 = fopen(esc_fail, "w"); TEST_ASSERT(f3 != NULL); fputs("3\n", f3); fclose(f3);
+    FILE *f4 = fopen(esc_state_fail_v2, "w"); TEST_ASSERT(f4 != NULL); fputs("3\n", f4); fclose(f4);
+    FILE *f5 = fopen(esc_state_fail_cnt, "w"); TEST_ASSERT(f5 != NULL); fputs("3\n", f5); fclose(f5);
+    FILE *f6 = fopen(esc_sd_ini, "w"); TEST_ASSERT(f6 != NULL); fputs("[astra]\nefcs=0\n", f6); fclose(f6);
     g4astra_safe_mode = 0;
-    g4astra_check_sd_escape_flags(esc_root, esc_ini, esc_logs);
+    TEST_ASSERT(g4astra_cfg_sync_with_sd_root(esc_root, esc_ini, esc_logs) == 0);
     TEST_ASSERT(g4astra_is_safe_mode() == 1);
     TEST_ASSERT(access(esc_fail, F_OK) != 0);
+    TEST_ASSERT(access(esc_state_fail_v2, F_OK) != 0);
+    TEST_ASSERT(access(esc_state_fail_cnt, F_OK) != 0);
     TEST_ASSERT(access(esc_ini,  F_OK) == 0);
-    (void)unlink(esc_safe); (void)unlink(esc_rst); (void)unlink(esc_ini);
-    (void)rmdir(esc_logs); (void)rmdir(esc_root);
+    /* ASTRA_RESET 当次不得被旧 SD astra.ini 立即覆写 */
+    TEST_ASSERT(g4astra_cfg_get_efcs() == 1);
+    /* Heartbeat sees the same RESET file after the boot marker was written. */
+    FILE *marker = fopen(esc_state_fail_v2, "w");
+    TEST_ASSERT(marker != NULL);
+    fputs("1\n", marker);
+    fclose(marker);
+    TEST_ASSERT(g4astra_cfg_sync_with_sd_root(esc_root, esc_ini, esc_logs) == 0);
+    TEST_ASSERT(access(esc_state_fail_v2, F_OK) == 0);
+    g4sched_fail_cleared = 0u;
+    g4sched_mark_boot_fail_accounted();
+    TEST_ASSERT(!g4sched_clear_fail_path(100u, "/dev/null/bad-counter"));
+    TEST_ASSERT(!g4sched_claim_crash_fail_slot());
+    TEST_ASSERT(g4sched_clear_fail_path(100u, esc_state_fail_v2));
+    TEST_ASSERT(g4sched_claim_crash_fail_slot());
+    TEST_ASSERT(!g4sched_claim_crash_fail_slot());
+    (void)unlink(esc_state_fail_v2);
+    g4sched_fail_cleared = 0u;
+    g4astra_reset_applied = 0;
+    g4astra_safe_mode = 0;
+    (void)unlink(esc_safe); (void)unlink(esc_rst); (void)unlink(esc_ini); (void)unlink(esc_sd_ini);
+    (void)rmdir(esc_astra_dir); (void)rmdir(esc_logs); (void)rmdir(esc_root);
+
+    /* Pitfall #2: 启动已计次后早期崩溃不得重复计次；健康清零后崩溃仅允许计次一次 */
+    g4sched_mark_boot_fail_accounted();
+    TEST_ASSERT(g4sched_claim_crash_fail_slot() == 0);
+    g4sched_boot_fail_accounted = 0;
+    TEST_ASSERT(g4sched_claim_crash_fail_slot() == 1);
+    TEST_ASSERT(g4sched_claim_crash_fail_slot() == 0);
 }
 
 static int s_t66_grain = -1;
@@ -7062,6 +7163,8 @@ int main(void)
             TEST_ASSERT(g4menu_hw_target_vis(0u, k_en_ids[i]) == 1);
         }
         TEST_ASSERT(g4menu_hw_target_vis(0u, 0x010cu) == 0);
+        TEST_ASSERT(g4menu_hw_target_vis(0u, 0x016eu) == 0);
+        TEST_ASSERT(g4menu_hw_target_vis(0x0236u, 0x016eu) == 0);
         TEST_ASSERT(g4menu_hw_target_vis(0u, 0x03b6u) == 0 && g4menu_hw_target_vis(0u, 0x03b7u) == 0);
         TEST_ASSERT(g4menu_hw_target_vis(0u, 0x03b2u) == 1);
         TEST_ASSERT(g4menu_hw_target_vis(0u, 0x02bcu) == 0 && g4menu_hw_target_vis(0u, 0x02ddu) == 0);
@@ -7194,6 +7297,12 @@ int main(void)
         s_t66_grain = -1; s_t66_cal = -1; s_t66_tmp = -1; s_t66_rst = 0;
         g4menu_set_cokee_ops(&ck_ops);
         TEST_ASSERT(g4menu_cokee_dispatch_cid(0x0119u + 3u) == 1 && s_t66_grain == 3);
+        g4astra_safe_mode = 1;
+        g4menu_cokee_on_cfm(0x0119u + 1u);
+        g4menu_hook_cfm_child(0x0119u + 2u);
+        TEST_ASSERT(s_t66_grain == 3);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x0999u) == 0);
+        g4astra_safe_mode = 0;
         TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01ebu + 2u) == 1 && s_t66_cal == 2);
         TEST_ASSERT(g4menu_cokee_dispatch_cid(0x02deu + 5u) == 1 && s_t66_tmp == 5);
         TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01f1u + 1u) == 1 && s_t66_rst == 1);
@@ -7608,20 +7717,26 @@ int main(void)
     {
         static const uint32_t k_ok_modes[] = {
             1u, 2u, 3u, 4u,         /* Still P/A/S/M */
-            14u, 15u, 16u,          /* Movie A/S/M */
-            19u, 20u, 21u,          /* S&Q A/S/M */
-            24u, 25u, 26u           /* Timelapse A/S/M */
+            14u, 15u, 16u, 27u,     /* Movie A/S/M/Flexible */
+            19u, 20u, 21u, 28u,     /* S&Q A/S/M/Flexible */
+            24u, 25u, 26u, 29u      /* Timelapse A/S/M/Flexible */
         };
         static const uint32_t k_skip_modes[] = { 0u, 12u, 13u, 17u, 18u, 22u, 23u };
 
         for (size_t i = 0; i < sizeof(k_ok_modes) / sizeof(k_ok_modes[0]); i++) {
             uint32_t m = k_ok_modes[i];
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, m, 0u, 0u, 1u) == 0x452u);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -1, 1u, m, 0u, 0u, 1u) == 0x452u);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  3, 1u, m, 0u, 0u, 1u) == 0x452u);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 4u, m, 0u, 0u, 1u) == 0x453u);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -1, 4u, m, 0u, 0u, 1u) == 0x453u);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  3, 4u, m, 0u, 0u, 1u) == 0x453u);
+            int is_a_pri = (m == 14u || m == 19u || m == 24u);
+            int is_s_pri = (m == 15u || m == 20u || m == 25u);
+            uint32_t exp_d1 = is_s_pri ? 0x453u : 0x452u;
+            uint32_t exp_d4 = is_a_pri ? 0x452u : 0x453u;
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, m, 0u, 0u, 1u) == exp_d1);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -1, 1u, m, 0u, 0u, 1u) == exp_d1);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -24, 1u, m, 0u, 0u, 1u) == exp_d1);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 24, 1u, m, 0u, 0u, 1u) == exp_d1);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 4u, m, 0u, 0u, 1u) == exp_d4);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -1, 4u, m, 0u, 0u, 1u) == exp_d4);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -24, 4u, m, 0u, 0u, 1u) == exp_d4);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 24, 4u, m, 0u, 0u, 1u) == exp_d4);
         }
         for (size_t i = 0; i < sizeof(k_skip_modes) / sizeof(k_skip_modes[0]); i++) {
             uint32_t m = k_skip_modes[i];

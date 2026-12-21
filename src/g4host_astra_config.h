@@ -137,11 +137,7 @@ static char         g4astra_cfg_internal_path[256] = "/setting/astra/astra.ini";
  * 4 代原厂 UI 已删除，ASTRA_FALLBACK 的“回退四代 UI”路径早已无效，
  * 一旦新功能在启动早期崩溃就会无限重启（变砖）。
  *
- * 方案：把容易造成启动崩溃的实验性功能（Cokee MyMenu 标题钩子、OOBE 放行）
- * 放在 SD 卡开关之后：
- *   - 文件 <SD>/ASTRA/cfg/risky_on 存在 → 加载这些功能；
- *   - 不存在 / 拔掉 SD 卡 → 全部跳过（安全模式），并复位 fail_v2 计数；
- * 若开启后崩溃，拔掉 SD 卡重新开机即可安全启动。
+ * Normal mode needs no card. risky_on permits high-risk diagnostics only.
  *
  * 启动早期 4 代系统未把 SD 挂到 Linux VFS（Sony 用私有 PrFILE2 访问 A: 盘），
  * 这里自行用 mount() 把 /dev/mmca1 以只读方式挂到 /mnt/sd 后再检查开关文件。
@@ -157,7 +153,14 @@ static inline int g4astra_sd_gate_init(void)
     if (a0 == 0) {
         on = 1;
     } else {
+        struct stat sd, parent;
+        int mounted = stat("/mnt/sd", &sd) == 0 && stat("/mnt", &parent) == 0 &&
+                      sd.st_dev != parent.st_dev;
         int da = access("/dev/mmca1", F_OK);
+        if (mounted) {
+            __atomic_store_n(&g4astra_sd_gate_state, 0, __ATOMIC_RELEASE);
+            return 0;
+        }
         if (da == 0) {
             (void)mkdir("/mnt/sd", 0777);
             errno = 0;
@@ -176,7 +179,7 @@ static inline int g4astra_sd_gate_init(void)
     }
     __atomic_store_n(&g4astra_sd_gate_state, on, __ATOMIC_RELEASE);
     logf_("ASTRA_SDGATE: SD switch %s -> %s", G4ASTRA_SD_GATE_FILE,
-          on ? "ON (load risky features)" : "OFF (safe mode: skip risky features)");
+          on ? "ON (debug permitted)" : "OFF (normal mode)");
     return on;
 }
 
@@ -536,9 +539,16 @@ static inline int g4astra_write_atomic_buf(const char *path, const void *data, s
         off += (size_t)w;
     }
 #ifndef _WIN32
-    (void)fsync(fd);
+    if (fsync(fd) != 0) {
+        close(fd);
+        (void)unlink(tmp);
+        return -1;
+    }
 #endif
-    close(fd);
+    if (close(fd) != 0) {
+        (void)unlink(tmp);
+        return -1;
+    }
 #ifdef _WIN32
     (void)unlink(path);
 #endif
@@ -570,8 +580,10 @@ static inline void g4astra_cfg_set_internal_path(const char *internal_path)
     pthread_mutex_unlock(&g4astra_cfg_lock);
 }
 
+static int g4astra_reset_applied;
 static inline void g4astra_cfg_init(const char *internal_path)
 {
+    __atomic_store_n(&g4astra_reset_applied, 0, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g4astra_cfg_lock);
     if (internal_path && internal_path[0] != '\0' && strlen(internal_path) < sizeof(g4astra_cfg_internal_path)) {
         strcpy(g4astra_cfg_internal_path, internal_path);
@@ -616,7 +628,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "# Sony ZV-E10 ASTRA Hot-Config (SD: /ASTRA/astra.ini)\n"
         "# Modify on PC/phone and boot with SD card inserted; synced automatically to /setting/astra/astra.ini\n\n"
         "[astra]\n"
-        "# 1=Enable EFCS (0x4099=1), 0=Mechanical/Off\n"
+        "# 1=Enable EFCS (0x4099=0), 0=Mechanical/Off\n"
         "efcs=%d\n"
         "# 1=Force silent shutter mode (0x40e3=1, full electronic shutter/electronic rear curtain), 0=Respect Gen5/KV\n"
         "silent_shutter=%d\n"
@@ -843,21 +855,54 @@ static inline int g4astra_is_safe_mode(void)
     return __atomic_load_n(&g4astra_safe_mode, __ATOMIC_ACQUIRE);
 }
 
-static inline void g4astra_check_sd_escape_flags(const char *sd_root, const char *internal_ini, const char *log_dir)
+static inline void g4astra_check_safe_flag(const char *root)
 {
-    if (!sd_root) return;
-    char safe_p[320], rst_p[320];
-    if (snprintf(safe_p, sizeof(safe_p), "%s/ASTRA_SAFE", sd_root) < (int)sizeof(safe_p) &&
-        access(safe_p, F_OK) == 0) {
-        __atomic_store_n(&g4astra_safe_mode, 1, __ATOMIC_RELEASE);
-        logf_("ASTRA_ESCAPE: detected %s -> entering safe mode", safe_p);
+    const char *suffix[] = { "/ASTRA_SAFE", "/ASTRA/cfg/ASTRA_SAFE" };
+    char path[320];
+    for (unsigned i = 0; i < 2; ++i) {
+        int n = snprintf(path, sizeof(path), "%s%s", root, suffix[i]);
+        if (n > 0 && n < (int)sizeof(path) && access(path, F_OK) == 0) {
+            __atomic_store_n(&g4astra_safe_mode, 1, __ATOMIC_RELEASE);
+            logf_("ASTRA_ESCAPE: %s -> reduced mode", path);
+            return;
+        }
     }
-    if (snprintf(rst_p, sizeof(rst_p), "%s/ASTRA_RESET", sd_root) < (int)sizeof(rst_p) &&
-        access(rst_p, F_OK) == 0) {
+}
+
+static inline int g4astra_check_sd_escape_flags(const char *sd_root, const char *internal_ini, const char *log_dir)
+{
+    if (!sd_root) return 0;
+    const char *rst_suffix[] = { "/ASTRA_RESET", "/ASTRA/cfg/ASTRA_RESET" };
+    char rst_p[320];
+    int did_reset = 0;
+    g4astra_check_safe_flag(sd_root);
+    /* The early boot pass precedes the new failure marker. Never delete that
+     * marker or import stale SD settings on the later heartbeat pass. */
+    if (__atomic_load_n(&g4astra_reset_applied, __ATOMIC_ACQUIRE)) return 1;
+    for (unsigned i = 0u; i < 2u; ++i) {
+        int n = snprintf(rst_p, sizeof(rst_p), "%s%s", sd_root, rst_suffix[i]);
+        if (n <= 0 || n >= (int)sizeof(rst_p) || access(rst_p, F_OK) != 0) {
+            continue;
+        }
+        if (__atomic_exchange_n(&g4astra_reset_applied, 1, __ATOMIC_ACQ_REL)) return 1;
         if (log_dir != NULL) {
             char fail_p[320];
             if (snprintf(fail_p, sizeof(fail_p), "%s/failcnt", log_dir) < (int)sizeof(fail_p)) {
                 (void)unlink(fail_p);
+            }
+        }
+        if (internal_ini != NULL) {
+            const char *sep = strrchr(internal_ini, '/');
+            if (sep != NULL && sep > internal_ini) {
+                size_t dir_len = (size_t)(sep - internal_ini);
+                char state_fail[320];
+                if (dir_len + 16u < sizeof(state_fail)) {
+                    memcpy(state_fail, internal_ini, dir_len);
+                    strcpy(state_fail + dir_len, "/fail_v2");
+                    (void)unlink(state_fail);
+                    strcpy(state_fail + dir_len, "/fail_count");
+                    (void)unlink(state_fail);
+                }
             }
         }
         pthread_mutex_lock(&g4astra_cfg_lock);
@@ -866,8 +911,11 @@ static inline void g4astra_check_sd_escape_flags(const char *sd_root, const char
         if (internal_ini != NULL) {
             (void)g4astra_cfg_write_template(internal_ini, NULL);
         }
-        logf_("ASTRA_ESCAPE: detected %s -> reset failcnt and restored default astra.ini", rst_p);
+        logf_("ASTRA_ESCAPE: detected %s -> reset failcnt/fail_v2 and restored default astra.ini", rst_p);
+        did_reset = 1;
+        break;
     }
+    return did_reset;
 }
 
 static inline int g4astra_cfg_sync_with_sd_root(const char *sd_root,
@@ -879,7 +927,7 @@ static inline int g4astra_cfg_sync_with_sd_root(const char *sd_root,
     if (stat(sd_root, &st_sd) != 0 || !S_ISDIR(st_sd.st_mode)) {
         return -1;
     }
-    g4astra_check_sd_escape_flags(sd_root, internal_ini, log_dir);
+    int did_reset = g4astra_check_sd_escape_flags(sd_root, internal_ini, log_dir);
 
     char astra_dir[288];
     char sd_ini[320];
@@ -895,31 +943,33 @@ static inline int g4astra_cfg_sync_with_sd_root(const char *sd_root,
         return -1;
     }
 
-    char sd_buf[G4ASTRA_CFG_MAX_INI_BYTES];
-    size_t sd_len = 0u;
-    int did_sync = 0;
-    if (g4astra_read_file_bounded(sd_ini, sd_buf, sizeof(sd_buf), &sd_len) == 0) {
-        char int_buf[G4ASTRA_CFG_MAX_INI_BYTES];
-        size_t int_len = 0u;
-        int has_int = (g4astra_read_file_bounded(internal_ini, int_buf, sizeof(int_buf), &int_len) == 0);
-        if (!has_int || int_len != sd_len || memcmp(int_buf, sd_buf, sd_len) != 0) {
-            int wrc = g4astra_write_atomic_buf(internal_ini, sd_buf, sd_len);
-            if (wrc == 0) {
-                did_sync = 1;
-                logf_("ASTRA_CFG: synced SD %s -> %s (%u B)", sd_ini, internal_ini, (unsigned)sd_len);
-            } else {
-                logf_("ASTRA_CFG_WARN: failed syncing SD %s -> %s errno=%d", sd_ini, internal_ini, errno);
+    if (!did_reset) {
+        char sd_buf[G4ASTRA_CFG_MAX_INI_BYTES];
+        size_t sd_len = 0u;
+        int did_sync = 0;
+        if (g4astra_read_file_bounded(sd_ini, sd_buf, sizeof(sd_buf), &sd_len) == 0) {
+            char int_buf[G4ASTRA_CFG_MAX_INI_BYTES];
+            size_t int_len = 0u;
+            int has_int = (g4astra_read_file_bounded(internal_ini, int_buf, sizeof(int_buf), &int_len) == 0);
+            if (!has_int || int_len != sd_len || memcmp(int_buf, sd_buf, sd_len) != 0) {
+                int wrc = g4astra_write_atomic_buf(internal_ini, sd_buf, sd_len);
+                if (wrc == 0) {
+                    did_sync = 1;
+                    logf_("ASTRA_CFG: synced SD %s -> %s (%u B)", sd_ini, internal_ini, (unsigned)sd_len);
+                } else {
+                    logf_("ASTRA_CFG_WARN: failed syncing SD %s -> %s errno=%d", sd_ini, internal_ini, errno);
+                }
             }
-        }
-        pthread_mutex_lock(&g4astra_cfg_lock);
-        g4astra_cfg_set_defaults(&g4astra_cfg);
-        g4astra_cfg_parse_buf(&g4astra_cfg, sd_buf, sd_len);
-        g4astra_cfg.loaded_from_internal = has_int || did_sync ? 1u : 0u;
-        g4astra_cfg.synced_from_sd = 1u;
-        pthread_mutex_unlock(&g4astra_cfg_lock);
-    } else {
-        if (g4astra_cfg_write_template(sd_ini, NULL) == 0) {
-            logf_("ASTRA_CFG: generated default template -> %s", sd_ini);
+            pthread_mutex_lock(&g4astra_cfg_lock);
+            g4astra_cfg_set_defaults(&g4astra_cfg);
+            g4astra_cfg_parse_buf(&g4astra_cfg, sd_buf, sd_len);
+            g4astra_cfg.loaded_from_internal = has_int || did_sync ? 1u : 0u;
+            g4astra_cfg.synced_from_sd = 1u;
+            pthread_mutex_unlock(&g4astra_cfg_lock);
+        } else {
+            if (g4astra_cfg_write_template(sd_ini, NULL) == 0) {
+                logf_("ASTRA_CFG: generated default template -> %s", sd_ini);
+            }
         }
     }
 
@@ -968,6 +1018,7 @@ static inline int g4astra_cfg_get_silent_shutter(void)
 
 static inline int g4astra_cfg_get_cont_hi_plus(void)
 {
+    if (g4astra_is_safe_mode()) return 0;
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.cont_hi_plus;
     pthread_mutex_unlock(&g4astra_cfg_lock);
@@ -1104,6 +1155,7 @@ static inline int g4astra_cfg_get_creative_look_pp(void)
 
 static inline int g4astra_cfg_get_creative_look_liro(void)
 {
+    if (g4astra_is_safe_mode()) return 0;
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.creative_look_liro;
     pthread_mutex_unlock(&g4astra_cfg_lock);
@@ -1158,6 +1210,7 @@ static inline void g4astra_cfg_set_ble_spoof_u0(int enabled)
 
 static inline int g4astra_cfg_get_bt_debug(void)
 {
+    if (g4astra_is_safe_mode() || !g4astra_sd_gate_enabled()) return 0;
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.bt_debug;
     pthread_mutex_unlock(&g4astra_cfg_lock);
@@ -1197,6 +1250,7 @@ static inline void g4astra_cfg_set_oobe_on_fresh_kv(int enabled)
 
 static inline int g4astra_cfg_get_ui60_touch_opt(void)
 {
+    if (g4astra_is_safe_mode()) return 0;
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.ui60_touch_opt;
     pthread_mutex_unlock(&g4astra_cfg_lock);
@@ -1205,6 +1259,7 @@ static inline int g4astra_cfg_get_ui60_touch_opt(void)
 
 static inline int g4astra_cfg_get_yap_grain(void)
 {
+    if (g4astra_is_safe_mode()) return 0;
     pthread_mutex_lock(&g4astra_cfg_lock);
     int v = g4astra_cfg.yap_grain;
     pthread_mutex_unlock(&g4astra_cfg_lock);

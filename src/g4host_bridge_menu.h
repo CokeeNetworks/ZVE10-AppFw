@@ -645,6 +645,9 @@ static uint32_t g4menu_cokee_liro_get(void)
 
 static void g4menu_cokee_liro_set(uint32_t opt_id)
 {
+#ifdef G4HOST_ASTRA_CONFIG_H
+    if (g4astra_is_safe_mode()) return;
+#endif
     int en = (opt_id == G4MENU_OPT_LIRO_ON) ? 1 : 0;
     if (g4menu_cokee_ops.set_liro != NULL) {
         g4menu_cokee_ops.set_liro(en);
@@ -662,6 +665,9 @@ static uint32_t g4menu_cokee_hiplus_get(void)
 
 static void g4menu_cokee_hiplus_set(uint32_t opt_id)
 {
+#ifdef G4HOST_ASTRA_CONFIG_H
+    if (g4astra_is_safe_mode()) return;
+#endif
     int en = (opt_id == G4MENU_OPT_HIPLUS_ON) ? 1 : 0;
     if (g4menu_cokee_ops.set_hiplus != NULL) {
         g4menu_cokee_ops.set_hiplus(en);
@@ -1572,11 +1578,37 @@ static inline int g4menu_patch_iso_opt_table_slot2(
     return patched;
 }
 
+/* Only the still P/A/S/M modes may expose extended ISO 50. The two
+ * descriptors have different native callbacks. Keep both callbacks intact. */
+static inline int g4menu_sync_iso50_rows(uint8_t *opts, uint32_t first_id,
+                                         uint32_t mode, int protect)
+{
+    int changed = 0;
+    for (uint32_t i = 2; i <= 3; ++i) {
+        uint8_t *row = opts + i * G4MENU_ISO_OPT_STRIDE;
+        uint32_t id, val;
+        memcpy(&id, row, sizeof(id));
+        memcpy(&val, row + G4MENU_ISO_OPT_VAL_OFF, sizeof(val));
+        if (id != first_id + i || val != 2u ||
+            !row[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u]) continue;
+        uint8_t *flag = row + G4MENU_OPT_OFF_MODEL_SLOT2;
+        uint8_t want = (mode >= 1u && mode <= 4u);
+        if (*flag == want || (protect && !g4menu_minss_unprot((uintptr_t)flag, 1u))) continue;
+        *flag = want;
+        ++changed;
+    }
+    return changed;
+}
+
 static inline int g4menu_patch_iso_ui_masks(uintptr_t app_base)
 {
     if (app_base == 0u) {
         return 0;
     }
+    uint32_t mode = *(const volatile uint32_t *)(app_base + 0x0743c498u);
+    int ext = g4menu_sync_iso50_rows((uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_OPTS), 0x04d9u, mode, 1);
+    ext += g4menu_sync_iso50_rows((uint8_t *)(app_base + G4MENU_APPFW_OFF_ISO_LIMIT_OPTS), 0x0520u, mode, 1);
+    if (ext) logf_("G5_ISO50: mode=%u changed=%d", mode, ext);
     if (__atomic_load_n(&g4menu_iso_ui_patched, __ATOMIC_ACQUIRE) != 0) {
         return 1;
     }
@@ -1623,7 +1655,8 @@ static inline int g4menu_hw_target_vis(uint32_t parent_sub, uint32_t id)
         return (g4menu_cloned_desc_liro[0] != 0u || g4menu_cloned_desc_hiplus[0] != 0u) ? 1 : -1;
     }
     /* 0x010c 与 0x010d 同标题重复，隐藏旧 2 态 0x010c；0x03b6/0x03b7 像素映射触发四代 UPM 死机，强制隐藏 */
-    if (id == 0x010cu || id == 0x02bcu || id == 0x02ddu || id == 0x0399u || id == 0x03bau ||
+    /* 0x016e -> descriptor 0x038aeb64, setting_nd_filter (0x050f). */
+    if (id == 0x016eu || id == 0x010cu || id == 0x02bcu || id == 0x02ddu || id == 0x0399u || id == 0x03bau ||
         id == 0x03b6u || id == 0x03b7u) {
         return 0;
     }
@@ -1912,6 +1945,18 @@ static inline int g4menu_hw_apply_all(uintptr_t app_base, int query_maps)
                 total += g4menu_hw_patch_m4(m4p, 1u, 0);
             }
         }
+        static const uint32_t k_extra_hide_ids[1] = { 0x016eu };
+        for (size_t k = 0u; k < 1u; k++) {
+            uint32_t hid = k_extra_hide_ids[k];
+            uintptr_t mfp = (uintptr_t)gf(NULL, hid);
+            if (mfp && mfp != f_sent) {
+                total += g4menu_hw_patch_func(hid, mfp, 0u, gi, i_sent, gm, m_sent);
+            }
+            uintptr_t m4p = (uintptr_t)gm(NULL, hid);
+            if (m4p && m4p != m_sent) {
+                total += g4menu_hw_patch_m4(m4p, 0u, 0);
+            }
+        }
     }
     return total;
 #else
@@ -1925,7 +1970,7 @@ static inline int g4menu_hw_apply_all(uintptr_t app_base, int query_maps)
 /* 像素映射防死机双保险 + Tab[0] Cokee 原生 7 项菜单融合 (参考 r64_mymenu)    */
 /* ========================================================================= */
 
-static void g4menu_hook_pixel_mapping_noop(void *self)
+static __attribute__((unused)) void g4menu_hook_pixel_mapping_noop(void *self)
 {
     (void)self;
     uint32_t n = __sync_add_and_fetch(&g4menu_pm_guard_hits, 1u);
@@ -2111,6 +2156,10 @@ static inline int g4menu_cokee_dispatch_cid(uint32_t cid)
     for (uint32_t r = 0u; r < G4MENU_COKEE_DONOR_COUNT; ++r) {
         const g4menu_cokee_donor_t *sp = &k_g4menu_cokee_donors[r];
         if (cid >= sp->first_cid && cid < (sp->first_cid + (uint32_t)sp->orig_cnt)) {
+#ifdef G4HOST_ASTRA_CONFIG_H
+            /* Late SAFE: consume cloned options without running donor actions. */
+            if (g4astra_is_safe_mode()) return 1;
+#endif
             uint32_t k = cid - sp->first_cid;
             uint32_t act = g4menu_cdonor_row_act_cnt(r);
             if (k < act) {
@@ -2127,21 +2176,24 @@ static inline int g4menu_cokee_dispatch_cid(uint32_t cid)
     return 0;
 }
 
-static void g4menu_cokee_on_cfm(uint32_t cid) { (void)g4menu_cokee_dispatch_cid(cid); }
-static void g4menu_hook_cfm_child(uint32_t cid)
+static __attribute__((unused)) void g4menu_cokee_on_cfm(uint32_t cid) { (void)g4menu_cokee_dispatch_cid(cid); }
+static __attribute__((unused)) void g4menu_hook_cfm_child(uint32_t cid)
 {
-    if (g4menu_cokee_dispatch_cid(cid)) {
-        return;
-    }
+    if (g4menu_cokee_dispatch_cid(cid)) return;
     if (g4menu_orig_cfm_child != NULL) {
         g4menu_orig_cfm_child(cid);
     }
 }
 
-static void *g4menu_hook_ob5_res_lkp(void *out_rec, void *res_mgr, uint32_t res_id, uint32_t bank_hint)
+static __attribute__((unused)) void *g4menu_hook_ob5_res_lkp(void *out_rec, void *res_mgr, uint32_t res_id, uint32_t bank_hint)
 {
+#ifdef G4HOST_ASTRA_CONFIG_H
+    if (!g4astra_is_safe_mode() && (res_id & 0xffff0000u) == 0x02ff0000u && out_rec != NULL && res_mgr != NULL &&
+        g4menu_utf8_rec_fn != NULL) {
+#else
     if ((res_id & 0xffff0000u) == 0x02ff0000u && out_rec != NULL && res_mgr != NULL &&
         g4menu_utf8_rec_fn != NULL) {
+#endif
         const char *s = g4menu_lookup_custom_str(res_id);
         if (s != NULL) {
             ((uint32_t *)out_rec)[0] = 0u;
