@@ -5430,6 +5430,16 @@ static void test_phase01_port_fixes_and_enhancements(void)
         TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 3u, 1u, 1u, 0u, 3u, 0, 0) == 0); /* 视频模式 */
         TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 1u, 0u, 3u, 0, 1) == 0); /* 原生已播 */
 
+        uint8_t a0202[12];
+        memset(a0202, 0, sizeof(a0202));
+        a0202[2] = 0x02u; a0202[3] = 0x02u; a0202[8] = 0x07u;
+        TEST_ASSERT(g5_sanitize_audio_0202_inplace(a0202, 12u) == 1);
+        TEST_ASSERT(a0202[8] == 0x03u);
+        TEST_ASSERT(g5_sanitize_audio_0202_inplace(a0202, 12u) == 0);
+        a0202[8] = 0x04u;
+        TEST_ASSERT(g5_sanitize_audio_0202_inplace(a0202, 16u) == 0);
+        TEST_ASSERT(a0202[8] == 0x04u);
+
         uint8_t low_rows[6 * G4MENU_ISO_OPT_STRIDE];
         memset(low_rows, 0, sizeof(low_rows));
         for (uint32_t i = 2u; i <= 5u; ++i) {
@@ -7811,40 +7821,45 @@ int main(void)
     }
     printf("[PASS 70] Gen5 BLE GATT (8000CC00/8000EE00) 与 USB wait_entry_active 判定通过\n");
 
-    /* Test 71: 拍照页 Shoot_controller::execute_dial_function P/A/S/M 双拨轮 item_id 映射 */
+    /* Test 71: 拍照/视频页 Shoot_controller::execute_dial_function 双拨轮 item_id 映射 */
     {
         static const uint32_t k_ok_modes[] = {
-            1u, 2u, 3u, 4u,         /* Still P/A/S/M */
-            14u, 15u, 16u, 27u,     /* Movie A/S/M/Flexible */
-            19u, 20u, 21u, 28u,     /* S&Q A/S/M/Flexible */
-            24u, 25u, 26u, 29u      /* Timelapse A/S/M/Flexible */
+            2u, 3u, 4u,             /* Still A/S/M (gsm=0) */
+            14u, 15u, 16u, 27u,     /* Movie A/S/M/Flexible (gsm=1) */
+            19u, 20u, 21u, 28u,     /* S&Q A/S/M/Flexible (gsm=1) */
+            24u, 25u, 26u, 29u      /* Timelapse A/S/M/Flexible (gsm=1) */
         };
-        static const uint32_t k_skip_modes[] = { 0u, 12u, 13u, 17u, 18u, 22u, 23u };
+        static const uint32_t k_skip_modes[] = { 0u, 1u, 12u, 13u, 17u, 18u, 22u, 23u };
 
         for (size_t i = 0; i < sizeof(k_ok_modes) / sizeof(k_ok_modes[0]); i++) {
             uint32_t m = k_ok_modes[i];
-            int is_a_pri = (m == 14u || m == 19u || m == 24u);
-            int is_s_pri = (m == 15u || m == 20u || m == 25u);
+            uint32_t good_gsm = (m >= 12u) ? 1u : 0u;
+            uint32_t bad_gsm  = good_gsm ^ 1u;
+            int is_a_pri = (m == 2u || m == 14u || m == 19u || m == 24u);
+            int is_s_pri = (m == 3u || m == 15u || m == 20u || m == 25u);
             uint32_t exp_d1 = is_s_pri ? 0x453u : 0x452u;
             uint32_t exp_d4 = is_a_pri ? 0x452u : 0x453u;
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, m, 0u, 0u, 1u) == exp_d1);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -1, 1u, m, 0u, 0u, 1u) == exp_d1);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -24, 1u, m, 0u, 0u, 1u) == exp_d1);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 24, 1u, m, 0u, 0u, 1u) == exp_d1);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 4u, m, 0u, 0u, 1u) == exp_d4);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -1, 4u, m, 0u, 0u, 1u) == exp_d4);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -24, 4u, m, 0u, 0u, 1u) == exp_d4);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 24, 4u, m, 0u, 0u, 1u) == exp_d4);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, m, good_gsm, 0u, 1u) == exp_d1);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -1, 1u, m, good_gsm, 0u, 1u) == exp_d1);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -24, 1u, m, good_gsm, 0u, 1u) == exp_d1);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 24, 1u, m, good_gsm, 0u, 1u) == exp_d1);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 4u, m, good_gsm, 0u, 1u) == exp_d4);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -1, 4u, m, good_gsm, 0u, 1u) == exp_d4);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, -24, 4u, m, good_gsm, 0u, 1u) == exp_d4);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 24, 4u, m, good_gsm, 0u, 1u) == exp_d4);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, m, bad_gsm,  0u, 1u) == 0x49cu);
         }
         for (size_t i = 0; i < sizeof(k_skip_modes) / sizeof(k_skip_modes[0]); i++) {
             uint32_t m = k_skip_modes[i];
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 1, 1u, m, 0u, 0u, 1u) == 0x49cu);
-            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 1, 4u, m, 0u, 0u, 1u) == 0x49cu);
+            uint32_t g = (m >= 12u) ? 1u : 0u;
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 1, 1u, m, g, 0u, 1u) == 0x49cu);
+            TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu, 1, 4u, m, g, 0u, 1u) == 0x49cu);
         }
-        /* 保护已有自定义分配、非实时取景/菜单/我的转盘、异常步进与其他拨轮 */
+        /* 保护已有自定义分配、非实时取景/family 不匹配/我的转盘、异常步进与其他拨轮 */
         TEST_ASSERT(g4input_remap_shoot_dial_item(0x161u,  1, 1u, 4u, 0u, 0u, 1u) == 0x161u);
         TEST_ASSERT(g4input_remap_shoot_dial_item(0x456u,  1, 4u, 4u, 0u, 0u, 1u) == 0x456u);
         TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, 4u, 1u, 0u, 1u) == 0x49cu);
+        TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, 16u, 0u, 0u, 1u) == 0x49cu);
         TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, 4u, 0u, 1u, 1u) == 0x49cu);
         TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  1, 1u, 4u, 0u, 0u, 0u) == 0x49cu);
         TEST_ASSERT(g4input_remap_shoot_dial_item(0x49cu,  0, 1u, 4u, 0u, 0u, 1u) == 0x49cu);

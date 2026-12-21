@@ -1307,7 +1307,15 @@ static inline int g4liro_poll_frame_tick(uint32_t frame_cnt, uint8_t want_yap_gr
     /* Own this request only. A concurrent wake retains its full budget. */
     resume = __atomic_exchange_n(&g4liro_resume_pending, 0u, __ATOMIC_ACQ_REL);
     int healed = 0;
+    /* WBI 暖启动恢复 Linux DRAM 快照（SHM magic 可能仍在），但 RT-OS 协处理器冷重启会丢弃 LIRO 钩子；
+     * 因此只要收到 resume，必须无条件清零 installed，强制后续重装 RT-OS 钩子。 */
+    if (resume != 0u) {
+        g_g4liro_ctx.installed = 0;
+    }
     if (!g_g4liro_ctx.last_valid || !g_g4liro_ctx.last_mode_active) {
+        if (resume != 0u) {
+            g4liro_retry_resume(resume);
+        }
         if (g4liro_backend_available_locked() && want_yap_grain != g_g4liro_ctx.cur_yap_grain) {
             (void)g4liro_apply_yap_grain_locked(want_yap_grain);
         }

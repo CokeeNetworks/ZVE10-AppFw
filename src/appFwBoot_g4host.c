@@ -1833,9 +1833,17 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
     if (msg != NULL && qid == 0x0058003fu) {
         uint32_t amsz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
         if (amsz >= 12u) {
-            const uint8_t *ap = (const uint8_t *)msg;
+            uint8_t *ap = (uint8_t *)msg;
             uint16_t acmd = g5_probe_u16le(&ap[2]);
-            if (acmd == 0x0203u && amsz == 0x10u && ap[0x0au] == 4u) {
+            if (acmd == 0x0202u && amsz == 12u && !g4astra_is_safe_mode()) {
+                if (g5_sanitize_audio_0202_inplace(ap, amsz)) {
+                    static volatile uint32_t s_a0202_cnt = 0u;
+                    uint32_t c = __sync_add_and_fetch(&s_a0202_cnt, 1u);
+                    if (c <= 16u) {
+                        logf_("G5_AUDIO_0202 #%u: cleared bit2 -> 0x%02x", c, (unsigned)ap[8]);
+                    }
+                }
+            } else if (acmd == 0x0203u && amsz == 0x10u && ap[0x0au] == 4u) {
                 if (__atomic_load_n(&g_g5_af_beep_synth_active, __ATOMIC_ACQUIRE) == 0u) {
                     __atomic_store_n(&g_g5_af_beep_native_seen, 1u, __ATOMIC_RELEASE);
                 }

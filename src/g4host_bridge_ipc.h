@@ -547,6 +547,19 @@ static inline int g5_audio_af_beep_should_play(
     return 1;
 }
 
+/* 系统音频队列 0x0058003f cmd=0x0202 (12B) 跨代清洗：清除五代不兼容的 bit 2 (0x04) */
+static inline int g5_sanitize_audio_0202_inplace(uint8_t *buf, uint32_t sz)
+{
+    if (buf == NULL || sz != 12u || g5_ipc_u16le(&buf[2]) != 0x0202u) {
+        return 0;
+    }
+    if ((buf[8] & 0x04u) == 0u) {
+        return 0;
+    }
+    buf[8] &= (uint8_t)~0x04u;
+    return 1;
+}
+
 #ifdef __cplusplus
 }
 #endif
