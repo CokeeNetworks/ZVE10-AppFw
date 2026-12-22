@@ -227,9 +227,15 @@ static inline int g5_rewrite_nid_204e_g4_to_g5_inplace(uint8_t *buf, uint32_t sz
 }
 
 /* NID 0x1006 (NID_STILL_INFO_NOTIFY) 四代->五代结构对齐:
- * 四代 raw_info (+0x164) 长 0x120 B，总长 0x2ac (684 B)，format_selector 在 +0x288；
- * 五代 raw_info (+0x164) 长 0x140 B (+0x20 B)，总长 0x2cc (716 B)，format_selector 在 +0x2a8。
- * 若不后移 0x20 B，五代把 +0x2a8 当作 format_selector 并落入 NONE(3)，导致 mpr_RecordStill(J0=0,R0=0) -> err 0x3。
+ * Gen4 RawInfo (0x120 B) -> Gen5 RawInfo (0x140 B) 不是简单在尾部插 0x20 零:
+ *   共同前缀 [0x000..0x253] = hdr+common_info+JpgInfo+RawInfo.exifSrcInfo+thumJpg+developSrcInfo[0..5]
+ *   Gen5 在 RawInfo 内新增两个 0x10 B 槽位 (+0x0f0 IFD0 preview dims 与 +0x120 mainJpg):
+ *     Gen4 +0x254 screenNail -> Gen5 +0x264
+ *     Gen4 +0x264 rawMain    -> Gen5 +0x274
+ *     Gen4 +0x274 rawAddInfo -> Gen5 +0x294
+ *   随后 prop 0x100e/0x100f (+0x284..0x29b) -> +0x2a4..0x2bb (fmt@0x2a8),
+ *        prop 0x1012 (+0x2a0..0x2a7)        -> +0x2bc..0x2c3；+0x254..0x263 与 +0x284..0x293 保持 0。
+ * 旧版“整段后移 0x20”会把 24MB Bayer 写进 screenNail 槽，导致 .ARW 只剩 EXIF、图像解码失败。
  */
 static inline int g5_rewrite_nid_1006_g4_to_g5(const uint8_t *in, uint32_t in_sz, uint8_t *out, uint32_t *out_sz)
 {
@@ -243,9 +249,13 @@ static inline int g5_rewrite_nid_1006_g4_to_g5(const uint8_t *in, uint32_t in_sz
     if (g4_fmt > 2u) {
         return 0;
     }
-    memcpy(out, in, 0x284u);
-    memset(out + 0x284u, 0, 0x20u);
-    memcpy(out + 0x2a4u, in + 0x284u, 0x28u);
+    memset(out, 0, 0x2ccu);
+    memcpy(out, in, 0x254u);
+    memcpy(out + 0x264u, in + 0x254u, 0x10u); /* screenNail: Gen4 +0x0f0 -> Gen5 +0x100 */
+    memcpy(out + 0x274u, in + 0x264u, 0x10u); /* rawMain:    Gen4 +0x100 -> Gen5 +0x110 */
+    memcpy(out + 0x294u, in + 0x274u, 0x10u); /* rawAddInfo: Gen4 +0x110 -> Gen5 +0x130 */
+    memcpy(out + 0x2a4u, in + 0x284u, 0x18u); /* prop 0x100e + 0x100f, fmt@+0x2a8 */
+    memcpy(out + 0x2bcu, in + 0x2a0u, 0x08u); /* prop 0x1012: jpg/raw id */
     if (out_sz != NULL) {
         *out_sz = 0x2ccu;
     }

@@ -1286,6 +1286,28 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
             subsys = hdr[0];
             cmd = hdr[1];
         }
+        /* 真正的 0x0058003f 音频下行走 send_and_wait_cmp 钩子（不是 osal_snd_msg）。
+         * 5302955 把 0202 bit2 清洗放错了入口（G5_AUDIO_0202 从未命中），挪到这里生效。 */
+        if (subsys == G4ISP_SUBSYS_ADF && cmd == 0x0202u) {
+            static volatile uint32_t s_a0202_isp_seen = 0u;
+            uint32_t sv = __sync_add_and_fetch(&s_a0202_isp_seen, 1u);
+            if (sv <= 16u) {
+                uint32_t b8 = (req_len >= 9u) ? ((const uint8_t *)req)[8] : 0xffffffffu;
+                logf_("G4ISP: [AUDIO_0202_VISIT #%u] len=%u b8=0x%02x", sv, req_len, (unsigned)b8);
+            }
+            if (req_len == 12u) {
+                uint8_t a0202[12];
+                memcpy(a0202, req, 12u);
+                if (g5_sanitize_audio_0202_inplace(a0202, 12u)) {
+                    static volatile uint32_t s_a0202_isp_cnt = 0u;
+                    uint32_t c = __sync_add_and_fetch(&s_a0202_isp_cnt, 1u);
+                    if (c <= 16u) {
+                        logf_("G4ISP: [AUDIO_0202 #%u] cleared bit2 -> 0x%02x", c, (unsigned)a0202[8]);
+                    }
+                    req = a0202;
+                }
+            }
+        }
         if (subsys == G4ISP_SUBSYS_ADF &&
             (cmd == G4ISP_CMD_ADF_SET_MIC_DIR || cmd == G4ISP_CMD_ADF_0456)) {
             uint32_t ac = __sync_add_and_fetch(&g_g4isp_ctx.adf_stub_count, 1u);

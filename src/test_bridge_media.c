@@ -1997,21 +1997,29 @@ static void test_camuserif_ipc_rewriters(void)
     TEST_ASSERT(g5_ipc_u16le(&n204e[0x5b0u + 2u]) == 0x20b5u);
     TEST_ASSERT(g5_rewrite_nid_204e_g4_to_g5_inplace(n204e, 0x5b9u) == 0); /* 幂等 */
 
-    /* 4. NID 0x1006 (G4 -> G5): +0x284..+0x2a3 插入 32B 零区, format_selector +0x288 -> +0x2a8 */
+    /* 4. NID 0x1006 (G4 -> G5): Gen5 RawInfo 插 2 个 0x10 槽, 尾部三槽精确映射(H20) */
     uint8_t n1006_in[0x2acu], n1006_out[0x2ccu];
     memset(n1006_in, 0x22u, sizeof(n1006_in));
     n1006_in[0] = 4u; n1006_in[1] = 0u; n1006_in[2] = 0x06u; n1006_in[3] = 0x10u;
+    n1006_in[0x254u] = 0x31u; /* screenNail */
+    n1006_in[0x264u] = 0x32u; /* rawMain */
+    n1006_in[0x274u] = 0x33u; /* rawAdditionalInfo */
     n1006_in[0x284u] = 0xaau;
     n1006_in[0x288u] = 3u; n1006_in[0x289u] = 0u; n1006_in[0x28au] = 0u; n1006_in[0x28bu] = 0u;
+    for (uint32_t i = 0u; i < 8u; i++) n1006_in[0x2a0u + i] = (uint8_t)(0xb0u + i);
     uint32_t n1006_out_sz = 0u;
     TEST_ASSERT(g5_rewrite_nid_1006_g4_to_g5(n1006_in, 0x2acu, n1006_out, &n1006_out_sz) == 0); /* fmt>2 拒收 */
     n1006_in[0x288u] = 2u; /* RAW+JPEG */
-    n1006_in[0x2abu] = 0xccu;
     TEST_ASSERT(g5_rewrite_nid_1006_g4_to_g5(n1006_in, 0x2abu, n1006_out, &n1006_out_sz) == 0);
     TEST_ASSERT(g5_rewrite_nid_1006_g4_to_g5(n1006_in, 0x2acu, n1006_out, &n1006_out_sz) == 1);
     TEST_ASSERT(n1006_out_sz == 0x2ccu);
-    TEST_ASSERT(n1006_out[0x283u] == 0x22u && n1006_out[0x284u] == 0u && n1006_out[0x2a3u] == 0u);
-    TEST_ASSERT(n1006_out[0x2a4u] == 0xaau && g5_ipc_u32le(&n1006_out[0x2a8u]) == 2u && n1006_out[0x2cbu] == 0xccu);
+    TEST_ASSERT(n1006_out[0x253u] == 0x22u);
+    TEST_ASSERT(n1006_out[0x254u] == 0u && n1006_out[0x263u] == 0u); /* Gen5 新槽清 0 */
+    TEST_ASSERT(n1006_out[0x264u] == 0x31u && n1006_out[0x274u] == 0x32u && n1006_out[0x294u] == 0x33u);
+    TEST_ASSERT(n1006_out[0x284u] == 0u && n1006_out[0x293u] == 0u); /* 不再把 rawMain 灌进 screenNail */
+    TEST_ASSERT(n1006_out[0x2a4u] == 0xaau && g5_ipc_u32le(&n1006_out[0x2a8u]) == 2u);
+    TEST_ASSERT(n1006_out[0x2bcu] == 0xb0u && n1006_out[0x2c3u] == 0xb7u);
+    TEST_ASSERT(n1006_out[0x2c4u] == 0u);
 
     /* 5. NID 0x2040 ISO/Gain 索引范围 [0x07, 0x2f] 钳位 */
     uint8_t n2040[12];
