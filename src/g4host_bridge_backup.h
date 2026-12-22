@@ -379,6 +379,7 @@ static int g4backup_enable_hist_default = 1;
 static int g4backup_enable_hdmi_clean_default = 0;
 static int g4backup_enable_hide_iem_nag_default = 1;
 static int g4backup_enable_cokee_mymenu_default = 1;
+static int g4backup_enable_cokee_mymenu_slots_default = 0; /* Tab0 Cokee 融合已接管；旧 group1 虚拟页会多出冗余自定义菜单 */
 static int g4backup_enable_oobe_fresh_default = 0;
 
 static inline void g4backup_put_le32(uint8_t out_val[4], uint32_t v)
@@ -431,18 +432,20 @@ static inline int g4backup_get_virtual_default_locked(uint32_t id, uint8_t out_v
         return 1;
     }
     if (g4backup_enable_cokee_mymenu_default != 0) {
-        uint32_t item_id = 0u;
-        if (id == G4BACKUP_BKID_MYMENU_G1_SLOT0)      item_id = G4BACKUP_MYMENU_ITEM_SILENT_MODE;
-        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT1) item_id = G4BACKUP_MYMENU_ITEM_SHUTTER_TYPE;
-        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT2) item_id = G4BACKUP_MYMENU_ITEM_EFCS;
-        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT3) item_id = G4BACKUP_MYMENU_ITEM_RELEASE_WO_LENS;
-        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT4) item_id = G4BACKUP_MYMENU_ITEM_ANTI_FLICKER;
-        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT5) item_id = G4BACKUP_MYMENU_ITEM_COKEE_LIRO;
-        else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT6) item_id = G4BACKUP_MYMENU_ITEM_COKEE_HIPLUS;
-        if (item_id != 0u) {
-            if (out_val) g4backup_put_le32(out_val, item_id);
-            if (out_sz)  *out_sz = 4u;
-            return 1;
+        if (g4backup_enable_cokee_mymenu_slots_default != 0) {
+            uint32_t item_id = 0u;
+            if (id == G4BACKUP_BKID_MYMENU_G1_SLOT0)      item_id = G4BACKUP_MYMENU_ITEM_SILENT_MODE;
+            else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT1) item_id = G4BACKUP_MYMENU_ITEM_SHUTTER_TYPE;
+            else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT2) item_id = G4BACKUP_MYMENU_ITEM_EFCS;
+            else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT3) item_id = G4BACKUP_MYMENU_ITEM_RELEASE_WO_LENS;
+            else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT4) item_id = G4BACKUP_MYMENU_ITEM_ANTI_FLICKER;
+            else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT5) item_id = G4BACKUP_MYMENU_ITEM_COKEE_LIRO;
+            else if (id == G4BACKUP_BKID_MYMENU_G1_SLOT6) item_id = G4BACKUP_MYMENU_ITEM_COKEE_HIPLUS;
+            if (item_id != 0u) {
+                if (out_val) g4backup_put_le32(out_val, item_id);
+                if (out_sz)  *out_sz = 4u;
+                return 1;
+            }
         }
         if (id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_14 ||
             id == G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_14 ||
@@ -525,6 +528,7 @@ static inline void g4backup_set_cokee_mymenu_default(int enable)
 {
     pthread_mutex_lock(&g4backup_lock);
     g4backup_enable_cokee_mymenu_default = enable ? 1 : 0;
+    g4backup_enable_cokee_mymenu_slots_default = enable ? 1 : 0;
     pthread_mutex_unlock(&g4backup_lock);
 }
 
@@ -786,6 +790,7 @@ static inline void g4backup_reset_all_state_for_test(void)
     g4backup_enable_hdmi_clean_default = 0;
     g4backup_enable_hide_iem_nag_default = 1;
     g4backup_enable_cokee_mymenu_default = 1;
+    g4backup_enable_cokee_mymenu_slots_default = 0;
     g4backup_enable_oobe_fresh_default = 0;
     g4backup_debounce_ms = 500u;
     g4backup_max_defer_ms = 2000u;

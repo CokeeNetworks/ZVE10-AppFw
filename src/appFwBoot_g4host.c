@@ -1533,6 +1533,13 @@ static void g5_cokee_set_liro(int en)
 
 static void g5_cokee_set_hiplus(int en) { g4astra_cfg_set_cont_hi_plus(en); (void)g4astra_cfg_persist_key_to_internal("cont_hi_plus", en); }
 
+static void g5_cokee_set_ui60(int en)
+{
+    g4astra_cfg_set_ui60_touch_opt(en);
+    (void)g4astra_cfg_persist_key_to_internal("ui60_touch_opt", en);
+    logf_("G5_UI60_CFG: ui60_touch_opt=%d (apply next boot)", en);
+}
+
 static void g5_inject_shutter_triplet(uint8_t w05, uint8_t w99, uint8_t we3)
 {
     if (we3 != 0u) { (void)g5_inject_cam_pid_u8(0x4099u, w99); (void)g5_inject_cam_pid_u8(0x4105u, w05); (void)g5_inject_cam_pid_u8(0x40e3u, 1u); }
@@ -3549,7 +3556,7 @@ static void *astra_thread(void *unused)
             }
         }
         g_astra_menu_app_base = app_base;
-        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL, g4extras_get_yap_grain, g4extras_set_yap_grain, g4extras_get_lcd_cal_preset, g4extras_set_lcd_cal_preset, g4extras_get_lcd_cal_temp_idx, g4extras_set_lcd_cal_temp_idx, g4extras_reset_defaults, g4extras_get_lut_grp_cnt, g4extras_get_lut_grp, g4extras_set_lut_grp, g4extras_get_lut_grp_name, g4extras_get_lut_look_cnt, g4extras_get_lut_look, g4extras_set_lut_look, g4extras_get_lut_look_name }; g4menu_set_cokee_ops(&cops); }
+        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL, g4extras_get_yap_grain, g4extras_set_yap_grain, g4extras_get_lcd_cal_preset, g4extras_set_lcd_cal_preset, g4extras_get_lcd_cal_temp_idx, g4extras_set_lcd_cal_temp_idx, g4extras_reset_defaults, g4extras_get_lut_grp_cnt, g4extras_get_lut_grp, g4extras_set_lut_grp, g4extras_get_lut_grp_name, g4extras_get_lut_look_cnt, g4extras_get_lut_look, g4extras_set_lut_look, g4extras_get_lut_look_name, g4astra_cfg_get_ui60_touch_opt, g5_cokee_set_ui60 }; g4menu_set_cokee_ops(&cops); }
         if (!g4astra_is_safe_mode()) {
             g4menu_install_hooks(app_base, v30_ob5_base);
         } else {

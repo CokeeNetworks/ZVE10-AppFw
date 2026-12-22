@@ -131,6 +131,11 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_OPT_HIPLUS_OFF                     0x0000039du
 #define G4MENU_NID_HIPLUS                         0x000004d0u
 
+/* 槽位 3: Cokee 组内第 10 项 UI 60Hz 触控开关 (独立克隆描述项, 不占用原厂槽位) */
+#define G4MENU_ITEM_COKEE_UI60_ID                 0x00000ffeu
+#define G4MENU_OPT_UI60_ON                        0x0000035fu
+#define G4MENU_OPT_UI60_OFF                       0x00000360u
+
 /* 阶段 3 哨兵自定义字符串 ID (由 TextSprite::setString(uint32_t) 钩子直接转译为 setString(const char*)) */
 #define G4MENU_STRID_COKEE_LIRO_TITLE             0x0200ffe0u
 #define G4MENU_STRID_COKEE_LIRO_HELP              0x0200ffe1u
@@ -142,6 +147,10 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_STRID_COKEE_HIPLUS_OFF_HELP        0x0200ffe7u
 #define G4MENU_STRID_LOOK_FL2                     0x0200ffe8u
 #define G4MENU_STRID_LOOK_FL3                     0x0200ffe9u
+#define G4MENU_STRID_COKEE_UI60_TITLE             0x0200ffeau
+#define G4MENU_STRID_COKEE_UI60_HELP              0x0200ffebu
+#define G4MENU_STRID_COKEE_UI60_ON_HELP           0x0200ffecu
+#define G4MENU_STRID_COKEE_UI60_OFF_HELP          0x0200ffedu
 
 /* 创意外观 FL2/FL3 扩展位点 (appFw.so ZV-1M2 直接反汇编核实) */
 #define G4MENU_APPFW_GOT_LOOK_ORDER               0x037dba70u /* 原指 0x02ebf3fc (10x uint32) */
@@ -216,6 +225,8 @@ typedef struct {
     int  (*get_lut_look)(void);
     void (*set_lut_look)(int look_1based);
     const char *(*get_lut_look_name)(int grp, int idx_0based);
+    int  (*get_ui60)(void);
+    void (*set_ui60)(int enabled);
 } g4menu_cokee_ops_t;
 
 typedef uintptr_t (*g4menu_int_formatter_format_fn_t)(uintptr_t r0, uintptr_t r1, uintptr_t r2, uintptr_t r3);
@@ -250,7 +261,7 @@ static volatile int      g4menu_hw_tables_inited        = 0;
 static volatile int      g4menu_hw_maps_synced         = 0;
 static volatile uint32_t g4menu_cached_vis_val      = 0u; /* 0 = not inhibited (可点白字) */
 static uintptr_t         g4menu_app_base            = 0u;
-static g4menu_cokee_ops_t g4menu_cokee_ops          = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+static g4menu_cokee_ops_t g4menu_cokee_ops          = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
 static int               g4menu_custom_items_installed = 0;
 static int               g4menu_fl23_ui_installed      = 0;
 
@@ -258,6 +269,8 @@ static uint32_t g4menu_cloned_desc_liro[G4MENU_DESC_WORDS];
 static uint32_t g4menu_cloned_opts_liro[2][G4MENU_OPT_WORDS];
 static uint32_t g4menu_cloned_desc_hiplus[G4MENU_DESC_WORDS];
 static uint32_t g4menu_cloned_opts_hiplus[2][G4MENU_OPT_WORDS];
+static uint32_t g4menu_cloned_desc_ui60[G4MENU_DESC_WORDS];
+static uint32_t g4menu_cloned_opts_ui60[2][G4MENU_OPT_WORDS];
 
 static const uint32_t g4menu_fl23_look_order[12] = {
     0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u
@@ -400,6 +413,10 @@ static inline const char *g4menu_lookup_custom_str(uint32_t str_id)
     case G4MENU_STRID_COKEE_LIRO_OFF_HELP:  return "Disable LIRO (Fallback to PP)";
     case G4MENU_STRID_COKEE_HIPLUS_ON_HELP: return "Enable 11fps Hi+ Burst";
     case G4MENU_STRID_COKEE_HIPLUS_OFF_HELP:return "Disable Hi+ (Standard Hi)";
+    case G4MENU_STRID_COKEE_UI60_TITLE:     return "UI 60Hz 与触控";
+    case G4MENU_STRID_COKEE_UI60_HELP:      return "60fps UI 锁相环与边缘触控旁路（重启生效）";
+    case G4MENU_STRID_COKEE_UI60_ON_HELP:   return "开启 60fps UI 与边缘触控";
+    case G4MENU_STRID_COKEE_UI60_OFF_HELP:  return "关闭 UI60 优化（重启生效）";
     case G4MENU_STRID_LOOK_FL2:             return "FL2";
     case G4MENU_STRID_LOOK_FL3:             return "FL3";
     default:                                return NULL;
@@ -435,6 +452,8 @@ static inline void g4menu_reset_state_for_test(void)
     memset(g4menu_cloned_opts_liro, 0, sizeof(g4menu_cloned_opts_liro));
     memset(g4menu_cloned_desc_hiplus, 0, sizeof(g4menu_cloned_desc_hiplus));
     memset(g4menu_cloned_opts_hiplus, 0, sizeof(g4menu_cloned_opts_hiplus));
+    memset(g4menu_cloned_desc_ui60, 0, sizeof(g4menu_cloned_desc_ui60));
+    memset(g4menu_cloned_opts_ui60, 0, sizeof(g4menu_cloned_opts_ui60));
     memset(g4menu_fl23_opt_meta, 0, sizeof(g4menu_fl23_opt_meta));
     pthread_mutex_lock(&g4menu_state_mu);
     memset(g4menu_thread_states, 0, sizeof(g4menu_thread_states));
@@ -678,6 +697,26 @@ static void g4menu_cokee_hiplus_set(uint32_t opt_id)
     g4menu_notify_prop_changed(G4MENU_NID_HIPLUS);
 }
 
+static uint32_t g4menu_cokee_ui60_get(void)
+{
+    int on = (g4menu_cokee_ops.get_ui60 != NULL) ? g4menu_cokee_ops.get_ui60() : 1;
+    return on ? G4MENU_OPT_UI60_ON : G4MENU_OPT_UI60_OFF;
+}
+
+static void g4menu_cokee_ui60_set(uint32_t opt_id)
+{
+#ifdef G4HOST_ASTRA_CONFIG_H
+    if (g4astra_is_safe_mode()) return;
+#endif
+    int en = (opt_id == G4MENU_OPT_UI60_ON) ? 1 : 0;
+    if (g4menu_cokee_ops.set_ui60 != NULL) {
+        g4menu_cokee_ops.set_ui60(en);
+    }
+    logf_("G4_MENU_COKEE_WR: item=0x%04x (ui60) opt=0x%x -> enabled=%d",
+          G4MENU_ITEM_COKEE_UI60_ID, (unsigned)opt_id, en);
+    g4menu_notify_prop_changed(G4MENU_NID_LIRO);
+}
+
 static inline int g4menu_build_cloned_2opt_desc_u32(
     const uint32_t *orig_desc,
     const uint32_t *orig_opts,
@@ -784,6 +823,19 @@ static inline int g4menu_install_custom_items(uintptr_t app_base)
         } else {
             logf_("G4_MENU_WARN: 阶段3 0x0116 原描述符签名不匹配 (nopt=%u nid=0x%x)",
                   od[0x38u / 4u], od[0x44u / 4u]);
+        }
+        if (g4menu_build_cloned_2opt_desc_u32(
+                od, oo, G4MENU_NID_LIRO,
+                G4MENU_STRID_COKEE_UI60_TITLE, G4MENU_STRID_COKEE_UI60_HELP,
+                G4MENU_OPT_UI60_ON, G4MENU_STRID_COKEE_UI60_ON_HELP,
+                G4MENU_OPT_UI60_OFF, G4MENU_STRID_COKEE_UI60_OFF_HELP,
+                fn_ret1, fn_vis,
+                (uint32_t)(uintptr_t)g4menu_cokee_ui60_get,
+                (uint32_t)(uintptr_t)g4menu_cokee_ui60_set,
+                fn_noop,
+                (uint32_t)(uintptr_t)&g4menu_cloned_opts_ui60[0][0],
+                g4menu_cloned_desc_ui60, g4menu_cloned_opts_ui60) != 0) {
+            logf_("G4_MENU_WARN: 阶段3 UI60 克隆描述项构造失败");
         }
     } else {
         logf_("G4_MENU_WARN: 阶段3 MenuRoot 槽位 0x0116 不匹配 (id=0x%x dptr=0x%x exp=0x%x)",
@@ -2362,14 +2414,13 @@ static inline void g4menu_install_cokee_tab0(uintptr_t app_base, uintptr_t ob5_b
     uintptr_t tab0 = app_base + G4MENU_TAB0_OFF;
     if ((ok_ob5 || g4menu_orig_res_lkp != NULL) && g4menu_minss_unprot(tab0, 0x250u)) {
         uintptr_t g0 = tab0 + 0x0cu;
-        uintptr_t g1 = tab0 + 0x0cu + 0x120u;
         if (*(const volatile uint32_t *)(tab0 + 0x08u) == 1u &&
             *(const volatile uint32_t *)g0 == 0x3du) {
-            memcpy((void *)g1, (const void *)g0, 0x120u);
+            /* 不再复制原 group 到第 2 页：旧做法会让 My Menu 同时出现原页和 Cokee 页，
+             * 叠加旧 group1 虚拟默认页就变成两个冗余自定义菜单 + Cokee。只保留 Cokee 单页。 */
             memset((void *)g0, 0, 0x120u);
             *(volatile uint32_t *)(g0 + 0x00u) = 0x3eu;
             *(volatile uint32_t *)(g0 + 0x04u) = 0x02ff0001u;
-            *(volatile uint32_t *)(g0 + 0x08u) = 9u;
             uint32_t *e = (uint32_t *)(g0 + 0x0cu);
             uint32_t fp_liro = (g4menu_cloned_desc_liro[0] != 0u)
                 ? (uint32_t)(uintptr_t)g4menu_cloned_desc_liro
@@ -2377,6 +2428,8 @@ static inline void g4menu_install_cokee_tab0(uintptr_t app_base, uintptr_t ob5_b
             uint32_t fp_hiplus = (g4menu_cloned_desc_hiplus[0] != 0u)
                 ? (uint32_t)(uintptr_t)g4menu_cloned_desc_hiplus
                 : *(const volatile uint32_t *)(app_base + G4MENU_APPFW_OFF_SLOT_HIPLUS_DPTR);
+            int add_ui60 = (g4menu_cloned_desc_ui60[0] != 0u) ? 1 : 0;
+            *(volatile uint32_t *)(g0 + 0x08u) = add_ui60 ? 10u : 9u;
             e[0]  = G4MENU_MINSS_IID;                e[1]  = (uint32_t)(app_base + G4MENU_APPFW_OFF_MINSS_DESC);        e[2]  = 0u;
             e[3]  = G4MENU_ITEM_COKEE_LIRO_ID;       e[4]  = fp_liro;                                                   e[5]  = 0u;
             e[6]  = k_g4menu_cokee_donors[4].iid;    e[7]  = (uint32_t)(app_base + k_g4menu_cokee_donors[4].fp_off);    e[8]  = 0u;
@@ -2386,13 +2439,16 @@ static inline void g4menu_install_cokee_tab0(uintptr_t app_base, uintptr_t ob5_b
             e[18] = k_g4menu_cokee_donors[1].iid;    e[19] = (uint32_t)(app_base + k_g4menu_cokee_donors[1].fp_off);    e[20] = 0u;
             e[21] = k_g4menu_cokee_donors[2].iid;    e[22] = (uint32_t)(app_base + k_g4menu_cokee_donors[2].fp_off);    e[23] = 0u;
             e[24] = k_g4menu_cokee_donors[3].iid;    e[25] = (uint32_t)(app_base + k_g4menu_cokee_donors[3].fp_off);    e[26] = 0u;
-            *(volatile uint32_t *)(tab0 + 0x08u) = 2u;
+            if (add_ui60) {
+                e[27] = G4MENU_ITEM_COKEE_UI60_ID;   e[28] = (uint32_t)(uintptr_t)g4menu_cloned_desc_ui60;              e[29] = 0u;
+            }
+            *(volatile uint32_t *)(tab0 + 0x08u) = 1u;
             __atomic_store_n(&g4menu_tab0_fused, 1, __ATOMIC_RELEASE);
             ok_tab0 = 1;
         }
     }
-    logf_("G4_MENU_COKEE_TAB0: ob5_hook=%d cfm_hook=%d tab0_fused=%d items=9 donor_writes=%d",
-          ok_ob5, ok_cfm, ok_tab0, d_cnt);
+    logf_("G4_MENU_COKEE_TAB0: ob5_hook=%d cfm_hook=%d tab0_fused=%d items=%d donor_writes=%d",
+          ok_ob5, ok_cfm, ok_tab0, (g4menu_cloned_desc_ui60[0] != 0u) ? 10 : 9, d_cnt);
 #else
     (void)app_base;
     (void)ob5_base;

@@ -4306,6 +4306,8 @@ static void test_cokee_menu_stage3_cloning(void)
     TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr, G4MENU_STRID_COKEE_LIRO_TITLE, 0u, 0u) == 0x202u);
     TEST_ASSERT(g_mock_set_id_calls == 2 && g_mock_set_cstr_calls == 3);
     g4menu_set_cokee_title_enabled(1);
+    TEST_ASSERT(g4menu_wrap_text_sprite_set_string_id(spr, G4MENU_STRID_COKEE_UI60_TITLE, 0u, 0u) == 0x303u);
+    TEST_ASSERT(g_mock_set_cstr_calls == 4 && strcmp(g_mock_set_cstr_last, "UI 60Hz 与触控") == 0);
 
     /* (b) 描述项与 2x0x70 B 选项克隆签名校验与字段覆写 */
     uint32_t orig_desc[G4MENU_DESC_WORDS];
@@ -4367,7 +4369,8 @@ static void test_cokee_menu_stage3_cloning(void)
         mock_cokee_get_liro, mock_cokee_set_liro,
         mock_cokee_get_hiplus, mock_cokee_set_hiplus, mock_cokee_notify,
         NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+        NULL, NULL
     };
     g4menu_set_cokee_ops(&cops);
     g4menu_cokee_noop_seq();

@@ -34,6 +34,9 @@ extern "C" {
 #define G4UI60_RCV_LR_MIN_OFF    0x0054f494u
 #define G4UI60_RCV_LR_MAX_OFF    0x0054f4a2u
 #define G4UI60_FRAME_NS_60HZ     16666667ULL
+#define G4UI60_TOUCH_TDOWN_OFF   0x0054dcacu
+#define G4UI60_TOUCH_CORNER_OFF  0x0054dd30u
+#define G4UI60_TOUCH_RECT_OFF    0x03d53ad0u
 
 static uintptr_t         g4ui60_app_base          = 0u;
 static volatile int      g4ui60_enabled           = 0;
@@ -147,8 +150,30 @@ static inline void g4ui60_prep_ws_touch(void *ws, uint8_t id, uint32_t scr, int 
     }
 }
 
-static inline int g4ui60_patch_bytes(uintptr_t va, const uint8_t *exp_b, const uint8_t *new_b, size_t n, const char *tag)
+typedef int (*g4ui60_touch_down_fn_t)(int slot, int x, int y);
+static g4ui60_touch_down_fn_t g4ui60_orig_touch_down = NULL;
+static volatile int g4ui60_touch_rect_checked = 0;
+
+/* ZV-1M2 原生边角防误触裁切 + 触摸有效区 rect_tbl 会裁掉屏幕边缘/右上胶囊首点。
+ * 在首次 touch_down 时一次性把有效区净化成全屏 [0,639,0,479] 且死区 0，并旁路斜角裁切。 */
+static int g4ui60_hook_touch_down(int slot, int x, int y)
 {
+    if (g4ui60_app_base &&
+        !__atomic_exchange_n(&g4ui60_touch_rect_checked, 1, __ATOMIC_ACQ_REL)) {
+        int32_t *rt = (int32_t *)(g4ui60_app_base + G4UI60_TOUCH_RECT_OFF);
+        logf_("G4UI60_TOUCH_RECT_RAW: rect=[%d,%d,%d,%d] dz=(%d,%d)",
+              (int)rt[0], (int)rt[1], (int)rt[2], (int)rt[3], (int)rt[4], (int)rt[5]);
+        if (rt[0] > 8 || rt[1] < 630 || rt[2] > 8 || rt[3] < 470 ||
+            rt[4] != 0 || rt[5] != 0) {
+            rt[0] = 0; rt[1] = 639; rt[2] = 0; rt[3] = 479; rt[4] = 0; rt[5] = 0;
+            __sync_synchronize();
+            logf_("G4UI60_TOUCH_RECT_FIX: rect=[0,639,0,479] dz=(0,0)");
+        }
+    }
+    return g4ui60_orig_touch_down ? g4ui60_orig_touch_down(slot, x, y) : 0;
+}
+
+static inline int g4ui60_patch_bytes(uintptr_t va, const uint8_t *exp_b, const uint8_t *new_b, size_t n, const char *tag){
     if (memcmp((const void *)va, exp_b, n) != 0) {
         logf_("G4UI60_PATCH WARN: %s @ 0x%lx sig mismatch", tag, (unsigned long)va);
         return 0;
@@ -216,8 +241,12 @@ static inline void g4ui60_install(uintptr_t app_base, int enabled)
     static const uint8_t pat_sup8[8] = { 0x00u, 0xbfu, 0x00u, 0x20u, 0x00u, 0xbfu, 0x00u, 0xbfu };
     static const uint8_t exp_mtab[4] = { 0x4fu, 0xf4u, 0x96u, 0x72u };
     static const uint8_t pat_mtab[4] = { 0x4fu, 0xf0u, 0x50u, 0x02u };
+    static const uint8_t sig_tdown[8] = { 0x2du, 0xe9u, 0xf0u, 0x4fu, 0x2du, 0xedu, 0x04u, 0x8bu };
+    static const uint8_t sig_crn[8] = { 0xb9u, 0xf1u, 0x02u, 0x0fu, 0x00u, 0xf0u, 0xbeu, 0x80u };
+    static const uint8_t pat_crn[8] = { 0x2au, 0xe0u, 0x00u, 0xbfu, 0x00u, 0xbfu, 0x00u, 0xbfu };
 
     int ok_e1 = 0, ok_e2 = 0, ok_sup = 0, ok_t1 = 0, ok_t2 = 0;
+    int ok_crn = 0, ok_tdown = 0;
     if (memcmp((const void *)(app_base + 0x0054ebdau), ctx_enq1, 8u) == 0) {
         ok_e1 = g4ui60_patch_bytes(app_base + 0x0054ebdeu, exp_enq1, pat_nop2, 2u, "tp_enq1_pass");
     }
@@ -230,8 +259,19 @@ static inline void g4ui60_install(uintptr_t app_base, int enabled)
     ok_t1 = g4ui60_patch_bytes(app_base + 0x00780b38u, exp_mtab, pat_mtab, 4u, "mtab_80ms_a");
     ok_t2 = g4ui60_patch_bytes(app_base + 0x00780d5eu, exp_mtab, pat_mtab, 4u, "mtab_80ms_b");
 
-    logf_("G4UI60_INIT: tick_9900=%d enq=(%d,%d) sup26c=%d mtab=(%d,%d)",
-          ok_tick, ok_e1, ok_e2, ok_sup, ok_t1, ok_t2);
+    if (memcmp((const void *)(app_base + G4UI60_TOUCH_CORNER_OFF), sig_crn, 8u) == 0) {
+        ok_crn = g4ui60_patch_bytes(app_base + G4UI60_TOUCH_CORNER_OFF, sig_crn, pat_crn, 8u,
+                                    "touch_corner_bypass");
+    }
+    g4ui60_touch_rect_checked = 0;
+    if (memcmp((const void *)(app_base + G4UI60_TOUCH_TDOWN_OFF), sig_tdown, 8u) == 0) {
+        g4ui60_orig_touch_down = (g4ui60_touch_down_fn_t)make_thumb_trampoline_8(
+            app_base + G4UI60_TOUCH_TDOWN_OFF, (void *)g4ui60_hook_touch_down, "appFw:touch_down");
+        ok_tdown = (g4ui60_orig_touch_down != NULL);
+    }
+
+    logf_("G4UI60_INIT: tick_9900=%d enq=(%d,%d) sup26c=%d mtab=(%d,%d) corner=%d tdown=%d",
+          ok_tick, ok_e1, ok_e2, ok_sup, ok_t1, ok_t2, ok_crn, ok_tdown);
 }
 
 #ifdef __cplusplus

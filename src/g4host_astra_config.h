@@ -1257,6 +1257,13 @@ static inline int g4astra_cfg_get_ui60_touch_opt(void)
     return v;
 }
 
+static inline void g4astra_cfg_set_ui60_touch_opt(int enabled)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg.ui60_touch_opt = enabled ? 1 : 0;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
 static inline int g4astra_cfg_get_yap_grain(void)
 {
     if (g4astra_is_safe_mode()) return 0;
