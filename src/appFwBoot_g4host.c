@@ -502,6 +502,14 @@ static int astra_cond_timedwait_slice(pthread_cond_t *cond, pthread_mutex_t *mtx
 static inline void g4media_mpr_inflight_snapshot(uint32_t *out_op, long *out_tid, uint64_t *out_since_ms);
 static inline const char *g4media_mpr_op_name(uint32_t op_id);
 
+static inline int g5_is_shutdown_seq_cond_wait_off(uintptr_t off)
+{
+    /* 0x02b1432a: sequence_wait_complete_all_sequences::run (blx 0x2ba1798 -> lr=0x02b1436e)
+     * 0x02b144a6: sequence_wait_network_connection_stop::run (blx 0x2ba1798 -> lr=0x02b144ea) */
+    return ((off >= 0x2b14358u && off <= 0x2b14378u) ||
+            (off >= 0x2b144d4u && off <= 0x2b144f4u)) ? 1 : 0;
+}
+
 static void astra_cond_wait_hook(void *cv, void *lk) {
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     uintptr_t off = (g_appfw_base != 0 && lr >= g_appfw_base) ? (lr - g_appfw_base) : 0;
@@ -509,6 +517,7 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
         int is_future_wait = (off >= 0x25c9590u && off <= 0x25c97a0u) ||
                              (off >= 0x25c934cu && off <= 0x25c9358u);
         int is_commit_wait = (off >= 0x277b808u && off <= 0x277b8e0u);
+        int is_shutdown_seq_wait = g5_is_shutdown_seq_cond_wait_off(off);
         int is_model_lock_wait = (off >= 0x25c98e0u && off <= 0x25c9910u) ||
                                  (off >= 0x25c9490u && off <= 0x25c94a4u);
         if (is_model_lock_wait) {
@@ -544,18 +553,23 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                 }
             }
         }
-        if (is_future_wait || is_commit_wait) {
+        if (is_future_wait || is_commit_wait || is_shutdown_seq_wait) {
             pthread_cond_t *cond = (pthread_cond_t *)cv;
             pthread_mutex_t *mtx = *(pthread_mutex_t **)lk;
             if (mtx != NULL) {
-                const char *tag = is_commit_wait ? "model_setting_value::commit" : "model_future::get";
+                const char *tag = is_shutdown_seq_wait
+                                      ? "shutdown_sequence_wait"
+                                      : (is_commit_wait ? "model_setting_value::commit" : "model_future::get");
                 uint32_t hit = __sync_add_and_fetch(&g_model_wait_hit, 1);
-                if (hit <= 20 || (hit % 50) == 0) {
+                if (is_shutdown_seq_wait || hit <= 20 || (hit % 50) == 0) {
                     logf_("PATCH: %s cond_wait 超时保护 #%u (offset=0x%lx cv=%p mtx=%p)",
                           tag, hit, (unsigned long)off, cv, (void *)mtx);
                 }
-                /* 以单调时钟 CLOCK_MONOTONIC + 250ms 切片累计超时，彻底免疫菜单调表/RTC 跳变引发的假超时拆栈 */
-                uint64_t budget_ms = is_commit_wait ? 3000ULL : (uint64_t)g4astra_cfg_get_model_wait_ms();
+                /* 以单调时钟 CLOCK_MONOTONIC + 250ms 切片累计超时，彻底免疫菜单调表/RTC 跳变引发的假超时拆栈；
+                 * 关机屏障保留 2500ms 预算覆盖正常 ~1.4s BLE 卸载，防止唤醒后连拍残留挂起序列永久卡死 0x01000082 */
+                uint64_t budget_ms = is_shutdown_seq_wait
+                                         ? 2500ULL
+                                         : (is_commit_wait ? 3000ULL : (uint64_t)g4astra_cfg_get_model_wait_ms());
                 uint64_t t_start = astra_monotonic_ms();
                 uint64_t elapsed = 0ULL;
                 int rc = 0;
@@ -1337,7 +1351,7 @@ static void *g5_af_beep_worker_thread(void *unused)
             uint32_t vol_in[2] = { 4u, target_vol };
             ((g5_audio_ipc_fn_t)(base + 0x02b28735u))(vol_in, &vol_rc);
         }
-        {
+        if ((act == 2 || wake_vol_reinit) && !g4isp_is_adf_0103_circuit_open()) {
             uint32_t route_in[4] = { 0u, 3u, 0u, 0u };
             ((g5_audio_ipc_fn_t)(base + 0x02b27f99u))(route_in, &route_rc);
         }
@@ -4129,6 +4143,8 @@ static void install_g4_key_intercept(uintptr_t libobj_base)
 #define APPFW_OFF_CAUTION_NOLENS_SCR_ID    0x0388c8ccu /* .data caution table screen id (0x2e3) */
 #define APPFW_OFF_MPR_POWER_OFF_WRAP       0x02b1bce4u /* sequence_power_off -> mpr::PowerOff(0x1024) 阻塞等待封装 */
 #define APPFW_OFF_SEQ_POWER_ON_RUN         0x02aab07cu /* sequence_power_on::run() 主恢复流程 (prolog 8B, 4B 对齐) */
+#define APPFW_OFF_SEQ_POWER_ON_WBI_RUN     0x02aab374u /* WBI 热唤醒 sequence_power_on::run() 实机路径 (vtable 0x03768ec0, prolog 12B, 4B 对齐) */
+#define APPFW_OFF_POST_NOTIFY_EVT          0x01c1b796u /* model::post_notify_event(const uint32_t evt20[5]) (0x01000082 投递入口) */
 #define APPFW_OFF_PANEL_OUT_BUSY_WRAP      0x02b14f8au /* sequence_power_off -> sub_02b2ba50 面板输出忙状态查询 (prolog 12B, 2-mod-4) */
 #define APPFW_OFF_MPR_POWER_ON_WRAP        0x02b1bd08u /* sequence_power_on -> mpr::PowerOn(0x1025) 阻塞等待封装 */
 #define APPFW_OFF_UPM_CMP_I_INV_WRAP       0x02b1e888u /* UPM_CMD_INPUT_INVALID_CMP (0x0092014a) 封装 */
@@ -4160,6 +4176,7 @@ typedef volatile uint32_t *(*g5_u32_ptr_getter_fn_t)(void);
 typedef uint32_t (*g5_caution_nolens_check_fn_t)(void);
 typedef void (*g5_infra_io_fn_t)(const void *in, uint32_t *out_err);
 typedef void (*g5_seq_power_on_fn_t)(void *self);
+typedef void (*g5_post_notify_evt_fn_t)(const uint32_t *evt20);
 typedef int  (*im_call_sym_fn_t)(void *dl_handle, const char *sym_name, int no_arg_flag);
 typedef int  (*im_write_power_state_fn_t)(int is_warm);
 typedef void (*g5_gps_exif_fmt_fn_t)(void *a0, void *out_w, void *a2, const void *info);
@@ -4178,7 +4195,18 @@ static volatile int g_menu_boot_completed = 0;
 static volatile int g_menu_fallback_queued = 0;
 static volatile int g_in_poweroff_seq = 0;
 static volatile uint32_t g_poweroff_seq_ts_ms = 0u;
-#define G5_POWEROFF_SEQ_TIMEOUT_MS 15000u
+static volatile uint32_t g_poweroff_off_ok_ts_ms = 0u;
+static volatile int g_poweroff_01000082_injected = 0;
+#define G5_POWEROFF_SEQ_TIMEOUT_MS       15000u
+#define G5_POWEROFF_01000082_FALLBACK_MS 4000u
+
+static inline void g5_reset_poweroff_watchdog_state(void)
+{
+    __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_poweroff_off_ok_ts_ms, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_poweroff_01000082_injected, 0, __ATOMIC_RELEASE);
+}
 
 static pcm_open_screen_fn_t         g_orig_pcm_open_screen = NULL;
 static scr0039_open_fn_t            g_orig_scr0039_open = NULL;
@@ -4191,6 +4219,7 @@ static g5_global_inhibit_fn_t       g_orig_global_inhibit = NULL;
 static g5_caution_nolens_check_fn_t g_orig_caution_nolens_check = NULL;
 static g5_infra_io_fn_t             g_orig_mpr_power_off = NULL;
 static g5_seq_power_on_fn_t         g_orig_seq_power_on_run = NULL;
+static g5_seq_power_on_fn_t         g_orig_seq_power_on_wbi_run = NULL;
 static g5_infra_io_fn_t             g_orig_panel_out_busy = NULL;
 static g5_infra_io_fn_t             g_orig_mpr_power_on = NULL;
 static g5_infra_io_fn_t             g_orig_upm_cmp_i_inv = NULL;
@@ -4602,6 +4631,8 @@ static void g5_hook_mpr_power_off(const void *in, uint32_t *out_err)
 {
     (void)in;
     uint32_t now_ms = (uint32_t)g5_msec_now();
+    __atomic_store_n(&g_poweroff_off_ok_ts_ms, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_poweroff_01000082_injected, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_poweroff_seq_ts_ms, (now_ms == 0u) ? 1u : now_ms, __ATOMIC_RELEASE);
     __atomic_store_n(&g_in_poweroff_seq, 1, __ATOMIC_RELEASE);
     g4pwr_set_poweroff_active(1, g5_msec_now());
@@ -4629,8 +4660,7 @@ static void g5_hook_panel_out_busy(const void *in, uint32_t *out_busy)
         uint32_t ts = __atomic_load_n(&g_poweroff_seq_ts_ms, __ATOMIC_ACQUIRE);
         uint32_t now = (uint32_t)g5_msec_now();
         if (ts != 0u && (uint32_t)(now - ts) > G5_POWEROFF_SEQ_TIMEOUT_MS) {
-            __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
+            g5_reset_poweroff_watchdog_state();
             logf_("POWEROFF_STAGE: g_in_poweroff_seq 超过 %u ms 自动失效复位",
                   (unsigned)G5_POWEROFF_SEQ_TIMEOUT_MS);
         } else if (out_busy != NULL && *out_busy != 0u) {
@@ -4655,8 +4685,7 @@ static void g5_hook_upm_cmp_on_ok(const void *in, uint32_t *out_err)
 
 static void g5_hook_mpr_power_on(const void *in, uint32_t *out_err)
 {
-    __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
+    g5_reset_poweroff_watchdog_state();
     g4pwr_set_poweroff_active(0, g5_msec_now());
     uint32_t in0 = 0u;
     uint32_t in1 = 0u;
@@ -4694,6 +4723,8 @@ static void g5_on_wbi_wake(const char *stage, int resync_runtime_tables)
         __atomic_store_n(&g_g5_af_beep_wake_reinit, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_wbi_shutter_resync_pending, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4astra_sd_synced, 0, __ATOMIC_RELEASE);
+        g4isp_reset_adf_wake_state();
+        g4media_note_wbi_wake(g5_msec_now());
         g4media_request_slot1_recheck();
         if (!g4astra_is_safe_mode()) {
             g4cal_request_resume();
@@ -4716,10 +4747,34 @@ static void g5_on_wbi_wake(const char *stage, int resync_runtime_tables)
     }
 }
 
+static void g5_finish_seq_power_on_wake(const char *stage)
+{
+    uint32_t cur_epoch = __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE);
+    int is_wbi_wake = (cur_epoch > 0u) ? 1 : 0;
+    if (!is_wbi_wake) {
+        char bm[32];
+        g5_read_upm_bootmode(bm, sizeof(bm));
+        if (strstr(bm, "wbi") != NULL || strstr(bm, "WBI") != NULL ||
+            strstr(bm, "warm") != NULL || strstr(bm, "WARM") != NULL) {
+            (void)__atomic_add_fetch(&g_wbi_suspend_epoch, 1u, __ATOMIC_ACQ_REL);
+            is_wbi_wake = 1;
+        }
+    }
+    if (is_wbi_wake) {
+        g5_on_wbi_wake(stage, 1);
+#ifdef ZVE10_REAL_DEVICE
+        g5_real_ensure_touch_panel_awake("WBI_POWER_ON_EXIT", 1);
+#ifndef ZVE10_USB_SANDBOX
+        g5_real_request_sd_sync_async("WBI_POWER_ON_EXIT");
+#endif
+#endif
+    }
+    logf_flush_sync();
+}
+
 static void g5_hook_seq_power_on_run(void *self)
 {
-    __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
+    g5_reset_poweroff_watchdog_state();
     g4pwr_set_poweroff_active(0, g5_msec_now());
     uint8_t  f100 = 0u;
     uint32_t f104 = 0u;
@@ -4741,27 +4796,27 @@ static void g5_hook_seq_power_on_run(void *self)
     }
     logf_("WBI_WAKE: sequence_power_on::run(0x02aab07c) EXIT (%llu ms)",
           (unsigned long long)(g5_msec_now() - t0));
-    uint32_t cur_epoch = __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE);
-    int is_wbi_wake = (cur_epoch > 0u) ? 1 : 0;
-    if (!is_wbi_wake) {
-        char bm[32];
-        g5_read_upm_bootmode(bm, sizeof(bm));
-        if (strstr(bm, "wbi") != NULL || strstr(bm, "WBI") != NULL ||
-            strstr(bm, "warm") != NULL || strstr(bm, "WARM") != NULL) {
-            (void)__atomic_add_fetch(&g_wbi_suspend_epoch, 1u, __ATOMIC_ACQ_REL);
-            is_wbi_wake = 1;
-        }
+    g5_finish_seq_power_on_wake("seq_power_on_exit");
+}
+
+static void g5_hook_seq_power_on_wbi_run(void *self)
+{
+    g5_reset_poweroff_watchdog_state();
+    g4pwr_set_poweroff_active(0, g5_msec_now());
+    uint32_t f11c = 0u;
+    if (self != NULL) {
+        memcpy(&f11c, (const uint8_t *)self + 0x11cu, sizeof(f11c));
     }
-    if (is_wbi_wake) {
-        g5_on_wbi_wake("seq_power_on_exit", 1);
-#ifdef ZVE10_REAL_DEVICE
-        g5_real_ensure_touch_panel_awake("WBI_POWER_ON_EXIT", 1);
-#ifndef ZVE10_USB_SANDBOX
-        g5_real_request_sd_sync_async("WBI_POWER_ON_EXIT");
-#endif
-#endif
-    }
+    uint64_t t0 = g5_msec_now();
+    logf_("WBI_WAKE: sequence_power_on::run(0x02aab374) ENTER self=%p f11c=0x%x",
+          self, f11c);
     logf_flush_sync();
+    if (g_orig_seq_power_on_wbi_run) {
+        g_orig_seq_power_on_wbi_run(self);
+    }
+    logf_("WBI_WAKE: sequence_power_on::run(0x02aab374) EXIT (%llu ms)",
+          (unsigned long long)(g5_msec_now() - t0));
+    g5_finish_seq_power_on_wake("seq_power_on_wbi_exit");
 }
 
 static void g5_hook_upm_cmp_i_inv(const void *in, uint32_t *out_err)
@@ -4784,6 +4839,10 @@ static void g5_hook_upm_cmp_off_ok(const void *in, uint32_t *out_err)
         g_orig_upm_cmp_off_ok(in, out_err);
     } else if (out_err) {
         *out_err = 0u;
+    }
+    if (__atomic_load_n(&g_in_poweroff_seq, __ATOMIC_ACQUIRE) != 0) {
+        uint32_t now_ms = (uint32_t)g5_msec_now();
+        __atomic_store_n(&g_poweroff_off_ok_ts_ms, (now_ms == 0u) ? 1u : now_ms, __ATOMIC_RELEASE);
     }
     logf_("POWEROFF_STAGE: upm_cmp_off_ok EXIT (收到 0x00920147) -> err=0x%x",
           out_err ? *out_err : 0u);
@@ -5072,8 +5131,7 @@ static int g5_hook_im_write_power_state(int is_warm)
           is_warm, req_warm, im_off_factor, im_mode, bm_pre, fl, (req_warm == 1) ? "warm" : "mem");
     logf_flush_sync();
     int rc = g_orig_im_write_power_state ? g_orig_im_write_power_state(req_warm) : -1;
-    __atomic_store_n(&g_in_poweroff_seq, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_poweroff_seq_ts_ms, 0u, __ATOMIC_RELEASE);
+    g5_reset_poweroff_watchdog_state();
     g4pwr_set_poweroff_active(0, g5_msec_now());
     (void)__atomic_add_fetch(&g_wbi_suspend_epoch, 1u, __ATOMIC_ACQ_REL);
     g5_on_wbi_wake("write_power_state_exit", 0);
@@ -5461,6 +5519,33 @@ static int g5_hook_rep_boot_can_open(void *rep_obj)
     return rc;
 }
 
+static void g5_check_poweroff_01000082_watchdog(uintptr_t app_base, uint32_t now_ms)
+{
+    if (!app_base || __atomic_load_n(&g_in_poweroff_seq, __ATOMIC_ACQUIRE) == 0) {
+        return;
+    }
+    uint32_t off_ok_ts = __atomic_load_n(&g_poweroff_off_ok_ts_ms, __ATOMIC_ACQUIRE);
+    if (off_ok_ts == 0u || (uint32_t)(now_ms - off_ok_ts) < G5_POWEROFF_01000082_FALLBACK_MS) {
+        return;
+    }
+    if (__atomic_exchange_n(&g_poweroff_01000082_injected, 1, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
+    static const uint8_t sig_post_notify[8] = {
+        0x80u, 0xb5u, 0x14u, 0x21u, 0x00u, 0xafu, 0xbdu, 0xe8u
+    };
+    uintptr_t fn_va = app_base + APPFW_OFF_POST_NOTIFY_EVT;
+    if (memcmp((const void *)fn_va, sig_post_notify, sizeof(sig_post_notify)) != 0) {
+        logf_("POWEROFF_WATCHDOG_WARN: post_notify_evt(0x%x) 签名不匹配，跳过 0x01000082 兜底注入",
+              (unsigned)APPFW_OFF_POST_NOTIFY_EVT);
+        return;
+    }
+    uint32_t evt20[5] = { 0x01000082u, 0u, 0u, 0u, 0u };
+    logf_("POWEROFF_WATCHDOG: upm_cmp_off_ok 后 %u ms 仍未进入 write_power_state，补发 0x01000082 推进 scr0039->model_suspend",
+          (unsigned)(now_ms - off_ok_ts));
+    ((g5_post_notify_evt_fn_t)(fn_va | 1u))(evt20);
+}
+
 static int g5_hook_app_get_next_evt(void *ctx, uint32_t *out_evt, int wait_flag, uint64_t timeout)
 {
     long tid = (long)syscall(SYS_gettid);
@@ -5506,6 +5591,7 @@ static int g5_hook_app_get_next_evt(void *ctx, uint32_t *out_evt, int wait_flag,
         }
 
         if (pcm_tid == 0 || pcm_tid == tid) {
+            g5_check_poweroff_01000082_watchdog(g_appfw_base, (uint32_t)g5_msec_now());
             static volatile uint32_t s_top_poll_div = 0;
             if (ret != 0 || (__atomic_add_fetch(&s_top_poll_div, 1u, __ATOMIC_RELAXED) & 63u) == 0u) {
                 uint32_t top = ASTRA_SCR_INVALID;
@@ -5685,6 +5771,9 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     static const uint8_t sig_seq_power_on_run[12] = {
         0x2du, 0xe9u, 0xf0u, 0x41u, 0x94u, 0xb0u, 0x04u, 0x46u, 0x04u, 0xafu, 0x90u, 0xf8u
     };
+    static const uint8_t sig_seq_power_on_wbi_run[12] = {
+        0x2du, 0xe9u, 0xf0u, 0x41u, 0x90u, 0xb0u, 0x04u, 0xafu, 0x00u, 0xf1u, 0xfcu, 0x03u
+    };
     static const uint8_t sig_panel_out_busy[12] = {
         0xb0u, 0xb5u, 0x05u, 0x46u, 0x00u, 0xafu, 0x0cu, 0x46u, 0x00u, 0x20u, 0x21u, 0x21u
     };
@@ -5715,6 +5804,15 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     } else {
         logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 sequence_power_on_run hook",
               (unsigned)APPFW_OFF_SEQ_POWER_ON_RUN);
+    }
+
+    uintptr_t p_seq_pon_wbi = app_base + APPFW_OFF_SEQ_POWER_ON_WBI_RUN;
+    if (memcmp((const void *)p_seq_pon_wbi, sig_seq_power_on_wbi_run, sizeof(sig_seq_power_on_wbi_run)) == 0) {
+        g_orig_seq_power_on_wbi_run = (g5_seq_power_on_fn_t)make_thumb_trampoline_8(
+            p_seq_pon_wbi, (void *)g5_hook_seq_power_on_wbi_run, "appFw.so sequence_power_on_wbi_run");
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 sequence_power_on_wbi_run hook",
+              (unsigned)APPFW_OFF_SEQ_POWER_ON_WBI_RUN);
     }
 
     uintptr_t p_panel_busy = app_base + APPFW_OFF_PANEL_OUT_BUSY_WRAP;
@@ -5937,12 +6035,12 @@ int Application_System_Init(void *arg)
     mkdir(LOG_DIR, 0755);
     mkdir(STATE_DIR, 0755);
 
-    /* 对齐 SD 卡多路径挂载点，确保五代访问 /mnt/sdcard 或 /media/sdcard 时能命中四代 /mnt/sd */
+    /* 对齐 SD 卡多路径挂载点，确保五代访问 /mnt/sdcard 或 /media/sdcard 时能命中 /tmp/astra_sd */
     (void)mkdir("/mnt/sdcard", 0777);
-    (void)symlink("/mnt/sd", "/mnt/sdcard");
+    (void)symlink(G4ASTRA_SD_MNT_DIR, "/mnt/sdcard");
     (void)mkdir("/media", 0777);
     (void)mkdir("/media/sdcard", 0777);
-    (void)symlink("/mnt/sd", "/media/sdcard");
+    (void)symlink(G4ASTRA_SD_MNT_DIR, "/media/sdcard");
     (void)rename(LOG_DIR "/boot.prev2.log", LOG_DIR "/boot.prev3.log");
     (void)rename(LOG_DIR "/boot.prev.log",  LOG_DIR "/boot.prev2.log");
     (void)rename(LOG_PATH,                 LOG_DIR "/boot.prev.log");
@@ -5978,7 +6076,9 @@ int Application_System_Init(void *arg)
     {
         int boot_sd_tok = g4astra_sd_mount_ro_acquire("early_boot");
         (void)g4astra_sd_gate_init();
-        (void)g4astra_check_sd_escape_flags("/mnt/sd", ASTRA_INI_PATH, LOG_DIR);
+        if (!g4astra_check_sd_escape_flags(G4ASTRA_SD_MNT_DIR, ASTRA_INI_PATH, LOG_DIR)) {
+            (void)g4astra_check_sd_escape_flags(G4ASTRA_SD_LEGACY_MNT_DIR, ASTRA_INI_PATH, LOG_DIR);
+        }
         g4astra_sd_mount_ro_release(boot_sd_tok, "early_boot");
     }
 

@@ -69,6 +69,8 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 #define G4ISP_CMD_ADF_0456              0x0456u      /* 五代独有 adf_get_mic_directivity 轮询命令 (四代超时 3000ms, r2=0xffffffe1; 非麦克风电平) */
 #define G4ISP_CMD_ADF_0122              0x0122u      /* 0x2b27aa8 内联检查 resp[8]，绕过 0x2b22290 */
 #define G4ISP_CMD_ADF_SET_PEAK_DETECT   0x0123u      /* ADF_PRM_SET_PEAK_DETECT (四/五代同协议，返回 0x38B 共享内存物理地址) */
+#define G4ISP_CMD_ADF_OUTPIN_MUTE       0x0103u      /* adf_set_audio_outpin_mute (部分机身/唤醒态 DSP 超时 3000ms) */
+#define G4ISP_CMD_ADF_SET_TTS_OUT       0x020eu      /* 五代独有 adf_sys_set_text_speech_output (四代 0 命中，超时 3000ms) */
 #define G4ISP_APPFW_OFF_PEAK_THRESH_TBL 0x082b421eu  /* appFw.so .bss 16x uint16_t 电平条阈值表 (0x02b23478 查表) */
 #define G4ISP_PEAK_THRESH_COUNT         16u
 #define G4ISP_PEAK_SHM_SIZE             0x38u
@@ -302,6 +304,18 @@ static inline void g4isp_diag_peak_detect_shm(uint32_t phys_addr) {
           g4isp_rd32(shm + 0x30u), g4isp_rd32(shm + 0x34u));
 }
 #endif /* ASTRA_ENABLE_IPC_PROBE */
+
+static volatile uint32_t g_g4isp_adf_0103_circuit_open = 0u;
+
+static inline void g4isp_reset_adf_wake_state(void)
+{
+    __atomic_store_n(&g_g4isp_adf_0103_circuit_open, 0u, __ATOMIC_RELEASE);
+}
+
+static inline int g4isp_is_adf_0103_circuit_open(void)
+{
+    return (__atomic_load_n(&g_g4isp_adf_0103_circuit_open, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
 
 static inline int g4isp_handle_adf_peak_detect_resp(
     uintptr_t tbl_va, uint8_t en, int orig_rc, uint32_t err, uint32_t phys, uint64_t dt_ms)
@@ -1310,11 +1324,14 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
             }
         }
         if (subsys == G4ISP_SUBSYS_ADF &&
-            (cmd == G4ISP_CMD_ADF_SET_MIC_DIR || cmd == G4ISP_CMD_ADF_0456)) {
+            (cmd == G4ISP_CMD_ADF_SET_MIC_DIR ||
+             cmd == G4ISP_CMD_ADF_0456 ||
+             cmd == G4ISP_CMD_ADF_SET_TTS_OUT ||
+             (cmd == G4ISP_CMD_ADF_OUTPIN_MUTE && g4isp_is_adf_0103_circuit_open()))) {
             uint32_t ac = __sync_add_and_fetch(&g_g4isp_ctx.adf_stub_count, 1u);
             g4isp_fill_vdf_fake_ack(resp, resp_len);
             if (ac <= 20u || (ac % 50u) == 0u) {
-                logf_("G4ISP: [ADF_STUB #%u] 拦截五代独有 0x0058003f (subsys=0x%04x, cmd=0x%04x) -> 立即伪造成功回执",
+                logf_("G4ISP: [ADF_STUB #%u] 拦截五代独有/已熔断 0x0058003f (subsys=0x%04x, cmd=0x%04x) -> 立即伪造成功回执",
                       ac, subsys, cmd);
             }
             return 0;
@@ -1339,6 +1356,9 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
         }
         int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);
         if (timed_out || (cmd == G4ISP_CMD_ADF_0122 && resp != NULL && resp_len >= 12u && r2 != 0u)) {
+            if (timed_out && subsys == G4ISP_SUBSYS_ADF && cmd == G4ISP_CMD_ADF_OUTPIN_MUTE) {
+                __atomic_store_n(&g_g4isp_adf_0103_circuit_open, 1u, __ATOMIC_RELEASE);
+            }
             uint32_t ac = __sync_add_and_fetch(&g_g4isp_ctx.adf_stub_count, 1u);
             g4isp_fill_vdf_fake_ack(resp, resp_len);
             if (ac <= 20u || (ac % 50u) == 0u) {

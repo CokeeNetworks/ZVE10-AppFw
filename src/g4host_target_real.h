@@ -384,13 +384,13 @@ static void g4_handoff_real_device(void)
     g_real_handoff_stage = "g4_released";
     logf_("G4_HANDOFF: 四代独占硬件资源与输入队列释放完成，准备拉起五代原生输入与 UI");
 
-    /* [5/5] 对齐 SD 卡多路径挂载点，确保五代访问 /mnt/sdcard 或 /media/sdcard 时能命中四代 /mnt/sd */
+    /* [5/5] 对齐 SD 卡多路径挂载点，确保五代访问 /mnt/sdcard 或 /media/sdcard 时能命中 /tmp/astra_sd */
     (void)mkdir("/mnt/sdcard", 0777);
-    (void)symlink("/mnt/sd", "/mnt/sdcard");
+    (void)symlink(G4ASTRA_SD_MNT_DIR, "/mnt/sdcard");
     (void)mkdir("/media", 0777);
     (void)mkdir("/media/sdcard", 0777);
-    (void)symlink("/mnt/sd", "/media/sdcard");
-    logf_("G4_HANDOFF [5/5]: 已建立 SD 卡多路径软链接 (/mnt/sdcard, /media/sdcard -> /mnt/sd)");
+    (void)symlink(G4ASTRA_SD_MNT_DIR, "/media/sdcard");
+    logf_("G4_HANDOFF [5/5]: 已建立 SD 卡多路径软链接 (/mnt/sdcard, /media/sdcard -> %s)", G4ASTRA_SD_MNT_DIR);
 }
 #endif /* !ZVE10_USB_SANDBOX */
 
@@ -1171,6 +1171,101 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
 static pthread_mutex_t g_real_sd_sync_mu = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint32_t g_real_sd_sync_async_inflight = 0u;
 
+#define G4ASTRA_SD_PF2_STAGE_DIR "/tmp/astra_sd_pf2"
+
+/* >=64GB exFAT SDXC 卡在四代内核无 exfat.ko 驱动（mount vfat 返回 EINVAL），
+ * 当 PrFILE2 已挂载 A: 时，通过 Fsys_Open(mode=0x1)/Fsys_Read 将 A:/ASTRA 配置暂存至 /tmp 同步 */
+static int g5_real_pf2_copy_file_to_local(const g4media_fsys_api_t *api,
+                                          const char *pf2_path,
+                                          const char *local_path,
+                                          size_t max_bytes)
+{
+    if (!api || !api->f_open || !api->f_read || !api->f_close || !pf2_path || !local_path) {
+        return -1;
+    }
+    uint32_t pfd = 0u;
+    if (api->f_open(pf2_path, &pfd, 0x1u) != 0) {
+        return -1;
+    }
+    char buf[G4ASTRA_CFG_MAX_INI_BYTES];
+    size_t cap = (max_bytes < sizeof(buf)) ? max_bytes : sizeof(buf);
+    size_t total = 0u;
+    while (total < cap) {
+        uint32_t chunk = (uint32_t)(cap - total);
+        if (chunk > 4096u) chunk = 4096u;
+        int n = api->f_read(pfd, buf + total, chunk);
+        if (n < 0) {
+            (void)api->f_close(pfd);
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+        if ((uint32_t)n < chunk) {
+            break;
+        }
+    }
+    (void)api->f_close(pfd);
+    return g4astra_write_atomic_buf(local_path, buf, total);
+}
+
+static int g5_real_stage_sd_cfg_via_prfile2(const char *stage_root)
+{
+    if (!stage_root || !g4media_is_drive_mounted_in_g4((uint8_t)'A')) {
+        return -1;
+    }
+    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
+    if (!api || !api->available || !api->f_open || !api->f_read || !api->f_close) {
+        return -1;
+    }
+    char dir_astra[288];
+    char dir_cfg[304];
+    if (snprintf(dir_astra, sizeof(dir_astra), "%s/ASTRA", stage_root) >= (int)sizeof(dir_astra) ||
+        snprintf(dir_cfg, sizeof(dir_cfg), "%s/ASTRA/cfg", stage_root) >= (int)sizeof(dir_cfg)) {
+        return -1;
+    }
+    if ((mkdir(stage_root, 0755) != 0 && errno != EEXIST) ||
+        (mkdir(dir_astra, 0755) != 0 && errno != EEXIST) ||
+        (mkdir(dir_cfg, 0755) != 0 && errno != EEXIST)) {
+        return -1;
+    }
+
+    static const struct {
+        const char *pf2;
+        const char *rel;
+        size_t      max_sz;
+    } k_files[] = {
+        { "A:/ASTRA/astra.ini",     "/ASTRA/astra.ini",     G4ASTRA_CFG_MAX_INI_BYTES },
+        { "A:/ASTRA/cfg/risky_on",  "/ASTRA/cfg/risky_on",  64u },
+        { "A:/ASTRA/cfg/safe_mode", "/ASTRA/cfg/safe_mode", 64u },
+        { "A:/ASTRA/safe_mode",     "/ASTRA/safe_mode",     64u },
+        { "A:/ASTRA/cfg/reset_cfg", "/ASTRA/cfg/reset_cfg", 64u },
+        { "A:/ASTRA/reset_cfg",     "/ASTRA/reset_cfg",     64u },
+    };
+
+    int staged_any = 0;
+    for (size_t i = 0u; i < sizeof(k_files) / sizeof(k_files[0]); ++i) {
+        char dst[320];
+        if (snprintf(dst, sizeof(dst), "%s%s", stage_root, k_files[i].rel) >= (int)sizeof(dst)) {
+            continue;
+        }
+        (void)unlink(dst);
+        if (g5_real_pf2_copy_file_to_local(api, k_files[i].pf2, dst, k_files[i].max_sz) == 0) {
+            staged_any++;
+        }
+    }
+    if (staged_any > 0) {
+        char gate_p[320];
+        if (snprintf(gate_p, sizeof(gate_p), "%s/ASTRA/cfg/risky_on", stage_root) < (int)sizeof(gate_p) &&
+            access(gate_p, F_OK) == 0) {
+            __atomic_store_n(&g4astra_sd_gate_state, 1, __ATOMIC_RELEASE);
+        }
+        return 0;
+    }
+    return -1;
+}
+
 /* 可在心跳线程与 WBI 暖启动唤醒路径共用的 SD 配置/扩展包同步入口 */
 static void g5_real_try_sync_sd_once(const char *stage)
 {
@@ -1184,28 +1279,40 @@ static void g5_real_try_sync_sd_once(const char *stage)
         pthread_mutex_unlock(&g_real_sd_sync_mu);
         return;
     }
+    const char *sync_root = G4ASTRA_SD_MNT_DIR;
+    const char *export_log_dir = LOG_DIR;
+    int using_pf2_stage = 0;
     int sd_tok = g4astra_sd_mount_ro_acquire(stage ? stage : "REAL_SD_SYNC");
     (void)g4astra_sd_gate_init();
-    g4astra_check_safe_flag("/mnt/sd");
-    if (access("/mnt/sd", R_OK | X_OK) != 0) {
+
+    if (sd_tok < 0 && g5_real_stage_sd_cfg_via_prfile2(G4ASTRA_SD_PF2_STAGE_DIR) == 0) {
+        sync_root = G4ASTRA_SD_PF2_STAGE_DIR;
+        export_log_dir = NULL; /* 暂存目录为本地 /tmp，无需向 /tmp 重复拷入日志 */
+        using_pf2_stage = 1;
+    }
+
+    g4astra_check_safe_flag(sync_root);
+    if (access(sync_root, R_OK | X_OK) != 0) {
         g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
         pthread_mutex_unlock(&g_real_sd_sync_mu);
         return;
     }
-    struct stat st_sd, st_mnt;
-    if (stat("/mnt/sd", &st_sd) != 0 || stat("/mnt", &st_mnt) != 0) {
-        g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
-        pthread_mutex_unlock(&g_real_sd_sync_mu);
-        return;
+    if (!using_pf2_stage) {
+        struct stat st_sd, st_mnt;
+        if (stat(G4ASTRA_SD_MNT_DIR, &st_sd) != 0 || stat(G4ASTRA_SD_MNT_PARENT, &st_mnt) != 0) {
+            g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
+            pthread_mutex_unlock(&g_real_sd_sync_mu);
+            return;
+        }
+        if (!(st_sd.st_dev != st_mnt.st_dev ||
+              access(G4ASTRA_SD_MNT_DIR "/DCIM", F_OK) == 0 ||
+              access(G4ASTRA_SD_MNT_DIR "/ASTRA", F_OK) == 0)) {
+            g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
+            pthread_mutex_unlock(&g_real_sd_sync_mu);
+            return;
+        }
     }
-    if (!(st_sd.st_dev != st_mnt.st_dev ||
-          access("/mnt/sd/DCIM", F_OK) == 0 ||
-          access("/mnt/sd/ASTRA", F_OK) == 0)) {
-        g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
-        pthread_mutex_unlock(&g_real_sd_sync_mu);
-        return;
-    }
-    if (g4astra_cfg_sync_with_sd_root("/mnt/sd", ASTRA_INI_PATH, LOG_DIR) != 0) {
+    if (g4astra_cfg_sync_with_sd_root(sync_root, ASTRA_INI_PATH, export_log_dir) != 0) {
         g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
         pthread_mutex_unlock(&g_real_sd_sync_mu);
         return;
@@ -1227,19 +1334,22 @@ static void g5_real_try_sync_sd_once(const char *stage)
     g4batt_set_enabled(g4astra_cfg_get_battery_pct());
     g4cal_set_config((uint32_t)g4astra_cfg_get_lcd_cal_preset(), g4astra_cfg_get_lcd_cal_temp());
     (void)g4cal_apply_now(g5_msec_now());
-    (void)g4isp_load_custom_look_recipes_from_sd("/mnt/sd");
-    if (g4liro_load_sd_overrides("/mnt/sd") > 0) {
-        (void)g4liro_resync_if_active("sd_override");
-    }
-    if (!g4astra_is_safe_mode() && g4liro_scan_sd_packs("/mnt/sd") > 1 && g_astra_menu_app_base != 0u) {
-        (void)g4menu_cokee_sync_donor_maps(g_astra_menu_app_base, 1);
-        g4menu_cokee_notify_dirty(0x0455u);
-        g4menu_cokee_notify_dirty(0x058bu);
+    if (!using_pf2_stage) {
+        (void)g4isp_load_custom_look_recipes_from_sd(sync_root);
+        if (g4liro_load_sd_overrides(sync_root) > 0) {
+            (void)g4liro_resync_if_active("sd_override");
+        }
+        if (!g4astra_is_safe_mode() && g4liro_scan_sd_packs(sync_root) > 1 && g_astra_menu_app_base != 0u) {
+            (void)g4menu_cokee_sync_donor_maps(g_astra_menu_app_base, 1);
+            g4menu_cokee_notify_dirty(0x0455u);
+            g4menu_cokee_notify_dirty(0x058bu);
+        }
     }
     g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
     __atomic_store_n(&g4astra_sd_synced, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_real_sd_sync_mu);
-    logf_("REAL_SD_SYNC: synced from /mnt/sd (stage=%s)", stage ? stage : "?");
+    logf_("REAL_SD_SYNC: synced from %s (pf2=%d stage=%s)",
+          sync_root, using_pf2_stage, stage ? stage : "?");
 }
 
 static void *g5_real_sd_sync_worker_thread(void *arg)

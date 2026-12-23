@@ -146,7 +146,11 @@ static char         g4astra_cfg_internal_path[256] = "/setting/astra/astra.ini";
  * mmca10p1 (250:11) 节点，重插卡后 mmca10p1 消失导致 IFsys 报 ENXIO（「操作禁止」）。
  * 因此所有 /mnt/sd 访问必须采用引用计数式「按需临时只读挂载 -> 用完立即 MNT_DETACH 卸载」。
  * ========================================================================= */
-#define G4ASTRA_SD_GATE_FILE "/mnt/sd/ASTRA/cfg/risky_on"
+#define G4ASTRA_SD_MNT_DIR        "/tmp/astra_sd"
+#define G4ASTRA_SD_MNT_PARENT     "/tmp"
+#define G4ASTRA_SD_LEGACY_MNT_DIR "/mnt/sd"
+#define G4ASTRA_SD_GATE_FILE      "/tmp/astra_sd/ASTRA/cfg/risky_on"
+#define G4ASTRA_SD_LEGACY_GATE    "/mnt/sd/ASTRA/cfg/risky_on"
 #ifndef MNT_DETACH
 #define MNT_DETACH 2
 #endif
@@ -184,8 +188,15 @@ static inline int g4astra_sd_parse_mounts(FILE *fp)
             if (!field) return -1;
             ++field;
         }
-        if (strncmp(field, "/mnt/sd ", 8) != 0) continue;
-        if (found || (strncmp(field + 8, "ro,", 3) && strncmp(field + 8, "ro ", 3)) ||
+        size_t mnt_len = 0u;
+        if (strncmp(field, G4ASTRA_SD_MNT_DIR " ", sizeof(G4ASTRA_SD_MNT_DIR)) == 0) {
+            mnt_len = sizeof(G4ASTRA_SD_MNT_DIR);
+        } else if (strncmp(field, G4ASTRA_SD_LEGACY_MNT_DIR " ", sizeof(G4ASTRA_SD_LEGACY_MNT_DIR)) == 0) {
+            mnt_len = sizeof(G4ASTRA_SD_LEGACY_MNT_DIR);
+        } else {
+            continue;
+        }
+        if (found || (strncmp(field + mnt_len, "ro,", 3) && strncmp(field + mnt_len, "ro ", 3)) ||
             !strstr(field, " - vfat /dev/mmca1 ")) return -1;
         found = (int)id;
     }
@@ -209,8 +220,15 @@ static inline int g4astra_sd_is_mounted_raw(void)
         return g4astra_sd_mnt_ops->is_mounted();
     }
     struct stat sd, parent;
-    return (stat("/mnt/sd", &sd) == 0 && stat("/mnt", &parent) == 0 &&
-            sd.st_dev != parent.st_dev) ? 1 : 0;
+    if (stat(G4ASTRA_SD_MNT_DIR, &sd) == 0 && stat(G4ASTRA_SD_MNT_PARENT, &parent) == 0 &&
+        sd.st_dev != parent.st_dev) {
+        return 1;
+    }
+    if (stat(G4ASTRA_SD_LEGACY_MNT_DIR, &sd) == 0 && stat("/mnt", &parent) == 0 &&
+        sd.st_dev != parent.st_dev) {
+        return 1;
+    }
+    return 0;
 }
 
 static inline int g4astra_sd_dev_present_raw(void)
@@ -226,22 +244,22 @@ static inline int g4astra_sd_do_mount_ro_raw(void)
     if (g4astra_sd_mnt_ops && g4astra_sd_mnt_ops->mount_ro) {
         return g4astra_sd_mnt_ops->mount_ro();
     }
-    if (mkdir("/mnt/sd", 0777) != 0 && errno != EEXIST) {
+    if (mkdir(G4ASTRA_SD_MNT_DIR, 0777) != 0 && errno != EEXIST) {
         int err = errno;
-        logf_("ASTRA_SD_MNT: mkdir /mnt/sd failed errno=%d", err);
+        logf_("ASTRA_SD_MNT: mkdir %s failed errno=%d", G4ASTRA_SD_MNT_DIR, err);
         errno = err;
         return -1;
     }
     struct stat target;
-    int sr = stat("/mnt/sd", &target);
+    int sr = stat(G4ASTRA_SD_MNT_DIR, &target);
     if (sr || !S_ISDIR(target.st_mode)) {
         int err = sr ? errno : ENOTDIR;
-        logf_("ASTRA_SD_MNT: invalid /mnt/sd target errno=%d", err);
+        logf_("ASTRA_SD_MNT: invalid %s target errno=%d", G4ASTRA_SD_MNT_DIR, err);
         errno = err;
         return -1;
     }
     errno = 0;
-    return mount("/dev/mmca1", "/mnt/sd", "vfat",
+    return mount("/dev/mmca1", G4ASTRA_SD_MNT_DIR, "vfat",
                  MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOATIME, NULL);
 }
 
@@ -251,8 +269,8 @@ static inline int g4astra_sd_do_umount_detach_raw(void)
         return g4astra_sd_mnt_ops->umount_detach();
     }
     errno = 0;
-    int rc = umount2("/mnt/sd", MNT_DETACH);
-    if (rc != 0 && errno == EINVAL) {
+    int rc = umount2(G4ASTRA_SD_MNT_DIR, MNT_DETACH);
+    if (rc != 0 && (errno == EINVAL || errno == ENOENT)) {
         rc = 0; /* 已未挂载 */
     }
     return rc;
@@ -306,7 +324,8 @@ static inline int g4astra_sd_mount_ro_acquire(const char *tag)
         g4astra_sd_mnt_refcnt = 1;
         int id = g4astra_sd_owned_id;
         pthread_mutex_unlock(&g4astra_sd_mnt_mu);
-        logf_("ASTRA_SD_MNT: temp RO mount /dev/mmca1 -> /mnt/sd ok (tag=%s)", tag ? tag : "?");
+        logf_("ASTRA_SD_MNT: temp RO mount /dev/mmca1 -> %s ok (tag=%s)",
+              G4ASTRA_SD_MNT_DIR, tag ? tag : "?");
         return id;
     }
     pthread_mutex_unlock(&g4astra_sd_mnt_mu);
@@ -354,13 +373,15 @@ static inline void g4astra_sd_release_kernel_mount(const char *reason)
 static inline int g4astra_sd_gate_init(void)
 {
     int on = 0;
-    int a0 = access(G4ASTRA_SD_GATE_FILE, F_OK);
+    int a0 = (access(G4ASTRA_SD_GATE_FILE, F_OK) == 0 ||
+              access(G4ASTRA_SD_LEGACY_GATE, F_OK) == 0) ? 0 : -1;
     if (a0 == 0) {
         on = 1;
     } else {
         int tok = g4astra_sd_mount_ro_acquire("sd_gate");
         if (tok >= 0) {
-            int a1 = access(G4ASTRA_SD_GATE_FILE, F_OK);
+            int a1 = (access(G4ASTRA_SD_GATE_FILE, F_OK) == 0 ||
+                      access(G4ASTRA_SD_LEGACY_GATE, F_OK) == 0) ? 0 : -1;
             if (a1 == 0) {
                 on = 1;
             }
@@ -1136,9 +1157,14 @@ static inline int g4astra_cfg_sync_with_sd_root(const char *sd_root,
         return -1;
     }
 
-    if (mkdir(astra_dir, 0755) != 0 && errno != EEXIST) {
-        logf_("ASTRA_CFG_WARN: mkdir('%s') 失败 errno=%d", astra_dir, errno);
-        return -1;
+    struct stat st_astra;
+    if (!(stat(astra_dir, &st_astra) == 0 && S_ISDIR(st_astra.st_mode))) {
+        if (mkdir(astra_dir, 0755) != 0 && errno != EEXIST) {
+            if (errno != EROFS) {
+                logf_("ASTRA_CFG_WARN: mkdir('%s') 失败 errno=%d", astra_dir, errno);
+            }
+            return -1;
+        }
     }
 
     if (!did_reset) {

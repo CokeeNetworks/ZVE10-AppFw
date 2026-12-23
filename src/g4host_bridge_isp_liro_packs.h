@@ -323,7 +323,8 @@ static inline int g4liro_pack_read_entry_locked(
     }
     int sd_tok = 0;
 #ifdef G4HOST_ASTRA_CONFIG_H
-    if (strncmp(g->path, "/mnt/sd/", 8u) == 0) {
+    if (strncmp(g->path, G4ASTRA_SD_MNT_DIR "/", sizeof(G4ASTRA_SD_MNT_DIR)) == 0 ||
+        strncmp(g->path, "/mnt/sd/", 8u) == 0) {
         sd_tok = g4astra_sd_mount_ro_acquire("liro_pack");
     }
 #endif

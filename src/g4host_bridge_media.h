@@ -367,10 +367,44 @@ static volatile uint32_t                 g4media_injected_mask            = 0;
 static volatile uint32_t g4media_recheck_slot1 = 0;
 static volatile uint32_t g4media_write_epoch = 0;
 static volatile uint32_t g4media_verified_epoch = 0;
+static volatile uint64_t g4media_last_wbi_wake_ms = 0ULL;
+static volatile uint64_t g4media_unmount_recover_due_ms = 0ULL;
+typedef uint64_t (*g4media_mono_ms_fn_t)(void);
+static g4media_mono_ms_fn_t g4media_custom_mono_ms = NULL;
+static inline uint64_t g4media_mpr_mono_ms(void);
+static inline void g4media_mpr_inflight_snapshot(uint32_t *out_op, long *out_tid, uint64_t *out_since_ms);
+
+#define G4MEDIA_WBI_UNMOUNT_GUARD_WINDOW_MS 15000ULL
+#define G4MEDIA_UNMOUNT_RECOVER_DELAY_MS    600ULL
+
 static inline void g4media_request_slot1_recheck(void)
 {
     __atomic_add_fetch(&g4media_write_epoch, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&g4media_recheck_slot1, 1u, __ATOMIC_RELEASE);
+}
+
+static inline void g4media_note_wbi_wake(uint64_t now_ms)
+{
+    __atomic_store_n(&g4media_last_wbi_wake_ms, (now_ms != 0ULL) ? now_ms : 1ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4media_unmount_recover_due_ms, 0ULL, __ATOMIC_RELEASE);
+}
+
+static inline void g4media_cancel_unmount_recovery(void)
+{
+    __atomic_store_n(&g4media_unmount_recover_due_ms, 0ULL, __ATOMIC_RELEASE);
+}
+
+static inline void g4media_arm_post_wake_unmount_recovery(uint32_t opt, uint64_t now_ms)
+{
+    uint64_t wbi_ms = __atomic_load_n(&g4media_last_wbi_wake_ms, __ATOMIC_ACQUIRE);
+    int in_wbi_window = (wbi_ms != 0ULL && now_ms >= wbi_ms &&
+                         (now_ms - wbi_ms) <= G4MEDIA_WBI_UNMOUNT_GUARD_WINDOW_MS);
+    /* opt==1 为 appFw 收到瞬态 st=0 ex=0x3 后的异常强卸；唤醒窗口内卸载亦纳入自愈核对 */
+    if (opt == 1u || in_wbi_window) {
+        uint64_t base_ms = (now_ms != 0ULL) ? now_ms : 1ULL;
+        __atomic_store_n(&g4media_unmount_recover_due_ms,
+                         base_ms + G4MEDIA_UNMOUNT_RECOVER_DELAY_MS, __ATOMIC_RELEASE);
+    }
 }
 
 static volatile uint32_t                 g4media_slot1_media_id           = G4MEDIA_G4_MEDIA_ID_SD_DEFAULT;
@@ -1623,6 +1657,40 @@ static void g4media_hook_notify_media_status(void *self, uint32_t slot1, uint32_
     }
 }
 
+static inline int g4media_try_recover_unmounted_slot1(uint64_t now_ms)
+{
+    uint64_t due = __atomic_load_n(&g4media_unmount_recover_due_ms, __ATOMIC_ACQUIRE);
+    if (due == 0ULL || now_ms < due) {
+        return 0;
+    }
+    if (!__atomic_compare_exchange_n(&g4media_unmount_recover_due_ms, &due, 0ULL,
+                                     0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return 0;
+    }
+    uint32_t mpr_op = 0u;
+    g4media_mpr_inflight_snapshot(&mpr_op, NULL, NULL);
+    if (mpr_op == 13u) {
+        return 0; /* 机内格式化期间严禁插手重挂 */
+    }
+    if (__atomic_load_n(&g4media_recheck_slot1, __ATOMIC_ACQUIRE) == 0u) {
+        return 0;
+    }
+    uint32_t s1_id = g4media_get_slot1_media_id();
+    char dev_name[32];
+    memset(dev_name, 0, sizeof(dev_name));
+    uint8_t drv = 0u;
+    if (!g4media_probe_phys_card_present_in_g4(s1_id, dev_name, sizeof(dev_name), &drv)) {
+        return 0; /* 物理卡已拔出，保持离线 */
+    }
+    if (drv != 0u) {
+        return 0; /* PrFILE2 已重新挂载，无需重复投递 */
+    }
+    logf_("G4_MEDIA: 唤醒/异常卸载后物理 SD 卡仍在位 (id=0x%x, dev='%s', drv=0x00)，补发 MEDIA_IN 自愈恢复 A:",
+          s1_id, dev_name);
+    g4media_inject_media_in_if_ready(s1_id);
+    return 1;
+}
+
 /** 14. 媒体联锁检查器 (0x02af95e8) 条件钩子 — 严防空槽伪造在位，仅真卡缺失通知时兜底 */
 static int g4media_hook_check_media_status(void *p_self)
 {
@@ -1661,6 +1729,7 @@ static int g4media_hook_check_media_status(void *p_self)
     }
 
     if (orig_res == 0 && valid == 0u) {
+        (void)g4media_try_recover_unmounted_slot1(g4media_mpr_mono_ms());
         uint8_t drv = 0u;
         if (slot1 <= 1u && !((slot2 - 1u) <= 1u && !w2) && g4media_slot1_writable(&drv)) {
             if (*(const volatile uint32_t *)(self + 0x330u) == 0u) {
@@ -1854,6 +1923,9 @@ static g4media_mpr_inflight_slot_t g4media_mpr_inflight_slots[G4MEDIA_MPR_TRACK_
 
 static inline uint64_t g4media_mpr_mono_ms(void)
 {
+    if (g4media_custom_mono_ms != NULL) {
+        return g4media_custom_mono_ms();
+    }
     struct timespec ts = {0, 0};
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
         return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);

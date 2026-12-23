@@ -534,7 +534,10 @@ static int g4media_c_fsys_mount(const char *dev_name, uint32_t mode, uint8_t *ou
         uint8_t drv = 0u;
         if (rc == 0 || (uint32_t)rc == G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G4) {
             drv = g4media_verified_drive(api, dev_name);
-            if (drv) g4media_cache_store(g4media_get_slot1_media_id(), dev_name, drv);
+            if (drv) {
+                g4media_cancel_unmount_recovery();
+                g4media_cache_store(g4media_get_slot1_media_id(), dev_name, drv);
+            }
             else if (rc == 0) rc = (int)0x80010002u;
         }
         *out_drv = drv;
@@ -557,8 +560,12 @@ static int g4media_c_fsys_unmount(uint8_t drv_letter, uint32_t opt)
         int known = g4media_cache_lookup_copy(s1_id, &slot1_c);
         uint8_t up = g4media_upper_drv(drv_letter);
         /* 缓存可能尚无盘符，不能让上次的 writable=1 跨过卸载。 */
-        if (!known || !up || !slot1_c.drv_letter || g4media_upper_drv(slot1_c.drv_letter) == up)
+        if (!known || !up || !slot1_c.drv_letter || g4media_upper_drv(slot1_c.drv_letter) == up) {
             g4media_slot1_offline(s1_id);
+            if (up == 'A') {
+                g4media_arm_post_wake_unmount_recovery(opt, g4media_mpr_mono_ms());
+            }
+        }
         if (up) g4media_cache_clear_by_drv(up);
         if (g4media_on_unmount_cb != NULL) {
             g4media_on_unmount_cb(drv_letter);
@@ -593,6 +600,9 @@ static int g4media_c_fsys_find_next(void *find_info)
 
 static int g4media_c_fsys_stat(const char *path, void *out_stat)
 {
+    if (g4media_is_plausible_cstr(path) && path[0] == '_' && path[1] == ':') {
+        (void)g4media_try_recover_unmounted_slot1(g4media_mpr_mono_ms());
+    }
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
     int rc = api->f_stat ? api->f_stat(path, out_stat) : (int)0x80010002u;
     if (g4media_cfys_take_log_slot(rc != 0 && rc != 2)) {
@@ -604,6 +614,9 @@ static int g4media_c_fsys_stat(const char *path, void *out_stat)
 
 static int g4media_c_fsys_open(const char *path, uint32_t *out_fd, uint32_t mode)
 {
+    if (g4media_is_plausible_cstr(path) && path[0] == '_' && path[1] == ':') {
+        (void)g4media_try_recover_unmounted_slot1(g4media_mpr_mono_ms());
+    }
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
     int rc = api->f_open ? api->f_open(path, out_fd, mode) : (int)0x80010002u;
     int mapped_rc = rc;
@@ -828,11 +841,13 @@ static int g4media_c_fsys_format_v2(uint8_t drv_letter, uint32_t opt)
         logf_("G4_MEDIA_CFYS: FormatV2 refused (no physical SD card detected)");
         return (int)0x80010002u;
     }
+    g4media_cancel_unmount_recovery();
     g4media_mpr_inflight_enter(13u, g4media_mpr_cur_tid(), g4media_mpr_mono_ms());
     int rc = api->fsys_format(drv_letter, opt);
     g4media_mpr_inflight_exit(13u);
     if (rc == 0) {
         g4media_slot1_offline(g4media_get_slot1_media_id());
+        g4media_cancel_unmount_recovery();
         g4media_cache_clear_all();
     }
     logf_("G4_MEDIA_CFYS: FormatV2(drv='%c', opt=%u) -> rc=0x%x",
