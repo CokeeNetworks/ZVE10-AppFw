@@ -2074,17 +2074,18 @@ static void test_avbbc_210_dump_and_adf_peak_tbl(void)
     TEST_ASSERT(s_mock_isp_send_calls == 3 && audio_req[8] == 7 && s_mock_isp_payload[8] == 3);
     s_mock_isp_payload[8] = 7;
     TEST_ASSERT(!memcmp(audio_req, s_mock_isp_payload, 12));
-    audio_req[2] = 14;
+    /* 相邻非 0x0202 命令（如 0x0203）严禁被 bit2 清洗器误改；五代独有 0x020e TTS 则直接走 0ms ADF_STUB */
+    audio_req[2] = 3;
     TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, audio_req, 12, resp, 16) == 0);
     TEST_ASSERT(s_mock_isp_send_calls == 4 && !memcmp(audio_req, s_mock_isp_payload, 12));
     uint8_t audio_020e[16] = {4, 32, 14, 2, 16, 0, 1, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
     TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, audio_020e, 16, resp, 16) == 0);
-    TEST_ASSERT(s_mock_isp_send_calls == 5 && !memcmp(audio_020e, s_mock_isp_payload, 16));
+    TEST_ASSERT(s_mock_isp_send_calls == 4 && ((const uint32_t *)resp)[2] == 0u);
 
     g4astra_safe_mode = 1;
     audio_req[2] = 2;
     TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, audio_req, 12, resp, 16) == 0);
-    TEST_ASSERT(s_mock_isp_send_calls == 6 && !memcmp(audio_req, s_mock_isp_payload, 12));
+    TEST_ASSERT(s_mock_isp_send_calls == 5 && !memcmp(audio_req, s_mock_isp_payload, 12));
     g4astra_safe_mode = prev_safe;
     g_g4isp_ctx = saved_isp_ctx;
     g_orig_g4isp_send_and_wait_cmp = saved_isp_orig;
