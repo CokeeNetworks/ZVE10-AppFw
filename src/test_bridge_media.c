@@ -8976,7 +8976,85 @@ int main(void)
     }
     printf("[PASS 75] Round 9 SD 临时挂载释放与高 ISO (0x4032/0x4074) 修正测试通过\n");
 
+    /* =====================================================================
+     * 测试 76：exclusion_manager -> set_active_val(0x0502) 高/低 ISO 排他钳位解除
+     * ===================================================================== */
+    {
+        uint8_t lims[64];
+        memset(lims, 0, sizeof(lims));
+
+        /* 76.1 拍照 M 档 (app=2, fam=0, mode=4, pp=0, lim=41/4): 16000..51200 (27..32) 不再被排他钳位回 12800 (26) */
+        for (uint32_t u = 27u; u <= 32u; ++u) {
+            TEST_ASSERT(g4optics_resolve_excl_active_iso(
+                0x0502u, 26u, u, 2u, 0u, 4u, 0u, 41u, 4u, 0, 0, lims, 1) == u);
+        }
+        /* 76.2 拍照 32000 (30) 钳位对扩展高感 40000/51200 (31/32) 同样放行 */
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 30u, 32u, 2u, 0u, 4u, 0u, 41u, 4u, 0, 0, lims, 1) == 32u);
+
+        /* 76.3 视频模式 (app=3, fam=1): 最高放行至 32000 (30)，超出则钳位到 30 */
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 30u, 3u, 1u, 12u, 0u, 41u, 6u, 0, 0, lims, 1) == 30u);
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 32u, 3u, 1u, 12u, 0u, 41u, 6u, 0, 0, lims, 1) == 30u);
+
+        /* 76.4 冷启动恢复阶段 (app=0/1, fam=0, lim=0 或 41): 阻止启动早期把 0x07435f80 从 32 压回 26 */
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 32u, 0u, 0u, 4u, 0u, 0u, 0u, 0, 0, lims, 1) == 32u);
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 32u, 1u, 0u, 4u, 0u, 41u, 4u, 0, 0, lims, 1) == 32u);
+
+        /* 76.5 合法排他与边界必须严格保留：非 0x502、AUTO(0)、PP!=0、用户上限、limits[cand]!=0、安全模式、回放/失配 */
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0503u, 26u, 32u, 2u, 0u, 4u, 0u, 41u, 4u, 0, 0, lims, 1) == 26u);
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 0u, 32u, 2u, 0u, 4u, 0u, 41u, 4u, 0, 0, lims, 1) == 0u);
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 32u, 2u, 0u, 4u, 1u, 41u, 4u, 0, 0, lims, 1) == 26u);
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 32u, 2u, 0u, 4u, 0u, 26u, 4u, 1, 0, lims, 1) == 26u);
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 30u, 2u, 0u, 4u, 0u, 29u, 4u, 1, 0, lims, 1) == 29u);
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 32u, 2u, 0u, 4u, 0u, 41u, 4u, 0, 0, lims, 0) == 26u);
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 32u, 4u, 0u, 4u, 0u, 41u, 4u, 0, 0, lims, 1) == 26u);
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 32u, 2u, 1u, 4u, 0u, 41u, 4u, 0, 0, lims, 1) == 26u);
+        lims[30] = 1u;
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 26u, 30u, 2u, 0u, 4u, 0u, 41u, 4u, 0, 0, lims, 1) == 26u);
+        lims[30] = 0u;
+
+        /* 76.6 低感排他解除：视频 ISO 100 (5) 放行，但显式用户下限保留 */
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 6u, 5u, 3u, 1u, 12u, 0u, 41u, 6u, 0, 0, lims, 1) == 5u);
+        TEST_ASSERT(g4optics_resolve_excl_active_iso(
+            0x0502u, 6u, 5u, 3u, 1u, 12u, 0u, 41u, 6u, 0, 1, lims, 1) == 6u);
+
+        /* 76.7 运行时 BSS 读取验证：复现真机 BOOT.LOG 现场 (user=30, lim=41/4, app=2, fam=0, pp=0) */
+        uintptr_t saved_base = g4optics_saved_app_base;
+        g4optics_saved_app_base = (uintptr_t)fake_app;
+        g4optics_set_unlock_emount(1);
+        g4optics_saved_limit_mask = 0u;
+        g4optics_saved_floor_mask = 0u;
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_ISO_SETTING_USER_OFF) = 30u;
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_APP_MODE_OFF) = 2u;
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_SHOOT_FAMILY_OFF) = 0u;
+        *(uint32_t *)(fake_app + 0x0743c498u) = 4u;
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_PP_MODE_OFF) = 0u;
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_ISO_LIMIT_MAX_BSS_OFF) = 41u;
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_ISO_LIMIT_MIN_BSS_OFF) = 4u;
+        fake_app[G4OPTICS_APPFW_ISO_LIMIT_ARR_OFF + 30u] = 0u;
+        TEST_ASSERT(g4optics_filter_excl_active_iso_runtime(0x0502u, 26u) == 30u);
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_PP_MODE_OFF) = 1u;
+        TEST_ASSERT(g4optics_filter_excl_active_iso_runtime(0x0502u, 26u) == 26u);
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_PP_MODE_OFF) = 0u;
+        g4optics_saved_app_base = saved_base;
+    }
+    printf("[PASS 76] exclusion_manager ISO 排他钳位解除与边界回归测试通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 75 项单元测试全部通过！===\n");
+    printf("=== 全部 76 项单元测试全部通过！===\n");
     return 0;
 }

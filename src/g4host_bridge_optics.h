@@ -105,11 +105,19 @@ static inline void patch_thumb_jump(void *target, void *replacement, const char 
 #define G4OPTICS_APPFW_ISO_MENU_READER_LO         0x011e79e8u /* 经 0x011dbba0 转发的已核对 ISO 菜单读取区间下界 */
 #define G4OPTICS_APPFW_ISO_MENU_READER_HI         0x0124bc20u /* 经 0x011dbba0 转发的已核对 ISO 菜单读取区间上界 */
 #define G4OPTICS_ISO_ENUM_50                      0x02u       /* setting_iso_sensitivity_t: ISO 50 */
+#define G4OPTICS_ISO_ENUM_80                      0x04u       /* setting_iso_sensitivity_t: ISO 80 */
 #define G4OPTICS_ISO_ENUM_100                     0x05u       /* setting_iso_sensitivity_t: ISO 100 */
 #define G4OPTICS_ISO_ENUM_125                     0x06u       /* setting_iso_sensitivity_t: ISO 125 */
 #define G4OPTICS_ISO_ENUM_12800                   0x1au       /* setting_iso_sensitivity_t: ISO 12800 */
 #define G4OPTICS_ISO_ENUM_32000                   0x1eu       /* setting_iso_sensitivity_t: ISO 32000 */
 #define G4OPTICS_ISO_ENUM_51200                   0x20u       /* setting_iso_sensitivity_t: ISO 51200 */
+#define G4OPTICS_MODEL_KEY_ISO_SENSITIVITY        0x0502u     /* model::setting_iso_sensitivity key */
+#define G4OPTICS_APPFW_ISO_SETTING_ACT_OFF        0x07435f80u /* setting_iso_sensitivity active slot */
+#define G4OPTICS_APPFW_ISO_SETTING_USER_OFF       0x07435f84u /* setting_iso_sensitivity user slot (mirrored to BKID 0x02cf0332) */
+#define G4OPTICS_APPFW_EXCL_VTABLE_SET_ACT0_OFF   0x0376d20cu /* model::exclusion_model_accesor vtable +0x04 -> 0x01c1f6c9 */
+#define G4OPTICS_APPFW_EXCL_VTABLE_SET_ACT1_OFF   0x0376d210u /* model::exclusion_model_accesor vtable +0x08 -> 0x01c1f6eb */
+#define G4OPTICS_APPFW_EXCL_SET_ACT0_FN_OFF       0x01c1f6c9u /* exclusion_model_accesor::set_active_val (Thumb) */
+#define G4OPTICS_APPFW_EXCL_SET_ACT1_FN_OFF       0x01c1f6ebu /* exclusion_model_accesor::set_active_val_2 (Thumb) */
 #define G4OPTICS_APPFW_ISO_LIMIT_ARR_OFF          0x07435fc5u /* limit flags indexed by ISO enum */
 #define G4OPTICS_APPFW_ISO_INH_ARR_OFF            0x07435f8du /* per-ISO enum 运行时禁用数组 (0=允许, 1=禁能) */
 #define G4OPTICS_APPFW_PP_MODE_OFF                0x074363f8u /* 图片配置 PP 开关 (0=关) */
@@ -197,9 +205,13 @@ typedef int (*g4optics_mwf_acquire_fn)(void *this_ptr, void *p_msg, int act, boo
  * int Release(MWF::RsrcAcsr *this);
  */
 typedef int (*g4optics_mwf_release_fn)(void *this_ptr);
+typedef void (*g4optics_excl_set_active_fn)(void *this_ptr, uint32_t model_key, uint32_t new_val, uint32_t notify_flag, uintptr_t arg4);
 
 static g4optics_mwf_acquire_fn g4optics_real_mwf_acquire = NULL;
 static g4optics_mwf_release_fn g4optics_real_mwf_release = NULL;
+static g4optics_excl_set_active_fn g4optics_real_excl_set_active_0 = NULL;
+static g4optics_excl_set_active_fn g4optics_real_excl_set_active_1 = NULL;
+static volatile uint32_t g4optics_excl_iso_log_cnt = 0u;
 static uintptr_t g4optics_saved_app_base = 0;
 static uintptr_t g4optics_saved_mwf_base = 0;
 static int g4optics_intercept_count_lens = 0;
@@ -803,6 +815,104 @@ static inline uint32_t g4optics_effective_max(uint32_t value, uint32_t family, i
     return value;
 }
 
+/* 拦截 exclusion::exclusion_manager -> model::exclusion_model_accesor::set_active_val:
+ * ZV-1M2 编译态 HAITA 排他表将 setting_iso_sensitivity (0x0502) 活动值钳位回 12800 (26)
+ * 或低感 125 (6)/80 (4)，导致 UI 列表虽可选 16000..51200 且用户槽位 (0x07435f84 / 0x02cf0332)
+ * 已写入新值，但活动槽位 (0x07435f80) 与 PID 0x4032 立即跳回 12800。
+ * 仅在 PP=Off、有效拍照/视频（含冷启动恢复阶段）、未触碰用户上限/下限且 limits[cand]==0 时
+ * 放行 ZV-E10 原生 ISO 区间，不干扰 AUTO(0)/PP/场景模式等合法排他。 */
+static inline uint32_t g4optics_resolve_excl_active_iso(
+    uint32_t model_key, uint32_t new_val, uint32_t user_val,
+    uint32_t app_mode, uint32_t shoot_fam, uint32_t shoot_mode, uint32_t pp_mode,
+    uint32_t lim_max_raw, uint32_t lim_min_raw,
+    int has_user_ceiling, int has_user_floor,
+    const volatile uint8_t *limits, int unlock_emount)
+{
+    if (!unlock_emount || model_key != G4OPTICS_MODEL_KEY_ISO_SENSITIVITY || pp_mode != 0u) {
+        return new_val;
+    }
+    if (shoot_fam > 1u || app_mode > 3u) {
+        return new_val;
+    }
+    if (app_mode >= 2u && (app_mode - 2u) != shoot_fam) {
+        return new_val;
+    }
+    if ((new_val == G4OPTICS_ISO_ENUM_12800 ||
+         (shoot_fam == 0u && new_val == G4OPTICS_ISO_ENUM_32000)) &&
+        user_val > new_val && user_val <= G4OPTICS_ISO_ENUM_51200) {
+        uint32_t hard_max = (shoot_fam == 0u) ? G4OPTICS_ISO_ENUM_51200 : G4OPTICS_ISO_ENUM_32000;
+        uint32_t eff_max = (lim_max_raw == 0u && !has_user_ceiling)
+            ? hard_max
+            : g4optics_effective_max(lim_max_raw, shoot_fam, has_user_ceiling);
+        uint32_t allowed_max = (eff_max < hard_max) ? eff_max : hard_max;
+        uint32_t cand = (user_val <= allowed_max) ? user_val : allowed_max;
+        if (cand > new_val && (limits == NULL || limits[cand] == 0u)) {
+            return cand;
+        }
+        return new_val;
+    }
+    if ((new_val == G4OPTICS_ISO_ENUM_125 ||
+         (shoot_fam == 0u && new_val == G4OPTICS_ISO_ENUM_80)) &&
+        user_val >= G4OPTICS_ISO_ENUM_50 && user_val < new_val) {
+        uint32_t hard_min = (shoot_fam == 0u && shoot_mode >= 1u && shoot_mode <= 4u)
+            ? G4OPTICS_ISO_ENUM_50 : G4OPTICS_ISO_ENUM_100;
+        uint32_t eff_min = (lim_min_raw == 0u && !has_user_floor)
+            ? hard_min
+            : g4optics_effective_min(lim_min_raw, shoot_fam, shoot_mode, has_user_floor);
+        uint32_t allowed_min = (eff_min > hard_min) ? eff_min : hard_min;
+        uint32_t cand = (user_val >= allowed_min) ? user_val : allowed_min;
+        if (cand < new_val && (limits == NULL || limits[cand] == 0u)) {
+            return cand;
+        }
+    }
+    return new_val;
+}
+
+static inline uint32_t g4optics_filter_excl_active_iso_runtime(uint32_t model_key, uint32_t new_val)
+{
+    uintptr_t app_base = g4optics_saved_app_base;
+    if (!app_base || model_key != G4OPTICS_MODEL_KEY_ISO_SENSITIVITY) {
+        return new_val;
+    }
+    uint32_t user_val   = *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_ISO_SETTING_USER_OFF);
+    uint32_t app_mode   = *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_APP_MODE_OFF);
+    uint32_t shoot_fam  = *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_SHOOT_FAMILY_OFF);
+    uint32_t shoot_mode = *(const volatile uint32_t *)(app_base + 0x0743c498u);
+    uint32_t pp_mode    = *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_PP_MODE_OFF);
+    uint32_t lim_max    = *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_ISO_LIMIT_MAX_BSS_OFF);
+    uint32_t lim_min    = *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_ISO_LIMIT_MIN_BSS_OFF);
+    const volatile uint8_t *limits = (const volatile uint8_t *)(app_base + G4OPTICS_APPFW_ISO_LIMIT_ARR_OFF);
+    int unlock = __atomic_load_n(&g4optics_unlock_emount_enabled, __ATOMIC_ACQUIRE);
+    uint32_t out = g4optics_resolve_excl_active_iso(
+        model_key, new_val, user_val, app_mode, shoot_fam, shoot_mode, pp_mode,
+        lim_max, lim_min, g4optics_has_user_ceiling(app_base), g4optics_has_user_floor(app_base),
+        limits, unlock);
+    if (out != new_val) {
+        uint32_t cnt = __sync_add_and_fetch(&g4optics_excl_iso_log_cnt, 1u);
+        if (cnt <= 24u || (cnt % 50u) == 0u) {
+            g4optics_log("G4OPTICS_EXCL_ISO: key=0x502 active %u->%u (user=%u app=%u fam=%u mode=%u lim=%u/%u #%u)",
+                         new_val, out, user_val, app_mode, shoot_fam, shoot_mode, lim_max, lim_min, cnt);
+        }
+    }
+    return out;
+}
+
+static void g4optics_hook_excl_set_active_0(void *this_ptr, uint32_t model_key, uint32_t new_val, uint32_t notify_flag, uintptr_t arg4)
+{
+    uint32_t adj = g4optics_filter_excl_active_iso_runtime(model_key, new_val);
+    if (g4optics_real_excl_set_active_0) {
+        g4optics_real_excl_set_active_0(this_ptr, model_key, adj, notify_flag, arg4);
+    }
+}
+
+static void g4optics_hook_excl_set_active_1(void *this_ptr, uint32_t model_key, uint32_t new_val, uint32_t notify_flag, uintptr_t arg4)
+{
+    uint32_t adj = g4optics_filter_excl_active_iso_runtime(model_key, new_val);
+    if (g4optics_real_excl_set_active_1) {
+        g4optics_real_excl_set_active_1(this_ptr, model_key, adj, notify_flag, arg4);
+    }
+}
+
 static inline int g4optics_clear_iso_inhibit_array_ex(
     uint8_t *inh, uint32_t lim_max, uint32_t lim_min, uint32_t family,
     const volatile uint8_t *limits, int has_user_floor)
@@ -1294,6 +1404,31 @@ static inline void g4optics_install_emount_unlock_hooks(uintptr_t app_base)
 
     if (__atomic_load_n(&g4optics_unlock_emount_enabled, __ATOMIC_ACQUIRE) != 0) {
         (void)g4optics_patch_dual_dial_and_assign_tables(app_base);
+    }
+
+    uintptr_t *p_excl_vt0 = (uintptr_t *)(app_base + G4OPTICS_APPFW_EXCL_VTABLE_SET_ACT0_OFF);
+    uintptr_t *p_excl_vt1 = (uintptr_t *)(app_base + G4OPTICS_APPFW_EXCL_VTABLE_SET_ACT1_OFF);
+    uintptr_t exp_act0 = app_base + G4OPTICS_APPFW_EXCL_SET_ACT0_FN_OFF;
+    uintptr_t exp_act1 = app_base + G4OPTICS_APPFW_EXCL_SET_ACT1_FN_OFF;
+    if (*p_excl_vt0 == exp_act0) {
+        g4optics_real_excl_set_active_0 = (g4optics_excl_set_active_fn)exp_act0;
+        hook_got_slot(app_base, G4OPTICS_APPFW_EXCL_VTABLE_SET_ACT0_OFF,
+                      (void *)g4optics_hook_excl_set_active_0,
+                      "appFw:excl_model_accessor::set_active0");
+    } else if (*p_excl_vt0 != (uintptr_t)g4optics_hook_excl_set_active_0) {
+        g4optics_log("[G4OPTICS_WARN] excl_model_accessor::set_active0 (+0x%x) 槽位不匹配 (got=0x%lx exp=0x%lx)，跳过",
+                     G4OPTICS_APPFW_EXCL_VTABLE_SET_ACT0_OFF,
+                     (unsigned long)*p_excl_vt0, (unsigned long)exp_act0);
+    }
+    if (*p_excl_vt1 == exp_act1) {
+        g4optics_real_excl_set_active_1 = (g4optics_excl_set_active_fn)exp_act1;
+        hook_got_slot(app_base, G4OPTICS_APPFW_EXCL_VTABLE_SET_ACT1_OFF,
+                      (void *)g4optics_hook_excl_set_active_1,
+                      "appFw:excl_model_accessor::set_active1");
+    } else if (*p_excl_vt1 != (uintptr_t)g4optics_hook_excl_set_active_1) {
+        g4optics_log("[G4OPTICS_WARN] excl_model_accessor::set_active1 (+0x%x) 槽位不匹配 (got=0x%lx exp=0x%lx)，跳过",
+                     G4OPTICS_APPFW_EXCL_VTABLE_SET_ACT1_OFF,
+                     (unsigned long)*p_excl_vt1, (unsigned long)exp_act1);
     }
 }
 
