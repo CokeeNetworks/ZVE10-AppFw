@@ -92,6 +92,7 @@ typedef struct {
     uint32_t        sd_override_count;
     uint8_t         cur_yap_grain;
     uint32_t        wake_heal_count;
+    uint32_t        last_applied_wake_epoch;
 } g4liro_context_t;
 
 static g4liro_context_t g_g4liro_ctx = {
@@ -100,8 +101,10 @@ static g4liro_context_t g_g4liro_ctx = {
     0, 0, 0u, 0u, 0u,
     0, 0, 0xffu, { 0, 0, 0, 0, 0 }, 0u,
     0u, 0u, 0u, 0u,
-    0u, 0u
+    0u, 0u, 0u
 };
+
+static uint32_t g4liro_wake_epoch;
 
 #define G4LIRO_YAP_BASE_PA    0x044AAAA6u
 #define G4LIRO_YAP_BLK_SZ     0x190u
@@ -501,9 +504,11 @@ static inline void g4liro_set_phys_ops(const g4liro_phys_ops_t *ops, void *ud)
     }
     g_g4liro_ctx.installed = 0;
     g_g4liro_ctx.failed = 0;
+    g_g4liro_ctx.install_count = 0u;
     g_g4liro_ctx.active_bank = 0u;
     g_g4liro_ctx.generation = 0u;
     g_g4liro_ctx.last_valid = 0;
+    g_g4liro_ctx.last_applied_wake_epoch = __atomic_load_n(&g4liro_wake_epoch, __ATOMIC_ACQUIRE);
     pthread_mutex_unlock(&g_g4liro_ctx.mu);
 }
 
@@ -612,12 +617,21 @@ static inline int g4liro_ensure_installed_locked(void)
 
     /* 1. 强校验 ChromaCorr (0x63B024B5) 函数序言，确保为 ZV-E10 FW 2.03 */
     uint32_t prologue = 0u;
+    int verified_before = (g_g4liro_ctx.install_count > 0u) ? 1 : 0;
     rc = g4liro_phys_read32_locked(ZVP_COLOR_VMA_TO_PA(ZVP_COLOR_CHROMA_CORR_FN_VA & ~1u), &prologue);
-    if (rc != 0 || prologue != ZVP_COLOR_CHROMA_CORR_PROLOGUE) {
-        g_g4liro_ctx.failed = 1;
-        logf_("G4LIRO: signature mismatch ChromaCorr=0x%08x (exp=0x%08x, rc=%d) -> safe bypass",
-              prologue, (unsigned)ZVP_COLOR_CHROMA_CORR_PROLOGUE, rc);
-        return (rc != 0) ? rc : -EBUSY;
+    if (rc != 0) return rc; /* A transient wake read is not a signature mismatch. */
+    if (prologue == 0u || prologue == 0xffffffffu) {
+        logf_("G4LIRO: transient uninitialized ChromaCorr=0x%08x during wake -> retry later", prologue);
+        return -EAGAIN;
+    }
+    if (prologue != ZVP_COLOR_CHROMA_CORR_PROLOGUE) {
+        if (!verified_before) {
+            g_g4liro_ctx.failed = 1;
+        }
+        logf_("G4LIRO: signature mismatch ChromaCorr=0x%08x (exp=0x%08x, verified_before=%d) -> %s",
+              prologue, (unsigned)ZVP_COLOR_CHROMA_CORR_PROLOGUE, verified_before,
+              verified_before ? "retry later" : "safe bypass");
+        return verified_before ? -EAGAIN : -EBUSY;
     }
 
     /* 2. 检查 VTable A (7 槽) 与 VTable B (17 槽)：必须全为原厂值或我方 thunk */
@@ -626,34 +640,28 @@ static inline int g4liro_ensure_installed_locked(void)
     for (uint32_t i = 0u; i < ZVP_COLOR_CAP_ACTIVE_SLOTS; i++) {
         uint32_t v = 0u;
         rc = g4liro_phys_read32_locked(ZVP_COLOR_VMA_TO_PA(g_zvp_stock_cap_slot_vas[i]), &v);
-        if (rc != 0) {
-            g_g4liro_ctx.failed = 1;
-            return rc;
-        }
+        if (rc != 0) return rc;
         if (v != g_zvp_stock_cap_orig_fn[i]) all_stock = 0;
         if (v != hdr.cap_thunks[i]) all_ours = 0;
         if (v != g_zvp_stock_cap_orig_fn[i] && v != hdr.cap_thunks[i]) {
-            g_g4liro_ctx.failed = 1;
-            logf_("G4LIRO: signature mismatch VTableA[%u]@0x%08x=0x%08x -> safe bypass",
-                  i, g_zvp_stock_cap_slot_vas[i], v);
-            return -EBUSY;
+            if (!verified_before && v != 0u && v != 0xffffffffu) g_g4liro_ctx.failed = 1;
+            logf_("G4LIRO: signature mismatch VTableA[%u]@0x%08x=0x%08x (verified_before=%d)",
+                  i, g_zvp_stock_cap_slot_vas[i], v, verified_before);
+            return (verified_before || v == 0u || v == 0xffffffffu) ? -EAGAIN : -EBUSY;
         }
     }
     for (uint32_t i = 0u; i < ZVP_COLOR_LIVE_ACTIVE_SLOTS; i++) {
         uint32_t v = 0u;
         uint8_t hi = g_zvp_stock_live_slot_hook_idx[i];
         rc = g4liro_phys_read32_locked(ZVP_COLOR_VMA_TO_PA(g_zvp_stock_live_slot_vas[i]), &v);
-        if (rc != 0) {
-            g_g4liro_ctx.failed = 1;
-            return rc;
-        }
+        if (rc != 0) return rc;
         if (v != g_zvp_stock_live_slot_orig_fn[i]) all_stock = 0;
         if (v != hdr.live_thunks[hi]) all_ours = 0;
         if (v != g_zvp_stock_live_slot_orig_fn[i] && v != hdr.live_thunks[hi]) {
-            g_g4liro_ctx.failed = 1;
-            logf_("G4LIRO: signature mismatch VTableB[%u]@0x%08x=0x%08x -> safe bypass",
-                  i, g_zvp_stock_live_slot_vas[i], v);
-            return -EBUSY;
+            if (!verified_before && v != 0u && v != 0xffffffffu) g_g4liro_ctx.failed = 1;
+            logf_("G4LIRO: signature mismatch VTableB[%u]@0x%08x=0x%08x (verified_before=%d)",
+                  i, g_zvp_stock_live_slot_vas[i], v, verified_before);
+            return (verified_before || v == 0u || v == 0xffffffffu) ? -EAGAIN : -EBUSY;
         }
     }
 
@@ -680,7 +688,7 @@ static inline int g4liro_ensure_installed_locked(void)
     if (!all_stock) {
         rc = g4liro_restore_stock_vtables_locked();
         if (rc != 0) {
-            g_g4liro_ctx.failed = 1;
+            if (!verified_before) g_g4liro_ctx.failed = 1;
             return rc;
         }
     }
@@ -691,23 +699,22 @@ static inline int g4liro_ensure_installed_locked(void)
         uint32_t ec_v = 0u;
         rc = g4liro_phys_read32_locked(ZVP_COLOR_VMA_TO_PA(ZVP_COLOR_EC_DIR_VA + i * 4u), &ec_v);
         if (rc != 0) {
-            g_g4liro_ctx.failed = 1;
             return rc;
         }
         if (ec_v != g_zvp_stock_ec_dir_orig[i]) {
             if (ec_v >= ZVP_COLOR_SHM_VMA && ec_v < (ZVP_COLOR_SHM_VMA + ZVP_COLOR_SHM_SIZE)) {
                 need_ec_restore = 1;
             } else {
-                g_g4liro_ctx.failed = 1;
-                logf_("G4LIRO: EC_Dir[%u]=0x%08x mismatch -> safe bypass", i, ec_v);
-                return -EBUSY;
+                if (!verified_before && ec_v != 0u && ec_v != 0xffffffffu) g_g4liro_ctx.failed = 1;
+                logf_("G4LIRO: EC_Dir[%u]=0x%08x mismatch (verified_before=%d)", i, ec_v, verified_before);
+                return (verified_before || ec_v == 0u || ec_v == 0xffffffffu) ? -EAGAIN : -EBUSY;
             }
         }
     }
     if (need_ec_restore) {
         rc = g4liro_restore_stock_ec_dir_locked();
         if (rc != 0) {
-            g_g4liro_ctx.failed = 1;
+            if (!verified_before) g_g4liro_ctx.failed = 1;
             return rc;
         }
     }
@@ -715,15 +722,15 @@ static inline int g4liro_ensure_installed_locked(void)
     /* 5. 写入 Thumb-2 Hook 代码段至 0x64724000 (PA 0x04724000) */
     rc = g4liro_phys_write_verify_locked(ZVP_COLOR_CODE_PA, g_g4liro_color_hook_blob, G4LIRO_COLOR_BLOB_SIZE);
     if (rc != 0) {
-        g_g4liro_ctx.failed = 1;
-        logf_("G4LIRO: write code blob failed rc=%d -> safe bypass", rc);
+        if (!verified_before) g_g4liro_ctx.failed = 1;
+        logf_("G4LIRO: write code blob failed rc=%d (verified_before=%d)", rc, verified_before);
         return rc;
     }
 
     /* 6. 初始化 Ping-Pong SHM 至 0x64720000 (PA 0x04720000)，最后原子写入 magic */
     zvp_color_shm_t *shm = (zvp_color_shm_t *)calloc(1u, sizeof(*shm));
     if (!shm) {
-        g_g4liro_ctx.failed = 1;
+        if (!verified_before) g_g4liro_ctx.failed = 1;
         return -ENOMEM;
     }
     shm->magic = 0u;
@@ -744,7 +751,7 @@ static inline int g4liro_ensure_installed_locked(void)
             ZVP_COLOR_SHM_PA + (uint32_t)offsetof(zvp_color_shm_t, magic), ZVP_COLOR_MAGIC);
     }
     if (rc != 0) {
-        g_g4liro_ctx.failed = 1;
+        if (!verified_before) g_g4liro_ctx.failed = 1;
         return rc;
     }
 
@@ -754,7 +761,7 @@ static inline int g4liro_ensure_installed_locked(void)
             ZVP_COLOR_VMA_TO_PA(g_zvp_stock_cap_slot_vas[i]), hdr.cap_thunks[i]);
         if (rc != 0) {
             (void)g4liro_restore_stock_vtables_locked();
-            g_g4liro_ctx.failed = 1;
+            if (!verified_before) g_g4liro_ctx.failed = 1;
             return rc;
         }
     }
@@ -764,7 +771,7 @@ static inline int g4liro_ensure_installed_locked(void)
             ZVP_COLOR_VMA_TO_PA(g_zvp_stock_live_slot_vas[i]), hdr.live_thunks[hi]);
         if (rc != 0) {
             (void)g4liro_restore_stock_vtables_locked();
-            g_g4liro_ctx.failed = 1;
+            if (!verified_before) g_g4liro_ctx.failed = 1;
             return rc;
         }
     }
@@ -1135,12 +1142,23 @@ static inline int g4liro_apply_look_locked(
         return 0;
     }
 
+    /* If a WBI wake occurred since last apply, force reinstall even if 0x4074
+     * arrives before the first drawFramebuffer tick. */
+    uint32_t cur_wake_epoch = __atomic_load_n(&g4liro_wake_epoch, __ATOMIC_ACQUIRE);
+    int wake_dirty = (cur_wake_epoch != g_g4liro_ctx.last_applied_wake_epoch) ? 1 : 0;
+    if (wake_dirty) {
+        g_g4liro_ctx.installed = 0;
+        if (g_g4liro_ctx.install_count > 0u) {
+            g_g4liro_ctx.failed = 0;
+        }
+    }
+
     int rc = g4liro_ensure_installed_locked();
     if (rc != 0) {
         return rc;
     }
 
-    if (g_g4liro_ctx.last_valid && g_g4liro_ctx.last_mode_active == 1 &&
+    if (!wake_dirty && g_g4liro_ctx.last_valid && g_g4liro_ctx.last_mode_active == 1 &&
         g_g4liro_ctx.last_wire == g5_look_wire &&
         g_g4liro_ctx.last_preset_rev == g_g4liro_ctx.preset_revision &&
         memcmp(&g_g4liro_ctx.last_adj, &adj, sizeof(adj)) == 0) {
@@ -1182,6 +1200,7 @@ static inline int g4liro_apply_look_locked(
     g_g4liro_ctx.last_wire = g5_look_wire;
     g_g4liro_ctx.last_adj = adj;
     g_g4liro_ctx.last_preset_rev = g_g4liro_ctx.preset_revision;
+    g_g4liro_ctx.last_applied_wake_epoch = cur_wake_epoch;
     g_g4liro_ctx.apply_count++;
     logf_("G4LIRO: apply #%u reason=%s look=%s(0x%02x) bank=%u gen=%u ch=0x%x flg=0x%x sliders=[c=%d h=%d s=%d f=%d sat=%d]",
           g_g4liro_ctx.apply_count, reason ? reason : "?",
@@ -1287,7 +1306,8 @@ static uint32_t g4liro_resume_pending;
 
 static inline void g4liro_request_resume(void)
 {
-    /* 保留有限重试预算，避免首帧后端未就绪或 SHM 读失败时直接吞掉唤醒重放请求 */
+    /* 递增 wake_epoch 阻断 0x4074 抢跑缓存短路，并保留有限重试预算 */
+    (void)__atomic_add_fetch(&g4liro_wake_epoch, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&g4liro_resume_pending, 16u, __ATOMIC_RELEASE);
 }
 
@@ -1311,6 +1331,9 @@ static inline int g4liro_poll_frame_tick(uint32_t frame_cnt, uint8_t want_yap_gr
      * 因此只要收到 resume，必须无条件清零 installed，强制后续重装 RT-OS 钩子。 */
     if (resume != 0u) {
         g_g4liro_ctx.installed = 0;
+        if (g_g4liro_ctx.install_count > 0u) {
+            g_g4liro_ctx.failed = 0;
+        }
     }
     if (!g_g4liro_ctx.last_valid || !g_g4liro_ctx.last_mode_active) {
         if (resume != 0u) {
@@ -1336,6 +1359,23 @@ static inline int g4liro_poll_frame_tick(uint32_t frame_cnt, uint8_t want_yap_gr
     }
     int lost = (hdr.magic != ZVP_COLOR_MAGIC ||
                 hdr.mode != ZVP_COLOR_MODE_ACTIVE || hdr.generation == 0u);
+    /* A late RT-OS restart can restore the dispatch tables without clearing
+     * Linux SHM. Sample one slot per table on each existing 128-frame tick.
+     * Only a known stock entry triggers replay; the installer still validates
+     * every slot before writing. A failed probe is not evidence of a reset. */
+    if (!lost && !resume && (!g_g4liro_ctx.failed || g_g4liro_ctx.install_count > 0u)) {
+        uint32_t tick = frame_cnt >> 7;
+        uint32_t a = tick % ZVP_COLOR_CAP_ACTIVE_SLOTS;
+        uint32_t b = tick % ZVP_COLOR_LIVE_ACTIVE_SLOTS;
+        uint32_t cap, live;
+        if (g4liro_phys_read32_locked(ZVP_COLOR_VMA_TO_PA(g_zvp_stock_cap_slot_vas[a]), &cap) == 0 &&
+            g4liro_phys_read32_locked(ZVP_COLOR_VMA_TO_PA(g_zvp_stock_live_slot_vas[b]), &live) == 0 &&
+            (cap == g_zvp_stock_cap_orig_fn[a] || live == g_zvp_stock_live_slot_orig_fn[b])) {
+            lost = 1;
+            if (g_g4liro_ctx.install_count > 0u) g_g4liro_ctx.failed = 0;
+            logf_("G4LIRO: stock dispatch after wake cap[%u]=%08x live[%u]=%08x", a, cap, b, live);
+        }
+    }
     if (lost || resume) {
         if (lost) g_g4liro_ctx.installed = 0;
         g_g4liro_ctx.cur_yap_grain = 0u;

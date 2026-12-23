@@ -71,6 +71,7 @@ typedef struct {
     int      hide_iem_nag;
     int      oobe_on_fresh_kv;
     int      ui60_touch_opt;
+    int      touch_fullscreen;
     int      yap_grain;
     int      wifi_5ghz_unlock;
     int      wake_orient_fix;
@@ -114,6 +115,7 @@ static g4astra_cfg_t   g4astra_cfg = {
     1,       /* hide_iem_nag */
     1,       /* oobe_on_fresh_kv */
     1,       /* ui60_touch_opt */
+    1,       /* touch_fullscreen */
     0,       /* yap_grain */
     1,       /* wifi_5ghz_unlock */
     1,       /* wake_orient_fix */
@@ -225,6 +227,7 @@ static inline void g4astra_cfg_set_defaults(g4astra_cfg_t *cfg)
     cfg->hide_iem_nag           = 1;
     cfg->oobe_on_fresh_kv       = 1;
     cfg->ui60_touch_opt         = 1;
+    cfg->touch_fullscreen       = 1;
     cfg->yap_grain              = 0;
     cfg->wifi_5ghz_unlock       = 1;
     cfg->wake_orient_fix        = 1;
@@ -426,6 +429,8 @@ static inline void g4astra_cfg_apply_kv(g4astra_cfg_t *cfg, const char *key, con
         cfg->hide_iem_nag = g4astra_parse_bool(val, cfg->hide_iem_nag);
     } else if (g4astra_ascii_strieq(key, "oobe_on_fresh_kv")) {
         cfg->oobe_on_fresh_kv = g4astra_parse_bool(val, cfg->oobe_on_fresh_kv);
+    } else if (g4astra_ascii_strieq(key, "touch_fullscreen")) {
+        cfg->touch_fullscreen = g4astra_parse_bool(val, cfg->touch_fullscreen);
     } else if (g4astra_ascii_strieq(key, "ui60_touch_opt")) {
         cfg->ui60_touch_opt = g4astra_parse_bool(val, cfg->ui60_touch_opt);
     } else if (g4astra_ascii_strieq(key, "yap_grain")) {
@@ -688,6 +693,8 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         "oobe_on_fresh_kv=%d\n"
         "# 1=Enable 60Hz UI PLL + static menu anti-freeze + single-tap touch responsiveness, 0=Stock UI cadence\n"
         "ui60_touch_opt=%d\n"
+        "# 1=Use the entire shooting touch area, 0=Keep native edge margins\n"
+        "touch_fullscreen=%d\n"
         "# Hardware YAP film grain level (0=Off, 1..5=Light..Strong; applied on real hardware)\n"
         "yap_grain=%d\n"
         "# 1=Unlock 5GHz Wi-Fi NVRAM + Band Menu + Gen5 ODL/BLE/NetService bridge, 0=2.4GHz only\n"
@@ -710,7 +717,7 @@ static inline int g4astra_cfg_write_template(const char *path, const g4astra_cfg
         c.unlock_emount, c.lens_comp_auto, c.model_wait_ms,
         c.allow_in_camera_format, c.creative_look_pp, c.creative_look_liro, c.anti_flicker,
         c.uvc_streaming, c.usb_spoof_zv1m2, c.ble_spoof_u0, c.bt_debug, c.hdmi_clean_output, c.hide_iem_nag,
-        c.oobe_on_fresh_kv, c.ui60_touch_opt, c.yap_grain, c.wifi_5ghz_unlock, c.wake_orient_fix,
+        c.oobe_on_fresh_kv, c.ui60_touch_opt, c.touch_fullscreen, c.yap_grain, c.wifi_5ghz_unlock, c.wake_orient_fix,
         c.battery_pct, c.lcd_cal_preset, c.lcd_cal_temp, c.verbose_diag);
     if (n <= 0 || (size_t)n >= sizeof(txt)) return -1;
     return g4astra_write_atomic_buf(path, txt, (size_t)n);
@@ -1246,6 +1253,15 @@ static inline void g4astra_cfg_set_oobe_on_fresh_kv(int enabled)
     pthread_mutex_lock(&g4astra_cfg_lock);
     g4astra_cfg.oobe_on_fresh_kv = enabled ? 1 : 0;
     pthread_mutex_unlock(&g4astra_cfg_lock);
+}
+
+static inline int g4astra_cfg_get_touch_fullscreen(void)
+{
+    if (g4astra_is_safe_mode()) return 0;
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    int v = g4astra_cfg.touch_fullscreen;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
+    return v;
 }
 
 static inline int g4astra_cfg_get_ui60_touch_opt(void)

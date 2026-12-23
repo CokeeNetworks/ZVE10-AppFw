@@ -458,6 +458,21 @@ static inline void init_bridge_sched(uintptr_t ob5_base)
     logf_("[G4SCHED] 原生硬件 GPU 调度模式就绪 (已解除 rm_wait 阻塞，由真实 drawFramebuffer 计数触发健康复位)");
 }
 
+/* get_enable_area returns inclusive x0,x1,y0,y1. Preserve touchpad partitions. */
+static inline int g4input_touch_fullscreen(int32_t *r, uint32_t area, int enabled)
+{
+    if (!enabled || !r || area != 0u ||
+        r[0] < 0 || r[1] >= 640 || r[2] < 0 || r[3] >= 480 ||
+        r[0] > r[1] || r[2] > r[3] ||
+        r[1] - r[0] + 1 < 480 || r[3] - r[2] + 1 < 360 ||
+        (r[0] == 0 && r[1] == 639 && r[2] == 0 && r[3] == 479))
+        return 0;
+    r[0] = r[2] = 0;
+    r[1] = 639;
+    r[3] = 479;
+    return 1;
+}
+
 typedef struct {
     uint32_t wake_count;
     uint32_t last_reason; /* 1=UI_READY, 2=WBI_WAKE */

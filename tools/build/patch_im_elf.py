@@ -3,7 +3,7 @@
 
 分析结论：
 四代系统开机通过 bootin.elf 启动 `/usr/bin/im.elf lazy-global &`。
-在 lazy-global 模式下，im.elf 的 THREAD_APP (0x9730) 在遍历第 138 项 (Barrier 8) 后，
+在 lazy-global 模式下，im.elf 的 THREAD_APP (入口 0x972c) 在遍历第 138 项 (Barrier 8) 后，
 通过 0xadac 检查命令行是否含 'a' 参数。因未传 'a'，0xadac 返回 0，导致 sl=0，
 直接跳过了第 139 项 (appFwBoot.so) 及后续项，五代 UI 引擎从未被调用，导致看门狗超时硬复位。
 

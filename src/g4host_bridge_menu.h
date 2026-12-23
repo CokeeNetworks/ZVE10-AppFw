@@ -1518,6 +1518,36 @@ static inline void g4menu_patch_menu_item_slot2(
         desc, opts, exp_nopt, sup_fn, nih_fn, 0, 1, out_par_patched, out_opt_patched);
 }
 
+/* The ND options have independent model flags. Recheck after menu rebuilds,
+ * even if the other E-mount descriptors were already patched. */
+static inline int g4menu_hide_nd(uintptr_t app_base)
+{
+    if (!app_base) return 0;
+    uint8_t *d = (uint8_t *)(app_base + 0x038aeb64u);
+    uint8_t *opts = (uint8_t *)(app_base + 0x0393fd50u);
+    if (*(const uint32_t *)d != 0x02008cf6u ||
+        *(const uint32_t *)(d + 0x38) != 3u ||
+        *(const uint32_t *)(d + 0x44) != 0x050fu) return 0;
+    int changed = 0;
+    if (d[G4MENU_DESC_OFF_MODEL_SLOT2] == 1u &&
+        g4menu_minss_unprot((uintptr_t)d + G4MENU_DESC_OFF_MODEL_SLOT2, 1u)) {
+        d[G4MENU_DESC_OFF_MODEL_SLOT2] = 0;
+        ++changed;
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        uint8_t *row = opts + 0x70u * i;
+        if (*(const uint32_t *)row != 0x05cfu + i ||
+            *(const uint32_t *)(row + 0x3c) != i ||
+            *(const uint32_t *)(row + 0x40) != 0x050fu) continue;
+        uint8_t *flag = row + G4MENU_OPT_OFF_MODEL_SLOT2;
+        if (*flag == 1u && g4menu_minss_unprot((uintptr_t)flag, 1u)) {
+            *flag = 0u;
+            ++changed;
+        }
+    }
+    return changed;
+}
+
 static inline int g4menu_patch_emount_and_flash_model_masks(uintptr_t app_base)
 {
     if (app_base == 0u) {
@@ -1539,20 +1569,6 @@ static inline int g4menu_patch_emount_and_flash_model_masks(uintptr_t app_base)
                                  G4MENU_APPFW_OFF_WIRELESS_FLASH_OPTS, 0x0000066fu, &par_cnt, &opt_cnt);
     g4menu_patch_menu_item_slot2(app_base, G4MENU_APPFW_OFF_RED_EYE_DESC, 0x02008e58u, 2u, 0x0524u,
                                  G4MENU_APPFW_OFF_RED_EYE_OPTS, 0x0000067cu, &par_cnt, &opt_cnt);
-
-    /* 隐藏 ZV-1M2 专属内置 ND 滤镜描述符本身 (0x038aeb64, setting_nd_filter=0x050f)，覆盖主菜单/Fn/自定义键 */
-    {
-        uint8_t *d_nd = (uint8_t *)(app_base + 0x038aeb64u);
-        uint32_t nd_uxc = 0u, nd_nid = 0u;
-        memcpy(&nd_uxc, d_nd + 0x00u, sizeof(nd_uxc));
-        memcpy(&nd_nid, d_nd + 0x44u, sizeof(nd_nid));
-        if (nd_uxc == 0x02008cf6u && nd_nid == 0x050fu &&
-            d_nd[G4MENU_DESC_OFF_MODEL_SLOT2] != 0u &&
-            g4menu_minss_unprot((uintptr_t)(d_nd + G4MENU_DESC_OFF_MODEL_SLOT2), 1u)) {
-            d_nd[G4MENU_DESC_OFF_MODEL_SLOT2] = 0u;
-            par_cnt++;
-        }
-    }
 
     if (par_cnt > 0 || opt_cnt > 0) {
         __atomic_store_n(&g4menu_emount_model_masks_patched, 1, __ATOMIC_RELEASE);
@@ -1635,10 +1651,12 @@ static inline int g4menu_patch_iso_opt_table_slot2(
         uint8_t *opt = opts + (size_t)i * stride;
         uint32_t val = 0u;
         memcpy(&val, opt + G4MENU_ISO_OPT_VAL_OFF, sizeof(val));
+        /* Only the mode-aware low ISO pass may enable still-only ISO 50/64/80. */
+        if (val == 2u || val == 3u || val == 4u) continue;
         int allow_high = (opt[G4MENU_OPT_OFF_MODEL_SLOT0] != 0u &&
                           val <= max_val &&
                           (val <= G4MENU_ISO_MAX_ENUM_UNLOCK || opt[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u] != 0u));
-        int allow_low_native = (val >= 4u && val <= 5u && opt[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u] != 0u);
+        int allow_low_native = (val == 5u && opt[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u] != 0u);
         if (opt[G4MENU_OPT_OFF_MODEL_SLOT2] == 0u && (allow_high || allow_low_native)) {
             opt[G4MENU_OPT_OFF_MODEL_SLOT2] = 1u;
             ++patched;
@@ -1647,22 +1665,22 @@ static inline int g4menu_patch_iso_opt_table_slot2(
     return patched;
 }
 
-/* Only the still P/A/S/M modes may expose extended ISO 50 (rows 2..3, val=2)
- * and ISO 64 (rows 4..5, val=3). Keep each row's native callback intact. */
+/* Only the still P/A/S/M modes may expose extended ISO 50 (rows 2..3, val=2),
+ * ISO 64 (rows 4..5, val=3) and ISO 80 (rows 6..7, val=4). Keep each row's native callback intact. */
 static inline int g4menu_sync_low_iso_rows(uint8_t *opts, uint32_t nopt, uint32_t first_id,
                                            uint32_t mode, int protect)
 {
     if (opts == NULL || nopt < 4u) {
         return 0;
     }
-    uint32_t hi = (nopt >= 6u) ? 5u : 3u;
+    uint32_t hi = (nopt >= 8u) ? 7u : ((nopt >= 6u) ? 5u : 3u);
     int changed = 0;
     for (uint32_t i = 2u; i <= hi; ++i) {
         uint8_t *row = opts + i * G4MENU_ISO_OPT_STRIDE;
         uint32_t id, val;
         memcpy(&id, row, sizeof(id));
         memcpy(&val, row + G4MENU_ISO_OPT_VAL_OFF, sizeof(val));
-        uint32_t exp_val = (i <= 3u) ? 2u : 3u;
+        uint32_t exp_val = (i <= 3u) ? 2u : ((i <= 5u) ? 3u : 4u);
         if (id != first_id + i || val != exp_val ||
             !row[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u]) continue;
         uint8_t *flag = row + G4MENU_OPT_OFF_MODEL_SLOT2;
@@ -2502,6 +2520,12 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
     }
 
     (void)g4menu_patch_shutter_type_modemask(app_base);
+    int nd_changes = g4menu_hide_nd(app_base);
+    if (nd_changes) {
+        static uint32_t nd_logs;
+        if (__sync_add_and_fetch(&nd_logs, 1u) <= 8u)
+            logf_("G4_MENU_ND: hidden flags=%d", nd_changes);
+    }
     (void)g4menu_patch_emount_and_flash_model_masks(app_base);
     (void)g4menu_patch_slow_shutter_ui_mask(app_base);
     (void)g4menu_patch_iso_ui_masks(app_base);
@@ -2556,18 +2580,10 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
     }
 }
 
-/* ZV-1M2 菜单“快门类型”(0x02cf014d): 仅用户显式选电子快门(val=2 或 BSS=1)时走静音全电子快门 */
-static inline uint8_t g4menu_eval_elec_shutter(uintptr_t app_base, uint8_t kv_val, int from_kv)
+/* 0x02cf014d: AUTO=0, MECHA=1, ELEC=2. Ignore donor BSS defaults. */
+static inline uint8_t g4menu_shutter_type(uint8_t kv_val, int from_kv)
 {
-    if (from_kv != 0) {
-        return (kv_val == 2u) ? 1u : 0u;
-    }
-    if (app_base != 0u &&
-        *(const volatile uint32_t *)(app_base + 0x07431618u) != 0u &&
-        *(const volatile uint32_t *)(app_base + 0x07435a2cu) == 1u) {
-        return 1u;
-    }
-    return 0u;
+    return from_kv && kv_val <= 2u ? kv_val : 0u;
 }
 
 #ifdef __cplusplus

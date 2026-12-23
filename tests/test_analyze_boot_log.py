@@ -54,6 +54,21 @@ def test_wbi_suspend_wake_and_stall_detection():
     assert "write_power_state_not_reached" in stall_names
 
 
+def test_wbi_write_power_state_orig_eff_warm_format():
+    lines = [
+        "[R00000005-200 +50.000] POWEROFF_STAGE: [1/4] 拦截 mpr::PowerOff (0x02b1bce4): kv_flush=0 + sync() 完成",
+        "[R00000005-200 +50.800] POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) ENTER orig_warm=0 eff_warm=1 im_factor=0x0 im_mode=0 bootmode=cold kv_flush=0 -> /sys/power/state='warm'",
+        "[R00000005-200 +65.800] POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) EXIT (唤醒返回或失败) -> rc=0 bootmode=warm",
+    ]
+    res = abl.analyze_lines(lines)
+    wbi = res["wbi"]
+    assert wbi["poweroff_triggered"] is True
+    assert wbi["write_power_state_reached"] is True
+    assert wbi["poweroff_total_ms"] == 800.0
+    assert wbi["sleep_to_wake_ms"] == 15000.0
+    assert wbi["stalls"] == []
+
+
 def test_sdf_tx_rx_pairing_errors_and_dmm():
     lines = [
         "[R00000002-154 +174.370] APPFW_SEQ: dmm alloc_core ERROR!(ret_code = 0xFFFFFFFD(-3) ",

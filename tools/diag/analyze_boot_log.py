@@ -42,7 +42,8 @@ RE_BOOT_BANNER = re.compile(r"====\s*appFwBoot\(g4host\)")
 RE_POWEROFF_MPR = re.compile(r"POWEROFF_STAGE:\s*(?:\[1/4\]\s*)?.*mpr::PowerOff")
 RE_POWEROFF_WRITE_ENTER = re.compile(
     r"POWEROFF_STAGE:\s*\[4/4\]\s*im\.elf::write_power_state\([^)]*\)\s*ENTER\s+"
-    r"is_warm=(?P<warm>\d+)\s+kv_flush=(?P<kv>\d+)\s*->\s*/sys/power/state='(?P<state>[^']*)'"
+    r"(?:is_warm=(?P<warm>\d+)|orig_warm=(?P<orig_warm>\d+)\s+eff_warm=(?P<eff_warm>\d+).*?)\s+"
+    r"kv_flush=(?P<kv>\d+)\s*->\s*/sys/power/state='(?P<state>[^']*)'"
 )
 RE_POWEROFF_WRITE_EXIT = re.compile(
     r"POWEROFF_STAGE:\s*\[4/4\]\s*im\.elf::write_power_state\([^)]*\)\s*EXIT.*->\s*rc=(?P<rc>-?\d+)"

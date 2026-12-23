@@ -1775,7 +1775,7 @@ static int g4media_wrap_mpr_init(const void *init_in_param)
     return rc;
 }
 
-#define G4MEDIA_MPR_TRACK_SLOTS 4u
+#define G4MEDIA_MPR_TRACK_SLOTS 16u
 
 typedef struct {
     uint32_t op_id;
@@ -1839,37 +1839,33 @@ static inline void g4media_mpr_inflight_enter(uint32_t op_id, long tid, uint64_t
             break;
         }
     }
-    if (dst < 0) dst = 0;
+    if (dst < 0) {
+        /* Keep the oldest pending call visible during a playback stall. */
+        pthread_mutex_unlock(&g4media_mpr_inflight_mu);
+        return;
+    }
     g4media_mpr_inflight_slots[dst].op_id = op_id;
     g4media_mpr_inflight_slots[dst].tid = tid;
     g4media_mpr_inflight_slots[dst].since_ms = now_ms;
     pthread_mutex_unlock(&g4media_mpr_inflight_mu);
 }
 
+static inline void g4media_mpr_inflight_exit_tid(uint32_t op_id, long tid)
+{
+    pthread_mutex_lock(&g4media_mpr_inflight_mu);
+    g4media_mpr_inflight_slot_t *latest = NULL;
+    for (unsigned i = 0; i < G4MEDIA_MPR_TRACK_SLOTS; ++i) {
+        g4media_mpr_inflight_slot_t *s = &g4media_mpr_inflight_slots[i];
+        if (s->op_id == op_id && s->tid == tid && (!latest || latest->since_ms <= s->since_ms))
+            latest = s;
+    }
+    if (latest) memset(latest, 0, sizeof(*latest));
+    pthread_mutex_unlock(&g4media_mpr_inflight_mu);
+}
+
 static inline void g4media_mpr_inflight_exit(uint32_t op_id)
 {
-    long tid = g4media_mpr_cur_tid();
-    pthread_mutex_lock(&g4media_mpr_inflight_mu);
-    int found = -1;
-    for (unsigned i = 0u; i < G4MEDIA_MPR_TRACK_SLOTS; i++) {
-        if (g4media_mpr_inflight_slots[i].op_id == op_id &&
-            g4media_mpr_inflight_slots[i].tid == tid) {
-            found = (int)i;
-            break;
-        }
-    }
-    if (found < 0) {
-        for (unsigned i = 0u; i < G4MEDIA_MPR_TRACK_SLOTS; i++) {
-            if (g4media_mpr_inflight_slots[i].op_id == op_id) {
-                found = (int)i;
-                break;
-            }
-        }
-    }
-    if (found >= 0) {
-        memset(&g4media_mpr_inflight_slots[found], 0, sizeof(g4media_mpr_inflight_slots[found]));
-    }
-    pthread_mutex_unlock(&g4media_mpr_inflight_mu);
+    g4media_mpr_inflight_exit_tid(op_id, g4media_mpr_cur_tid());
 }
 
 static inline void g4media_mpr_inflight_snapshot(uint32_t *out_op, long *out_tid, uint64_t *out_since_ms)
@@ -2291,18 +2287,43 @@ static int g4media_wrap_mpr_exit_rec(const void *in_param)
     return 0;
 }
 
+/* Best-effort diagnostic only. A full press can reach several input slots.
+ * Consume it once and never attribute an entire burst to one press. */
+static uint64_t g4media_last_s2_ms;
+static inline void g4media_note_s2(uint64_t now)
+{
+    uint64_t old = __atomic_load_n(&g4media_last_s2_ms, __ATOMIC_RELAXED);
+    if (now && (!old || (now > old && now - old > 10u)))
+        (void)__atomic_compare_exchange_n(&g4media_last_s2_ms, &old, now, 0,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+static inline int g4media_take_s2_age(uint64_t now)
+{
+    uint64_t start = __atomic_load_n(&g4media_last_s2_ms, __ATOMIC_RELAXED);
+    if (!start || now < start || !__atomic_compare_exchange_n(&g4media_last_s2_ms, &start, 0,
+            0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return -1;
+    return now - start <= 5000u ? (int)(now - start) : -1;
+}
+
 static int g4media_wrap_mpr_record_still(const void *in_param, void *out_param)
 {
+    int s2_age = g4media_take_s2_age(g4media_mpr_mono_ms());
     const uint8_t *p = (const uint8_t *)in_param;
-    logf_("G4_MEDIA_STILL: RecordStill ENTER(p0..3=[0x%x 0x%x 0x%x 0x%x])",
+    logf_("G4_MEDIA_STILL: RecordStill ENTER(p0..3=[0x%x 0x%x 0x%x 0x%x] raw0=0x%x raw1=0x%x meta=0x%x)",
           p ? g4media_rd32(p + 0x00u) : 0u, p ? g4media_rd32(p + 0x04u) : 0u,
-          p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u);
+          p ? g4media_rd32(p + 0x08u) : 0u, p ? g4media_rd32(p + 0x0cu) : 0u,
+          p ? g4media_rd32(p + 0x10u) : 0u, p ? g4media_rd32(p + 0x14u) : 0u,
+          p ? g4media_rd32(p + 0x20u) : 0u);
     g4media_mpr_inflight_enter(5u, g4media_mpr_cur_tid(), g4media_mpr_mono_ms());
+    uint64_t begin = g4media_mpr_mono_ms();
     int rc = g4media_orig_mpr_record_still ? g4media_orig_mpr_record_still(in_param, out_param) : -1;
+    uint64_t end = g4media_mpr_mono_ms();
     g4media_mpr_inflight_exit(5u);
     const uint8_t *op = (const uint8_t *)out_param;
-    logf_("G4_MEDIA_STILL: RecordStill EXIT -> rc=%d out0=0x%x",
-          rc, op ? g4media_rd32(op + 0x00u) : 0u);
+    logf_("G4_MEDIA_STILL: RecordStill EXIT -> rc=%d out0=0x%x s2_age_ms=%d call_ms=%d",
+          rc, op ? g4media_rd32(op + 0x00u) : 0u, s2_age,
+          begin && end >= begin ? (int)(end - begin) : -1);
     return rc;
 }
 
@@ -2955,6 +2976,67 @@ static uint32_t g4media_hook_dcf_remain_folders(const void *slot_mask_arr, uint3
     return g4media_orig_dcf_remain_folders ? g4media_orig_dcf_remain_folders(slot_mask_arr, mode, out_arr) : 0u;
 }
 
+static inline int g4media_is_objshim_ptr(const void *ptr)
+{
+    if (ptr == NULL) {
+        return 0;
+    }
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    return (dladdr(ptr, &dli) != 0 && dli.dli_fname != NULL &&
+            strstr(dli.dli_fname, "libObjShim") != NULL) ? 1 : 0;
+}
+
+/* 纯判定辅助：严格过滤 libObjShim 空桩与自身 wrapper，防止任何 mpr::* 静默返回 0 或递归 */
+static inline void *g4media_select_safe_mpr_sym(
+    void *mp5_sym,
+    void *def_sym, int def_is_shim,
+    void *fallback_sym, int fallback_is_shim,
+    const void *wrap_fn)
+{
+    if (mp5_sym != NULL && mp5_sym != wrap_fn) {
+        return mp5_sym;
+    }
+    if (def_sym != NULL && def_sym != wrap_fn && !def_is_shim) {
+        return def_sym;
+    }
+    if (fallback_sym != NULL && fallback_sym != wrap_fn && !fallback_is_shim) {
+        return fallback_sym;
+    }
+    return NULL;
+}
+
+static inline void *g4media_resolve_mp5_sym(
+    void *h_mp5, uintptr_t app_base, uintptr_t app_got_off,
+    uintptr_t mp5_base, uintptr_t mp5_sym_off,
+    const char *sym_name, const void *wrap_fn)
+{
+    void *mp5_sym = (h_mp5 != NULL && sym_name != NULL) ? dlsym(h_mp5, sym_name) : NULL;
+    if (mp5_sym != NULL && mp5_sym != wrap_fn && !g4media_is_objshim_ptr(mp5_sym)) {
+        return mp5_sym;
+    }
+    void *def_sym = (sym_name != NULL) ? dlsym(RTLD_DEFAULT, sym_name) : NULL;
+    int def_is_shim = g4media_is_objshim_ptr(def_sym);
+    if (def_is_shim) {
+        logf_("G4_MEDIA_WARN: %s 在 RTLD_DEFAULT 落入 libObjShim (%p)，拒绝空桩并回退",
+              sym_name, def_sym);
+    }
+    void *fb_sym = NULL;
+    if (mp5_base != 0u && mp5_sym_off != 0u) {
+        fb_sym = (void *)(mp5_base + mp5_sym_off);
+    } else if (app_base != 0u && app_got_off != 0u && g4media_custom_got_hook_cb == NULL) {
+        fb_sym = *(void **)(app_base + app_got_off);
+    }
+    int fb_is_shim = g4media_is_objshim_ptr(fb_sym);
+    if (fb_is_shim) {
+        logf_("G4_MEDIA_ERR: %s 回退目标仍落入 libObjShim (%p)，拒绝绑定空桩",
+              sym_name ? sym_name : "?", fb_sym);
+    }
+    return g4media_select_safe_mpr_sym(
+        (mp5_sym != NULL && !g4media_is_objshim_ptr(mp5_sym)) ? mp5_sym : NULL,
+        def_sym, def_is_shim, fb_sym, fb_is_shim, wrap_fn);
+}
+
 /**
  * @brief 为 appFw.so / libmp5.so / libOb5.so 统一挂载 C-API Fsys_* GOT 适配、mpr 探针与 DMM/DCF 修复
  */
@@ -3032,24 +3114,33 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
                                   sizeof(app_fsys_tbl) / sizeof(app_fsys_tbl[0]));
     }
 
-    /* 安装 libmp5.so SetIssueEvent/GetMovieRecParam 与 appFw -> libmp5 mpr::* 包装，先解析 SetIssueEvent 再挂钩 EnterRec/ExitRec */
+    /* 安装 libmp5.so SetIssueEvent/GetMovieRecParam 与 appFw -> libmp5 mpr::* 包装，严格优先从 libmp5.so 解析防止落入 libObjShim.S 空桩 */
+    void *h_mp5 = NULL;
     if (mp5_base) {
+        h_mp5 = dlopen("libmp5.so", RTLD_NOLOAD | RTLD_LAZY);
+        if (!h_mp5) {
+            Dl_info dli;
+            memset(&dli, 0, sizeof(dli));
+            if (dladdr((const void *)mp5_base, &dli) && dli.dli_fname) {
+                h_mp5 = dlopen(dli.dli_fname, RTLD_NOLOAD | RTLD_LAZY);
+            }
+        }
         if (!g4media_orig_mpr_set_issue_event) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr13SetIssueEventENS_5EVTIDEPvj");
-            g4media_orig_mpr_set_issue_event = sym ? (g4media_mpr_set_issue_event_fn_t)sym
-                                                   : (g4media_mpr_set_issue_event_fn_t)(mp5_base + 0x000c05e1u);
+            g4media_orig_mpr_set_issue_event = (g4media_mpr_set_issue_event_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, 0u, 0u, mp5_base, 0x000c05e1u,
+                "_ZN3mpr13SetIssueEventENS_5EVTIDEPvj", (const void *)g4media_wrap_mpr_set_issue_event);
         }
         if (!g4media_orig_mpr_get_movie_rec_param) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr16GetMovieRecParamEPNS_13movieRecParamE");
-            g4media_orig_mpr_get_movie_rec_param = sym ? (g4media_mpr_get_movie_rec_param_fn_t)sym
-                                                       : (g4media_mpr_get_movie_rec_param_fn_t)(mp5_base + 0x000ea501u);
+            g4media_orig_mpr_get_movie_rec_param = (g4media_mpr_get_movie_rec_param_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, 0u, 0u, mp5_base, 0x000ea501u,
+                "_ZN3mpr16GetMovieRecParamEPNS_13movieRecParamE", (const void *)g4media_wrap_mpr_get_movie_rec_param);
         }
         g4media_apply_got_slot(mp5_base, 0x002845dcu, (void *)g4media_wrap_mpr_set_issue_event, "libmp5.so GOT[mpr::SetIssueEvent]");
         g4media_apply_got_slot(mp5_base, 0x00286128u, (void *)g4media_wrap_mpr_get_movie_rec_param, "libmp5.so GOT[mpr::GetMovieRecParam]");
         if (!g4media_orig_send_msg_to_avbbc) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr5Codec14SendMsgToAvbbcEP10PayloadMprP12PayloadCodec");
-            g4media_orig_send_msg_to_avbbc = sym ? (g4media_send_msg_to_avbbc_fn_t)sym
-                                                 : (g4media_send_msg_to_avbbc_fn_t)(mp5_base + 0x0021367du);
+            g4media_orig_send_msg_to_avbbc = (g4media_send_msg_to_avbbc_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, 0u, 0u, mp5_base, 0x0021367du,
+                "_ZN3mpr5Codec14SendMsgToAvbbcEP10PayloadMprP12PayloadCodec", (const void *)g4media_wrap_codec_send_msg_to_avbbc);
         }
         g4media_apply_got_slot(mp5_base, 0x00285be0u, (void *)g4media_wrap_codec_send_msg_to_avbbc, "libmp5.so GOT[Codec::SendMsgToAvbbc]");
         if (g4media_custom_got_hook_cb == NULL) {
@@ -3062,24 +3153,25 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
             }
         }
         if (!g4media_orig_mpr_notify_movie_rec_err) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr19NotifyMovieRecErrorEjj");
-            g4media_orig_mpr_notify_movie_rec_err = sym ? (g4media_mpr_notify_movie_rec_err_fn_t)sym
-                                                        : (g4media_mpr_notify_movie_rec_err_fn_t)(mp5_base + 0x000df8f1u);
+            g4media_orig_mpr_notify_movie_rec_err = (g4media_mpr_notify_movie_rec_err_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, 0u, 0u, mp5_base, 0x000df8f1u,
+                "_ZN3mpr19NotifyMovieRecErrorEjj", (const void *)g4media_wrap_mpr_notify_movie_rec_err);
         }
         if (!g4media_orig_mpr_movie_writer_cb) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr27CallbackPointForMovieWriterEjjiPvjS0_");
-            g4media_orig_mpr_movie_writer_cb = sym ? (g4media_mpr_movie_writer_cb_fn_t)sym
-                                                   : (g4media_mpr_movie_writer_cb_fn_t)(mp5_base + 0x000dfb75u);
+            g4media_orig_mpr_movie_writer_cb = (g4media_mpr_movie_writer_cb_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, 0u, 0u, mp5_base, 0x000dfb75u,
+                "_ZN3mpr27CallbackPointForMovieWriterEjjiPvjS0_", (const void *)g4media_wrap_mpr_movie_writer_cb);
         }
         if (!g4media_orig_xdmac_transfer) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr8XdmacLib8TransferEv");
-            g4media_orig_xdmac_transfer = sym ? (g4media_xdmac_transfer_fn_t)sym
-                                              : (g4media_xdmac_transfer_fn_t)(mp5_base + 0x00236efdu);
+            g4media_orig_xdmac_transfer = (g4media_xdmac_transfer_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, 0u, 0u, mp5_base, 0x00236efdu,
+                "_ZN3mpr8XdmacLib8TransferEv", (const void *)g4media_wrap_xdmac_transfer);
         }
         if (!g4media_orig_codec_get_audio_info_read_list) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr5Codec20GetAudioInfoReadListEjjPSt6vectorINS_16AudioEncodeTable9AudioInfoESaIS3_EEb");
-            g4media_orig_codec_get_audio_info_read_list = sym ? (g4media_codec_get_audio_info_read_list_fn_t)sym
-                                                              : (g4media_codec_get_audio_info_read_list_fn_t)(mp5_base + G4MEDIA_MP5_SYM_GET_AUDIO_INFO_READ_LIST);
+            g4media_orig_codec_get_audio_info_read_list = (g4media_codec_get_audio_info_read_list_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, 0u, 0u, mp5_base, G4MEDIA_MP5_SYM_GET_AUDIO_INFO_READ_LIST,
+                "_ZN3mpr5Codec20GetAudioInfoReadListEjjPSt6vectorINS_16AudioEncodeTable9AudioInfoESaIS3_EEb",
+                (const void *)g4media_wrap_codec_get_audio_info_read_list);
         }
         g4media_apply_got_slot(mp5_base, 0x00287894u, (void *)g4media_wrap_mpr_notify_movie_rec_err, "libmp5.so GOT[mpr::NotifyMovieRecError]");
         g4media_apply_got_slot(mp5_base, 0x00287830u, (void *)g4media_wrap_mpr_movie_writer_cb, "libmp5.so GOT[mpr::CallbackPointForMovieWriter]");
@@ -3088,55 +3180,51 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
     }
     if (app_base && mp5_base) {
         if (!g4media_orig_mpr_init) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr4InitERKNS_11initInParamE");
-            g4media_orig_mpr_init = sym ? (g4media_mpr_init_fn_t)sym
-                                        : (g4media_mpr_init_fn_t)(mp5_base + 0x000c1dbdu);
+            g4media_orig_mpr_init = (g4media_mpr_init_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b15cu, mp5_base, 0x000c1dbdu,
+                "_ZN3mpr4InitERKNS_11initInParamE", (const void *)g4media_wrap_mpr_init);
         }
         if (!g4media_orig_mpr_load) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr4LoadERKNS_11loadInParamE");
-            g4media_orig_mpr_load = sym ? (g4media_mpr_load_fn_t)sym
-                                        : (g4media_mpr_load_fn_t)(mp5_base + 0x000c71b9u);
+            g4media_orig_mpr_load = (g4media_mpr_load_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b428u, mp5_base, 0x000c71b9u,
+                "_ZN3mpr4LoadERKNS_11loadInParamE", (const void *)g4media_wrap_mpr_load);
         }
         if (!g4media_orig_mpr_get_movie_remain) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr14GetMovieRemainERKNS_21getMovieRemainInParamEPNS_22getMovieRemainOutParamE");
-            g4media_orig_mpr_get_movie_remain = sym ? (g4media_mpr_get_movie_remain_fn_t)sym
-                                                    : (g4media_mpr_get_movie_remain_fn_t)(mp5_base + 0x000dcb61u);
+            g4media_orig_mpr_get_movie_remain = (g4media_mpr_get_movie_remain_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b63cu, mp5_base, 0x000dcb61u,
+                "_ZN3mpr14GetMovieRemainERKNS_21getMovieRemainInParamEPNS_22getMovieRemainOutParamE",
+                (const void *)g4media_wrap_mpr_get_movie_remain);
         }
         if (!g4media_orig_mpr_set_movie_rec_param) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr16SetMovieRecParamERKNS_13movieRecParamE");
-            g4media_orig_mpr_set_movie_rec_param = sym ? (g4media_mpr_set_movie_rec_param_fn_t)sym
-                                                       : (g4media_mpr_set_movie_rec_param_fn_t)(mp5_base + 0x000eb111u);
+            g4media_orig_mpr_set_movie_rec_param = (g4media_mpr_set_movie_rec_param_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b654u, mp5_base, 0x000eb111u,
+                "_ZN3mpr16SetMovieRecParamERKNS_13movieRecParamE", (const void *)g4media_wrap_mpr_set_movie_rec_param);
         }
         if (!g4media_orig_mpr_set_playback_param) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr16SetPlaybackParamERKNS_13playbackParamE");
-            g4media_orig_mpr_set_playback_param = sym ? (g4media_mpr_set_playback_param_fn_t)sym
-                                                      : (g4media_mpr_set_playback_param_fn_t)(mp5_base + 0x000eb0a9u);
+            g4media_orig_mpr_set_playback_param = (g4media_mpr_set_playback_param_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b0ccu, mp5_base, 0x000eb0a9u,
+                "_ZN3mpr16SetPlaybackParamERKNS_13playbackParamE", (const void *)g4media_wrap_mpr_set_playback_param);
         }
         if (!g4media_orig_mpr_enter_rec) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr8EnterRecERKNS_15enterRecInParamE");
-            if (!sym && g4media_custom_got_hook_cb == NULL) {
-                sym = *(void **)(app_base + 0x0377b34cu);
-            }
-            g4media_orig_mpr_enter_rec = (g4media_mpr_enter_rec_fn_t)sym;
+            g4media_orig_mpr_enter_rec = (g4media_mpr_enter_rec_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b34cu, 0u, 0u,
+                "_ZN3mpr8EnterRecERKNS_15enterRecInParamE", (const void *)g4media_wrap_mpr_enter_rec);
         }
         if (!g4media_orig_mpr_exit_rec) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr7ExitRecERKNS_14exitRecInParamE");
-            if (!sym && g4media_custom_got_hook_cb == NULL) {
-                sym = *(void **)(app_base + 0x0377b394u);
-            }
-            g4media_orig_mpr_exit_rec = (g4media_mpr_exit_rec_fn_t)sym;
+            g4media_orig_mpr_exit_rec = (g4media_mpr_exit_rec_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b394u, 0u, 0u,
+                "_ZN3mpr7ExitRecERKNS_14exitRecInParamE", (const void *)g4media_wrap_mpr_exit_rec);
         }
         if (!g4media_orig_mpr_record_still) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr11RecordStillERKNS_18recordStillInParamEPNS_19recordStillOutParamE");
-            if (!sym && g4media_custom_got_hook_cb == NULL) {
-                sym = *(void **)(app_base + 0x0377b2ecu);
-            }
-            g4media_orig_mpr_record_still = (g4media_mpr_record_still_fn_t)sym;
+            g4media_orig_mpr_record_still = (g4media_mpr_record_still_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b2ecu, 0u, 0u,
+                "_ZN3mpr11RecordStillERKNS_18recordStillInParamEPNS_19recordStillOutParamE",
+                (const void *)g4media_wrap_mpr_record_still);
         }
         if (!g4media_orig_mpr_get_movie_rec_status_internal) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr25GetMovieRecStatusInternalEPNS_25getMovieRecStatusOutParamE");
-            g4media_orig_mpr_get_movie_rec_status_internal = sym ? (g4media_mpr_get_movie_rec_status_internal_fn_t)sym
-                                                                 : (g4media_mpr_get_movie_rec_status_internal_fn_t)(mp5_base + 0x000eb791u);
+            g4media_orig_mpr_get_movie_rec_status_internal = (g4media_mpr_get_movie_rec_status_internal_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, 0u, 0u, mp5_base, 0x000eb791u,
+                "_ZN3mpr25GetMovieRecStatusInternalEPNS_25getMovieRecStatusOutParamE", NULL);
         }
         g4media_apply_got_slot(app_base, 0x0377b15cu, (void *)g4media_wrap_mpr_init, "appFw.so GOT[mpr::Init]");
         g4media_apply_got_slot(app_base, 0x0377b428u, (void *)g4media_wrap_mpr_load, "appFw.so GOT[mpr::Load]");
@@ -3147,59 +3235,50 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
         g4media_apply_got_slot(app_base, 0x0377b394u, (void *)g4media_wrap_mpr_exit_rec, "appFw.so GOT[mpr::ExitRec]");
         g4media_apply_got_slot(app_base, 0x0377b2ecu, (void *)g4media_wrap_mpr_record_still, "appFw.so GOT[mpr::RecordStill]");
         if (!g4media_orig_mpr_pb_start) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr7PbStartERKNS_14pbStartInParamE");
-            g4media_orig_mpr_pb_start = sym ? (g4media_mpr_in_only_fn_t)sym
-                                            : (g4media_mpr_in_only_fn_t)(mp5_base + 0x000cd701u);
+            g4media_orig_mpr_pb_start = (g4media_mpr_in_only_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b3bcu, mp5_base, 0x000cd701u,
+                "_ZN3mpr7PbStartERKNS_14pbStartInParamE", (const void *)g4media_wrap_mpr_pb_start);
         }
         if (!g4media_orig_mpr_pb_stop) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr6PbStopERKNS_13pbStopInParamE");
-            g4media_orig_mpr_pb_stop = sym ? (g4media_mpr_in_only_fn_t)sym
-                                           : (g4media_mpr_in_only_fn_t)(mp5_base + 0x000cd5bdu);
+            g4media_orig_mpr_pb_stop = (g4media_mpr_in_only_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377af70u, mp5_base, 0x000cd5bdu,
+                "_ZN3mpr6PbStopERKNS_13pbStopInParamE", (const void *)g4media_wrap_mpr_pb_stop);
         }
         if (!g4media_orig_mpr_audio_dec_start) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr13AudioDecStartERKNS_20audioDecStartInParamE");
-            g4media_orig_mpr_audio_dec_start = sym ? (g4media_mpr_in_only_fn_t)sym
-                                                   : (g4media_mpr_in_only_fn_t)(mp5_base + 0x000b7879u);
+            g4media_orig_mpr_audio_dec_start = (g4media_mpr_in_only_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b2b8u, mp5_base, 0x000b7879u,
+                "_ZN3mpr13AudioDecStartERKNS_20audioDecStartInParamE", (const void *)g4media_wrap_mpr_audio_dec_start);
         }
         if (!g4media_orig_mpr_audio_dec_stop) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr12AudioDecStopERKNS_19audioDecStopInParamE");
-            g4media_orig_mpr_audio_dec_stop = sym ? (g4media_mpr_in_only_fn_t)sym
-                                                  : (g4media_mpr_in_only_fn_t)(mp5_base + 0x000b7809u);
+            g4media_orig_mpr_audio_dec_stop = (g4media_mpr_in_only_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b160u, mp5_base, 0x000b7809u,
+                "_ZN3mpr12AudioDecStopERKNS_19audioDecStopInParamE", (const void *)g4media_wrap_mpr_audio_dec_stop);
         }
         if (!g4media_orig_mpr_prepare_rec_start) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr15PrepareRecStartERKNS_22prepareRecStartInParamEPNS_23prepareRecStartOutParamE");
-            if (!sym && g4media_custom_got_hook_cb == NULL) {
-                sym = *(void **)(app_base + 0x0377b4f8u);
-            }
-            g4media_orig_mpr_prepare_rec_start = (g4media_mpr_record_still_fn_t)sym;
+            g4media_orig_mpr_prepare_rec_start = (g4media_mpr_record_still_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b4f8u, 0u, 0u,
+                "_ZN3mpr15PrepareRecStartERKNS_22prepareRecStartInParamEPNS_23prepareRecStartOutParamE",
+                (const void *)g4media_wrap_mpr_prepare_rec_start);
         }
         if (!g4media_orig_mpr_rec_start) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr8RecStartERKNS_15recStartInParamE");
-            if (!sym && g4media_custom_got_hook_cb == NULL) {
-                sym = *(void **)(app_base + 0x0377b598u);
-            }
-            g4media_orig_mpr_rec_start = (g4media_mpr_in_only_fn_t)sym;
+            g4media_orig_mpr_rec_start = (g4media_mpr_in_only_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b598u, 0u, 0u,
+                "_ZN3mpr8RecStartERKNS_15recStartInParamE", (const void *)g4media_wrap_mpr_rec_start);
         }
         if (!g4media_orig_mpr_rec_stop) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr7RecStopERKNS_14recStopInParamE");
-            if (!sym && g4media_custom_got_hook_cb == NULL) {
-                sym = *(void **)(app_base + 0x0377b0a0u);
-            }
-            g4media_orig_mpr_rec_stop = (g4media_mpr_in_only_fn_t)sym;
+            g4media_orig_mpr_rec_stop = (g4media_mpr_in_only_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b0a0u, 0u, 0u,
+                "_ZN3mpr7RecStopERKNS_14recStopInParamE", (const void *)g4media_wrap_mpr_rec_stop);
         }
         if (!g4media_orig_mpr_pb_pause) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr7PbPauseERKNS_14pbPauseInParamE");
-            if (!sym && g4media_custom_got_hook_cb == NULL) {
-                sym = *(void **)(app_base + 0x0377b3ccu);
-            }
-            g4media_orig_mpr_pb_pause = (g4media_mpr_in_only_fn_t)sym;
+            g4media_orig_mpr_pb_pause = (g4media_mpr_in_only_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b3ccu, 0u, 0u,
+                "_ZN3mpr7PbPauseERKNS_14pbPauseInParamE", (const void *)g4media_wrap_mpr_pb_pause);
         }
         if (!g4media_orig_mpr_pb_pause_release) {
-            void *sym = dlsym(RTLD_DEFAULT, "_ZN3mpr14PbPauseReleaseERKNS_21pbPauseReleaseInParamE");
-            if (!sym && g4media_custom_got_hook_cb == NULL) {
-                sym = *(void **)(app_base + 0x0377b1e8u);
-            }
-            g4media_orig_mpr_pb_pause_release = (g4media_mpr_in_only_fn_t)sym;
+            g4media_orig_mpr_pb_pause_release = (g4media_mpr_in_only_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b1e8u, 0u, 0u,
+                "_ZN3mpr14PbPauseReleaseERKNS_21pbPauseReleaseInParamE", (const void *)g4media_wrap_mpr_pb_pause_release);
         }
         g4media_apply_got_slot(app_base, 0x0377b3bcu, (void *)g4media_wrap_mpr_pb_start, "appFw.so GOT[mpr::PbStart]");
         g4media_apply_got_slot(app_base, 0x0377af70u, (void *)g4media_wrap_mpr_pb_stop, "appFw.so GOT[mpr::PbStop]");
@@ -3212,14 +3291,6 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
         g4media_apply_got_slot(app_base, 0x0377b1e8u, (void *)g4media_wrap_mpr_pb_pause_release, "appFw.so GOT[mpr::PbPauseRelease]");
 
         /* 媒体管理闭环与 ShotMark (F2): 严格从 libmp5.so 解析真实导出，禁止回落至 libObjShim.S 空桩或四代符号 */
-        void *h_mp5 = dlopen("libmp5.so", RTLD_NOLOAD | RTLD_LAZY);
-        if (!h_mp5) {
-            Dl_info dli;
-            memset(&dli, 0, sizeof(dli));
-            if (dladdr((const void *)mp5_base, &dli) && dli.dli_fname) {
-                h_mp5 = dlopen(dli.dli_fname, RTLD_NOLOAD | RTLD_LAZY);
-            }
-        }
         if (h_mp5) {
             if (!g4media_orig_mpr_set_essence_mark_in_rec) {
                 g4media_orig_mpr_set_essence_mark_in_rec = (g4media_mpr_in_only_fn_t)dlsym(
@@ -3247,7 +3318,6 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
             if (!g4media_orig_mpr_flush_db) {
                 g4media_orig_mpr_flush_db = (g4media_mpr_flush_db_fn_t)dlsym(h_mp5, "_ZN3mpr4file7flushDBEj");
             }
-            dlclose(h_mp5);
         }
         if (g4media_orig_mpr_set_essence_mark_in_rec || g4media_custom_got_hook_cb) {
             g4media_apply_got_slot(app_base, 0x0377affcu, (void *)g4media_wrap_mpr_set_essence_mark_in_rec, "appFw.so GOT[mpr::SetEssenceMarkInRec]");
@@ -3273,6 +3343,9 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
         if (g4media_orig_mpr_flush_db || g4media_custom_got_hook_cb) {
             g4media_apply_got_slot(app_base, 0x0377ac7cu, (void *)g4media_wrap_mpr_flush_db, "appFw.so GOT[mpr::file::flushDB]");
         }
+    }
+    if (h_mp5) {
+        dlclose(h_mp5);
     }
 
     if (mp5_base && g4media_custom_got_hook_cb == NULL) {

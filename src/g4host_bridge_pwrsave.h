@@ -98,7 +98,21 @@ static volatile uint32_t       g4pwr_cond_heal_cnt     = 0u;
 static volatile uint32_t       g4pwr_need_ee_rebuild   = 0u;
 static volatile uint32_t       g4pwr_mute_cnt          = 0u;
 static volatile uint32_t       g4pwr_path_cnt          = 0u;
-static volatile long           g4pwr_sdf_recv_tid      = 0;
+/* Use the same pthread API as the logger. The camera loader cannot use PT_TLS. */
+static pthread_key_t g4pwr_sdf_key;
+static pthread_once_t g4pwr_sdf_once = PTHREAD_ONCE_INIT;
+static int g4pwr_sdf_key_ready;
+
+static void g4pwr_init_sdf_key(void)
+{
+    g4pwr_sdf_key_ready = pthread_key_create(&g4pwr_sdf_key, NULL) == 0;
+}
+
+static inline long g4pwr_active_sdf_tid(void)
+{
+    pthread_once(&g4pwr_sdf_once, g4pwr_init_sdf_key);
+    return g4pwr_sdf_key_ready ? (long)(intptr_t)pthread_getspecific(g4pwr_sdf_key) : 0L;
+}
 static uint32_t                g4pwr_dummy_mpr_evt[1024];
 
 static inline uint64_t g4pwr_mono_ms(void)
@@ -326,14 +340,14 @@ static __attribute__((unused)) int g4pwr_hook_ob5_cond_wait(void *sync)
 static __attribute__((unused)) int g4pwr_wrap_dfi_recv(void *self, uint32_t qid, void *msg, uint32_t tmo)
 {
     uint32_t eff = g4pwr_effective_dfi_recv_tmo(
-        tmo, __atomic_load_n(&g4pwr_sdf_recv_tid, __ATOMIC_ACQUIRE), (long)syscall(SYS_gettid));
+        tmo, g4pwr_active_sdf_tid(), (long)syscall(SYS_gettid));
     return g4pwr_orig_dfi_recv ? g4pwr_orig_dfi_recv(self, qid, msg, eff) : -1;
 }
 
 static __attribute__((unused)) int g4pwr_wrap_dfi_recv_ex(void *self, uint32_t qid, void *msg, uint32_t tmo)
 {
     uint32_t eff = g4pwr_effective_dfi_recv_tmo(
-        tmo, __atomic_load_n(&g4pwr_sdf_recv_tid, __ATOMIC_ACQUIRE), (long)syscall(SYS_gettid));
+        tmo, g4pwr_active_sdf_tid(), (long)syscall(SYS_gettid));
     return g4pwr_orig_dfi_recv_ex ? g4pwr_orig_dfi_recv_ex(self, qid, msg, eff) : -1;
 }
 
@@ -396,13 +410,11 @@ static __attribute__((unused)) int g5_hook_sdf_ipc_tx(
 
 static inline int g4pwr_run_sdf_rx(g5_sdf_ipc_rx_fn_t orig_fn, void *out_buf, uint32_t size, uint32_t reply_qid, int track_tmo)
 {
-    if (track_tmo) {
-        __atomic_store_n(&g4pwr_sdf_recv_tid, (long)syscall(SYS_gettid), __ATOMIC_RELEASE);
-    }
+    /* Nested receives share the outer scope; only its owner clears the key. */
+    int owner = track_tmo && !g4pwr_active_sdf_tid() && g4pwr_sdf_key_ready &&
+                pthread_setspecific(g4pwr_sdf_key, (void *)(intptr_t)syscall(SYS_gettid)) == 0;
     int rc = orig_fn ? orig_fn(out_buf, size, reply_qid) : -1;
-    if (track_tmo) {
-        __atomic_store_n(&g4pwr_sdf_recv_tid, 0, __ATOMIC_RELEASE);
-    }
+    if (owner) (void)pthread_setspecific(g4pwr_sdf_key, NULL);
     if (reply_qid != 0u && reply_qid == __atomic_load_n(&g_sdf_last_reply_qid, __ATOMIC_ACQUIRE)) {
         uint32_t c = __sync_add_and_fetch(&g_sdf_ipc_rx_cnt, 1u);
         if (c <= 16u || rc != 0) {
@@ -598,6 +610,9 @@ static inline void g4pwr_set_poweroff_active(int active, uint64_t now_ms)
     } else {
         __atomic_store_n(&g4pwr_poweroff_active, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4pwr_poweroff_since_ms, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_panel_dimmed, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
     }
 }
 
@@ -782,7 +797,7 @@ static inline void g4pwr_send_upm_wake_20b(uint32_t key_code, uint64_t now_ms)
     int snd_rc = -1;
     if (g4pwr_osal_valloc != NULL && g4pwr_osal_snd != NULL) {
         void *p_msg = NULL;
-        if (g4pwr_osal_valloc(G4PWR_UPM_WAKE_QID, &p_msg, 20u, 1u) == 0 && p_msg != NULL) {
+        if (g4pwr_osal_valloc(G4PWR_UPM_WAKE_QID, &p_msg, 20u, 0u) == 0 && p_msg != NULL) {
             uint32_t *m = (uint32_t *)p_msg;
             m[0] = 1u; m[1] = 1u; m[2] = 1u; m[3] = 0u; m[4] = 0u;
             snd_rc = g4pwr_osal_snd(G4PWR_UPM_WAKE_QID, p_msg);
@@ -823,7 +838,8 @@ static inline void g4pwr_check_wake_fallback_tick(uint64_t now_ms)
     g4pwr_on_usb_jack_wake("shutter_wake_fb");
 }
 
-static inline int g4pwr_filter_infra_ev_fields(
+static inline int g4pwr_filter_infra_ev_fields_slot(
+    unsigned slot,
     uint32_t event_code,
     int32_t  *status,
     uint32_t *prev_status,
@@ -847,10 +863,21 @@ static inline int g4pwr_filter_infra_ev_fields(
         return 0;
     }
 
+    uint32_t slot_bit = (slot < 32u) ? (1u << slot) : 1u;
     int32_t st = status ? *status : 0;
+    uint32_t p_slp = __atomic_load_n(&g4pwr_panel_sleeping, __ATOMIC_ACQUIRE);
+    uint32_t p_dim = __atomic_load_n(&g4pwr_panel_dimmed,   __ATOMIC_ACQUIRE);
+
+    /* 已离开菜单页且屏幕未休眠/调暗时自动清除残留的 menu_ps_active，防止误吞半按快门 S1 */
+    if (cur_scr != 0u && !g4pwr_is_menu_scr(cur_scr) &&
+        p_slp == 0u && p_dim == 0u &&
+        __atomic_load_n(&g4pwr_wake_fb_due_ms, __ATOMIC_ACQUIRE) == 0ULL) {
+        __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
+    }
+
     if (event_code != 0x01f1u && event_code != 0x00a7u) {
         if (st == 1 &&
-            __atomic_load_n(&g4pwr_panel_sleeping, __ATOMIC_ACQUIRE) == 0u &&
+            p_slp == 0u &&
             __atomic_load_n(&g4pwr_wake_fb_due_ms, __ATOMIC_ACQUIRE) == 0ULL) {
             __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
         }
@@ -869,12 +896,15 @@ static inline int g4pwr_filter_infra_ev_fields(
         int in_m = (__atomic_load_n(&g4pwr_menu_ps_active, __ATOMIC_ACQUIRE) != 0u ||
                     g4pwr_is_menu_scr(cur_scr)) ? 1 : 0;
         if (event_code == 0x00a7u) {
-            __atomic_store_n(&g4pwr_swallow_s2, 1u, __ATOMIC_RELEASE);
+            (void)__atomic_or_fetch(&g4pwr_swallow_s2, slot_bit, __ATOMIC_ACQ_REL);
         } else if (in_m) {
-            __atomic_store_n(&g4pwr_swallow_s1, 1u, __ATOMIC_RELEASE);
+            (void)__atomic_or_fetch(&g4pwr_swallow_s1, slot_bit, __ATOMIC_ACQ_REL);
         }
-        __atomic_store_n(&g4pwr_wake_guard_until_ms, now_ms + 480ULL, __ATOMIC_RELEASE);
-        __atomic_store_n(&g4pwr_wake_fb_due_ms,     now_ms + 150ULL, __ATOMIC_RELEASE);
+        /* 仅息屏休眠、菜单省电或全按 S2 时布防 480ms 防盲拍守卫；仅屏幕调暗态下半按 S1 放行对焦并允许紧接全按拍摄 */
+        if (event_code == 0x00a7u || p_slp != 0u || in_m != 0) {
+            __atomic_store_n(&g4pwr_wake_guard_until_ms, now_ms + 480ULL, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g4pwr_wake_fb_due_ms, now_ms + 150ULL, __ATOMIC_RELEASE);
         if (out_trigger_wake != NULL) {
             *out_trigger_wake = 1;
         }
@@ -882,9 +912,13 @@ static inline int g4pwr_filter_infra_ev_fields(
     }
 
     volatile uint32_t *p_sw = (event_code == 0x01f1u) ? &g4pwr_swallow_s1 : &g4pwr_swallow_s2;
-    if (__atomic_load_n(p_sw, __ATOMIC_ACQUIRE) != 0u ||
+    if ((__atomic_load_n(p_sw, __ATOMIC_ACQUIRE) & slot_bit) != 0u ||
         (event_code == 0x00a7u && g_ms != 0ULL && now_ms < g_ms)) {
-        __atomic_store_n(p_sw, (st != 0) ? 1u : 0u, __ATOMIC_RELEASE);
+        if (st != 0) {
+            (void)__atomic_or_fetch(p_sw, slot_bit, __ATOMIC_ACQ_REL);
+        } else {
+            (void)__atomic_and_fetch(p_sw, ~slot_bit, __ATOMIC_ACQ_REL);
+        }
         if (st == 0 &&
             __atomic_load_n(&g4pwr_swallow_s1, __ATOMIC_ACQUIRE) == 0u &&
             __atomic_load_n(&g4pwr_swallow_s2, __ATOMIC_ACQUIRE) == 0u &&
@@ -894,6 +928,20 @@ static inline int g4pwr_filter_infra_ev_fields(
         return 1;
     }
     return 0;
+}
+
+static inline int g4pwr_filter_infra_ev_fields(
+    uint32_t event_code,
+    int32_t  *status,
+    uint32_t *prev_status,
+    uint32_t *ex_info,
+    uint32_t *repeat,
+    uint32_t cur_scr,
+    uint64_t now_ms,
+    int *out_trigger_wake)
+{
+    return g4pwr_filter_infra_ev_fields_slot(
+        0u, event_code, status, prev_status, ex_info, repeat, cur_scr, now_ms, out_trigger_wake);
 }
 
 static void g4pwr_hook_g5_cb_pwrsave(uint32_t *msg, void *arg)

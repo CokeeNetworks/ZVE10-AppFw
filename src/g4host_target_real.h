@@ -416,6 +416,15 @@ static void real_ob5_draw_framebuffer(void *ge)
             memset(on_buf, 0, sizeof(on_buf));
             int off_rc = g4pwr_get_ev_status(g_real_g5_in_obj, 0, 0x01d2, off_buf);
             int on_rc  = g4pwr_get_ev_status(g_real_g5_in_obj, 0, 0x01d1, on_buf);
+            /* Capture initial hinge state without duplicating native rotation events. */
+            if (g4astra_cfg_get_wake_orient_fix() && !g4astra_is_safe_mode()) {
+                for (int code = G4INPUT_RAW_PANEL_FLIP_V; code <= (int)G4INPUT_RAW_PANEL_POS_SIDEWAY; ++code) {
+                    union { g4pwr_infra_ev_layout_t ev; uint8_t buf[64]; } panel = {0};
+                    int rc = g4pwr_get_ev_status(g_real_g5_in_obj, 0, code, panel.buf);
+                    logf_("G5_BOOT_PANEL: code=%x rc=%d reported=%x status=%d prev=%u",
+                          (unsigned)code, rc, panel.ev.event_code, panel.ev.status, panel.ev.prev_status);
+                }
+            }
             const g4pwr_infra_ev_layout_t *off_ev = (const g4pwr_infra_ev_layout_t *)off_buf;
             const g4pwr_infra_ev_layout_t *on_ev  = (const g4pwr_infra_ev_layout_t *)on_buf;
             logf_("G5_BOOT_PWR_SW_CHECK: off_rc=%d off_st=%d on_rc=%d on_st=%d",
@@ -689,14 +698,23 @@ static void g5_appfw_in_dispatch(unsigned slot, int ch, void *ev_ptr)
     if (ev_ptr) {
         g5_infra_input_ev_t *ev = (g5_infra_input_ev_t *)ev_ptr;
         int need_wake = 0;
-        int swallow = g4pwr_filter_infra_ev_fields(
-            ev->event_code, &ev->status, &ev->prev_status, &ev->ex_info, &ev->repeat,
+        int swallow = g4pwr_filter_infra_ev_fields_slot(
+            slot, ev->event_code, &ev->status, &ev->prev_status, &ev->ex_info, &ev->repeat,
             g4ui60_get_cur_scr(), g5_msec_now(), &need_wake);
         if (need_wake) {
             g4pwr_send_upm_wake_20b(ev->event_code, g5_msec_now());
         }
         if (swallow != 0) {
             return;
+        }
+        if (ev->event_code == 0x00a7u && ev->status == 1 && !ev->repeat) {
+            static volatile uint64_t s_last_s2_note_ms = 0ULL;
+            uint64_t now_mpr = g4media_mpr_mono_ms();
+            uint64_t prev_mpr = __atomic_load_n(&s_last_s2_note_ms, __ATOMIC_RELAXED);
+            if (prev_mpr == 0ULL || now_mpr < prev_mpr || (now_mpr - prev_mpr) >= 5ULL) {
+                __atomic_store_n(&s_last_s2_note_ms, now_mpr, __ATOMIC_RELAXED);
+                g4media_note_s2(now_mpr);
+            }
         }
         /* 屏蔽 10Hz 传感器事件 (0x18000001)、高频拨轮与触摸移动 (0x06000001/0x80000001)，保留全部低频物理键与电源开关追踪 */
         int is_sensor = (ev->event_code == 0x18000001u);
@@ -1133,6 +1151,101 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
 /* Real device heartbeat & SD astra.ini hot-sync */
 #if defined(ZVE10_REAL_DEVICE) && !defined(ZVE10_USB_SANDBOX)
 
+static pthread_mutex_t g_real_sd_sync_mu = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint32_t g_real_sd_sync_async_inflight = 0u;
+
+/* 可在心跳线程与 WBI 暖启动唤醒路径共用的 SD 配置/扩展包同步入口 */
+static void g5_real_try_sync_sd_once(const char *stage)
+{
+    if (__atomic_load_n(&g4astra_sd_synced, __ATOMIC_ACQUIRE) != 0) {
+        return;
+    }
+    if (pthread_mutex_trylock(&g_real_sd_sync_mu) != 0) {
+        return;
+    }
+    if (__atomic_load_n(&g4astra_sd_synced, __ATOMIC_ACQUIRE) != 0) {
+        pthread_mutex_unlock(&g_real_sd_sync_mu);
+        return;
+    }
+    (void)g4astra_sd_gate_init();
+    g4astra_check_safe_flag("/mnt/sd");
+    if (access("/mnt/sd", R_OK | X_OK) != 0) {
+        pthread_mutex_unlock(&g_real_sd_sync_mu);
+        return;
+    }
+    struct stat st_sd, st_mnt;
+    if (stat("/mnt/sd", &st_sd) != 0 || stat("/mnt", &st_mnt) != 0) {
+        pthread_mutex_unlock(&g_real_sd_sync_mu);
+        return;
+    }
+    if (!(st_sd.st_dev != st_mnt.st_dev ||
+          access("/mnt/sd/DCIM", F_OK) == 0 ||
+          access("/mnt/sd/ASTRA", F_OK) == 0)) {
+        pthread_mutex_unlock(&g_real_sd_sync_mu);
+        return;
+    }
+    if (g4astra_cfg_sync_with_sd_root("/mnt/sd", ASTRA_INI_PATH, LOG_DIR) != 0) {
+        pthread_mutex_unlock(&g_real_sd_sync_mu);
+        return;
+    }
+    g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
+    g4usb_set_uvc_streaming_enabled(g4astra_cfg_get_uvc_streaming());
+    g4usb_set_usb_spoof_zv1m2(g4astra_cfg_get_usb_spoof_zv1m2());
+    g4usb_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0());
+    g4usb_set_bt_debug(g4astra_cfg_get_bt_debug());
+    g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
+    g4backup_set_disp_histogram_default(g4astra_cfg_get_disp_histogram());
+    g4backup_set_hdmi_clean_default(g4astra_cfg_get_hdmi_clean_output());
+    g4backup_set_hide_iem_nag_default(g4astra_cfg_get_hide_iem_nag());
+    g4optics_set_unlock_emount(g4astra_cfg_get_unlock_emount());
+    g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
+    g4media_set_allow_in_camera_format(g4astra_cfg_get_allow_in_camera_format());
+    g4wls_set_wifi5g_enabled(g4astra_cfg_get_wifi_5ghz_unlock());
+    g4pwr_set_wake_orient_enabled(g4astra_cfg_get_wake_orient_fix());
+    g4batt_set_enabled(g4astra_cfg_get_battery_pct());
+    g4cal_set_config((uint32_t)g4astra_cfg_get_lcd_cal_preset(), g4astra_cfg_get_lcd_cal_temp());
+    (void)g4cal_apply_now(g5_msec_now());
+    (void)g4isp_load_custom_look_recipes_from_sd("/mnt/sd");
+    if (g4liro_load_sd_overrides("/mnt/sd") > 0) {
+        (void)g4liro_resync_if_active("sd_override");
+    }
+    if (!g4astra_is_safe_mode() && g4liro_scan_sd_packs("/mnt/sd") > 1 && g_astra_menu_app_base != 0u) {
+        (void)g4menu_cokee_sync_donor_maps(g_astra_menu_app_base, 1);
+        g4menu_cokee_notify_dirty(0x0455u);
+        g4menu_cokee_notify_dirty(0x058bu);
+    }
+    __atomic_store_n(&g4astra_sd_synced, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_real_sd_sync_mu);
+    logf_("REAL_SD_SYNC: synced from /mnt/sd (stage=%s)", stage ? stage : "?");
+}
+
+static void *g5_real_sd_sync_worker_thread(void *arg)
+{
+    const char *stage = (const char *)arg;
+    g5_real_try_sync_sd_once(stage ? stage : "ASYNC");
+    __atomic_store_n(&g_real_sd_sync_async_inflight, 0u, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void g5_real_request_sd_sync_async(const char *stage)
+{
+    if (__atomic_load_n(&g4astra_sd_synced, __ATOMIC_ACQUIRE) != 0) {
+        return;
+    }
+    if (__atomic_exchange_n(&g_real_sd_sync_async_inflight, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        return;
+    }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64u * 1024u);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t tid;
+    if (pthread_create(&tid, &attr, g5_real_sd_sync_worker_thread, (void *)stage) != 0) {
+        __atomic_store_n(&g_real_sd_sync_async_inflight, 0u, __ATOMIC_RELEASE);
+    }
+    pthread_attr_destroy(&attr);
+}
+
 /* 真机监控线程：低开销稀疏心跳（仅在 10s/20s/40s 采样，禁止扫描 /proc 发 SIGUSR2 干扰实时渲染） */
 static void *real_heartbeat_thread(void *unused)
 {
@@ -1149,59 +1262,13 @@ static void *real_heartbeat_thread(void *unused)
     for (unsigned i = 0; i < 3; i++) {
         sleep(points[i].wait_s);
         if (!g_astra_running) break;
-        /* Late media must still be probed independently of Cokee installation. */
-        if (!__atomic_load_n(&g4astra_sd_synced, __ATOMIC_ACQUIRE)) {
-            (void)g4astra_sd_gate_init();
-            g4astra_check_safe_flag("/mnt/sd");
-            g4usb_set_bt_debug(g4astra_cfg_get_bt_debug());
-        }
         if (g_astra_menu_app_base != 0u && !g4astra_is_safe_mode()) {
             g5_trace_iso_options(g_astra_menu_app_base);
             g4menu_sync_emount_shutter_visibility(g_astra_menu_app_base, g4astra_cfg_get_unlock_emount());
         }
         g4usb_try_install_ptp_model_spoof_hooks();
         g4usb_try_install_ble_adv_spoof_hook();
-        if (__atomic_load_n(&g4astra_sd_synced, __ATOMIC_ACQUIRE) == 0 &&
-            access("/mnt/sd", R_OK | X_OK) == 0) {
-            struct stat st_sd, st_mnt;
-            if (stat("/mnt/sd", &st_sd) == 0 && stat("/mnt", &st_mnt) == 0 &&
-                (st_sd.st_dev != st_mnt.st_dev ||
-                 access("/mnt/sd/DCIM", F_OK) == 0 ||
-                 access("/mnt/sd/ASTRA", F_OK) == 0)) {
-                if (__atomic_exchange_n(&g4astra_sd_synced, 1, __ATOMIC_ACQ_REL) == 0) {
-                    if (g4astra_cfg_sync_with_sd_root("/mnt/sd", ASTRA_INI_PATH, LOG_DIR) != 0) {
-                        __atomic_store_n(&g4astra_sd_synced, 0, __ATOMIC_RELEASE);
-                    } else {
-                        g4usb_set_conflict_wait_ms((uint32_t)g4astra_cfg_get_usb_conflict_wait_ms());
-                        g4usb_set_uvc_streaming_enabled(g4astra_cfg_get_uvc_streaming());
-                        g4usb_set_usb_spoof_zv1m2(g4astra_cfg_get_usb_spoof_zv1m2());
-                        g4usb_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0());
-                        g4usb_set_bt_debug(g4astra_cfg_get_bt_debug());
-                        g4backup_set_debounce_ms((uint32_t)g4astra_cfg_get_kv_debounce_ms());
-                        g4backup_set_disp_histogram_default(g4astra_cfg_get_disp_histogram());
-                        g4backup_set_hdmi_clean_default(g4astra_cfg_get_hdmi_clean_output());
-                        g4backup_set_hide_iem_nag_default(g4astra_cfg_get_hide_iem_nag());
-                        g4optics_set_unlock_emount(g4astra_cfg_get_unlock_emount());
-                        g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
-                        g4media_set_allow_in_camera_format(g4astra_cfg_get_allow_in_camera_format());
-                        g4wls_set_wifi5g_enabled(g4astra_cfg_get_wifi_5ghz_unlock());
-                        g4pwr_set_wake_orient_enabled(g4astra_cfg_get_wake_orient_fix());
-                        g4batt_set_enabled(g4astra_cfg_get_battery_pct());
-                        g4cal_set_config((uint32_t)g4astra_cfg_get_lcd_cal_preset(), g4astra_cfg_get_lcd_cal_temp());
-                        (void)g4cal_apply_now(g5_msec_now());
-                        (void)g4isp_load_custom_look_recipes_from_sd("/mnt/sd");
-                        if (g4liro_load_sd_overrides("/mnt/sd") > 0) {
-                            (void)g4liro_resync_if_active("sd_override");
-                        }
-                        if (!g4astra_is_safe_mode() && g4liro_scan_sd_packs("/mnt/sd") > 1 && g_astra_menu_app_base != 0u) {
-                            (void)g4menu_cokee_sync_donor_maps(g_astra_menu_app_base, 1);
-                            g4menu_cokee_notify_dirty(0x0455u);
-                            g4menu_cokee_notify_dirty(0x058bu);
-                        }
-                    }
-                }
-            }
-        }
+        g5_real_try_sync_sd_once("REAL_HB");
         if (__atomic_load_n(&g_remote_regist_hooked_cnt, __ATOMIC_ACQUIRE) == 0u) {
             (void)g5_try_hook_remote_regist_board_info(NULL, "REAL_HB");
         }

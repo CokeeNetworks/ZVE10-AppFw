@@ -105,7 +105,7 @@ ZVE10-AppFw\
 
 | 配置键 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `efcs` | `1` | `1`=开启电子前帘快门 (`PID 0x4099=1`)，`0`=关闭（机械双响） |
+| `efcs` | `1` | `1`=开启电子前帘快门 (`PID 0x4099=0`)，`0`=关闭（机械双响） |
 | `silent_shutter` | `0` | `1`=强制全电子静音快门（电子后帘，`PID 0x40e3=1`）；也可创建 `/log/astra/silent` |
 | `cont_hi_plus` | `0` | `0`=菜单连拍 `Hi` 对应 ZV-E10 原生 `Hi` (8fps)；`1`=升级为 ZV-E10 `Hi+` (11fps，需修正 `0x401b` 并改写 `cont_speed=3`) |
 | `creative_look_pp` | `1` | `1`=将五代 Creative Look (`FL`/`VV2`/`IN`/`SH`) 合成至四代硬件 Picture Profile (`0x4066` 54B) |

@@ -53,9 +53,15 @@ static inline int g4batt_ptr_ok(const void *p)
     return 1;
 }
 
+static inline void g4batt_install_hooks(uintptr_t app_base, int enabled);
+
 static inline void g4batt_set_enabled(int enabled)
 {
-    __atomic_store_n(&g4batt_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+    int en = enabled ? 1 : 0;
+    __atomic_store_n(&g4batt_enabled, en, __ATOMIC_RELEASE);
+    if (en && g4batt_app_base != 0u && g4batt_orig_cb == NULL && g4batt_orig_tr == NULL) {
+        g4batt_install_hooks(g4batt_app_base, 1);
+    }
 }
 
 static uint32_t g4batt_ret_zero(void)
@@ -160,11 +166,13 @@ static void g4batt_hook_tr(void *self, uint8_t *out_vm, const void *param, const
 
 static inline void g4batt_install_hooks(uintptr_t app_base, int enabled)
 {
-    g4batt_set_enabled(enabled);
+    if (app_base != 0u) {
+        g4batt_app_base = app_base;
+    }
+    __atomic_store_n(&g4batt_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
     if (app_base == 0u || enabled == 0) {
         return;
     }
-    g4batt_app_base = app_base;
 
     static const uint8_t sig_spec[16] = {
         0x04u, 0x4bu, 0x05u, 0x4au, 0x7bu, 0x44u, 0x7au, 0x44u,

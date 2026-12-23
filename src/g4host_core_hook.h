@@ -562,11 +562,16 @@ static inline uintptr_t g4hook_find_got_offset(uintptr_t mod_base, const char *s
 
     const char *strtab = (const char *)strtab_p;
     const ElfW(Sym) *symtab = (const ElfW(Sym) *)symtab_p;
+#if UINTPTR_MAX > 0xffffffffu
+#define G4HOOK_ELF_R_SYM(i) ELF64_R_SYM(i)
+#else
+#define G4HOOK_ELF_R_SYM(i) ELF32_R_SYM(i)
+#endif
     if (pltrel_type == DT_RELA) {
         size_t n = jmprel_sz / sizeof(ElfW(Rela));
         const ElfW(Rela) *rels = (const ElfW(Rela) *)jmprel_p;
         for (size_t i = 0u; i < n; ++i) {
-            uint32_t si = (uint32_t)ELF32_R_SYM(rels[i].r_info);
+            uint32_t si = (uint32_t)G4HOOK_ELF_R_SYM(rels[i].r_info);
             if (si == 0u) continue;
             const char *sname = strtab + symtab[si].st_name;
             if (sname != NULL && strcmp(sname, sym_name) == 0) {
@@ -577,7 +582,7 @@ static inline uintptr_t g4hook_find_got_offset(uintptr_t mod_base, const char *s
         size_t n = jmprel_sz / sizeof(ElfW(Rel));
         const ElfW(Rel) *rels = (const ElfW(Rel) *)jmprel_p;
         for (size_t i = 0u; i < n; ++i) {
-            uint32_t si = (uint32_t)ELF32_R_SYM(rels[i].r_info);
+            uint32_t si = (uint32_t)G4HOOK_ELF_R_SYM(rels[i].r_info);
             if (si == 0u) continue;
             const char *sname = strtab + symtab[si].st_name;
             if (sname != NULL && strcmp(sname, sym_name) == 0) {
@@ -585,6 +590,7 @@ static inline uintptr_t g4hook_find_got_offset(uintptr_t mod_base, const char *s
             }
         }
     }
+#undef G4HOOK_ELF_R_SYM
     return 0u;
 #else
     (void)mod_base;

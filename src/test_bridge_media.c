@@ -1584,6 +1584,13 @@ static void test_usb_conflict_wait_and_key_cache(void)
     __atomic_store_n(&g_g4usb_jack_state[1], saved_st1, __ATOMIC_RELEASE);
 }
 
+static int pref_notifications;
+static void test_pref_notify(uint32_t id, uint16_t size, const uint8_t *data)
+{
+    TEST_ASSERT(id == G4BACKUP_BKID_WIFI_BAND && size == 1u && data[0] == 1u);
+    ++pref_notifications;
+}
+
 static void test_backup_async_debounce_and_pending_range(void)
 {
     const char *kv_path = "/tmp/test_g4backup_async_deb.kv";
@@ -1648,6 +1655,57 @@ static void test_backup_async_debounce_and_pending_range(void)
     (void)g4backup_hook_nread_multi(mr_id, mr_buf, mr_sz);
     TEST_ASSERT(valid_slot == 10u);
     TEST_ASSERT(oob_slot == expect_oob);
+
+    /* Discard the RAM cache immediately, without shutdown or an explicit sync. */
+    g4backup_set_debounce_ms(5000u);
+    const uint32_t key = 0x02cf040du, choice = 0x117u;
+    uint16_t short_choice = 0x354u;
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, key, &choice) == 0);
+    TEST_ASSERT(g4backup_hook_write_setting_attr(1u, 0x02cfu, key, &choice) == 0);
+    TEST_ASSERT(g4backup_hook_write_vsize(0x02cfu, 0x02cf100du, &short_choice, 2u) == 0);
+    TEST_ASSERT(g4backup_dirty == 0);
+    uint32_t committed = g4backup_flush_count;
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, key, &choice) == 0);
+    TEST_ASSERT(g4backup_flush_count == committed);
+    g4backup_set_store_path(kv_path);
+    uint32_t restored = 0;
+    TEST_ASSERT(g4backup_hook_read_4byte(key, &restored) == 4 && restored == choice);
+    restored = 0;
+    TEST_ASSERT(g4backup_hook_nread_setting_attr(1u, key, &restored, 4u) == 4 && restored == choice);
+    ids[0] = 0x02cf100du;
+    TEST_ASSERT(g4backup_hook_nread_multi(ids, bufs, sizes) == -1);
+    valid_slot = 0xffff0000u;
+    (void)g4backup_hook_nread_multi(mr_id, mr_buf, mr_sz);
+    TEST_ASSERT(valid_slot == short_choice);
+
+    /* Repeating a failed preference write must not acknowledge RAM-only data. */
+    const uint32_t byte_keys[] = {G4BACKUP_BKID_MENU_SHUTTER_TYPE,
+        G4BACKUP_BKID_MENU_FRONT_E_SHUTTER_MODE, G4BACKUP_BKID_MENU_SILENT_SHUTTER_MODE,
+        0x02cf0b61u, 0x02cf0b63u, 0x02cf0b65u, 0x02cf0b67u, 0x02cf0b69u, 0x02cf0b6bu};
+    TEST_ASSERT(!g4backup_native_byte(0x02cf0b62u));
+    for (unsigned i = 0; i < sizeof(byte_keys)/sizeof(byte_keys[0]); ++i) {
+        uint8_t val = 2u, out[4] = {0, 11, 22, 33};
+        TEST_ASSERT(g4backup_hook_write(0x02cfu, byte_keys[i], &val) == 0);
+        TEST_ASSERT(g4backup_hook_read(byte_keys[i], out) == 1);
+        TEST_ASSERT(out[0] == val && out[1] == 11 && out[2] == 22 && out[3] == 33);
+    }
+    uint8_t pref = 1u;
+    pref_notifications = 0;
+    g4backup_set_write_cb(test_pref_notify);
+    TEST_ASSERT(g4backup_hook_write_setting_attr(1u, 0x02cfu, G4BACKUP_BKID_WIFI_BAND, &pref) == 0);
+    TEST_ASSERT(pref_notifications == 0);
+    TEST_ASSERT(g4backup_hook_write_setting_attr(0u, 0x02cfu, G4BACKUP_BKID_WIFI_BAND, &pref) == 0);
+    TEST_ASSERT(pref_notifications == 1);
+    g4backup_set_store_path("/dev/null/astra_retry.bin");
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, key, &choice) != 0);
+    TEST_ASSERT(g4backup_hook_write(0x02cfu, key, &choice) != 0);
+    TEST_ASSERT(g4backup_hook_write_setting_attr(1u, 0x02cfu, key, &choice) != 0);
+    TEST_ASSERT(g4backup_hook_write_setting_attr(1u, 0x02cfu, key, &choice) != 0);
+    uint32_t band = 1u;
+    for (int attempt = 0; attempt < 2; ++attempt)
+        TEST_ASSERT(g4backup_hook_write_vsize(0x02cfu, G4BACKUP_BKID_WIFI_BAND, &band, 4u) != 0);
+    TEST_ASSERT(pref_notifications == 1);
+    g4backup_set_write_cb(NULL);
 
     g4backup_reset_all_state_for_test();
     free(ids);
@@ -1946,8 +2004,8 @@ static void test_camuserif_ipc_rewriters(void)
     uint8_t p4074[0x710u];
     memset(p4074, 0xeeu, sizeof(p4074));
     g5_4074_fix_info_t info;
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(NULL, 0x704u, 1u, 0u, &info) == 0);
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x703u, 1u, 0u, &info) == 0);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(NULL, 0x704u, 1u, 0u, 0u, &info) == 0);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x703u, 1u, 0u, 0u, &info) == 0);
 
     p4074[0] = 5u; p4074[1] = 0u;
     p4074[2] = 0x74u; p4074[3] = 0x40u;
@@ -1961,16 +2019,16 @@ static void test_camuserif_ipc_rewriters(void)
     p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
     p4074[0x63du + 0x62u] = 0x5au;
 
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 0u, &info) == 1);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 0u, 0u, &info) == 1);
     TEST_ASSERT(info.nolens_filled == 1 && info.pid_4099_before == 0x4099u &&
                 info.val_4099_before == 0u && info.val_4099_after == 0u &&
-                info.pid_40e3 == 0x40e3u && info.val_40e3 == 2u &&
-                info.pid_4105 == 0x4105u && info.val_4105 == 3u);
+                info.pid_40e3 == 0x40e3u && info.val_40e3_before == 2u && info.val_40e3 == 0u &&
+                info.pid_4105 == 0x4105u && info.val_4105 == 0u && p4074[0x4b8u] == 0u);
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x304u + 2u]) == 0x4085u && p4074[0x30cu] == 1u);
-    TEST_ASSERT(g5_ipc_u16le(&p4074[0x329u + 2u]) == 0x4099u && p4074[0x331u] == 0u && p4074[0x56fu] == 1u);
+    TEST_ASSERT(g5_ipc_u16le(&p4074[0x329u + 2u]) == 0x4099u && p4074[0x331u] == 0u && p4074[0x56fu] == 0u);
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x63cu + 2u]) == 0x4131u && p4074[0x63cu + 0x62u] == 0x5au);
     TEST_ASSERT(p4074[0x69fu] == 0u && p4074[0x703u] == 0u);
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, 0u, &info) == 0); /* 幂等 */
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, 0u, 0u, &info) == 0); /* 幂等 */
 
     /* 2. PID 0x4049 无镜头锁拦截 */
     uint8_t p4049[16];
@@ -2081,7 +2139,7 @@ static void test_vlog_hw_key_mapping_and_defocus_416f(void)
     p4074[0x697u + 0x02u] = 0x6fu; p4074[0x697u + 0x03u] = 0x41u;
     p4074[0x697u + 0x08u] = 1u;
     g5_4074_fix_info_t info;
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 0u, &info) == 1);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 0u, 0u, &info) == 1);
     TEST_ASSERT(info.pid_416f == 0x416fu && info.val_416f == 1u);
     TEST_ASSERT(g5_ipc_u16le(&p4074[0x696u + 2u]) == 0x416fu && p4074[0x69eu] == 1u);
 }
@@ -2209,10 +2267,17 @@ static void test_mpr_inflight_lock_tracker(void)
     g4media_mpr_inflight_enter(2u, 400L, 1000ULL);
     g4media_mpr_inflight_snapshot(&op, &tid, &since);
     TEST_ASSERT(op == 2u && tid == 400L && since == 1000ULL);
-    g4media_mpr_inflight_exit(2u);
+    g4media_mpr_inflight_exit_tid(2u, 999L);
+    g4media_mpr_inflight_snapshot(&op, &tid, &since);
+    TEST_ASSERT(op == 2u && tid == 400L);
+    g4media_mpr_inflight_exit_tid(2u, 400L);
     g4media_mpr_inflight_snapshot(&op, &tid, &since);
     TEST_ASSERT(op == 1u && tid == 401L && since == 2000ULL);
-    g4media_mpr_inflight_exit(1u);
+    g4media_mpr_inflight_enter(1u, 401L, 2200ULL);
+    g4media_mpr_inflight_exit_tid(1u, 401L);
+    g4media_mpr_inflight_snapshot(&op, &tid, &since);
+    TEST_ASSERT(op == 1u && since == 2000ULL);
+    g4media_mpr_inflight_exit_tid(1u, 401L);
     g4media_mpr_inflight_snapshot(&op, &tid, &since);
     TEST_ASSERT(op == 0u);
 
@@ -2624,15 +2689,17 @@ static void test_cont_shooting_401b_and_hi_plus_fix(void)
     TEST_ASSERT(orig_cap == 0x21u && new_cap == 0x01u && orig_spd == 3u && new_spd == 3u);
     TEST_ASSERT(m401b[8] == 0x01u && m401b[9] == 3u);
 
-    /* 5. Mid (0x01/1), Lo (0x1a/2), Single (0x00/0) untouched for hi_plus=0 and hi_plus=1 */
+    /* 5. Mid (0x01/1), Lo (0x1a/2 -> 0x01/2), Single (0x00/0) speeds unchanged for hi_plus=0 and hi_plus=1 */
     m401b[8] = 0x01u; m401b[9] = 1u;
     TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 0, NULL, NULL, NULL, NULL) == 0);
     TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 1, NULL, NULL, NULL, NULL) == 0);
     TEST_ASSERT(m401b[8] == 0x01u && m401b[9] == 1u);
-    m401b[8] = 0x1au; m401b[9] = 2u;
-    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 0, NULL, NULL, NULL, NULL) == 0);
-    TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 1, NULL, NULL, NULL, NULL) == 0);
-    TEST_ASSERT(m401b[8] == 0x1au && m401b[9] == 2u);
+    for (int hi = 0; hi <= 1; ++hi) {
+        m401b[8] = 0x1au; m401b[9] = 2u;
+        TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, hi, NULL, NULL, NULL, NULL) == 1);
+        TEST_ASSERT(m401b[8] == 0x01u && m401b[9] == 2u);
+        TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, hi, NULL, NULL, NULL, NULL) == 0);
+    }
     m401b[8] = 0x00u; m401b[9] = 0u;
     TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 0, NULL, NULL, NULL, NULL) == 0);
     TEST_ASSERT(g5_sanitize_pid_401b_cap_mode_inplace(m401b, 20u, 1, NULL, NULL, NULL, NULL) == 0);
@@ -2681,12 +2748,38 @@ static void test_cont_shooting_401b_and_hi_plus_fix(void)
     const char *tmp_ini = "/tmp/test_astra_cont_hi_plus.ini";
     (void)unlink(tmp_ini);
     cfg.cont_hi_plus = 1;
+    TEST_ASSERT(cfg.touch_fullscreen == 1);
+    const char native_ini[] = "touch_fullscreen=0\n";
+    g4astra_cfg_parse_buf(&cfg, native_ini, sizeof(native_ini)-1u);
+    TEST_ASSERT(cfg.touch_fullscreen == 0);
+    const char edge_ini[] = "touch_fullscreen=1\n";
+    g4astra_cfg_parse_buf(&cfg, edge_ini, sizeof(edge_ini)-1u);
+    TEST_ASSERT(cfg.touch_fullscreen == 1);
+    int32_t area[4] = {16, 623, 10, 469};
+    TEST_ASSERT(!g4input_touch_fullscreen(area, 0u, 0));
+    TEST_ASSERT(!g4input_touch_fullscreen(area, 3u, 1) && area[0] == 16);
+    TEST_ASSERT(g4input_touch_fullscreen(area, 0u, 1));
+    TEST_ASSERT(area[0] == 0 && area[1] == 639 && area[2] == 0 && area[3] == 479);
+    TEST_ASSERT(!g4input_touch_fullscreen(area, 0u, 1));
+    area[0] = 320;
+    TEST_ASSERT(!g4input_touch_fullscreen(area, 0u, 1));
+    int32_t wide[4] = {0, 639, 60, 419};
+    TEST_ASSERT(!g4input_touch_fullscreen(wide, 1u, 1));
+    TEST_ASSERT(g4input_touch_fullscreen(wide, 0u, 1) && wide[2] == 0 && wide[3] == 479);
+    int32_t edge[4] = {80, 558, 60, 419};
+    TEST_ASSERT(!g4input_touch_fullscreen(edge, 0u, 1));
+    edge[1] = 559;
+    edge[3] = 418;
+    TEST_ASSERT(!g4input_touch_fullscreen(edge, 0u, 1));
+    edge[3] = 419;
+    TEST_ASSERT(g4input_touch_fullscreen(edge, 0u, 1));
     TEST_ASSERT(g4astra_cfg_write_template(tmp_ini, &cfg) == 0);
     char rbuf[4096];
     size_t rlen = 0u;
     TEST_ASSERT(g4astra_read_file_bounded(tmp_ini, rbuf, sizeof(rbuf) - 1u, &rlen) == 0);
     rbuf[rlen] = '\0';
     TEST_ASSERT(strstr(rbuf, "cont_hi_plus=1") != NULL);
+    TEST_ASSERT(strstr(rbuf, "touch_fullscreen=1") != NULL);
     (void)unlink(tmp_ini);
 }
 
@@ -3278,6 +3371,11 @@ static void test_audio_toctou_shotmark_lock_and_cokee_menu(void)
 
     /* 3. Fsys_Lock(void *fd, mode) ABI 修复与 ShotMark 包装校验 */
     int saved_mnt = g_mock_sd_mounted;
+    int saved_lock_inserted = g_mock_sd_inserted;
+    g_mock_sd_inserted = 1;
+    g4media_fsys_api_t saved_lock_api = g4media_g4_fsys;
+    g4media_g4_fsys.resolved = g4media_g4_fsys.available = 1;
+    g4media_g4_fsys.get_mount_drives = mock_g4_get_mount_drives;
     g_mock_sd_mounted = 0;
     uint8_t binary_pf_file[32] = { 0x01u, 0x00u, 0xfeu, 0xffu, 0x80u, 0x00u, 0x20u, 0x11u };
     TEST_ASSERT(g4media_c_fsys_lock((void *)binary_pf_file, 6u) == 0);
@@ -3286,6 +3384,8 @@ static void test_audio_toctou_shotmark_lock_and_cokee_menu(void)
     g_mock_sd_mounted = 1;
     TEST_ASSERT(g4media_c_fsys_lock((void *)"A:/DCIM", 1u) == 0);
     g_mock_sd_mounted = saved_mnt;
+    g4media_g4_fsys = saved_lock_api;
+    g_mock_sd_inserted = saved_lock_inserted;
 
     g4media_orig_mpr_set_essence_mark_in_rec  = mock_orig_set_essence_mark_in_rec;
     g4media_orig_mpr_set_essence_mark_in_play = mock_orig_set_essence_mark_in_play;
@@ -3374,7 +3474,10 @@ static void test_audio_toctou_shotmark_lock_and_cokee_menu(void)
     g4menu_orig_text_sprite_set_dict   = mock_orig_set_dict;
     g_mock_menu_got_cnt = 0u;
     g4menu_install_hooks(0x10000000u, 0x30000000u);
-    TEST_ASSERT(g_mock_menu_got_cnt == 3u);
+    TEST_ASSERT(g_mock_menu_got_cnt == 6u);
+    TEST_ASSERT(g_mock_menu_got_recs[3].got_off == G4MENU_APPFW_GOT_LOOK_ORDER);
+    TEST_ASSERT(g_mock_menu_got_recs[4].got_off == G4MENU_APPFW_GOT_LOOK_UXC_NAMES);
+    TEST_ASSERT(g_mock_menu_got_recs[5].got_off == G4MENU_APPFW_GOT_LOOK_OPT_META);
     TEST_ASSERT(g_mock_menu_got_recs[0].got_off == G4MENU_APPFW_GOT_INT_FORMATTER_FORMAT);
     TEST_ASSERT(g_mock_menu_got_recs[1].got_off == G4MENU_APPFW_GOT_TEXT_SPRITE_SET_STR_ID);
     TEST_ASSERT(g_mock_menu_got_recs[2].got_off == G4MENU_APPFW_GOT_TEXT_SPRITE_SET_DICT);
@@ -3879,6 +3982,30 @@ static void test_cokee_menu_stage2_and_creators_net(void)
         TEST_ASSERT(ss_opts[(size_t)i * (G4MENU_OPT_WORDS * 4u) + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
     }
     TEST_ASSERT(g4menu_emount_model_masks_patched == 1 && g4menu_slow_shutter_ui_patched == 1);
+    /* ND can become available after the one-time E-mount setup. */
+    uint8_t *nd = fake_app_vis + 0x038aeb64u;
+    uint8_t *opts_nd = fake_app_vis + 0x0393fd50u;
+    *(uint32_t *)nd = 0x02008cf6u;
+    *(uint32_t *)(nd + 0x38) = 3u;
+    *(uint32_t *)(nd + 0x44) = 0x050fu;
+    nd[0x2d] = 1u;
+    for (unsigned i = 0; i < 3; ++i) {
+        uint8_t *row = opts_nd + i * 0x70u;
+        *(uint32_t *)row = 0x5cfu + i;
+        *(uint32_t *)(row + 0x3c) = i;
+        *(uint32_t *)(row + 0x40) = 0x050fu;
+        row[0x1d] = 1u;
+        row[0x1e] = 7u;
+    }
+    opts_nd[0] ^= 1u;
+    g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 1);
+    TEST_ASSERT(opts_nd[0x1d] == 1u);
+    opts_nd[0] ^= 1u;
+    g4menu_sync_emount_shutter_visibility((uintptr_t)fake_app_vis, 1);
+    TEST_ASSERT(nd[0x2d] == 0u);
+    for (unsigned i = 0; i < 3; ++i)
+        TEST_ASSERT(opts_nd[i*0x70 + 0x1d] == 0u && opts_nd[i*0x70 + 0x1e] == 7u);
+    opts_nd[0x1d] = 1u;
     TEST_ASSERT(g4menu_cokee_always_visible() == 0u);
 
     /* 3. g4menu_hw_tables_inited 验证 + 越界哨兵字节不被误清 */
@@ -3892,6 +4019,7 @@ static void test_cokee_menu_stage2_and_creators_net(void)
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_FLASH_COMP_VIS_BYTE + 26u] == 9u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_WIRELESS_FLASH_VIS_BYTE + 3u] == 9u);
     TEST_ASSERT(fake_app_vis[G4MENU_APPFW_OFF_RED_EYE_VIS_BYTE + 3u] == 9u);
+    TEST_ASSERT(opts_nd[0x1d] == 0u);
     munmap(fake_app_vis, vis_sz);
 
     /* 4. 防止 "1/48" 触发 IntFormatter::format(1) 后跨控件污染下一页 ("2 Cokee") */
@@ -4404,7 +4532,7 @@ static void test_cokee_menu_stage3_cloning(void)
     uint8_t out_cm = 0xffu;
     int clr_pp = -1;
     TEST_ASSERT(g4isp_prepare_liro_runtime_toggle(0, &out_cm, &clr_pp) == 1);
-    TEST_ASSERT(clr_pp == 0 && out_cm == G4ISP_G4_COLOR_NIGHT);
+    TEST_ASSERT(clr_pp == 0 && out_cm == G4ISP_G4_COLOR_DEEP);
     g4menu_reset_state_for_test();
 }
 
@@ -4473,6 +4601,15 @@ static int mock_orig_ptpctrl_backup_read(unsigned long id, void *buf)
         return 0;
     }
     return -1;
+}
+
+static int mock_orig_ptpctrl_backup_read_short4(unsigned long id, void *buf)
+{
+    (void)id;
+    if (buf != NULL) {
+        memcpy(buf, "ZV-E", 4u);
+    }
+    return 4;
 }
 
 static void test_usb_ptp_model_spoof_zv1m2(void)
@@ -5035,13 +5172,53 @@ static void test_dual_dial_iso32000_and_rx_probe(void)
     TEST_ASSERT(!g4optics_offer_iso50(4u, 7u));
     uint32_t *test_mode = (uint32_t *)(fake_app + 0x0743c498u);
     *test_mode = 16u;
-    g4optics_note_iso_limit(0x02cf0b69u);
+    g4optics_record_limit(0x02cf0b69u, 26u);
+    TEST_ASSERT(g4optics_has_user_ceiling(fbase));
+    g4optics_record_limit(0x02cf0b69u, 0x29u);
+    TEST_ASSERT(!g4optics_has_user_ceiling(fbase));
+    g4optics_record_limit(0x02cf0b69u, 26u);
     TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(&real_iso_limit, fbase) == &real_iso_limit);
     *test_mode = 4u;
     TEST_ASSERT(!g4optics_has_user_ceiling(fbase));
-    g4optics_note_iso_limit(0x02cf0b61u);
+    g4optics_record_limit(0x02cf0b61u, 26u);
     TEST_ASSERT(g4optics_has_user_ceiling(fbase));
     g4optics_saved_limit_mask = 0;
+    /* Replay the donor getter order, the saved 0x29 ceilings and the eight
+     * inhibit flags captured in 5640a93, including an explicit limit. */
+    {
+        uint32_t *b = (uint32_t *)(fake_app + G4OPTICS_APPFW_STILL_ISO_MAX_BSS_OFF);
+        uint8_t *inhibit = fake_app + G4OPTICS_APPFW_ISO_INH_ARR_OFF;
+        uint32_t *lim = (uint32_t *)(fake_app + G4OPTICS_APPFW_ISO_LIMIT_MAX_BSS_OFF);
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_APP_MODE_OFF) = 2u;
+        g4optics_record_limit(0x02cf0b61u, 0x29u);
+        g4optics_record_limit(0x02cf0b65u, 0x29u);
+        g4optics_record_limit(0x02cf0b69u, 0x29u);
+        b[0] = b[70] = lim[0] = 30u;
+        b[1] = b[71] = 26u;
+        b[14] = b[15] = lim[0xa8u / 4u] = 6u;
+        b[56] = b[57] = 4u;
+        inhibit[2] = inhibit[3] = inhibit[27] = inhibit[30] = inhibit[31] = inhibit[32] = 1u;
+        fake_app[0x07435fc5u + 31u] = 1u;
+        g4optics_sync_iso_and_qfhd_runtime(fbase, 1);
+        TEST_ASSERT(b[70] == 32u && !inhibit[2] && !inhibit[3] && !inhibit[27]);
+        TEST_ASSERT(!inhibit[30] && inhibit[31] == 1u && !inhibit[32]);
+        TEST_ASSERT(*g4optics_resolve_iso_limit_max_slot(lim, fbase) == 32u && *lim == 30u);
+        TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(lim, fbase + G4OPTICS_APPFW_ISO_LIMIT_MAX_WRITER_RET) == lim);
+        g4optics_record_limit(0x02cf0b65u, 30u);
+        TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(lim, fbase) == lim);
+        g4optics_record_limit(0x02cf0b65u, 0x29u);
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_PP_MODE_OFF) = 1u;
+        TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(lim, fbase) == lim);
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_PP_MODE_OFF) = 0u;
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_APP_MODE_OFF) = 3u;
+        TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(lim, fbase) == lim);
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_APP_MODE_OFF) = 2u;
+        b[14] = b[15] = 6u;
+        TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(lim, fbase) == lim);
+        TEST_ASSERT(g4optics_sync_iso_bounds_block(b, 0u) && b[14] == 5u && b[15] == 5u);
+        b[14] = 6u;
+        TEST_ASSERT(!g4optics_sync_iso_bounds_block(b, 0u) && b[14] == 6u);
+    }
     uint32_t *p_lslot = g4optics_resolve_iso_limit_max_slot(&real_iso_limit, fbase + 0x0110a1bau);
     TEST_ASSERT(p_lslot == &g4optics_iso_limit_max_shadow && *p_lslot == G4OPTICS_ISO_ENUM_32000);
     TEST_ASSERT(g4optics_resolve_iso_limit_max_slot(&real_iso_limit, fbase + G4OPTICS_APPFW_ISO_LIMIT_MAX_WRITER_RET) == &real_iso_limit);
@@ -5148,11 +5325,68 @@ static int test_p01_liro_yap_write(void *ud, uint32_t paddr, const void *data, s
     return test_liro_phys_write_verify(&m->base, paddr, data, len);
 }
 
+static int test_dfi_timeout(void *self, uint32_t qid, void *msg, uint32_t timeout)
+{
+    (void)self; (void)qid; (void)msg;
+    return timeout == UINT32_MAX ? -1 : (int)timeout;
+}
+
+static int test_sdf_inner(void *buf, uint32_t size, uint32_t qid)
+{
+    (void)size;
+    return g4pwr_wrap_dfi_recv_ex(NULL, qid, buf, UINT32_MAX);
+}
+
+static void *test_sdf_peer(void *unused)
+{
+    TEST_ASSERT(g4pwr_wrap_dfi_recv(NULL, 0, unused, UINT32_MAX) == -1);
+    TEST_ASSERT(g4pwr_run_sdf_rx(test_sdf_inner, NULL, 0, 0, 1) == 350);
+    TEST_ASSERT(g4pwr_wrap_dfi_recv_ex(NULL, 0, unused, UINT32_MAX) == -1);
+    return NULL;
+}
+
+static int test_sdf_outer(void *buf, uint32_t size, uint32_t qid)
+{
+    pthread_t peer;
+    TEST_ASSERT(pthread_create(&peer, NULL, test_sdf_peer, NULL) == 0);
+    TEST_ASSERT(pthread_join(peer, NULL) == 0);
+    TEST_ASSERT(g4pwr_wrap_dfi_recv(NULL, qid, buf, UINT32_MAX) == 350);
+    TEST_ASSERT(g4pwr_run_sdf_rx(test_sdf_inner, buf, size, qid, 1) == 350);
+    TEST_ASSERT(g4pwr_wrap_dfi_recv_ex(NULL, qid, buf, 800u) == 800);
+    return g4pwr_wrap_dfi_recv(NULL, qid, buf, UINT32_MAX);
+}
+
 static void test_phase01_port_fixes_and_enhancements(void)
 {
     /* 1. 0x4099 极性 + 三元组 (0x4105, 0x4099, 0x40e3) + 0x4074[0x0d4] 防竞态 + 0x401b 0x1a + 0x412e 10B->9B */
     TEST_ASSERT(g5_menu_efcs_enabled(1u) == 1u);
     TEST_ASSERT(g5_menu_efcs_enabled(2u) == 0u);
+    TEST_ASSERT(g4menu_shutter_type(2u, 0) == 0u);
+    TEST_ASSERT(g4menu_shutter_type(255u, 1) == 0u);
+    for (uint8_t efcs = 0; efcs <= 1; ++efcs) {
+        for (uint8_t silent = 0; silent <= 1; ++silent) {
+            for (uint8_t type = 0; type <= 2; ++type) {
+                TEST_ASSERT(g4menu_shutter_type(type, 1) == type);
+                uint8_t a, b, c;
+                g5_ipc_shutter_hw_triplet(efcs, silent, type, &a, &b, &c);
+                if (silent || type == 2u) {
+                    TEST_ASSERT(a == 2u && b == 0u && c == 1u);
+                } else {
+                    TEST_ASSERT(a == type && b == (efcs ? 0u : 1u) && c == 0u);
+                }
+                TEST_ASSERT(g5_shutter_single_value(0x4105u, 2u, efcs, silent, type) == a);
+                TEST_ASSERT(g5_shutter_single_value(0x4099u, 1u, efcs, silent, type) == b);
+                TEST_ASSERT(g5_shutter_single_value(0x40e3u, 1u, efcs, silent, type) == c);
+                uint8_t packet[0x704] = {
+                    [0] = 5, [2] = 0x74, [3] = 0x40, [0x4b2] = 0xe3, [0x4b3] = 0x40,
+                    [0x569] = 5, [0x56a] = 0x41, [0x56f] = 2, [0x63f] = 0x31, [0x640] = 0x41
+                };
+                TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(packet, sizeof(packet),
+                            efcs, silent, type, NULL) == 1);
+                TEST_ASSERT(packet[0x56f] == a && packet[0x331] == b && packet[0x4b8] == c);
+            }
+        }
+    }
     TEST_ASSERT(g5_ipc_efcs_wire_val(1u) == 0u);
     TEST_ASSERT(g5_ipc_efcs_wire_val(0u) == 1u);
     uint8_t w05 = 0xffu, w99 = 0xffu, we3 = 0xffu;
@@ -5163,7 +5397,7 @@ static void test_phase01_port_fixes_and_enhancements(void)
     g5_ipc_shutter_hw_triplet(1u, 0u, 1u, &w05, &w99, &we3);
     TEST_ASSERT(w05 == 1u && w99 == 0u && we3 == 0u);
     g5_ipc_shutter_hw_triplet(0u, 0u, 1u, &w05, &w99, &we3);
-    TEST_ASSERT(w05 == 0u && w99 == 1u && we3 == 0u);
+    TEST_ASSERT(w05 == 1u && w99 == 1u && we3 == 0u);
 
     uint8_t p4074[0x710u];
     memset(p4074, 0, sizeof(p4074));
@@ -5174,10 +5408,10 @@ static void test_phase01_port_fixes_and_enhancements(void)
     p4074[0x567u + 2u] = 0x05u; p4074[0x567u + 3u] = 0x41u; p4074[0x56fu] = 2u; /* ZV-1M2 原生默认 2 严禁误锁静音 */
     p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
     g5_4074_fix_info_t info;
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 0u, &info) == 1);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 0u, 0u, &info) == 1);
     TEST_ASSERT(info.target_is_movie == 0u && info.val_40de_before == 1u && info.val_40de_after == 0u);
-    TEST_ASSERT(info.val_4105 == 1u && info.val_40e3 == 0u && info.val_4099_after == 0u);
-    TEST_ASSERT(p4074[0x488u] == 0u && p4074[0x331u] == 0u && p4074[0x56fu] == 1u && p4074[0x4b8u] == 0u);
+    TEST_ASSERT(info.val_4105 == 0u && info.val_40e3 == 0u && info.val_4099_after == 0u);
+    TEST_ASSERT(p4074[0x488u] == 0u && p4074[0x331u] == 0u && p4074[0x56fu] == 0u && p4074[0x4b8u] == 0u);
 
     memset(p4074, 0, sizeof(p4074));
     p4074[0] = 5u; p4074[2] = 0x74u; p4074[3] = 0x40u;
@@ -5185,7 +5419,7 @@ static void test_phase01_port_fixes_and_enhancements(void)
     p4074[0x4b0u + 2u] = 0xe3u; p4074[0x4b0u + 3u] = 0x40u; p4074[0x4b8u] = 1u;
     p4074[0x567u + 2u] = 0x05u; p4074[0x567u + 3u] = 0x41u; p4074[0x56fu] = 2u;
     p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, 0u, &info) == 1);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 0u, 0u, 0u, &info) == 1);
     TEST_ASSERT(p4074[0x331u] == 1u && p4074[0x56fu] == 0u && p4074[0x4b8u] == 0u);
 
     memset(p4074, 0, sizeof(p4074));
@@ -5195,7 +5429,7 @@ static void test_phase01_port_fixes_and_enhancements(void)
     p4074[0x4b0u + 2u] = 0xe3u; p4074[0x4b0u + 3u] = 0x40u; p4074[0x4b8u] = 0u;
     p4074[0x567u + 2u] = 0x05u; p4074[0x567u + 3u] = 0x41u; p4074[0x56fu] = 1u;
     p4074[0x63du + 2u] = 0x31u; p4074[0x63du + 3u] = 0x41u;
-    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 1u, &info) == 1);
+    TEST_ASSERT(g5_rewrite_pid_4074_g5_to_g4_inplace(p4074, 0x704u, 1u, 1u, 0u, &info) == 1);
     TEST_ASSERT(info.target_is_movie == 1u && info.val_40de_after == 1u && p4074[0x488u] == 1u);
     TEST_ASSERT(p4074[0x4b8u] == 1u && p4074[0x331u] == 0u && p4074[0x56fu] == 2u);
 
@@ -5267,6 +5501,10 @@ static void test_phase01_port_fixes_and_enhancements(void)
 
     TEST_ASSERT(g4pwr_effective_dfi_recv_tmo(0xffffffffu, 4242L, 4242L) == 350u);
     TEST_ASSERT(g4pwr_effective_dfi_recv_tmo(0xffffffffu, 4242L, 9999L) == 0xffffffffu);
+    g4pwr_orig_dfi_recv = g4pwr_orig_dfi_recv_ex = test_dfi_timeout;
+    TEST_ASSERT(g4pwr_run_sdf_rx(test_sdf_outer, NULL, 0, 0, 1) == 350);
+    TEST_ASSERT(g4pwr_run_sdf_rx(test_sdf_inner, NULL, 0, 0, 0) == -1);
+    g4pwr_orig_dfi_recv = g4pwr_orig_dfi_recv_ex = NULL;
 
     uint64_t busy_since = 0ULL;
     TEST_ASSERT(g4pwr_grm_chk_should_heal(1, 1000ULL, 990ULL, &busy_since) == 0 && busy_since == 990ULL);
@@ -5336,6 +5574,26 @@ static void test_phase01_port_fixes_and_enhancements(void)
     TEST_ASSERT(g4liro_poll_frame_tick(257u, 0u) == 1);
     TEST_ASSERT(g4liro_resume_pending == 0u);
     TEST_ASSERT(shm->generation == gen_before + 2u);
+    /* RT-OS restores its tables after the first wake replay; SHM survives. */
+    uint32_t cap_idx = (g_zvp_stock_cap_slot_vas[0] - ZVP_COLOR_VTABLE_A_VA) / 4u;
+    uint32_t live_idx = (g_zvp_stock_live_slot_vas[0] - ZVP_COLOR_VTABLE_B_VA) / 4u;
+    uint32_t old_cap = ly->base.vt_a[cap_idx], old_live = ly->base.vt_b[live_idx];
+    TEST_ASSERT(g4liro_restore_stock_vtables_locked() == 0);
+    TEST_ASSERT(g4liro_poll_frame_tick(384u, 0u) == 1);
+    TEST_ASSERT(ly->base.vt_a[cap_idx] == old_cap && ly->base.vt_b[live_idx] == old_live);
+    TEST_ASSERT(g4liro_poll_frame_tick(512u, 0u) == 0);
+    /* A partial live-table reset must also be detected without a SHM change. */
+    uint32_t slot = 5u % ZVP_COLOR_LIVE_ACTIVE_SLOTS;
+    uint32_t idx = (g_zvp_stock_live_slot_vas[slot] - ZVP_COLOR_VTABLE_B_VA) / 4u;
+    uint32_t live_hook = ly->base.vt_b[idx];
+    ly->base.vt_b[idx] = g_zvp_stock_live_slot_orig_fn[slot];
+    TEST_ASSERT(g4liro_poll_frame_tick(640u, 0u) == 1);
+    TEST_ASSERT(ly->base.vt_b[idx] == live_hook);
+    TEST_ASSERT(g4liro_poll_frame_tick(768u, 0u) == 0);
+    g_g4liro_ctx.installed = 0;
+    ly->fail_next_reads = 1;
+    TEST_ASSERT(g4liro_ensure_installed_locked() != 0 && !g_g4liro_ctx.failed);
+    TEST_ASSERT(g4liro_ensure_installed_locked() == 0);
 
     TEST_ASSERT(g4liro_apply_yap_grain(3u) == -2); /* 缺少 8B 硬件特征字节必须安全拒绝 */
     ly->yap_buf[0x26] = 1u; ly->yap_buf[0x27] = 1u; ly->yap_buf[0x2c] = 1u; ly->yap_buf[0x2d] = 1u;
@@ -5373,6 +5631,26 @@ static void test_phase01_port_fixes_and_enhancements(void)
         TEST_ASSERT(blk[0] == G4OPTICS_ISO_ENUM_32000 && blk[14] == G4OPTICS_ISO_ENUM_100);
         TEST_ASSERT(blk[56] == G4OPTICS_ISO_ENUM_50 && blk[70] == G4OPTICS_ISO_ENUM_51200);
         TEST_ASSERT(g4optics_sync_iso_bounds_block(blk, 0u) == 0);
+        TEST_ASSERT(g4optics_sync_iso_bounds_block(blk, 1u) == 1);
+        TEST_ASSERT(blk[56] == 5u && blk[70] == 30u);
+        for (unsigned mask = 0; mask < 4; ++mask) {
+            blk[0] = (mask & 1) ? 30u : 26u;
+            blk[70] = (mask & 2) ? 30u : 26u;
+            blk[1] = blk[71] = 26u;
+            blk[14] = blk[15] = 6u;
+            blk[56] = blk[57] = 4u;
+            TEST_ASSERT(g4optics_sync_iso_bounds_block(blk, 0u) == 1);
+        }
+        blk[71] = 18u;
+        TEST_ASSERT(!g4optics_sync_iso_bounds_block(blk, 0u));
+        TEST_ASSERT(!g4optics_iso_bounds_are_promoted(blk, 0u));
+        TEST_ASSERT(g4optics_effective_max(30u, 0u, 0) == 32u);
+        TEST_ASSERT(g4optics_effective_max(26u, 0u, 1) == 26u);
+        TEST_ASSERT(g4optics_effective_max(26u, 1u, 0) == 30u);
+        uint8_t limited[33] = {0}, blocked[33] = {0};
+        limited[27] = 1;
+        blocked[2] = blocked[27] = blocked[32] = 1;
+        TEST_ASSERT(g4optics_clear_iso_inhibit_array(blocked, 30u, 5u, 0u, limited) == 0);
 
         memset(blk, 0, sizeof(blk));
         blk[0] = blk[1] = G4OPTICS_ISO_ENUM_12800;
@@ -5387,13 +5665,13 @@ static void test_phase01_port_fixes_and_enhancements(void)
         memset(inh, 0, sizeof(inh));
         inh[2] = 1u; inh[3] = 1u; inh[4] = 2u; inh[5] = 1u; inh[6] = 0u;
         inh[0x1a] = 0u; inh[0x1b] = 1u; inh[0x1e] = 1u; inh[0x1f] = 2u; inh[0x20] = 1u;
-        TEST_ASSERT(g4optics_clear_iso_inhibit_array(inh, G4OPTICS_ISO_ENUM_12800, 6u, 0u) == 6);
+        TEST_ASSERT(g4optics_clear_iso_inhibit_array(inh, 32u, 6u, 0u, NULL) == 6);
         TEST_ASSERT(inh[2] == 0u && inh[3] == 0u && inh[4] == 2u && inh[5] == 0u);
         TEST_ASSERT(inh[0x1b] == 0u && inh[0x1e] == 0u && inh[0x1f] == 2u && inh[0x20] == 0u);
 
         memset(inh, 0, sizeof(inh));
         inh[2] = 1u; inh[5] = 1u; inh[0x1e] = 1u; inh[0x20] = 1u;
-        TEST_ASSERT(g4optics_clear_iso_inhibit_array(inh, G4OPTICS_ISO_ENUM_12800, 6u, 1u) == 2);
+        TEST_ASSERT(g4optics_clear_iso_inhibit_array(inh, 30u, 6u, 1u, NULL) == 2);
         TEST_ASSERT(inh[2] == 1u && inh[5] == 0u && inh[0x1e] == 0u && inh[0x20] == 1u);
 
         uint32_t qfhd[2] = { 2u, 2u };
@@ -5410,12 +5688,13 @@ static void test_phase01_port_fixes_and_enhancements(void)
         memset(pkt, 0, sizeof(pkt));
         pkt[0] = 5u; pkt[2] = 0x32u; pkt[3] = 0x40u;
         pkt[8] = 0x20u; pkt[11] = 0x0cu; pkt[12] = 0x20u;
-        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 0x20u, 0x20u, 0x1au, 6u, 0u, 2u, 0u, &ow, &nw) == 1);
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 0x20u, 0x20u, 0x1au, 6u, 0u, 2u, 0u, &ow, &nw) == 0);
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 32u, 32u, g4optics_effective_max(30u, 0u, 0), 6u, 0u, 2u, 0u, &ow, &nw) == 1);
         TEST_ASSERT(ow == 0x20u && nw == 0x26u && pkt[8] == 0x26u && pkt[11] == 0x0bu && pkt[12] == 0x24u);
 
         pkt[8] = 0x20u; pkt[11] = 0x0cu; pkt[12] = 0x20u;
         TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 0x20u, 0x20u, 0x1au, 6u, 0u, 3u, 1u, &ow, &nw) == 0);
-        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 0x1eu, 0x1eu, 0x1au, 6u, 0u, 3u, 1u, &ow, &nw) == 1);
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt, sizeof(pkt), 0x1eu, 0x1eu, 0x1eu, 6u, 0u, 3u, 1u, &ow, &nw) == 1);
         TEST_ASSERT(nw == 0x24u);
 
         pkt[8] = 0x0au; pkt[11] = 0x0cu; pkt[12] = 0x20u;
@@ -5437,7 +5716,9 @@ static void test_phase01_port_fixes_and_enhancements(void)
         TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 1u, 2u, 5u, 0, 0) == 0);
         TEST_ASSERT(g5_audio_af_beep_should_play(1u, 1u, 0u, 2u, 0u, 1u, 0u, 3u, 0, 0) == 0);
         TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 1u, 1u, 3u, 0, 0) == 0); /* AF-C 静音 */
-        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 0u, 0u, 3u, 0, 0) == 0); /* 音频信号关闭 */
+        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 0u, 0u, 3u, 0, 0) == 1); /* AUDIO_SIGNALS_ON */
+        TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 3u, 0u, 3u, 0, 0) == 0);
+        TEST_ASSERT(g5_audio_af_beep_should_play(3u, 0u, 2u, 2u, 0u, 1u, 0u, 5u, 1, 0) == 0);
         TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 3u, 1u, 1u, 0u, 3u, 0, 0) == 0); /* 视频模式 */
         TEST_ASSERT(g5_audio_af_beep_should_play(1u, 0u, 0u, 2u, 0u, 1u, 0u, 3u, 0, 1) == 0); /* 原生已播 */
 
@@ -5456,6 +5737,7 @@ static void test_phase01_port_fixes_and_enhancements(void)
         for (uint32_t i = 2u; i <= 5u; ++i) {
             uint8_t *r = low_rows + i * G4MENU_ISO_OPT_STRIDE;
             uint32_t id = 0x04d9u + i, val = (i <= 3u) ? 2u : 3u;
+            r[G4MENU_OPT_OFF_MODEL_SLOT0] = 1u;
             memcpy(r, &id, sizeof(id));
             memcpy(r + G4MENU_ISO_OPT_VAL_OFF, &val, sizeof(val));
             r[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u] = 1u;
@@ -5464,9 +5746,17 @@ static void test_phase01_port_fixes_and_enhancements(void)
         TEST_ASSERT(low_rows[2 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
         TEST_ASSERT(low_rows[4 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
         TEST_ASSERT(g4menu_sync_low_iso_rows(low_rows, 6u, 0x04d9u, 16u, 0) == 4);
+        TEST_ASSERT(g4menu_patch_iso_opt_table_slot2(low_rows, 6u, G4MENU_ISO_MAX_ENUM_STILL_UNLOCK, 0) == 0);
         TEST_ASSERT(low_rows[2 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
         TEST_ASSERT(low_rows[4 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
     }
+}
+
+static int mock_ns24_ok(uint32_t qid, void *msg)
+{
+    uint32_t *words = (uint32_t *)msg;
+    TEST_ASSERT(qid == 0x013e8402u && words[0] == 0x24u && words[1] == 0u);
+    return 0;
 }
 
 static int mock_p2_ns_ble_sync(uint32_t qid, void *msg)
@@ -5594,6 +5884,44 @@ static void test_phase2_port_fixes_and_enhancements(void)
     TEST_ASSERT(g4backup_hook_read(0x013e0022u, nbuf) == 2 && nbuf[0] == 2u && nbuf[1] == 149u);
     TEST_ASSERT(g4backup_hook_read(0x020005d3u, nbuf) == 4 && nbuf[0] == 1u);
     TEST_ASSERT(g4wls_lookup_nvram_override(0x02cf9999u, nbuf, sizeof(nbuf)) == 0);
+    {
+        const char *path = "/tmp/astra_band_restore_test.bin";
+        (void)unlink(path);
+        g4backup_set_store_path(path);
+        uint32_t sel = 1u;
+        TEST_ASSERT(g4backup_hook_write(0x0200u, 0x020005d3u, &sel) == 0);
+        TEST_ASSERT(!g4backup_dirty);
+        uint8_t native_band[4] = {0u, 0xa5u, 0x5au, 0xffu};
+        TEST_ASSERT(g4backup_hook_read(G4BACKUP_BKID_WIFI_BAND, native_band) == 1);
+        TEST_ASSERT(native_band[0] == 1u && native_band[1] == 0xa5u &&
+                    native_band[2] == 0x5au && native_band[3] == 0xffu);
+        uint8_t tmp_band[2] = {1u, 6u};
+        TEST_ASSERT(g4backup_hook_write_vsize(0x013eu, 0x013e0022u, tmp_band, 1u) == -1);
+        TEST_ASSERT(g4backup_hook_write_vsize(0x013eu, 0x013e0022u, tmp_band, 2u) == 0);
+        TEST_ASSERT(g4wls_get_wifi_band() == 1u);
+        TEST_ASSERT(g4backup_hook_read(0x020005d3u, nbuf) == 4 && nbuf[0] == 1u);
+        /* Simulate the previous on-disk 4-byte entry, then reload it. */
+        pthread_mutex_lock(&g4backup_lock);
+        g4backup_kv_entry_t *legacy = g4backup_kv_find_locked(0u, G4BACKUP_BKID_WIFI_BAND);
+        TEST_ASSERT(legacy && legacy->size == 1u && sizeof(legacy->inline_val) >= 4u);
+        memcpy(legacy->inline_val, &sel, sizeof(sel));
+        legacy->size = 4u;
+        g4backup_dirty = 1;
+        ++g4backup_dirty_gen;
+        pthread_mutex_unlock(&g4backup_lock);
+        TEST_ASSERT(g4backup_flush_if_dirty() == 0);
+        g4backup_set_store_path(path);
+        g4wls_restore_band_preference();
+        TEST_ASSERT(g4wls_get_wifi_band() == 2u);
+        TEST_ASSERT(g4backup_hook_read(G4BACKUP_BKID_WIFI_BAND, native_band) == 1);
+        TEST_ASSERT(native_band[0] == 1u && native_band[1] == 0xa5u);
+        sel = 0;
+        TEST_ASSERT(g4backup_hook_write(0x02cfu, G4BACKUP_BKID_WIFI_BAND, &sel) == 0);
+        g4backup_set_store_path(path);
+        g4wls_restore_band_preference();
+        TEST_ASSERT(g4wls_get_wifi_band() == 1u);
+        (void)unlink(path);
+    }
     g4backup_set_nvram_overlay_cbs(NULL, NULL);
 
     TEST_ASSERT(g4wls_is_missing_odl_prg(0x0171u) == 1 && g4wls_is_missing_odl_prg(0x0300u) == 1);
@@ -5745,6 +6073,10 @@ static void test_p3_seed_identity_hw(g4cal_hw_t *hw)
 static int test_p3_vph_read(void *ud, uint32_t paddr, void *out, size_t len)
 {
     test_p3_vph_mem_t *m = (test_p3_vph_mem_t *)ud;
+    if (paddr == G4CAL_PA_SLOT0_LUT + 2u && len == 2u) {
+        memcpy(out, &m->slot0.lut_ch[0][1], len);
+        return 0;
+    }
     if (paddr == (G4CAL_PA_SLOT0_MTX + 0x2Au) && len == 18u) { memcpy(out, m->slot0.mtx_a, 18u); return 0; }
     for (uint32_t ch = 0u; ch < 3u; ++ch) {
         if (paddr == (G4CAL_PA_SLOT0_LUT + ch * 0x50u) && len == 66u) {
@@ -6858,7 +7190,14 @@ int main(void)
 
     uint32_t still_in[4] = { 1u, 2u, 3u, 4u };
     uint32_t still_out[2] = { 0u, 0u };
+    g4media_note_s2(100u);
+    g4media_note_s2(102u);
+    TEST_ASSERT(g4media_take_s2_age(150u) == 50);
+    TEST_ASSERT(g4media_take_s2_age(151u) == -1);
+    g4media_note_s2(200u);
+    TEST_ASSERT(g4media_take_s2_age(5300u) == -1);
     TEST_ASSERT(g4media_wrap_mpr_record_still(still_in, still_out) == 7);
+    TEST_ASSERT(strstr(s_last_log, "s2_age_ms=-1 call_ms=") != NULL);
     TEST_ASSERT(g_mock_mpr_record_still_calls == 1 && still_out[0] == 0x12345678u);
     printf("[PASS 19] P0+P2 mpr::EnterRec/ExitRec 透传与回退事件及 RecordStill 校验通过\n");
 
@@ -7064,7 +7403,7 @@ int main(void)
             { "/usr/share/avsystemsound/Shutter_Ka.bin",        1, "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Ka.bin",        "" },
             { "/usr/share/avsystemsound/Shutter_Sha.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Sha.bin",       "" },
             { "/usr/share/avsystemsound/10FPS_Kasha.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_10FPS_Kasha.bin",       "" },
-            { "/usr/share/avsystemsound/20fps_KaSha.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_20fps_KaSha.bin",       "" },
+            { "/usr/share/avsystemsound/20fps_KaSha.bin",       1, "/usr/share/avsystemsound/Dslr_Emnt_20fps_KaSha.bin",       "/usr/share/avsystemsound/Dslr_Emnt_10FPS_Kasha.bin" },
             { "/usr/share/avsystemsound/Shutter_BOF_KaSha.bin", 1, "/usr/share/avsystemsound/Dslr_Emnt_Shutter_BOF_KaSha.bin", "/usr/share/avsystemsound/Dslr_Emnt_Shutter_Ka.bin" },
             { "/usr/share/avsystemsound/FocusLock.bin",         1, "/usr/share/avsystemsound/Dslr_Emnt_FocusLock.bin",         "" },
             { "/usr/share/avsystemsound/Rec_Start.bin",         1, "/usr/share/avsystemsound/Dslr_Emnt_Rec_Start.bin",         "" },
@@ -7374,7 +7713,10 @@ int main(void)
         TEST_ASSERT(g4wls_handle_osal_snd_sync_msg_with_orig(0x013e8402u, ns25, NULL) == 0);
         TEST_ASSERT(ns25[1] == 0u);
         uint32_t ns24[4] = { 0x24u, 0xdeadbeefu, 0u, 0u };
-        TEST_ASSERT(g4wls_handle_osal_snd_sync_msg_with_orig(0x013e8402u, ns24, mock_p2_ns_ble_sync) == 0);
+        TEST_ASSERT(g4wls_handle_osal_snd_sync_msg_with_orig(0x013e8402u, ns24, mock_p2_ns_ble_sync) == -1);
+        TEST_ASSERT(ns24[1] == 0u);
+        ns24[1] = 0xdeadbeefu;
+        TEST_ASSERT(g4wls_handle_osal_snd_sync_msg_with_orig(0x013e8402u, ns24, mock_ns24_ok) == 0);
         TEST_ASSERT(ns24[1] == 0u);
         TEST_ASSERT(g4wls_should_bypass_ble_01a00581(0x00010006u, 3u) == 1);
         TEST_ASSERT(g4wls_is_g4_netservice_sync_cmd(0x21u) == 1);
@@ -7714,7 +8056,9 @@ int main(void)
         TEST_ASSERT(ev1 == 0x02050005u && axis == 2u && ev1_step == -2);
 
         ev1 = 0x143u;
-        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d3u, -1, 1120ULL, &ev1, &ev2, &ev3, &axis, NULL) == 1);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d3u, -1, 1120ULL, &ev1, &ev2, &ev3, &axis, NULL) == -1);
+        TEST_ASSERT(ev1 == 0x143u && axis == 2u);
+        TEST_ASSERT(g4input_remap_dual_dial_ev(&db, 0x02d3u, -1, 1135ULL, &ev1, &ev2, &ev3, &axis, NULL) == 1);
         TEST_ASSERT(ev1 == 0x02050005u && axis == 2u);
 
         ev1 = 0x143u;
@@ -7880,7 +8224,363 @@ int main(void)
     }
     printf("[PASS 71] 拍照页 P/A/S/M 双拨轮 item_id 映射 (0x49c -> 0x452/0x453) 通过\n");
 
+    /* Test 72: ISO 下限只读修正(0x01f519c4)、ISO 80 仅拍照同步、ND 独立行隐藏、LIRO WBI P0-1/P0-2、Fn/pwrsave 修复 */
+    {
+        /* 72.1 ISO limit_min 只读影子 (保留用户自定义下限，绝不写坏 0x07481b00) */
+        uintptr_t ab = (uintptr_t)fake_app;
+        uintptr_t saved_ab = g4optics_saved_app_base;
+        g4optics_saved_app_base = ab;
+        __atomic_store_n(&g4optics_saved_floor_mask, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4optics_unlock_emount_enabled, 1, __ATOMIC_RELEASE);
+
+        uint32_t *iso_blk = (uint32_t *)(ab + G4OPTICS_APPFW_STILL_ISO_MAX_BSS_OFF);
+        memset(iso_blk, 0, 72u * sizeof(uint32_t));
+        iso_blk[0] = iso_blk[1] = G4OPTICS_ISO_ENUM_32000;
+        iso_blk[14] = iso_blk[15] = G4OPTICS_ISO_ENUM_100;
+        iso_blk[56] = iso_blk[57] = G4OPTICS_ISO_ENUM_50;
+        iso_blk[70] = iso_blk[71] = G4OPTICS_ISO_ENUM_51200;
+
+        *(uint32_t *)(ab + G4OPTICS_APPFW_APP_MODE_OFF) = 2u;
+        *(uint32_t *)(ab + G4OPTICS_APPFW_SHOOT_FAMILY_OFF) = 0u;
+        *(uint32_t *)(ab + G4OPTICS_APPFW_PP_MODE_OFF) = 0u;
+        *(uint32_t *)(ab + 0x0743c498u) = 4u; /* Still M */
+        uint32_t *real_min = (uint32_t *)(ab + G4OPTICS_APPFW_ISO_LIMIT_MIN_BSS_OFF);
+        *real_min = G4OPTICS_ISO_ENUM_125;
+
+        uint32_t *r_still_m = g4optics_resolve_iso_limit_min_slot(real_min, ab + 0x0124b276u);
+        TEST_ASSERT(r_still_m != real_min && *r_still_m == G4OPTICS_ISO_ENUM_50 && *real_min == G4OPTICS_ISO_ENUM_125);
+        *(uint32_t *)(ab + 0x0743c498u) = 0u; /* Still Auto */
+        uint32_t *r_still_auto = g4optics_resolve_iso_limit_min_slot(real_min, ab + 0x0124ba36u);
+        TEST_ASSERT(r_still_auto != real_min && *r_still_auto == G4OPTICS_ISO_ENUM_100 && *real_min == G4OPTICS_ISO_ENUM_125);
+
+        /* Movie 模式返回 ISO 100 影子 */
+        iso_blk[56] = iso_blk[57] = G4OPTICS_ISO_ENUM_100;
+        iso_blk[70] = iso_blk[71] = G4OPTICS_ISO_ENUM_32000;
+        *(uint32_t *)(ab + G4OPTICS_APPFW_APP_MODE_OFF) = 3u;
+        *(uint32_t *)(ab + G4OPTICS_APPFW_SHOOT_FAMILY_OFF) = 1u;
+        *(uint32_t *)(ab + 0x0743c498u) = 16u;
+        uint32_t *r_mov = g4optics_resolve_iso_limit_min_slot(real_min, ab + 0x011e79fau);
+        TEST_ASSERT(r_mov != real_min && *r_mov == G4OPTICS_ISO_ENUM_100 && *real_min == G4OPTICS_ISO_ENUM_125);
+
+        /* 恢复 Still M 并验证写入方/注册方/范围外调用方永远拿 real_min */
+        iso_blk[56] = iso_blk[57] = G4OPTICS_ISO_ENUM_50;
+        iso_blk[70] = iso_blk[71] = G4OPTICS_ISO_ENUM_51200;
+        *(uint32_t *)(ab + G4OPTICS_APPFW_APP_MODE_OFF) = 2u;
+        *(uint32_t *)(ab + G4OPTICS_APPFW_SHOOT_FAMILY_OFF) = 0u;
+        *(uint32_t *)(ab + 0x0743c498u) = 4u;
+        TEST_ASSERT(g4optics_resolve_iso_limit_min_slot(real_min, ab + G4OPTICS_APPFW_ISO_LIMIT_MIN_WRITER_RET) == real_min);
+        TEST_ASSERT(g4optics_resolve_iso_limit_min_slot(real_min, ab + G4OPTICS_APPFW_ISO_LIMIT_MIN_REG1_RET) == real_min);
+        TEST_ASSERT(g4optics_resolve_iso_limit_min_slot(real_min, ab + G4OPTICS_APPFW_ISO_LIMIT_MIN_REG2_RET) == real_min);
+        TEST_ASSERT(g4optics_resolve_iso_limit_min_slot(real_min, ab + 0x00100000u) == real_min);
+
+        /* 用户主动保存 ISO 125 下限时必须尊重用户下限；调回 ISO 50 后恢复影子 */
+        g4optics_record_limit(0x02cf0b67u, (uint8_t)G4OPTICS_ISO_ENUM_125);
+        TEST_ASSERT(g4optics_has_user_floor(ab) == 1);
+        TEST_ASSERT(g4optics_resolve_iso_limit_min_slot(real_min, ab + 0x0124b276u) == real_min);
+        uint8_t inh_floor[40];
+        memset(inh_floor, 0, sizeof(inh_floor));
+        inh_floor[2] = 1u; inh_floor[3] = 1u; inh_floor[4] = 1u; inh_floor[5] = 1u;
+        TEST_ASSERT(g4optics_clear_iso_inhibit_array_ex(inh_floor, 32u, 6u, 0u, NULL, 1) == 0);
+        TEST_ASSERT(inh_floor[2] == 1u && inh_floor[5] == 1u);
+        TEST_ASSERT(g4optics_clear_iso_inhibit_array_ex(inh_floor, 32u, 6u, 0u, NULL, 0) == 4);
+        TEST_ASSERT(inh_floor[2] == 0u && inh_floor[5] == 0u);
+        g4optics_record_limit(0x02cf0b67u, (uint8_t)G4OPTICS_ISO_ENUM_50);
+        TEST_ASSERT(g4optics_has_user_floor(ab) == 0);
+        TEST_ASSERT(g4optics_resolve_iso_limit_min_slot(real_min, ab + 0x0124b276u) != real_min);
+
+        /* 验证 0x01f519c4 序言校验与 hook 安装 */
+        static const uint8_t iso_lim_min_prolog[16] = {
+            0x04u, 0x48u, 0x80u, 0xb5u, 0x78u, 0x44u, 0x00u, 0xf5u,
+            0xbcu, 0x20u, 0x00u, 0xafu, 0x00u, 0xf5u, 0x2fu, 0x60u
+        };
+        memset(fake_app + G4OPTICS_APPFW_ISO_LIMIT_MIN_THUNK_OFF, 0, sizeof(iso_lim_min_prolog));
+        int pj0 = s_patch_jump_count;
+        g4optics_install_emount_unlock_hooks(ab);
+        int base_hits = s_patch_jump_count - pj0;
+        memcpy(fake_app + G4OPTICS_APPFW_ISO_LIMIT_MIN_THUNK_OFF, iso_lim_min_prolog, sizeof(iso_lim_min_prolog));
+        int pj1 = s_patch_jump_count;
+        g4optics_install_emount_unlock_hooks(ab);
+        TEST_ASSERT((s_patch_jump_count - pj1) == base_hits + 1);
+        memset(fake_app + G4OPTICS_APPFW_ISO_LIMIT_MIN_THUNK_OFF, 0, sizeof(iso_lim_min_prolog));
+        g4optics_saved_app_base = saved_ab;
+
+        /* 72.2 ISO 80 (val=4) 仅拍照 P/A/S/M 显示，视频隐藏且不被 slot2 补丁误开 */
+        uint8_t iso_rows[10 * G4MENU_ISO_OPT_STRIDE];
+        memset(iso_rows, 0, sizeof(iso_rows));
+        for (uint32_t i = 2u; i <= 9u; ++i) {
+            uint8_t *r = iso_rows + i * G4MENU_ISO_OPT_STRIDE;
+            uint32_t id = 0x04d9u + i;
+            uint32_t val = (i <= 3u) ? 2u : (i <= 5u) ? 3u : (i <= 7u) ? 4u : 5u;
+            r[G4MENU_OPT_OFF_MODEL_SLOT0] = 1u;
+            memcpy(r, &id, sizeof(id));
+            memcpy(r + G4MENU_ISO_OPT_VAL_OFF, &val, sizeof(val));
+            r[G4MENU_OPT_OFF_MODEL_SLOT0 + 3u] = 1u;
+        }
+        TEST_ASSERT(g4menu_sync_low_iso_rows(iso_rows, 10u, 0x04d9u, 4u, 0) == 6);
+        TEST_ASSERT(iso_rows[6 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+        TEST_ASSERT(iso_rows[7 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+        TEST_ASSERT(g4menu_sync_low_iso_rows(iso_rows, 10u, 0x04d9u, 16u, 0) == 6);
+        TEST_ASSERT(g4menu_patch_iso_opt_table_slot2(iso_rows, 10u, G4MENU_ISO_MAX_ENUM_STILL_UNLOCK, 0) == 2);
+        TEST_ASSERT(iso_rows[6 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
+        TEST_ASSERT(iso_rows[7 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
+        TEST_ASSERT(iso_rows[8 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+        TEST_ASSERT(iso_rows[9 * G4MENU_ISO_OPT_STRIDE + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+
+        /* 72.3 ND 菜单三行独立隐藏（中间行不匹配时仍隐藏首尾行） */
+        uint8_t *nd_desc = fake_app + 0x038aeb64u;
+        uint8_t *nd_opts = fake_app + 0x0393fd50u;
+        memset(nd_desc, 0, 0x60u);
+        memset(nd_opts, 0, 3u * 0x70u);
+        *(uint32_t *)nd_desc = 0x02008cf6u;
+        *(uint32_t *)(nd_desc + 0x38u) = 3u;
+        *(uint32_t *)(nd_desc + 0x44u) = 0x050fu;
+        nd_desc[G4MENU_DESC_OFF_MODEL_SLOT2] = 1u;
+        for (unsigned i = 0; i < 3u; ++i) {
+            uint8_t *row = nd_opts + 0x70u * i;
+            *(uint32_t *)row = (i == 1u) ? 0xdeadbeefu : (0x05cfu + i);
+            *(uint32_t *)(row + 0x3cu) = i;
+            *(uint32_t *)(row + 0x40u) = 0x050fu;
+            row[G4MENU_OPT_OFF_MODEL_SLOT2] = 1u;
+        }
+        TEST_ASSERT(g4menu_hide_nd(ab) == 3);
+        TEST_ASSERT(nd_desc[G4MENU_DESC_OFF_MODEL_SLOT2] == 0u);
+        TEST_ASSERT(nd_opts[G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
+        TEST_ASSERT(nd_opts[0x70u + G4MENU_OPT_OFF_MODEL_SLOT2] == 1u);
+        TEST_ASSERT(nd_opts[2u * 0x70u + G4MENU_OPT_OFF_MODEL_SLOT2] == 0u);
+
+        /* 72.4 LIRO WBI 唤醒 P0-1 (零序言不锁死 failed) 与 P0-2 (resume 后立即 0x4074 绕过缓存重装 VTable) */
+        test_liro_mock_mem_t *lm = (test_liro_mock_mem_t *)calloc(1u, sizeof(*lm));
+        TEST_ASSERT(lm != NULL);
+        g4liro_phys_ops_t lops = { test_liro_phys_read, test_liro_phys_write_verify };
+
+        /* 冷启动遇非零错序言仍必须安全锁死 failed=1 */
+        test_liro_seed_stock_mock(lm);
+        lm->chroma_prologue = 0xdeadbeefu;
+        g4liro_set_phys_ops(&lops, lm);
+        TEST_ASSERT(g4liro_ensure_installed_locked() != 0 && g_g4liro_ctx.failed == 1);
+
+        /* 正常冷启动安装成功后，模拟 WBI 唤醒：首帧 ChromaCorr=0 不得锁死 failed，次帧恢复后自愈 */
+        test_liro_seed_stock_mock(lm);
+        g4liro_set_phys_ops(&lops, lm);
+        g4liro_adjust_t z_adj = { 0, 0, 0, 0, 0 };
+        TEST_ASSERT(g4liro_apply_look((uint8_t)G4ISP_G5_WIRE_FL, z_adj, 0, 1, "wbi_cold") == 1);
+        TEST_ASSERT(g_g4liro_ctx.install_count == 1u && g_g4liro_ctx.failed == 0);
+        zvp_color_shm_t *lshm = (zvp_color_shm_t *)lm->shm_buf;
+        uint32_t cap0 = (g_zvp_stock_cap_slot_vas[0] - ZVP_COLOR_VTABLE_A_VA) / 4u;
+        uint32_t hook_cap0 = lm->vt_a[cap0];
+        uint32_t heals0 = g_g4liro_ctx.wake_heal_count;
+
+        TEST_ASSERT(g4liro_restore_stock_vtables_locked() == 0);
+        lm->chroma_prologue = 0u;
+        g4liro_request_resume();
+        TEST_ASSERT(g4liro_poll_frame_tick(10u, 0u) == 0);
+        TEST_ASSERT(g_g4liro_ctx.failed == 0);
+        lm->chroma_prologue = ZVP_COLOR_CHROMA_CORR_PROLOGUE;
+        TEST_ASSERT(g4liro_poll_frame_tick(11u, 0u) == 1);
+        TEST_ASSERT(g_g4liro_ctx.wake_heal_count == heals0 + 1u);
+        TEST_ASSERT(lm->vt_a[cap0] == hook_cap0);
+
+        /* P0-2: resume 后在首帧 drawFramebuffer 前立即收到相同参数 0x4074，必须绕过缓存重装 VTable */
+        TEST_ASSERT(g4liro_restore_stock_vtables_locked() == 0);
+        uint32_t apply_pre = g_g4liro_ctx.apply_count;
+        uint32_t inst_pre = g_g4liro_ctx.install_count;
+        g4liro_request_resume();
+        TEST_ASSERT(g4liro_apply_look((uint8_t)G4ISP_G5_WIRE_FL, z_adj, 0, 1, "wbi_4074_immediate") == 1);
+        TEST_ASSERT(lm->vt_a[cap0] == hook_cap0);
+        TEST_ASSERT(g_g4liro_ctx.install_count == inst_pre + 1u);
+        TEST_ASSERT(g_g4liro_ctx.apply_count == apply_pre + 1u);
+        TEST_ASSERT(lshm->magic == ZVP_COLOR_MAGIC && lshm->mode == ZVP_COLOR_MODE_ACTIVE && lshm->generation >= 1u);
+        TEST_ASSERT(g4liro_uninstall() == 0);
+        g4liro_set_phys_ops(NULL, NULL);
+        free(lm);
+
+        /* 72.5 Backup Fn 菜单槽位 (0x02cf0443..0x02cf045b, 0x02cf12e6..0x02cf12f1, 0x02cf0469) 与 pwrsave 退出关机清面板锁 */
+        TEST_ASSERT(g4backup_is_key_assignment(0x02cf0443u) == 1 && g4backup_is_durable_preference(0x02cf0443u) == 1);
+        TEST_ASSERT(g4backup_is_key_assignment(0x02cf045au) == 1 && g4backup_is_durable_preference(0x02cf045au) == 1);
+        TEST_ASSERT(g4backup_is_key_assignment(0x02cf0469u) == 1 && g4backup_is_durable_preference(0x02cf0469u) == 1);
+        TEST_ASSERT(g4backup_is_key_assignment(0x02cf0403u) == 0 && g4backup_is_key_assignment(0x02cf045cu) == 0);
+
+        __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_panel_dimmed, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_menu_ps_active, 1u, __ATOMIC_RELEASE);
+        g4pwr_set_poweroff_active(0, 5000ULL);
+        TEST_ASSERT(g4pwr_is_sleeping() == 0);
+        TEST_ASSERT(__atomic_load_n(&g4pwr_panel_dimmed, __ATOMIC_ACQUIRE) == 0u);
+        TEST_ASSERT(__atomic_load_n(&g4pwr_menu_ps_active, __ATOMIC_ACQUIRE) == 0u);
+    }
+    printf("[PASS 72] ISO 下限只读修正、ISO 80 仅拍照、ND 独立行、LIRO WBI P0-1/P0-2 及 Fn/pwrsave 修复通过\n");
+
+    /* =====================================================================
+     * 测试 73: Round 7 — 多槽 S1/S2 防吞键、调暗态半按直通、LCD VPH WBI 源槽
+     *          恢复、13 个 Fn 槽持久化及 PTP 模块基址变动重挂
+     * ===================================================================== */
+    {
+        /* 73.1 多槽 S1/S2 吞键位图隔离：slot=0 与 slot=1 抬起均被吞掉，不向 slot=1 泄露孤儿松开事件 */
+        g4pwr_reset_wake_orient_for_test();
+        __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
+        int32_t st = 1;
+        uint32_t prev_st = 0u, ex = 0u, rep = 0u;
+        int trig0 = 0, trig1 = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields_slot(0u, 0x00a7u, &st, &prev_st, &ex, &rep, 0x2ecu, 1000ULL, &trig0) == 1);
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields_slot(1u, 0x00a7u, &st, &prev_st, &ex, &rep, 0x2ecu, 1000ULL, &trig1) == 1);
+        TEST_ASSERT(trig0 == 1 && trig1 == 1);
+        __atomic_store_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_RELEASE);
+        st = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields_slot(0u, 0x00a7u, &st, &prev_st, &ex, &rep, 0x2ecu, 1500ULL, &trig0) == 1);
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields_slot(1u, 0x00a7u, &st, &prev_st, &ex, &rep, 0x2ecu, 1500ULL, &trig1) == 1);
+        TEST_ASSERT(__atomic_load_n(&g4pwr_swallow_s2, __ATOMIC_ACQUIRE) == 0u);
+        TEST_ASSERT(__atomic_load_n(&g4pwr_wake_guard_until_ms, __ATOMIC_ACQUIRE) == 0ULL);
+
+        /* 73.2 拍摄页残留 menu_ps_active 自动清除，不再误吞 S1 半按 */
+        g4pwr_reset_wake_orient_for_test();
+        __atomic_store_n(&g4pwr_menu_ps_active, 1u, __ATOMIC_RELEASE);
+        st = 1; trig0 = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields_slot(0u, 0x01f1u, &st, &prev_st, &ex, &rep, 0x2ecu, 2000ULL, &trig0) == 0);
+        TEST_ASSERT(trig0 == 0 && __atomic_load_n(&g4pwr_menu_ps_active, __ATOMIC_ACQUIRE) == 0u);
+
+        /* 73.3 仅屏幕调暗态 (panel_dimmed=1, panel_sleeping=0) 半按 S1 放行对焦且不布防 480ms S2 盲拍锁 */
+        g4pwr_reset_wake_orient_for_test();
+        __atomic_store_n(&g4pwr_panel_dimmed, 1u, __ATOMIC_RELEASE);
+        st = 1; trig0 = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields_slot(0u, 0x01f1u, &st, &prev_st, &ex, &rep, 0x2ecu, 3000ULL, &trig0) == 0);
+        TEST_ASSERT(trig0 == 1 && __atomic_load_n(&g4pwr_wake_guard_until_ms, __ATOMIC_ACQUIRE) == 0ULL);
+        __atomic_store_n(&g4pwr_panel_dimmed, 0u, __ATOMIC_RELEASE);
+        st = 1; trig0 = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields_slot(0u, 0x00a7u, &st, &prev_st, &ex, &rep, 0x2ecu, 3080ULL, &trig0) == 0);
+        g4pwr_reset_wake_orient_for_test();
+
+        /* 73.4 LCD VPH 校色 WBI 唤醒恢复：g4cal_request_resume 在非 64 帧边界立即全量重写源槽与 Slot0 */
+        test_p3_vph_mem_t *vm = (test_p3_vph_mem_t *)calloc(1u, sizeof(*vm));
+        TEST_ASSERT(vm != NULL);
+        test_p3_seed_identity_hw(&vm->slot0);
+        test_p3_seed_identity_hw(&vm->src0);
+        vm->sel = 0u;
+        vm->dirty_slot = 99u;
+        g4cal_reset_for_test();
+        g4cal_phys_ops_t cops = { test_p3_vph_read, test_p3_vph_write };
+        g4cal_set_phys_ops(&cops, vm);
+        g4cal_set_config(G4CAL_PRESET_P3, -5);
+        TEST_ASSERT(g4cal_apply_now(1000ULL) == 0);
+        uint16_t cal_m0 = vm->src0.mtx_a[0];
+        TEST_ASSERT(cal_m0 != 512u && vm->slot0.mtx_a[0] == cal_m0);
+        /* 模拟 WBI 唤醒后 RT-OS 把 DRAM 源槽刷回出厂矩阵，且未满 64 帧 */
+        test_p3_seed_identity_hw(&vm->slot0);
+        test_p3_seed_identity_hw(&vm->src0);
+        g4cal_request_resume();
+        g4cal_poll_frame_tick(1u, 2000ULL);
+        TEST_ASSERT(vm->slot0.mtx_a[0] == cal_m0 && vm->src0.mtx_a[0] == cal_m0);
+        TEST_ASSERT(__atomic_load_n(&g4cal_src_patched, __ATOMIC_ACQUIRE) == 1);
+        g4cal_reset_for_test();
+        free(vm);
+
+        /* 73.5 13 个新增 Fn 槽位 BKID 持久化白名单核验 */
+        TEST_ASSERT(g4backup_is_key_assignment(0x02cf045bu) == 1 && g4backup_is_durable_preference(0x02cf045bu) == 1);
+        for (uint32_t bkid = 0x02cf12e6u; bkid <= 0x02cf12f1u; ++bkid) {
+            TEST_ASSERT(g4backup_is_key_assignment(bkid) == 1 && g4backup_is_durable_preference(bkid) == 1);
+        }
+        TEST_ASSERT(g4backup_is_key_assignment(0x02cf045cu) == 0);
+        TEST_ASSERT(g4backup_is_key_assignment(0x02cf12e5u) == 0 && g4backup_is_key_assignment(0x02cf12f2u) == 0);
+
+        /* 73.6 PTP 型号伪装按基址判重：同基址幂等、基址变化后自动重挂 */
+        g4usb_reset_ptp_spoof_for_test();
+        g_mock_ptp_got_cnt = 0u;
+        g4usb_ptp_got_hook_cb = mock_ptp_record_got_hook;
+        g4usb_orig_ptp_put_str = mock_orig_ptp_put_str;
+        g4usb_orig_mrpw_read_backup = mock_orig_mrpw_read_backup;
+        g4usb_orig_mtp_read_backup = mock_orig_mtp_read_backup;
+        g4usb_orig_ptpctrl_backup_read = mock_orig_ptpctrl_backup_read;
+        g4usb_ptp_install_for_bases((uintptr_t)0x22220000u, (uintptr_t)0x33330000u, (uintptr_t)0x44440000u);
+        TEST_ASSERT(g_mock_ptp_got_cnt == 5u);
+        g4usb_ptp_install_for_bases((uintptr_t)0x22220000u, (uintptr_t)0x33330000u, (uintptr_t)0x44440000u);
+        TEST_ASSERT(g_mock_ptp_got_cnt == 5u);
+        g4usb_ptp_install_for_bases((uintptr_t)0x22230000u, (uintptr_t)0x33330000u, (uintptr_t)0x44450000u);
+        TEST_ASSERT(g_mock_ptp_got_cnt == 8u); /* Remote(2) + PtpControl(1) 重挂，MTP 同基址跳过 */
+        g4usb_reset_ptp_spoof_for_test();
+    }
+    printf("[PASS 73] Round 7 多槽 S1/S2、调暗直通、LCD VPH WBI 恢复、13 个 Fn 槽及 PTP 基址重挂测试通过\n");
+
+    /* =====================================================================
+     * 测试 74: Round 8 — mpr::* 防 libObjShim 空桩回退、Backup 坏文件/瞬态失败恢复、
+     *          无线 0 长度写边界拦截、PTP 短读防越界与电池百分比懒挂载
+     * ===================================================================== */
+    {
+        /* 74.1 g4media_select_safe_mpr_sym 严格过滤 libObjShim 空桩与自身 wrapper */
+        void *p_mp5  = (void *)(uintptr_t)0x55001000u;
+        void *p_def  = (void *)(uintptr_t)0x55002000u;
+        void *p_fb   = (void *)(uintptr_t)0x55003000u;
+        void *p_wrap = (void *)(uintptr_t)0x55004000u;
+        TEST_ASSERT(g4media_select_safe_mpr_sym(p_mp5, p_def, 1, p_fb, 1, p_wrap) == p_mp5);
+        TEST_ASSERT(g4media_select_safe_mpr_sym(NULL, p_def, 1, p_fb, 0, p_wrap) == p_fb);
+        TEST_ASSERT(g4media_select_safe_mpr_sym(NULL, p_def, 1, p_fb, 1, p_wrap) == NULL);
+        TEST_ASSERT(g4media_select_safe_mpr_sym(p_wrap, p_wrap, 0, p_wrap, 0, p_wrap) == NULL);
+        TEST_ASSERT(g4media_select_safe_mpr_sym(NULL, p_def, 0, p_fb, 0, p_wrap) == p_def);
+
+        /* 74.2 Backup 损坏文件不误置 store_present_at_boot，瞬态非 ENOENT 打开失败保留可重试状态 */
+        char corrupt_kv[128];
+        snprintf(corrupt_kv, sizeof(corrupt_kv), "/tmp/test_g5_r8_corrupt_%d.kv", (int)getpid());
+        {
+            int cfd = open(corrupt_kv, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            TEST_ASSERT(cfd >= 0);
+            const uint8_t junk[16] = { 0xdeu, 0xadu, 0xbeu, 0xefu, 1, 2, 3, 4 };
+            TEST_ASSERT(write(cfd, junk, sizeof(junk)) == (ssize_t)sizeof(junk));
+            close(cfd);
+        }
+        g4backup_reset_all_state_for_test();
+        g4backup_set_store_path(corrupt_kv);
+        TEST_ASSERT(g4backup_was_store_present_at_boot() == 0);
+        /* 以普通文件作为父目录制造 ENOTDIR 非 ENOENT 瞬态失败：g4backup_loaded 必须保持 0 以允许后续重试 */
+        char notdir_kv[160];
+        snprintf(notdir_kv, sizeof(notdir_kv), "%s/nested.kv", corrupt_kv);
+        g4backup_reset_all_state_for_test();
+        g4backup_set_store_path(notdir_kv);
+        TEST_ASSERT(g4backup_was_store_present_at_boot() == 0);
+        TEST_ASSERT(g4backup_loaded == 0);
+        unlink(corrupt_kv);
+        g4backup_reset_all_state_for_test();
+
+        /* 74.3 无线 5GHz 虚拟写拒绝 len_hint==1 截断写，保留 size==0 (无长度 Backup_write) 与 >=2 正常写入 */
+        g4wls_set_wifi5g_enabled(1);
+        uint8_t b2[2] = { 2u, 36u };
+        TEST_ASSERT(g4wls_record_band_or_shadow_write(0x013e0061u, b2, 1u, 0) == -1);
+        TEST_ASSERT(g4wls_record_band_or_shadow_write(0x013e0022u, b2, 1u, 0) == -1);
+        TEST_ASSERT(g4wls_record_band_or_shadow_write(0x013e0061u, b2, 2u, 0) == 1);
+        g4wls_orig_bk_get_ds = NULL;
+        TEST_ASSERT(g4wls_hook_wlib_backup_write(0x013eu, 0x013e0061u, b2) == 2);
+
+        /* 74.4 PTP Backup_read 返回短长度 (1..6) 时不越界比较/改写；返回 0/7 时正常伪装 ZV-1M2 */
+        g4usb_reset_ptp_spoof_for_test();
+        g4usb_set_usb_spoof_zv1m2(1);
+        g4usb_orig_ptpctrl_backup_read = mock_orig_ptpctrl_backup_read_short4;
+        {
+            char short_buf[16];
+            memcpy(short_buf, "ZV-E10", 7u);
+            TEST_ASSERT(g4usb_hook_ptpctrl_backup_read(G4USB_BKID_MODEL_NAME, short_buf) == 4);
+            TEST_ASSERT(memcmp(short_buf, "ZV-E10", 7u) == 0);
+        }
+        g4usb_orig_ptpctrl_backup_read = mock_orig_ptpctrl_backup_read;
+        g_mock_ptpctrl_ret_zve10 = 1;
+        {
+            char model_buf[16];
+            memcpy(model_buf, "ZV-E10", 7u);
+            TEST_ASSERT(g4usb_hook_ptpctrl_backup_read(G4USB_BKID_MODEL_NAME, model_buf) >= 0);
+            TEST_ASSERT(memcmp(model_buf, "ZV-1M2", 7u) == 0);
+        }
+        g4usb_reset_ptp_spoof_for_test();
+
+        /* 74.5 电池百分比启动为 0 时仍记录 app_base，后续 SD 热更新 battery_pct=1 可懒加载 */
+        g4batt_app_base = 0u;
+        g4batt_orig_cb = NULL;
+        g4batt_orig_tr = NULL;
+        g4batt_install_hooks((uintptr_t)fake_app, 0);
+        TEST_ASSERT(g4batt_app_base == (uintptr_t)fake_app);
+        TEST_ASSERT(__atomic_load_n(&g4batt_enabled, __ATOMIC_ACQUIRE) == 0);
+        g4batt_set_enabled(1);
+        TEST_ASSERT(__atomic_load_n(&g4batt_enabled, __ATOMIC_ACQUIRE) == 1);
+        g4batt_app_base = 0u;
+    }
+    printf("[PASS 74] Round 8 mpr 防空桩、Backup 损坏恢复、无线 0 长度写、PTP 短读与电池懒挂载测试通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 71 项单元测试全部通过！===\n");
+    printf("=== 全部 74 项单元测试全部通过！===\n");
     return 0;
 }

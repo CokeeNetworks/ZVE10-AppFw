@@ -70,20 +70,28 @@ static inline uint8_t g5_ipc_efcs_wire_val(uint8_t efcs_on)
 
 /* 合成四代 AV-CAM 快门硬件三元组 (0x4105, 0x4099, 0x40e3) */
 static inline void g5_ipc_shutter_hw_triplet(
-    uint8_t efcs_on, uint8_t want_silent, uint8_t g5_4105_val,
+    uint8_t efcs_on, uint8_t want_silent, uint8_t shutter_type,
     uint8_t *out_4105, uint8_t *out_4099, uint8_t *out_40e3)
 {
-    uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
-    if (want_silent != 0u || g5_4105_val == 2u) {
-        w05 = 2u; w99 = 0u; we3 = 1u;
-    } else if (efcs_on != 0u) {
-        w05 = 1u; w99 = g5_ipc_efcs_wire_val(1u); we3 = 0u;
-    } else {
-        w05 = 0u; w99 = g5_ipc_efcs_wire_val(0u); we3 = 0u;
-    }
+    /* Gen4 libObj.so 0xb2888c: AUTO/MECHA/ELEC are independent of EFCS. */
+    uint8_t we3 = (want_silent != 0u || shutter_type == 2u);
+    uint8_t w05 = we3 ? 2u : (shutter_type == 1u ? 1u : 0u);
+    uint8_t w99 = we3 ? 0u : g5_ipc_efcs_wire_val(efcs_on);
     if (out_4105) *out_4105 = w05;
     if (out_4099) *out_4099 = w99;
     if (out_40e3) *out_40e3 = we3;
+}
+
+/* Standalone packets and 4074 must agree even when donor defaults are stale. */
+static inline uint8_t g5_shutter_single_value(uint16_t pid, uint8_t original,
+                                              uint8_t efcs, uint8_t silent, uint8_t shutter_type)
+{
+    uint8_t w05, w99, we3;
+    g5_ipc_shutter_hw_triplet(efcs, silent, shutter_type, &w05, &w99, &we3);
+    if (pid == 0x4105u) return w05;
+    if (pid == 0x4099u) return w99;
+    if (pid == 0x40e3u) return we3;
+    return original;
 }
 
 /* PID 0x4074 跨代包原地改写 (兼容 osal_msg_size 池桶尺寸 sz >= 0x704):
@@ -92,7 +100,8 @@ static inline void g5_ipc_shutter_hw_triplet(
  *   3) 剔除 buf[0x63c] (0x412e 五代第 2 字节)，左移 0x4131..0x416f (0x63 B) 到 +0x63c..+0x69e;
  *   4) 清零尾部 0x69f..0x703 (0x65 B，清除残余及 8 条五代独有字段 0x4171..0x417a)。
  */
-static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz, uint8_t want_efcs, uint8_t want_silent, g5_4074_fix_info_t *info)
+static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz, uint8_t want_efcs,
+    uint8_t want_silent, uint8_t shutter_type, g5_4074_fix_info_t *info)
 {
     if (info != NULL) {
         memset(info, 0, sizeof(*info));
@@ -110,7 +119,6 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
     /* 直接读取 0x4074 载荷内 fixed[0x0d4] (0=拍照, 1=视频) 原子锁定目标态，防止切模式竞态留存 0x40de */
     uint8_t is_movie = (buf[0x0d4u] == 1u) ? 1u : 0u;
     uint16_t pid_4105_tag = g5_ipc_u16le(&buf[0x567u + 2u]);
-    uint8_t g5_4105_raw = (pid_4105_tag == 0x4105u) ? buf[0x56fu] : 0u;
     if (info != NULL) {
         info->target_is_movie = is_movie;
         info->val_40de_before = buf[0x488u];
@@ -133,9 +141,8 @@ static inline int g5_rewrite_pid_4074_g5_to_g4_inplace(uint8_t *buf, uint32_t sz
         info->val_40de_after = buf[0x488u];
     }
     uint8_t w05 = 1u, w99 = 0u, we3 = 0u;
-    (void)g5_4105_raw;
-    /* 不透传 ZV-1M2 原生包默认的 g5_4105_raw==2，由 want_silent 统一决定全电子静音分支 */
-    g5_ipc_shutter_hw_triplet(want_efcs, want_silent, 0u, &w05, &w99, &we3);
+    /* The donor packet may default to ELEC even with no menu selection. */
+    g5_ipc_shutter_hw_triplet(want_efcs, want_silent, shutter_type, &w05, &w99, &we3);
     if (g5_ipc_u16le(&buf[0x4b0u + 2u]) == 0x40e3u) {
         buf[0x4b8u] = we3;
         if (info != NULL) {
@@ -472,10 +479,10 @@ static inline int g5_patch_pid_4032_iso_tx_inplace(
     if (iso_setting < 0x1bu && iso_setting != (uint32_t)iso_save) {
         return 0;
     }
-    if (iso_lim_max != 0x1au && iso_setting > iso_lim_max) {
+    if (iso_setting > iso_lim_max) {
         return 0;
     }
-    if (iso_lim_min > 6u && iso_setting < iso_lim_min) {
+    if (iso_lim_min != 6u && iso_setting < iso_lim_min) {
         return 0;
     }
     if (wire == 0u || pp_mode != 0u) {
@@ -542,7 +549,7 @@ static inline int g5_audio_af_beep_should_play(
     if (af_state != 1u || prev_af_state == 1u) {
         return 0;
     }
-    if (hold_state > 1u || app_mode != 2u || shoot_family != 0u || audio_signal != 1u) {
+    if (hold_state > 1u || app_mode != 2u || shoot_family != 0u || audio_signal > 1u) {
         return 0;
     }
     if (focus_mode != 0u && focus_mode != 2u) {

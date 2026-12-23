@@ -128,6 +128,7 @@ typedef struct {
 
 static volatile int          g4wls_wifi5g_enabled = 1;
 static volatile int          g4wls_ble_spoof_u0   = 1;
+static volatile uint8_t      g4wls_preferred_band = 0u; /* 0 = no explicit preference */
 static volatile uint8_t      g4wls_wifi_band      = 1u;   /* 默认 2.4GHz (1=2.4GHz, 2=5GHz) */
 static volatile uint8_t      g4wls_wifi_chan      = 0xffu;
 static volatile uint8_t      g4wls_go_ch_2g       = 6u;   /* 2.4GHz P2P GO 信道 */
@@ -225,6 +226,27 @@ static inline void g4wls_set_wifi_band(uint8_t band, uint8_t ch)
     }
 }
 
+/* Only explicit menu choices persist. P2P negotiation may temporarily switch
+ * channels and must not become the next boot's default. */
+static inline void g4wls_apply_band_preference(uint8_t selection)
+{
+    if (selection <= 1u && __atomic_load_n(&g4wls_wifi5g_enabled, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g4wls_preferred_band, (uint8_t)(selection + 1u), __ATOMIC_RELEASE);
+        g4wls_set_wifi_band((uint8_t)(selection + 1u), 0xffu);
+    }
+}
+
+static inline void g4wls_restore_band_preference(void)
+{
+    uint8_t selection = 0u;
+    int saved = 0;
+    (void)g4backup_read_effective_bkid_u8(G4BACKUP_BKID_WIFI_BAND, &selection, &saved, 0u);
+    if (saved && selection <= 1u) {
+        g4wls_apply_band_preference(selection);
+        logf_("G4WLS_BAND_RESTORE: selection=%u", (unsigned)selection);
+    }
+}
+
 static inline uint8_t g4wls_get_wifi_band(void)
 {
     uint8_t b = __atomic_load_n(&g4wls_wifi_band, __ATOMIC_ACQUIRE);
@@ -235,6 +257,7 @@ static inline void g4wls_reset_state_for_test(void)
 {
     __atomic_store_n(&g4wls_wifi5g_enabled, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&g4wls_ble_spoof_u0, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4wls_preferred_band, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4wls_wifi_band, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4wls_wifi_chan, 0xffu, __ATOMIC_RELEASE);
     __atomic_store_n(&g4wls_go_ch_2g, 6u, __ATOMIC_RELEASE);
@@ -301,7 +324,8 @@ static inline int g4wls_lookup_nvram_override_ex(uint32_t id, void *buf, uint32_
         /* 门禁 4: Gen5 UI setting_wi_fi_frequency_band_t (0=2.4GHz, 1=5GHz) */
         if (id == 0x020005d3u) {
             memset(dst, 0, (max_len < 4u) ? max_len : 4u);
-            dst[0] = (g4wls_get_wifi_band() == 2u) ? 1u : 0u;
+            uint8_t preferred = __atomic_load_n(&g4wls_preferred_band, __ATOMIC_ACQUIRE);
+            dst[0] = ((preferred ? preferred : g4wls_get_wifi_band()) == 2u) ? 1u : 0u;
             return (max_len >= 4u) ? 4 : 1;
         }
     }
@@ -318,7 +342,6 @@ static inline int g4wls_lookup_nvram_override(uint32_t id, void *buf, uint32_t m
 static inline int g4wls_record_band_or_shadow_write(
     uint32_t id, const void *ptr, uint32_t len_hint, int record_non_band_shadow)
 {
-    (void)len_hint;
     (void)record_non_band_shadow;
     if (!g4wls_buf_ok(ptr)) {
         return 0;
@@ -331,6 +354,7 @@ static inline int g4wls_record_band_or_shadow_write(
             return 1;
         }
         if (id == 0x013e0061u || id == 0x013e0022u) {
+            if (len_hint == 1u) return -1;
             uint8_t b = src[0], c = src[1];
             if (id == 0x013e0061u && (b == 1u || b == 2u)) {
                 g4wls_set_wifi_band(b, c ? c : 0xffu);
@@ -353,7 +377,11 @@ static inline int g4wls_record_band_or_shadow_write(
             return 1;
         }
         if (id == 0x020005d3u) {
-            g4wls_set_wifi_band((src[0] == 1u) ? 2u : 1u, 0xffu);
+            if (src[0] > 1u) return -1;
+            uint8_t selection = src[0];
+            if (g4backup_hook_write_vsize(G4BACKUP_SUBSYS_G5, G4BACKUP_BKID_WIFI_BAND,
+                                          &selection, sizeof(selection)) != 0) return -1;
+            g4wls_apply_band_preference((uint8_t)selection);
             return 1;
         }
     }
@@ -382,9 +410,10 @@ static int g4wls_backup_read_overlay_cb(uint32_t id, void *buf, uint32_t size, i
 
 static int g4wls_backup_write_overlay_cb(uint32_t id, const void *data, uint32_t size, int *out_rc)
 {
-    if (g4wls_record_band_or_shadow_write(id, data, size, 0) != 0) {
+    int handled = g4wls_record_band_or_shadow_write(id, data, size, 0);
+    if (handled != 0) {
         if (out_rc != NULL) {
-            *out_rc = 0;
+            *out_rc = handled < 0 ? -1 : 0;
         }
         return 1;
     }
@@ -448,7 +477,9 @@ static int g4wls_hook_wlib_backup_nread(uint32_t id, void *buf, uint32_t size)
 static int g4wls_hook_wlib_backup_write(uintptr_t subsys, uint32_t id, const void *ptr)
 {
     int ds = g4wls_orig_bk_get_ds ? g4wls_orig_bk_get_ds(id) : 0;
-    if (g4wls_record_band_or_shadow_write(id, ptr, 0u, 0) != 0) {
+    int handled = g4wls_record_band_or_shadow_write(id, ptr, ds > 0 ? (uint32_t)ds : 0u, 0);
+    if (handled < 0) return -1;
+    if (handled) {
         int rc = (ds > 0) ? ds : ((id == 0x013e0061u || id == 0x013e0022u) ? 2 : 1);
         uint32_t seq = __sync_add_and_fetch(&g4wls_bk_wr_cnt, 1u);
         if (seq <= 24u) {
@@ -480,7 +511,9 @@ static int g4wls_hook_ufw_bk_read(uint32_t id, void *buf, int sz)
 
 static int g4wls_hook_ufw_bk_write(uint32_t subsys, uint32_t id, const void *ptr, int sz)
 {
-    if (g4wls_record_band_or_shadow_write(id, ptr, (sz > 0) ? (uint32_t)sz : 0u, 0) != 0) {
+    int handled = g4wls_record_band_or_shadow_write(id, ptr, (sz > 0) ? (uint32_t)sz : 0u, 0);
+    if (handled < 0) return -1;
+    if (handled) {
         return (sz > 0) ? sz : 1;
     }
     return g4wls_orig_ufw_bk_wr ? g4wls_orig_ufw_bk_wr(subsys, id, ptr, sz) : -1;
@@ -1455,6 +1488,7 @@ static inline void g4wls_install_hooks(uintptr_t app_base, int enable_wifi_5ghz)
         return;
     }
     g4wls_set_wifi5g_enabled(enable_wifi_5ghz);
+    if (enable_wifi_5ghz) g4wls_restore_band_preference();
     g4wls_app_base = app_base;
 
     /* 1. 接入 g4backup 覆写层与 g4usb 按需装载回调 (均不触碰 /setting/BACKUP.BIN) */

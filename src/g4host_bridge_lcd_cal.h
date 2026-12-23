@@ -91,10 +91,11 @@ static volatile int32_t  g4cal_temp_adj     = 0;
 static volatile int32_t  g4cal_last_rc      = 0;
 static volatile uint32_t g4cal_settle_pend  = 0u;
 static volatile uint64_t g4cal_settle_due   = 0ULL;
+static volatile uint32_t g4cal_resume_pend  = 0u;
 static int               g4cal_cap_done     = 0;
 static int               g4cal_src_probed   = 0;
 static int               g4cal_was_active   = 0;
-static int               g4cal_src_patched  = 0;
+static volatile int      g4cal_src_patched  = 0;
 static uint8_t           g4cal_src_ok[16];
 static g4cal_hw_t        g4cal_slot0_orig;
 static g4cal_hw_t        g4cal_slot0_exp;
@@ -232,10 +233,11 @@ static inline void g4cal_reset_for_test(void)
     __atomic_store_n(&g4cal_last_rc, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g4cal_settle_pend, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4cal_settle_due, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4cal_resume_pend, 0u, __ATOMIC_RELEASE);
     g4cal_cap_done    = 0;
     g4cal_src_probed  = 0;
     g4cal_was_active  = 0;
-    g4cal_src_patched = 0;
+    __atomic_store_n(&g4cal_src_patched, 0, __ATOMIC_RELEASE);
     memset(g4cal_src_ok, 0, sizeof(g4cal_src_ok));
     memset(&g4cal_slot0_orig, 0, sizeof(g4cal_slot0_orig));
     memset(&g4cal_slot0_exp, 0, sizeof(g4cal_slot0_exp));
@@ -247,6 +249,13 @@ static inline void g4cal_set_config(uint32_t preset, int32_t temp_adj)
 {
     __atomic_store_n(&g4cal_preset_idx, g4cal_clamp_preset(preset), __ATOMIC_RELEASE);
     __atomic_store_n(&g4cal_temp_adj,   g4cal_clamp_temp(temp_adj), __ATOMIC_RELEASE);
+}
+
+/* WBI 唤醒后清掉 16 个 VPH 源槽缓存标志并预约首帧立即全量回写，防止 RT-OS 复位源表后校准失效 */
+static inline void g4cal_request_resume(void)
+{
+    __atomic_store_n(&g4cal_src_patched, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4cal_resume_pend, 1u, __ATOMIC_RELEASE);
 }
 
 static inline int g4cal_phys_rw(uint32_t pa, void *buf, size_t len, int wr)
@@ -357,7 +366,7 @@ static inline int g4cal_apply_now(uint64_t now_ms)
         g4cal_hw_t pay;
         if (active) g4cal_build_hw(&g4cal_src_orig[i], p, &pay);
         else        pay = g4cal_src_orig[i];
-        if (g4cal_was_active && g4cal_src_patched == active &&
+        if (g4cal_was_active && __atomic_load_n(&g4cal_src_patched, __ATOMIC_ACQUIRE) == active &&
             memcmp(&g4cal_src_exp[i], &pay, sizeof(pay)) == 0) {
             ok_src++;
             continue;
@@ -367,7 +376,8 @@ static inline int g4cal_apply_now(uint64_t now_ms)
             ok_src++;
         }
     }
-    g4cal_src_patched = (active && ok_src > 0u) ? 1 : 0;
+    __atomic_store_n(&g4cal_src_patched, (active && ok_src > 0u) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4cal_resume_pend, 0u, __ATOMIC_RELEASE);
     if (rc == 0) {
         g4cal_was_active = active;
         __atomic_store_n(&g4cal_settle_due,  now_ms + 80ULL, __ATOMIC_RELAXED);
@@ -384,7 +394,7 @@ static inline int g4cal_slot0_matches_exp(const uint16_t mtx[9], uint16_t pt1)
     if (memcmp(mtx, g4cal_slot0_exp.mtx_a, 18u) == 0 && pt1 == g4cal_slot0_exp.lut_ch[0][1]) {
         return 1;
     }
-    if (g4cal_src_patched) {
+    if (__atomic_load_n(&g4cal_src_patched, __ATOMIC_ACQUIRE)) {
         for (uint32_t i = 0u; i < 16u; ++i) {
             if (g4cal_src_ok[i] &&
                 memcmp(mtx, g4cal_src_exp[i].mtx_a, 18u) == 0 &&
@@ -402,6 +412,14 @@ static inline void g4cal_poll_frame_tick(uint32_t done_cnt, uint64_t now_ms)
         now_ms >= __atomic_load_n(&g4cal_settle_due, __ATOMIC_RELAXED)) {
         __atomic_store_n(&g4cal_settle_pend, 0u, __ATOMIC_RELEASE);
         (void)g4cal_trigger_slot0(&g4cal_slot0_exp);
+    }
+    if (__atomic_exchange_n(&g4cal_resume_pend, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        if (__atomic_load_n(&g4cal_preset_idx, __ATOMIC_ACQUIRE) != G4CAL_PRESET_OFF ||
+            __atomic_load_n(&g4cal_temp_adj, __ATOMIC_ACQUIRE) != 0 ||
+            g4cal_was_active) {
+            (void)g4cal_apply_now(now_ms);
+        }
+        return;
     }
     if (done_cnt < 12u || (done_cnt & 63u) != 0u) {
         return;

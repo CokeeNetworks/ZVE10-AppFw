@@ -14,7 +14,7 @@ Gen4 侧的 `PID_SET_SILENT_SHUTTER_MODE`：
 
 - PID 号为 `0x40e3`。
 - `0x40e3=1` 走全电子快门（电子前帘+电子后帘，静音、无机械快门动作）。
-- `0x40e3=0` 恢复默认（配合 `0x4099=1` 即 EFCS：电子前帘、机械后帘）。
+- `0x40e3=0` 恢复默认（配合 `0x4099=0` 即 EFCS：电子前帘、机械后帘）。
 - 相关 PID：`0x4099 PID_SET_FRONT_ESHUTTER_MODE`（EFCS）、`0x4105 PID_SET_SHUTTER_TYPE`。
 
 实现方式（提交 `8be874b`）：
@@ -162,7 +162,7 @@ ZV-1M2 appFw 的闪光相关 PID（从 PID 名称表解析）：
 - 4th-gen ZV-E10 没有独立的“电子后帘”PID；`0x40e3 (PID_SET_SILENT_SHUTTER_MODE)` 就是“静音模式/全电子快门”。
 - Sony 英文说明也确认：`Uses the electronic shutter when Silent Mode is On. No mechanical or electronic sounds are heard.`
 - 因此把 `0x40e3` 全局强制为 1 会让所有照片都变成电子快门且没有任何快门声；不要默认全局强制。正确做法是保留“静音模式”菜单或 Cokee 菜单项作为开关。
-- `0x4099=1` 是 EFCS（电子前帘 + 机械后帘）；如果希望“电子快门但有声音/只响一次”，应研究 `0x4105 (PID_SET_SHUTTER_TYPE)` 的 4th-gen 取值，而不是全局置 `0x40e3=1`。目前 5th-gen 全量包发送 `shutter_4105=0x4105:2`，但其与 4th-gen `AUTO/MECHA/ELEC` 的对应关系仍待实机确认。
+- 四代 libObj.so 的 VALUEID 表（文件偏移 `0x1379d68`）和转换代码（`0xb15950`、`0xb2888c`）表明，`0x4099` 的 0 为前帘开启、1 为关闭。`0x4105` 的 0、1、2 分别表示自动、机械、电子。两个字段独立编码，实际帘幕动作还需要真机对照。
 
 ## 10. Cokee 自定义页面（阶段 2：子菜单表、可见性解锁与快门 BKID 全联动）
 
@@ -179,7 +179,7 @@ ZV-1M2 appFw 的闪光相关 PID（从 PID 名称表解析）：
 3. **快门菜单项 BKID -> 四代 CamUserIf 联动**：
    - `0x02cf016a`（静音模式）-> `0x40e3`（`ON(2)->1` / `OFF(1)->0`）；
    - `0x02cf00f8`（电子前帘快门）-> 现已接入 `g5_backup_write_cb` 与 `g5_effective_efcs_setting()`，支持机内 Cokee 菜单即时切换 `0x4099` 并覆盖 `astra.ini` 的 `efcs` 默认值；
-   - `0x02cf014d`（快门类型）-> 现已接入 `g5_backup_write_cb` 向四代透传 `0x4105` 并输出 `G5_MENU_SHUTTER_TYPE_WR` 实机校准日志。
+   - `0x02cf014d`（快门类型）-> 按菜单值设置 `0x4105`。未保存或值无效时使用自动（0），机械（1）不受电子前帘开关影响。静音优先，显式电子快门也使用全电子组合（`0x4105=2`、`0x4099=0`、`0x40e3=1`）。菜单写入、单条指令和整包同步共用此规则。
 4. **阶段 3 后续路线（造新描述项如 `release_wo_lens`）**：
    - 基于上述 `0x78` 字节描述项与 `0x038fd1b0` 查找表，阶段 3 可复制现有两态布尔开关描述项（例如静音模式），替换 `+0x00` 可见性、标题/说明 `asrid` 及 `+0x60/+0x64` 读写 `0x02cf02df` 回调，并为其分配空闲 `menu_item_id` 填入 Cokee 页面第 5 槽（`0x02cf0c89`）。
 
