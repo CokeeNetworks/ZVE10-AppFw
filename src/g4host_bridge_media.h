@@ -363,6 +363,16 @@ static uintptr_t                         g4media_app_base                 = 0;
 static uintptr_t                         g4media_mpr_base                 = 0;
 static volatile uint32_t                 g4media_bridge_initialized       = 0;
 static volatile uint32_t                 g4media_injected_mask            = 0;
+/* WBI 回调可能早于文件系统恢复。只标记，等正常 StartInOut 再核对。 */
+static volatile uint32_t g4media_recheck_slot1 = 0;
+static volatile uint32_t g4media_write_epoch = 0;
+static volatile uint32_t g4media_verified_epoch = 0;
+static inline void g4media_request_slot1_recheck(void)
+{
+    __atomic_add_fetch(&g4media_write_epoch, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g4media_recheck_slot1, 1u, __ATOMIC_RELEASE);
+}
+
 static volatile uint32_t                 g4media_slot1_media_id           = G4MEDIA_G4_MEDIA_ID_SD_DEFAULT;
 static volatile uint32_t                 g4media_simulate_media_id        = 0u;
 static g4media_fsys_api_t                g4media_g4_fsys                  = {0};
@@ -520,6 +530,20 @@ static inline int g4media_is_slot1_dev_name_eligible(const char *dev_name)
             strncmp(dev_name, "/dev/msb", 8) == 0);
 }
 
+/* Fsys_Mount 的重复挂载回包可能填入空格。不能用非零代替盘符验证。 */
+static inline int g4media_drive_in_mask(uint8_t drv, uint32_t mask)
+{
+    return drv >= 'A' && drv <= 'Z' && (mask & (1u << (drv - 'A'))) != 0u;
+}
+
+static inline uint8_t g4media_verified_drive(const g4media_fsys_api_t *api, const char *dev)
+{
+    if (!api->available || !api->get_drive_letter || !api->get_mount_drives ||
+        !dev || !dev[0] || !g4media_is_slot1_dev_name_eligible(dev)) return 0u;
+    uint8_t drv = api->get_drive_letter(dev);
+    return g4media_drive_in_mask(drv, api->get_mount_drives()) ? drv : 0u;
+}
+
 static inline void g4media_cache_clear(uint32_t media_id)
 {
     if (media_id == 0u) {
@@ -581,6 +605,8 @@ static inline void g4media_cache_store(uint32_t media_id, const char *dev_name, 
     if (slot < 0) {
         slot = 0;
     }
+    if (g4media_dev_cache[slot].media_id != media_id)
+        memset(&g4media_dev_cache[slot], 0, sizeof(g4media_dev_cache[slot]));
     g4media_dev_cache[slot].media_id = media_id;
     if (drv_letter != 0u) {
         g4media_dev_cache[slot].drv_letter = drv_letter;
@@ -589,6 +615,8 @@ static inline void g4media_cache_store(uint32_t media_id, const char *dev_name, 
         /* 避免静态默认 "/dev/ms" 覆盖已探明的物理 "/dev/mmca*" 节点 */
         if (!(strcmp(dev_copy, "/dev/ms") == 0 &&
               strncmp(g4media_dev_cache[slot].dev_name, "/dev/mmc", 8) == 0)) {
+            if (!drv_letter && strcmp(g4media_dev_cache[slot].dev_name, dev_copy) != 0)
+                g4media_dev_cache[slot].drv_letter = 0u;
             g4media_copy_str(g4media_dev_cache[slot].dev_name,
                              sizeof(g4media_dev_cache[slot].dev_name), dev_copy);
         }
@@ -751,6 +779,23 @@ static inline int g4media_is_allowed_slot1_media(uint32_t media_id)
     return (media_id == g4media_get_slot1_media_id()) ? 1 : 0;
 }
 
+/* 已确认卸载或拔卡。只清除 Slot1 的挂载标志，不主动发起挂载。 */
+static inline void g4media_slot1_offline(uint32_t media_id)
+{
+    g4media_request_slot1_recheck();
+    g4media_cache_clear(media_id);
+    if (!g4media_app_base || media_id != g4media_get_slot1_media_id()) return;
+    uint32_t count = *(const volatile uint32_t *)(g4media_app_base + G4MEDIA_OFF_MEDIA_CNT);
+    if (count > G4MEDIA_MAX_MEDIA_ENTRIES) return;
+    g4media_tbl_entry_t *table = (g4media_tbl_entry_t *)(g4media_app_base + G4MEDIA_OFF_MEDIA_TBL);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (table[i].media_id == media_id && table[i].media_type == 0u) {
+            __atomic_store_n(&table[i].mounted, 0u, __ATOMIC_RELEASE);
+            __sync_and_and_fetch(&g4media_injected_mask, ~(1u << i));
+        }
+    }
+}
+
 static inline const char *g4media_dev_id_to_path(uint16_t dev_id)
 {
     switch (dev_id) {
@@ -840,15 +885,16 @@ static inline int g4media_probe_real_sd(uint32_t media_id,
     if (!api->available || !api->get_drive_letter) {
         return 0;
     }
-    if (api->get_mount_drives && api->get_mount_drives() == 0u) {
+    uint32_t mask = api->get_mount_drives ? api->get_mount_drives() : 0u;
+    if (!mask) {
         return 0;
     }
 
     g4media_dev_cache_entry_t cached;
     if (g4media_cache_lookup_copy(media_id, &cached) &&
-        cached.dev_name[0] != '\0' && strncmp(cached.dev_name, "/nondev/", 8) != 0) {
+        cached.dev_name[0] != '\0' && g4media_is_slot1_dev_name_eligible(cached.dev_name)) {
         uint8_t drv = api->get_drive_letter(cached.dev_name);
-        if (drv != 0u) {
+        if (g4media_drive_in_mask(drv, mask)) {
             g4media_cache_store(media_id, cached.dev_name, drv);
             if (out_drv_letter) *out_drv_letter = drv;
             if (out_dev_name && out_dev_cap > 0u) {
@@ -862,7 +908,7 @@ static inline int g4media_probe_real_sd(uint32_t media_id,
         for (size_t i = 0u; i < G4MEDIA_SD_CAND_COUNT; i++) {
             const char *cand = g4media_sd_cand_devs[i];
             uint8_t drv = api->get_drive_letter(cand);
-            if (drv != 0u) {
+            if (g4media_drive_in_mask(drv, mask)) {
                 g4media_cache_store(media_id, cand, drv);
                 if (out_drv_letter) *out_drv_letter = drv;
                 if (out_dev_name && out_dev_cap > 0u) {
@@ -922,9 +968,9 @@ static void g4media_diagnose_storage_state(const char *tag)
     uint8_t drv_mmca  = api->get_drive_letter ? api->get_drive_letter("/dev/mmca")  : 0u;
     uint8_t drv_mmcaa = api->get_drive_letter ? api->get_drive_letter("/dev/mmcaa") : 0u;
     uint8_t drv_mmcb  = api->get_drive_letter ? api->get_drive_letter("/dev/mmcb")  : 0u;
-    if (drv_mmca != 0u) {
+    if (g4media_drive_in_mask(drv_mmca, drives_mask)) {
         g4media_cache_store(slot1_id, "/dev/mmca", drv_mmca);
-    } else if (drv_mmcaa != 0u) {
+    } else if (g4media_drive_in_mask(drv_mmcaa, drives_mask)) {
         g4media_cache_store(slot1_id, "/dev/mmcaa", drv_mmcaa);
     }
     logf_("G4_MEDIA_DIAG[%s]: slot1=0x%x sim=0x%x PrFILE2 drives_mask=0x%x, drv(/dev/mmca)=0x%02x('%c'), drv(/dev/mmcaa)=0x%02x('%c'), drv(/dev/mmcb)=0x%02x",
@@ -990,7 +1036,7 @@ static inline int g4media_probe_phys_card_present_in_g4(uint32_t media_id,
             return 1;
         }
         /* 热拔卡 (inserted==0) 时立即清除旧设备名与盘符缓存，防止换卡后误用旧节点 */
-        g4media_cache_clear(media_id);
+        g4media_slot1_offline(media_id);
     }
     return 0;
 }
@@ -1065,17 +1111,19 @@ static void g4media_inject_media_in_if_ready(uint32_t media_id)
         return;
     }
 
-    uint32_t bit = 1u << (uint32_t)found_idx;
-    if (__sync_fetch_and_or(&g4media_injected_mask, bit) & bit) {
-        logf_("G4_MEDIA: media_id=0x%x (logical=%d) 本轮已投递过 MEDIA_IN，跳过重复注入",
-              media_id, found_idx + 1);
-        return;
-    }
-
     uintptr_t cb_va = g4media_app_base + G4MEDIA_OFF_INFRA_INPUT_CB;
     static const uint8_t sig_in_cb[8] = { 0xb0u, 0xb5u, 0x0cu, 0x46u, 0x0du, 0x68u, 0x00u, 0xafu };
     if (memcmp((const void *)cb_va, sig_in_cb, sizeof(sig_in_cb)) != 0) {
         logf_("G4_MEDIA_WARN: InfraInputCb @ %p 签名不匹配，无法安全投递 MEDIA_IN", (void *)cb_va);
+        return;
+    }
+
+    uint32_t bit = 1u << (uint32_t)found_idx;
+    int retry = __atomic_exchange_n(&g4media_recheck_slot1, 0u, __ATOMIC_ACQ_REL) && drv == 0u;
+    uint32_t previous = __sync_fetch_and_or(&g4media_injected_mask, bit);
+    if (!retry && (previous & bit)) {
+        logf_("G4_MEDIA: media_id=0x%x (logical=%d) 本轮已投递过 MEDIA_IN，跳过重复注入",
+              media_id, found_idx + 1);
         return;
     }
 
@@ -1238,22 +1286,8 @@ static int g4media_hook_rpc_11000(void *param_in, uint32_t *status_out)
 
     if (phys_present) {
         g4media_inject_media_in_if_ready(slot_val);
-    } else if (g4media_is_allowed_slot1_media(slot_val)) {
-        /* 物理空槽或热拔出后：清理该 Slot 的注入去重位与旧盘符缓存，保证再次插卡可重新上报 */
-        if (g4media_app_base) {
-            uint32_t cnt = *(const volatile uint32_t *)(g4media_app_base + G4MEDIA_OFF_MEDIA_CNT);
-            if (cnt > 0u && cnt <= G4MEDIA_MAX_MEDIA_ENTRIES) {
-                const g4media_tbl_entry_t *entries =
-                    (const g4media_tbl_entry_t *)(g4media_app_base + G4MEDIA_OFF_MEDIA_TBL);
-                for (uint32_t i = 0u; i < cnt; i++) {
-                    if (entries[i].media_id == slot_val) {
-                        __sync_and_and_fetch(&g4media_injected_mask, ~(1u << i));
-                    }
-                }
-            }
-        }
-        g4media_cache_clear(slot_val);
     }
+    /* 仅 GetInOutStatus 明确返回空槽时才失效，查询失败不等于拔卡。 */
     return rc;
 }
 
@@ -1396,8 +1430,10 @@ static void g4media_hook_mount(uint32_t *media_id_in, uint32_t *status_out)
     logf_("G4_MEDIA: Mount(0x%x) 原返回 status=%u (phys_ok=%d, drv=0x%02x)",
           media_id, st, phys_ok, (unsigned)drv);
 
-    if (phys_ok) {
-        if (g4media_app_base) {
+    /* 24c181b BOOTPR_1: status=35 在 Fsys_Mount 之前。允许继续握手，但不提前声明挂载。 */
+    if (phys_ok && (st == 0u || st == 35u || st == G4MEDIA_ERR_ALREADY_MOUNT_G5)) {
+        int mounted = drv >= 'A' && drv <= 'Z';
+        if (mounted && g4media_app_base) {
             uint32_t cnt = *(const volatile uint32_t *)(g4media_app_base + G4MEDIA_OFF_MEDIA_CNT);
             if (cnt > 0u && cnt <= G4MEDIA_MAX_MEDIA_ENTRIES) {
                 g4media_tbl_entry_t *entries = (g4media_tbl_entry_t *)(g4media_app_base + G4MEDIA_OFF_MEDIA_TBL);
@@ -1411,7 +1447,7 @@ static void g4media_hook_mount(uint32_t *media_id_in, uint32_t *status_out)
         }
         if (status_out && st != 0u) {
             *status_out = 0u;
-            logf_("G4_MEDIA: Mount(0x%x) 真卡在位/已挂载，将 status=%u 归一为 0", media_id, st);
+            logf_("G4_MEDIA: Mount(0x%x) 兼容握手，将 status=%u 归一为 0", media_id, st);
         }
     }
 }
@@ -1432,10 +1468,12 @@ static void g4media_hook_get_status(uint32_t *media_id_in, g4media_get_status_ou
 
     uint8_t real_drv = 0u;
     if (g4media_probe_real_sd(media_id, NULL, 0u, &real_drv) && real_drv >= (uint8_t)'A' && real_drv <= (uint8_t)'Z') {
+        /* 盘符在线不能排除坏块、写保护或其它介质错误。 */
+        if (out->badblk || out->wp || out->ro ||
+            (out->status != 0u && out->status != G4MEDIA_ERR_UNSUPPORTED_G5 && out->status != 37u)) return;
         if (out->status != 0u || out->mounted == 0u) {
             out->status = 0u;
             out->mounted = 1u;
-            out->badblk = 0u;
             logf_("G4_MEDIA: GetStatus(0x%x) 四代 PrFILE2 真实挂载在线(drv='%c' 0x%02x)，补全 status=0 mounted=1",
                   media_id, (char)real_drv, (unsigned)real_drv);
         }
@@ -1547,13 +1585,28 @@ static void g4media_hook_cmd_11008(g4media_cmd11008_in_t *in, uint32_t *status_o
 
 /** 9..12. PrFILE2 / Fsys_* 跨代翻译钩子已拆分至 g4host_bridge_fsys.h (A5) */
 
+/* MEDIA_IN 可以先于挂载。仅当挂载位和 DriveInfo 均验证通过时补写权限。 */
+static inline int g4media_slot1_writable(uint8_t *drv)
+{
+    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
+    uint8_t info[64] = {0};
+    return g4media_probe_real_sd(g4media_get_slot1_media_id(), NULL, 0u, drv) &&
+           *drv >= 'A' && *drv <= 'Z' && api->get_mount_drives &&
+           (api->get_mount_drives() & (1u << (*drv - 'A'))) &&
+           api->get_drive_info && api->get_drive_info(*drv, info) == 0 &&
+           (info[0] & 0x07u) == 0u; /* 与 DriveInfo 翻译的只读位一致 */
+}
+
 /** 13. notify_initial_media_status (0x02af9e04) — 仅依据四代真实探测，绝不假冒空槽 */
 static void g4media_hook_notify_media_status(void *self, uint32_t slot1, uint32_t slot2)
 {
     logf_("G4_MEDIA: notify_initial_media_status 触发 (原始通知: slot1=0x%x, slot2=0x%x)", slot1, slot2);
 
     uint8_t drv = 0u;
-    if (slot1 == 0u && g4media_probe_phys_card_present_in_g4(g4media_get_slot1_media_id(), NULL, 0u, &drv)) {
+    const uint8_t *seq = (const uint8_t *)self;
+    int locked = seq && seq[0x32f] && !seq[0x32d] &&
+                 (*(const uint32_t *)(seq + 0x330u) - 1u <= 1u);
+    if (slot1 == 0u && !locked && g4media_slot1_writable(&drv)) {
         slot1 = 1u;
         if (self) {
             *(volatile uint8_t *)((uintptr_t)self + 0x32du) = 1u; /* slot1_writable_flag */
@@ -1562,7 +1615,7 @@ static void g4media_hook_notify_media_status(void *self, uint32_t slot1, uint32_
         logf_("G4_MEDIA: 四代确认 Slot1 真卡在线 (drv=0x%02x)，同步 slot1=0x1, writable=1, valid=1",
               (unsigned)drv);
     } else if (slot1 == 0u) {
-        logf_("G4_MEDIA: 未检测到物理 SD 卡 (slot1=0x%x 保持不变)", slot1);
+        logf_("G4_MEDIA: 未确认 SD 卡可写 (slot1=0x%x 保持不变)", slot1);
     }
 
     if (g4media_orig_notify_media_status) {
@@ -1596,16 +1649,29 @@ static int g4media_hook_check_media_status(void *p_self)
         orig_res = (int)w2;
     }
 
+    /* 唤醒或卸载后旧序列可能仍保留 valid=1、writable=1。
+     * 与 MEDIA_IN 去重分开，首次真实可写后才认可旧标志。 */
+    uint32_t epoch = __atomic_load_n(&g4media_write_epoch, __ATOMIC_ACQUIRE);
+    if (orig_res && (slot1 - 1u) <= 1u &&
+        epoch != __atomic_load_n(&g4media_verified_epoch, __ATOMIC_ACQUIRE)) {
+        uint8_t drv = 0u;
+        if (!g4media_slot1_writable(&drv) ||
+            epoch != __atomic_load_n(&g4media_write_epoch, __ATOMIC_ACQUIRE)) return 0;
+        __atomic_store_n(&g4media_verified_epoch, epoch, __ATOMIC_RELEASE);
+    }
+
     if (orig_res == 0 && valid == 0u) {
         uint8_t drv = 0u;
-        if (g4media_probe_phys_card_present_in_g4(g4media_get_slot1_media_id(), NULL, 0u, &drv)) {
-            *(volatile uint8_t *)(self + 0x32fu) = 1u;
+        if (slot1 <= 1u && !((slot2 - 1u) <= 1u && !w2) && g4media_slot1_writable(&drv)) {
             if (*(const volatile uint32_t *)(self + 0x330u) == 0u) {
                 *(volatile uint32_t *)(self + 0x330u) = 1u;
             }
             if (*(const volatile uint8_t *)(self + 0x32du) == 0u) {
                 *(volatile uint8_t *)(self + 0x32du) = 1u;
             }
+            if (epoch != __atomic_load_n(&g4media_write_epoch, __ATOMIC_ACQUIRE)) return 0;
+            *(volatile uint8_t *)(self + 0x32fu) = 1u;
+            __atomic_store_n(&g4media_verified_epoch, epoch, __ATOMIC_RELEASE);
             logf_("G4_MEDIA: check_media_status valid=0 但真卡在线 (drv=0x%02x)，补齐联锁返回 1",
                   (unsigned)drv);
             return 1;
@@ -2117,7 +2183,9 @@ static int g4media_wrap_mpr_get_movie_remain(const void *in_param, void *out_par
         }
     }
     int rc = g4media_orig_mpr_get_movie_remain ? g4media_orig_mpr_get_movie_remain(call_in, out_param) : -1;
-    if (g4media_take_movie_diag_slot() || fixed_mask != 0u || (out_param && g4media_rd32((const uint8_t *)out_param + 0x04u) == 0u && rc != 0)) {
+    /* 只清除失效的时长，不改原始错误码和相邻字段。 */
+    if (rc != 0 && out_param) g4media_wr32((uint8_t *)out_param + 0x04u, 0u);
+    if (g4media_take_movie_diag_slot() || fixed_mask != 0u || rc != 0) {
         const uint8_t *ip = (const uint8_t *)call_in;
         const uint8_t *op = (const uint8_t *)out_param;
         logf_("G4_MEDIA_MOV: GetMovieRemain(in0=%u in4=%u in8=%u vq=0x%x sim=%u sub_vq=0x%x fixed=0x%x) -> rc=%d out=[st=0x%x rem=%u w8=0x%x wc=0x%x w10=0x%x w14=0x%x]",
@@ -2339,6 +2407,7 @@ static int g4media_hook_calc_movie_remain(uint32_t a0, uint32_t a1, uint32_t a2,
 static int g4media_hook_calc_recordable_time(g4media_mov_remain_in_val_t in_val, uint32_t *out_rem)
 {
     int rc = g4media_orig_calc_recordable_time ? g4media_orig_calc_recordable_time(in_val, out_rem) : -1;
+    if (rc != 0 && out_rem) *out_rem = 0u;
     if (g4media_take_movie_diag_slot() || rc != 0) {
         const uint8_t *ip = (const uint8_t *)in_val.w;
         logf_("G4_MEDIA_MOV[CalcRecordableTime]: rc=%d out_rem=%u vq=0x%x ac=%u ach=%u sim=%u",

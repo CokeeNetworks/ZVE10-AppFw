@@ -31,6 +31,7 @@ static void g4media_hook_fsys_mount(g4media_fsys_mount_in_t *in, g4media_fsys_mo
         g4media_orig_fsys_mount(in, out);
     } else if (out) {
         memset(out, 0, sizeof(*out));
+        out->status = g4media_conv_fsys_err(-1);
     }
     if (!out) {
         return;
@@ -40,62 +41,25 @@ static void g4media_hook_fsys_mount(g4media_fsys_mount_in_t *in, g4media_fsys_mo
           (out->drv_letter >= 0x20u && out->drv_letter < 0x7fu) ? (int)out->drv_letter : '.');
 
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->available) {
+    /* 只确认原设备的挂载结果，不对其它节点再次发起挂载。 */
+    if (!dev_name[0] || !g4media_is_slot1_dev_name_eligible(dev_name)) return;
+    if (out->status != 0u && out->status != G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G5) {
+        out->drv_letter = 0u;
         return;
     }
-
-    uint32_t slot1_id = g4media_get_slot1_media_id();
-
-    /* 情况 A: 四代已挂载 (0x80000021 -> 0x2d) 或原函数未写回 drv_letter，用 Fsys_GetDriveLetter(dev_name) 补全 */
-    if (out->drv_letter == 0u && dev_name[0] != '\0' && api->get_drive_letter) {
-        uint8_t drv = api->get_drive_letter(dev_name);
-        if (drv != 0u) {
-            out->status = 0u;
-            out->drv_letter = drv;
-            if (g4media_is_slot1_dev_name_eligible(dev_name)) {
-                g4media_cache_store(slot1_id, dev_name, drv);
-            }
-            logf_("G4_MEDIA: Fsys_Mount('%s') 已挂载，补全 drv=0x%02x('%c') status=0",
-                  dev_name, (unsigned)drv, (drv >= 0x20u && drv < 0x7fu) ? (int)drv : '.');
-            return;
-        }
+    uint8_t drv = g4media_verified_drive(api, dev_name);
+    if (!drv) {
+        out->drv_letter = 0u;
+        if (out->status == 0u) out->status = g4media_conv_fsys_err(-1);
+        logf_("G4_MEDIA: Fsys_Mount('%s') 未确认盘符，等待系统重试 status=%u", dev_name, out->status);
+        return;
     }
-
-    /* 情况 B: 仅当输入设备名属于 Slot1 域（严禁劫持 /nondev/ 或 Slot2 /dev/mmcb*）且物理卡在线时，自适应试探 Slot1 节点 */
-    if ((out->status != 0u || out->drv_letter == 0u) &&
-        g4media_is_slot1_dev_name_eligible(dev_name) &&
-        g4media_probe_phys_card_present_in_g4(slot1_id, NULL, 0u, NULL)) {
-        uint32_t mode = rw_flag ? 0x300u : 0x100u;
-        for (size_t i = 0u; i < G4MEDIA_SD_CAND_COUNT; i++) {
-            const char *cand = g4media_sd_cand_devs[i];
-            uint8_t drv = api->get_drive_letter ? api->get_drive_letter(cand) : 0u;
-            if (drv != 0u) {
-                out->status = 0u;
-                out->drv_letter = drv;
-                g4media_cache_store(slot1_id, cand, drv);
-                logf_("G4_MEDIA: Fsys_Mount 自适应命中已挂载 '%s' -> drv=0x%02x('%c')",
-                      cand, (unsigned)drv, (drv >= 0x20u && drv < 0x7fu) ? (int)drv : '.');
-                return;
-            }
-            if (api->fsys_mount) {
-                uint8_t m_drv = 0u;
-                int m_rc = api->fsys_mount(cand, mode, &m_drv);
-                if ((m_rc == 0 || (uint32_t)m_rc == G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G4) &&
-                    (m_drv != 0u || (api->get_drive_letter && (m_drv = api->get_drive_letter(cand)) != 0u))) {
-                    out->status = 0u;
-                    out->drv_letter = m_drv;
-                    g4media_cache_store(slot1_id, cand, m_drv);
-                    logf_("G4_MEDIA: Fsys_Mount 自适应挂载 '%s' (rc=0x%x) -> drv=0x%02x('%c')",
-                          cand, (unsigned)m_rc, (unsigned)m_drv,
-                          (m_drv >= 0x20u && m_drv < 0x7fu) ? (int)m_drv : '.');
-                    return;
-                }
-            }
-        }
-    }
+    out->status = 0u;
+    out->drv_letter = drv;
+    g4media_cache_store(g4media_get_slot1_media_id(), dev_name, drv);
 }
 
-/** 9b. Fsys_GetDriveLetter (0x02b73a2c) — 输入 { const char *dev_name } */
+/** 9b. 只返回当前设备仍在线的盘符。 */
 static void g4media_hook_fsys_get_drive_letter(g4media_fsys_devname_in_t *in, uint8_t *out_drv)
 {
     if (g4media_orig_fsys_get_drv_letter) {
@@ -103,22 +67,10 @@ static void g4media_hook_fsys_get_drive_letter(g4media_fsys_devname_in_t *in, ui
     } else if (out_drv) {
         *out_drv = 0u;
     }
-
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
-    if (!api->available || !out_drv || *out_drv != 0u) {
-        return;
-    }
-    const char *dev_name = (in && g4media_is_plausible_cstr(in->dev_name)) ? in->dev_name : NULL;
-    if (dev_name && api->get_drive_letter) {
-        *out_drv = api->get_drive_letter(dev_name);
-    }
-    if (*out_drv == 0u && g4media_is_slot1_dev_name_eligible(dev_name)) {
-        g4media_dev_cache_entry_t c;
-        if (g4media_cache_lookup_copy(g4media_get_slot1_media_id(), &c) &&
-            c.dev_name[0] != '\0' && api->get_drive_letter) {
-            *out_drv = api->get_drive_letter(c.dev_name);
-        }
-    }
+    if (!out_drv || !in || !g4media_is_plausible_cstr(in->dev_name)) return;
+    if (g4media_is_slot1_dev_name_eligible(in->dev_name))
+        *out_drv = g4media_verified_drive(api, in->dev_name);
 }
 
 /** 10 & 11. 公共四代->五代 Fsys_GetDriveInfo / Fsys_GetDeviceInfo 结构体翻译器 */
@@ -578,9 +530,14 @@ static int g4media_c_fsys_mount(const char *dev_name, uint32_t mode, uint8_t *ou
     } else if (api->fsys_mount) {
         rc = api->fsys_mount(dev_name, mode, out_drv);
     }
-    if ((rc == 0 || (uint32_t)rc == G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G4) &&
-        out_drv && *out_drv == 0u && g4media_is_plausible_cstr(dev_name) && api->get_drive_letter) {
-        *out_drv = api->get_drive_letter(dev_name);
+    if (out_drv && g4media_is_plausible_cstr(dev_name) && g4media_is_slot1_dev_name_eligible(dev_name)) {
+        uint8_t drv = 0u;
+        if (rc == 0 || (uint32_t)rc == G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G4) {
+            drv = g4media_verified_drive(api, dev_name);
+            if (drv) g4media_cache_store(g4media_get_slot1_media_id(), dev_name, drv);
+            else if (rc == 0) rc = (int)0x80010002u;
+        }
+        *out_drv = drv;
     }
     if (g4media_cfys_take_log_slot(rc != 0 && (uint32_t)rc != G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G4)) {
         logf_("G4_MEDIA_CFYS: Mount('%s', mode=0x%x) -> rc=0x%x drv=0x%02x",
@@ -595,16 +552,14 @@ static int g4media_c_fsys_unmount(uint8_t drv_letter, uint32_t opt)
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
     int rc = api->fsys_unmount ? api->fsys_unmount(drv_letter, opt) : (int)0x80010002u;
     if (rc == 0) {
-        if (drv_letter != 0u) {
-            g4media_cache_clear_by_drv(drv_letter);
-        }
         uint32_t s1_id = g4media_get_slot1_media_id();
         g4media_dev_cache_entry_t slot1_c;
-        if (drv_letter == 0u ||
-            (g4media_cache_lookup_copy(s1_id, &slot1_c) &&
-             (slot1_c.drv_letter == drv_letter || slot1_c.drv_letter == 0u))) {
-            g4media_cache_clear(s1_id);
-        }
+        int known = g4media_cache_lookup_copy(s1_id, &slot1_c);
+        uint8_t up = g4media_upper_drv(drv_letter);
+        /* 缓存可能尚无盘符，不能让上次的 writable=1 跨过卸载。 */
+        if (!known || !up || !slot1_c.drv_letter || g4media_upper_drv(slot1_c.drv_letter) == up)
+            g4media_slot1_offline(s1_id);
+        if (up) g4media_cache_clear_by_drv(up);
         if (g4media_on_unmount_cb != NULL) {
             g4media_on_unmount_cb(drv_letter);
         }
@@ -656,12 +611,21 @@ static int g4media_c_fsys_open(const char *path, uint32_t *out_fd, uint32_t mode
     if ((uint32_t)rc == 0x80000030u && path != NULL && out_fd != NULL) {
         mapped_rc = (int)0x80000051u;
     }
+    /* 只记录原厂 MR 文件访问，不创建目录或伪造档位。 */
+    if (g4media_is_plausible_cstr(path) && path[1] == ':' &&
+        strncmp(path + 2, "/SONY/SETTING/", 14u) == 0 && strstr(path + 16, "/CAMPR")) {
+        static volatile uint32_t mr_opens;
+        uint32_t n = __sync_add_and_fetch(&mr_opens, 1u);
+        if (n <= 16u || n % 64u == 0u)
+            logf_("G4_MR_OPEN #%u: path=%.64s mode=0x%x raw=0x%x mapped=0x%x",
+                  n, path, (unsigned)mode, (unsigned)rc, (unsigned)mapped_rc);
+    }
     if (g4media_cfys_take_log_slot((mapped_rc != 0 && mapped_rc != 2) ||
                                    (g4media_is_plausible_cstr(path) && strstr(path, "DATABASE") != NULL))) {
         logf_("G4_MEDIA_CFYS: Open('%s', mode=0x%x) -> rc=0x%x%s fd=0x%x",
               g4media_is_plausible_cstr(path) ? path : "", mode, (unsigned)mapped_rc,
               (mapped_rc != rc) ? " (mapped from 0x80000030)" : "",
-              out_fd ? *out_fd : 0u);
+              rc == 0 && out_fd ? *out_fd : 0u);
     }
     return mapped_rc;
 }
@@ -868,6 +832,7 @@ static int g4media_c_fsys_format_v2(uint8_t drv_letter, uint32_t opt)
     int rc = api->fsys_format(drv_letter, opt);
     g4media_mpr_inflight_exit(13u);
     if (rc == 0) {
+        g4media_slot1_offline(g4media_get_slot1_media_id());
         g4media_cache_clear_all();
     }
     logf_("G4_MEDIA_CFYS: FormatV2(drv='%c', opt=%u) -> rc=0x%x",

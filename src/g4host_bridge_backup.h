@@ -1372,7 +1372,8 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                 }
                 if (g4backup_pending_range_lo < g4backup_pending_range_hi) {
                     uintptr_t ptr = (uintptr_t)it->buf;
-                    if (ptr < g4backup_pending_range_lo || ptr + it->size > g4backup_pending_range_hi) {
+                    if (ptr < g4backup_pending_range_lo || ptr >= g4backup_pending_range_hi ||
+                        it->size > g4backup_pending_range_hi - ptr) {
                         skipped_oob++;
                         continue;
                     }
@@ -1386,7 +1387,7 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                         logf_("G4_KEY_RESTORE: id=0x%08x size=%u value=0x%x", it->id, cpy, value);
                     }
                     /* Match full reads when a short saved key replaces a wider factory value. */
-                    if (g4backup_is_key_assignment(it->id) && cpy < it->size)
+                    if (cpy < it->size)
                         memset(it->buf, 0, it->size);
                     memcpy(it->buf, g4backup_entry_data_const(e), cpy);
                     if (cpy > 0u) {
@@ -1747,9 +1748,21 @@ static int g4backup_hook_nread_setting_attr(uint32_t attr, uint32_t id, void *bu
             memset(buf, 0, size);
         }
         memcpy(buf, g4backup_entry_data_const(e), cpy);
+        /* Bank 0 与 nread 共用同一条记录。不要迁移或填充独立 MR bank。 */
+        if (attr == 0u && cpy > 0u)
+            (void)g4backup_upgrade_legacy_fl23_zero_byte(id, (uint8_t *)buf);
         g4backup_log_read_locked("nread_setting_attr", id, size, 1);
         pthread_mutex_unlock(&g4backup_lock);
         return (int)size;
+    }
+    if (attr == 0u) {
+        uint8_t look = 0;
+        if (g4backup_upgrade_legacy_fl23_zero_byte(id, &look)) {
+            memset(buf, 0, size);
+            *(uint8_t *)buf = look;
+            pthread_mutex_unlock(&g4backup_lock);
+            return (int)size;
+        }
     }
     g4backup_log_read_locked("nread_setting_attr", id, size, 0);
     pthread_mutex_unlock(&g4backup_lock);

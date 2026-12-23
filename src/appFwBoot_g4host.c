@@ -396,10 +396,37 @@ static void g5_log_reent_leave(void)
     }
 }
 
+/* 两条输出通道分别计数，不将相同断言的两种输出累加为故障次数。 */
+static volatile uint32_t g5_look_lines[2][2];
+static volatile uint32_t g5_lens_pos_failures;
+
+static int g5_sample_appfw_line(const char *line, unsigned channel)
+{
+    unsigned kind;
+    if (strcmp(line, "assert at cons/view_model_translator.cpp:25152") == 0) {
+        kind = 0;
+    } else if (strncmp(line, "function:void translator_creative_look::translate(",
+                       sizeof("function:void translator_creative_look::translate(") - 1u) == 0) {
+        kind = 1;
+    } else {
+        if (channel == 1u && strstr(line, "Failure PID_GET_LENS_POS_INFO")) {
+            uint32_t n = __sync_add_and_fetch(&g5_lens_pos_failures, 1u);
+            if (n <= 4u || n % 64u == 0u)
+                logf_("G5_LENS_POS: failures=%u ui_ready=%u", n,
+                      __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_ACQUIRE));
+        }
+        return 1;
+    }
+    uint32_t count = __sync_add_and_fetch(&g5_look_lines[channel][kind], 1u);
+    if (kind == 0u && count % 64u == 0u)
+        logf_("G5_LOOK_ASSERT: channel=%s lines=%u", channel ? "SEQ" : "DBG", count);
+    return count <= 4u || count % 64u == 0u;
+}
+
 static void g5_hook_appfw_dbglog(const char *fmt, void *const *va_ap_ptr)
 {
     if (!fmt || !va_ap_ptr || !g5_log_reent_enter()) return;
-    if (!g5_consume_dbglog_budget()) {
+    if (g_appfw_dbglog_muted || __atomic_load_n(&g_appfw_dbglog_budget, __ATOMIC_RELAXED) <= 0) {
         g5_log_reent_leave();
         return;
     }
@@ -411,7 +438,7 @@ static void g5_hook_appfw_dbglog(const char *fmt, void *const *va_ap_ptr)
     if (n > 0) {
         char clean[192];
         g5_sanitize_log_text(clean, sizeof(clean), raw, sizeof(clean) - 1);
-        if (clean[0] != '\0') {
+        if (clean[0] != '\0' && g5_sample_appfw_line(clean, 0u) && g5_consume_dbglog_budget()) {
             logf_("APPFW_DBG: %s", clean);
         }
     }
@@ -429,7 +456,7 @@ static int g5_hook_appfw_seqlog(int level, const char *msg, size_t len)
             __atomic_store_n(&g_appfw_seqlog_saw_suppression_none, 1, __ATOMIC_RELEASE);
         }
         if (clean[0] != '\0' && !g5_is_noisy_seqlog(clean) && g5_log_reent_enter()) {
-            if (g5_consume_dbglog_budget()) {
+            if (!g_appfw_dbglog_muted && g5_sample_appfw_line(clean, 1u) && g5_consume_dbglog_budget()) {
                 logf_("APPFW_SEQ: %s", clean);
             }
             g5_log_reent_leave();
@@ -1253,6 +1280,7 @@ static int      g5_inject_cam_pid_u8(uint16_t pid, uint8_t value);
 static void     g5_backup_write_cb(uint32_t id, uint16_t size, const uint8_t *data);
 
 static volatile uint32_t g_probe_g5_gain_fix_cnt  = 0;
+static uint64_t g_iso_boot_start_ms; /* 在安装消息钩子前初始化 */
 static volatile uint32_t g_probe_g5_4074_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_4049_fix_cnt  = 0;
 static volatile uint32_t g_probe_g5_204e_fix_cnt  = 0;
@@ -1680,7 +1708,7 @@ static void g5_backup_write_cb(uint32_t id, uint16_t size, const uint8_t *data)
     }
 }
 
-static int g5_apply_pid_4032_iso_tx_fix(uint8_t *pkt14, uint32_t pkt_sz, const char *src_tag)
+static int g5_apply_pid_4032_iso_tx_fix(uint8_t *pkt14, uint32_t pkt_sz, const char *src_tag, int boot_config)
 {
     if (pkt14 == NULL || pkt_sz < 14u || pkt14[0] != 5u || g5_probe_u16le(&pkt14[2]) != 0x4032u ||
         g_appfw_base == 0u || g4astra_is_safe_mode()) {
@@ -1697,25 +1725,30 @@ static int g5_apply_pid_4032_iso_tx_fix(uint8_t *pkt14, uint32_t pkt_sz, const c
     uint8_t orig_w = pkt14[8], new_w = pkt14[8];
     uint32_t lim_max = g4optics_effective_max(lim_max_raw, s_fam, g4optics_has_user_ceiling(ab));
     int user_floor = g4optics_has_user_floor(ab);
-    uint8_t lim_flag = (iso_set <= G4OPTICS_ISO_ENUM_51200)
-        ? *(const volatile uint8_t *)(ab + G4OPTICS_APPFW_ISO_LIMIT_ARR_OFF + iso_set)
-        : 0xffu;
-    int permitted = g4astra_cfg_get_unlock_emount() && iso_set <= G4OPTICS_ISO_ENUM_51200 &&
-        !(user_floor && iso_set < lim_min) && lim_flag == 0u;
-    int fixed = permitted && g5_patch_pid_4032_iso_tx_inplace(pkt14, pkt_sz, iso_set, iso_sav,
+    uint32_t target = iso_set;
+    const volatile uint8_t *limits = (const volatile uint8_t *)(ab + G4OPTICS_APPFW_ISO_LIMIT_ARR_OFF);
+    if (boot_config && iso_sav <= G4OPTICS_ISO_ENUM_51200) {
+        const volatile uint8_t *inh = (const volatile uint8_t *)(ab + G4OPTICS_APPFW_ISO_INH_ARR_OFF);
+        target = g5_boot_iso_target(1, iso_set, iso_sav, orig_w, app_m, s_fam, pp_mode,
+                                    lim_max, lim_min, limits[iso_sav], inh[iso_sav]);
+    }
+    uint8_t lim_flag = target <= G4OPTICS_ISO_ENUM_51200 ? limits[target] : 0xffu;
+    int permitted = g4astra_cfg_get_unlock_emount() && target <= G4OPTICS_ISO_ENUM_51200 &&
+        !(user_floor && target < lim_min) && lim_flag == 0u;
+    int fixed = permitted && g5_patch_pid_4032_iso_tx_inplace(pkt14, pkt_sz, target, iso_sav,
                                                  lim_max, lim_min, pp_mode, app_m, s_fam,
                                                  &orig_w, &new_w);
     static volatile uint32_t s_iso_tx_cnt = 0u;
     uint32_t ic = __sync_add_and_fetch(&s_iso_tx_cnt, 1u);
     if (fixed || iso_set >= 0x1bu || ic <= 16u) {
         if (ic <= 64u || (fixed && (ic % 25u) == 0u)) {
-            logf_("G5_ISO_TX #%u (%s): setting=%u save=%u wire=0x%02x->0x%02x auto=%02x/%02x std=%02x/%02x b13=%02x lim=%u/%u->%u flg=%u pp=%u app=%u fam=%u perm=%d fixed=%d",
+            logf_("G5_ISO_TX #%u (%s): setting=%u save=%u wire=0x%02x->0x%02x auto=%02x/%02x std=%02x/%02x b13=%02x lim=%u/%u->%u flg=%u pp=%u app=%u fam=%u perm=%d fixed=%d boot=%d target=%u",
                   ic, src_tag ? src_tag : "?", iso_set, (unsigned)iso_sav,
                   (unsigned)orig_w, (unsigned)new_w,
                   (unsigned)pkt14[9], (unsigned)pkt14[10],
                   (unsigned)pkt14[11], (unsigned)pkt14[12], (unsigned)pkt14[13],
                   lim_max_raw, lim_min, lim_max, (unsigned)lim_flag,
-                  pp_mode, app_m, s_fam, permitted, fixed);
+                  pp_mode, app_m, s_fam, permitted, fixed, boot_config, target);
         }
     }
     return fixed;
@@ -1735,6 +1768,12 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
         msz = g_probe_osal_msg_size ? g_probe_osal_msg_size(msg) : 0u;
         uint8_t *msg_rw = (uint8_t *)msg;
         uint16_t pid = g5_probe_u16le(&msg_rw[2]);
+        static volatile uint32_t iso_tx_seen;
+        int boot_config = 0;
+        if (qid == 0x00030001u && msg_rw[0] == 5u && (pid == 0x4074u || pid == 0x4032u)) {
+            boot_config = g5_claim_boot_iso(&iso_tx_seen, pid, g_iso_boot_start_ms, astra_monotonic_ms(),
+                                            __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE));
+        }
         if (qid == 0x00030001u && msg_rw[0] == 5u && (msz == 0u || msz >= 8u)) {
             uint32_t sender = *(const volatile uint32_t *)((uintptr_t)msg_rw - 4u);
             pthread_mutex_lock(&g5_cam_tx_hdr_mu);
@@ -1792,7 +1831,7 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                 }
                 int hi_plus_4074 = g5_apply_pid_4074_cont_hi_plus_inplace(
                     msg_rw, msz, g4astra_cfg_get_cont_hi_plus());
-                int iso_4074 = g5_apply_pid_4032_iso_tx_fix(&msg_rw[0x15au], 14u, "4074");
+                int iso_4074 = g5_apply_pid_4032_iso_tx_fix(&msg_rw[0x15au], 14u, "4074", boot_config);
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
                 if (fc <= 20u || (fc % 50u) == 0u) {
                     logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u->%u shutter_4105=0x%04x:%u defocus_416f=0x%04x:%u lcomp=[%u,%u,%u] look=0x%02x liro=%d pp_syn=%d flk=%u hi_plus=%d iso=%d want_silent=%u)",
@@ -1941,7 +1980,7 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                       ac, (unsigned)pid, msz, (unsigned)b8, (unsigned)b9, (unsigned)b10, (unsigned)b11);
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x4032u && msz >= 14u) {
-            (void)g5_apply_pid_4032_iso_tx_fix(msg_rw, msz, "4032");
+            (void)g5_apply_pid_4032_iso_tx_fix(msg_rw, msz, "4032", 0);
         }
     }
 
@@ -3488,6 +3527,7 @@ static void *astra_thread(void *unused)
     int dummy;
     g_astra_th = pthread_self();
     __atomic_store_n(&g_astra_main_tid, (long)syscall(SYS_gettid), __ATOMIC_RELEASE);
+    g_iso_boot_start_ms = astra_monotonic_ms();
     g_astra_running = 1;
     logf_("G1 AppFw 专属线程启动 tid=%p sp~%p stack=%u", (void *)g_astra_th, (void *)&dummy, ASTRA_STACK_SIZE);
     if (chdir(APPDIR) != 0) logf_("chdir %s 失败 errno=%d", APPDIR, errno);
@@ -4569,6 +4609,11 @@ static void g5_hook_mpr_power_off(const void *in, uint32_t *out_err)
     if (out_err) {
         *out_err = 0u;
     }
+    logf_("G5_DIAG_TOTAL: look_dbg=%u look_seq=%u lens_pos_fail=%u budget=%d",
+          __atomic_load_n(&g5_look_lines[0][0], __ATOMIC_RELAXED),
+          __atomic_load_n(&g5_look_lines[1][0], __ATOMIC_RELAXED),
+          __atomic_load_n(&g5_lens_pos_failures, __ATOMIC_RELAXED),
+          __atomic_load_n(&g_appfw_dbglog_budget, __ATOMIC_RELAXED));
     logf_("POWEROFF_STAGE: [1/4] 拦截 mpr::PowerOff (0x02b1bce4): kv_flush=%d 完成，跳过 0x1024 死等与冗余全盘 sync()，放行进入 UPM 断电链",
           fl);
 }
@@ -4649,6 +4694,7 @@ static void g5_on_wbi_wake(const char *stage, int resync_runtime_tables)
         __atomic_store_n(&g_g5_af_beep_wake_reinit, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_wbi_shutter_resync_pending, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4astra_sd_synced, 0, __ATOMIC_RELEASE);
+        g4media_request_slot1_recheck();
         if (!g4astra_is_safe_mode()) {
             g4cal_request_resume();
             if (g4astra_cfg_get_creative_look_liro()) {
@@ -5774,18 +5820,29 @@ static void *watchdog_thread(void *unused)
     /* 15 秒时仅在真实画面渲染健康或已进入主 UI 且有成帧输出时才确认清零 FAILCNT，防止黑屏死锁被误洗白 */
     sleep(15);
     if (!g_astra_running) return NULL;
+    uint32_t frames, ui_ok;
+    unsigned retries = 0;
+    for (;;) {
 #ifdef ZVE10_REAL_DEVICE
-    uint32_t frames = __atomic_load_n(&g_real_drawfb_done_cnt, __ATOMIC_ACQUIRE);
+        frames = __atomic_load_n(&g_real_drawfb_done_cnt, __ATOMIC_ACQUIRE);
 #else
-    uint32_t frames = __atomic_load_n(&g_draw_fb_cnt, __ATOMIC_ACQUIRE);
+        frames = __atomic_load_n(&g_draw_fb_cnt, __ATOMIC_ACQUIRE);
 #endif
-    uint32_t ui_ok = __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_ACQUIRE);
+        ui_ok = __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_ACQUIRE);
+        /* 两份 24c181b 日志的第二帧在首次检查后约 0.8 秒完成。
+         * 只在看门狗线程复查，零帧、UI 未就绪仍立即告警。 */
+        if (frames != 1u || !ui_ok || retries == 8u) break;
+        if (!retries) logf_("ASTRA_WD_PENDING: frames=1 ui_ok=1");
+        ++retries;
+        usleep(250000);
+        if (!g_astra_running) return NULL;
+    }
     if (frames >= 100u || (frames >= 2u && ui_ok != 0u)) {
         int cleared = g4sched_clear_fail_v2_if_healthy(100u);
-        logf_("ASTRA_WD: healthy frames=%u ui_ok=%u fail_reset=%d", frames, ui_ok, cleared);
+        logf_("ASTRA_WD: healthy frames=%u ui_ok=%u fail_reset=%d retries=%u", frames, ui_ok, cleared, retries);
     } else {
-        logf_("ASTRA_WD_WARN: 存活 15s 但未通过画面健康校验 (frames=%u ui_ok=%u)，保留 %s 供下次重启触发自动回退",
-              frames, ui_ok, FAILCNT_PATH);
+        logf_("ASTRA_WD_WARN: 未通过画面健康校验 (frames=%u ui_ok=%u retries=%u)，保留 %s 供下次重启触发自动回退",
+              frames, ui_ok, retries, FAILCNT_PATH);
     }
     return NULL;
 }

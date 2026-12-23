@@ -457,6 +457,30 @@ static inline int g5_sanitize_pid_412e_inplace(uint8_t *buf, uint32_t sz, uint32
     return 1;
 }
 
+/* 首次 4074 必须落在启动阶段。先出现独立 ISO 调节时以当前曝光为准。 */
+static inline int g5_claim_boot_iso(volatile uint32_t *seen, uint16_t pid,
+                                    uint64_t start_ms, uint64_t now_ms, uint32_t suspend_epoch)
+{
+    if (pid != 0x4074u && pid != 0x4032u) return 0;
+    if (__atomic_exchange_n(seen, 1u, __ATOMIC_ACQ_REL)) return 0;
+    return pid == 0x4074u && !suspend_epoch && start_ms && now_ms >= start_ms &&
+           now_ms - start_ms <= 30000u;
+}
+
+/* 仅首次静态照片配置允许恢复保存的高感。单独调节 ISO 或唤醒不能重放旧值。 */
+static inline uint32_t g5_boot_iso_target(int first_config, uint32_t setting, uint8_t saved,
+                                          uint8_t wire, uint32_t app, uint32_t family,
+                                          uint32_t pp, uint32_t ceiling, uint32_t floor,
+                                          uint8_t limit, uint8_t inhibit)
+{
+    if (!first_config || app != 2u || family != 0u || pp || limit || inhibit ||
+        saved <= setting || saved > 32u || saved > ceiling || saved < floor)
+        return setting;
+    if ((setting == 26u && wire == 0x20u) || (setting == 30u && wire == 0x24u))
+        return saved;
+    return setting;
+}
+
 /* PID 0x4032 (PID_SET_ISO) 下行线码修正 (G5 -> G4):
  * 五代 ZV-1M2 会把高感钳位在 wire=0x20 (ISO 12800)，把低感钳位在 wire=0x0a..0x0c (ISO 80..125)。
  * 当图片配置关闭且处于有效拍照(app_mode=2,fam=0)/视频(app_mode=3,fam=1)模式时，

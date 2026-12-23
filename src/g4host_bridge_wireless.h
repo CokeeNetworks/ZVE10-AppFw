@@ -1032,6 +1032,16 @@ static inline int g4wls_handle_netservice_013e8402(
     return rc;
 }
 
+/* 仅兼容已记录的 (ct, info, error) 组合，不能将未知错误一律报告为成功。 */
+static inline int g4wls_ble_compat_error(uint32_t ct, uint32_t info, uint32_t err)
+{
+    if (ct == 3u) {
+        return (info == 2u && err == 0x80040001u) || (info == 6u && err == 0x11u);
+    }
+    return ct == 0x10005u && err == 4u &&
+           (info == 1u || info == 3u || info == 8u || info == 9u);
+}
+
 static inline int g4wls_process_ble_01a00581(uint32_t *u32, g4wls_osal_sync_fn_t orig_sync)
 {
     uint32_t ct_id     = u32[0];
@@ -1050,17 +1060,13 @@ static inline int g4wls_process_ble_01a00581(uint32_t *u32, g4wls_osal_sync_fn_t
     u32[1] = 0u;
     int rc = orig_sync ? orig_sync(0x01a00581u, (void *)u32) : -1;
     uint32_t raw_err = u32[1];
-    if (rc == 0 && raw_err != 0u && ct_id < 0x10000000u) {
-        /* 容忍五代新增 GATT 子属性在四代返回不支持错误，防止中断 SeStartAdv */
-        u32[1] = 0u;
-    }
+    int compat = rc == 0 && g4wls_ble_compat_error(ct_id, info_type, raw_err);
+    if (compat) u32[1] = 0u;
     uint32_t n = __sync_add_and_fetch(&g4wls_ble_cnt, 1u);
-    if (ct_id == 3u && info_type == 6u && (n <= 48u || rc != 0 || raw_err != 0u)) {
-        logf_("G4WLS_BLE_REAL #%u: ct=0x%x info=%u -> rc=%d raw_err=0x%x p=[0x%x 0x%x 0x%x]",
-              n, ct_id, info_type, rc, raw_err, u32[4], u32[5], u32[6]);
-    } else if (n <= 48u || rc != 0 || raw_err != 0u) {
-        logf_("G4WLS_BLE_REAL #%u: ct=0x%x info=%u -> rc=%d raw_err=0x%x",
-              n, ct_id, info_type, rc, raw_err);
+    /* 调用接口不含长度，诊断只读四字头，不假设 info=6 后还有三个参数。 */
+    if (n <= 48u || rc != 0 || raw_err != 0u) {
+        logf_("G4WLS_BLE_REAL #%u: ct=0x%x info=%u -> rc=%d raw_err=0x%x compat=%d",
+              n, ct_id, info_type, rc, raw_err, compat);
     }
     return rc;
 }

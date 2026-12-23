@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #include "g4host_bridge_isp_liro.h"
 
@@ -224,9 +225,9 @@ static g4isp_context_t g_g4isp_ctx;
  * ------------------------------------------------------------------------- */
 
 static inline uint64_t g4isp_msec_now(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
 }
 
 static inline uint16_t g4isp_rd16(const uint8_t *p) {
@@ -1234,7 +1235,7 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
         uint64_t t0 = g4isp_msec_now();
         int orig_rc = g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
         uint64_t t1 = g4isp_msec_now();
-        uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        uint64_t dt = (t0 != 0u && t1 >= t0) ? (t1 - t0) : 0ULL;
 
         uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
         if (resp != NULL) {
@@ -1279,16 +1280,17 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
     }
 
     if (queue_id == G4ISP_QUEUE_ADF_DN) {
-        uint16_t subsys = 0;
-        uint16_t cmd = 0;
-        if (req != NULL && req_len >= 4u) {
-            const uint16_t *hdr = (const uint16_t *)req;
-            subsys = hdr[0];
-            cmd = hdr[1];
+        /* 发送函数在下方才调用，副本必须存活到同步调用返回。 */
+        uint32_t audio_words[3];
+        uint8_t *a0202 = (uint8_t *)audio_words;
+        uint16_t subsys = 0, cmd = 0;
+        if (req && req_len >= 4u) {
+            subsys = g4isp_rd16((const uint8_t *)req);
+            cmd = g4isp_rd16((const uint8_t *)req + 2u);
         }
         /* 真正的 0x0058003f 音频下行走 send_and_wait_cmp 钩子（不是 osal_snd_msg）。
          * 5302955 把 0202 bit2 清洗放错了入口（G5_AUDIO_0202 从未命中），挪到这里生效。 */
-        if (subsys == G4ISP_SUBSYS_ADF && cmd == 0x0202u) {
+        if (subsys == G4ISP_SUBSYS_ADF && cmd == 0x0202u && !g4astra_is_safe_mode()) {
             static volatile uint32_t s_a0202_isp_seen = 0u;
             uint32_t sv = __sync_add_and_fetch(&s_a0202_isp_seen, 1u);
             if (sv <= 16u) {
@@ -1296,8 +1298,7 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
                 logf_("G4ISP: [AUDIO_0202_VISIT #%u] len=%u b8=0x%02x", sv, req_len, (unsigned)b8);
             }
             if (req_len == 12u) {
-                uint8_t a0202[12];
-                memcpy(a0202, req, 12u);
+                memcpy(a0202, req, sizeof(audio_words));
                 if (g5_sanitize_audio_0202_inplace(a0202, 12u)) {
                     static volatile uint32_t s_a0202_isp_cnt = 0u;
                     uint32_t c = __sync_add_and_fetch(&s_a0202_isp_cnt, 1u);
@@ -1325,8 +1326,15 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
         uint64_t t0 = g4isp_msec_now();
         int orig_rc = g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
         uint64_t t1 = g4isp_msec_now();
-        uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        uint64_t dt = (t0 != 0u && t1 >= t0) ? (t1 - t0) : 0ULL;
         uint32_t r2 = (resp != NULL && resp_len >= 12u) ? ((const uint32_t *)resp)[2] : 0u;
+        if (subsys == G4ISP_SUBSYS_ADF && (cmd == 0x0202u || cmd == 0x020eu)) {
+            static volatile uint32_t audio_results;
+            if (__sync_add_and_fetch(&audio_results, 1u) <= 16u) {
+                logf_("G4ISP: AUDIO_RESULT cmd=0x%04x copied=%d dt=%llu ms rc=%d r2=0x%08x",
+                      (unsigned)cmd, req == a0202, (unsigned long long)dt, orig_rc, r2);
+            }
+        }
         int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);
         if (timed_out || (cmd == G4ISP_CMD_ADF_0122 && resp != NULL && resp_len >= 12u && r2 != 0u)) {
             uint32_t ac = __sync_add_and_fetch(&g_g4isp_ctx.adf_stub_count, 1u);
@@ -1384,7 +1392,7 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
         uint64_t t0 = g4isp_msec_now();
         int orig_rc = g_orig_g4isp_send_and_wait_cmp(queue_id, req, req_len, resp, resp_len);
         uint64_t t1 = g4isp_msec_now();
-        uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        uint64_t dt = (t0 != 0u && t1 >= t0) ? (t1 - t0) : 0ULL;
         uint32_t r2 = (resp != NULL && resp_len >= 12u) ? ((const uint32_t *)resp)[2] : 0u;
         int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);
         if (timed_out) {

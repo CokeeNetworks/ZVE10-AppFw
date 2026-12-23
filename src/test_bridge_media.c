@@ -96,6 +96,7 @@ static int g5_inject_g4_key(uint32_t g4_code, int is_press)
 /* 测试可控硬件状态 */
 static int         g_mock_sd_inserted   = 0;
 static int         g_mock_sd_mounted    = 0;
+static uint8_t g_mock_drive_flags = 0x25u;
 static int         g_mock_fsys_err      = 0;
 static int         g_mock_use_already_start_rpc = 0;
 static uint32_t    g_mock_in_cb_calls   = 0;
@@ -137,16 +138,19 @@ static int mock_query_inout_g4(uint32_t media_id, uint8_t *out_inserted, uint16_
     return -1;
 }
 
+static uint32_t g_mock_mount_mask = 1u;
+static uint8_t g_mock_drive_letter = 'A';
+static uint32_t g_mock_mount_calls;
 static uint32_t mock_g4_get_mount_drives(void)
 {
-    return (g_mock_sd_inserted && g_mock_sd_mounted) ? 1u : 0u;
+    return (g_mock_sd_inserted && g_mock_sd_mounted) ? g_mock_mount_mask : 0u;
 }
 
 static uint8_t mock_g4_get_drive_letter(const char *dev_name)
 {
     TEST_ASSERT(dev_name != NULL && (uintptr_t)dev_name >= 0x10000u); /* 严防传小整数 0x1000/0x4000 SIGSEGV */
     if (g_mock_sd_inserted && g_mock_sd_mounted && strcmp(dev_name, g_mock_real_dev) == 0) {
-        return 'A';
+        return g_mock_drive_letter;
     }
     return 0u;
 }
@@ -155,9 +159,10 @@ static int mock_g4_fsys_mount(const char *dev_name, uint32_t mode, uint8_t *out_
 {
     TEST_ASSERT(dev_name != NULL && (uintptr_t)dev_name >= 0x10000u);
     (void)mode;
+    ++g_mock_mount_calls;
     if (g_mock_sd_inserted && strcmp(dev_name, g_mock_real_dev) == 0) {
         if (g_mock_sd_mounted) {
-            if (out_drv) *out_drv = 0u;
+            if (out_drv) *out_drv = 0x20u; /* BOOTPR_1:1604 */
             return (int)G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G4;
         }
         g_mock_sd_mounted = 1;
@@ -174,7 +179,7 @@ static int mock_g4_fsys_get_drive_info(uint8_t drv_letter, void *g4_buf)
     }
     uint8_t *b = (uint8_t *)g4_buf;
     memset(b, 0, 0x38u);
-    b[0] = 0x25u; b[1] = 0x00u; /* flags=0x25 -> b4=1,b5=0,b6=1,b7=1 */
+    b[0] = g_mock_drive_flags; b[1] = 0x00u; /* flags=0x25 -> b4=1,b5=0,b6=1,b7=1 */
     b[2] = 0x00u; b[3] = 0x83u; /* exFAT 0x8300 */
     memcpy(b + 0x0au, "SONY_SD_V29", 11u);
     b[0x24] = 0x78u; b[0x25] = 0x56u; b[0x26] = 0x34u; b[0x27] = 0x12u;
@@ -707,6 +712,13 @@ static int mock_orig_get_movie_rec_status_internal(void *out_param)
     return 0;
 }
 
+static int mock_record_time(g4media_mov_remain_in_val_t in, uint32_t *out)
+{
+    if (in.w[0]) return 11;
+    if (out) *out = 18662u;
+    return 0;
+}
+
 static int mock_orig_calc_movie_remain(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3)
 {
     (void)a0; (void)a1; (void)a2; (void)a3;
@@ -726,6 +738,8 @@ static void reset_bridge_state(void)
 {
     g4media_bridge_initialized = 0u;
     g4media_injected_mask = 0u;
+    g4media_recheck_slot1 = 0u;
+    g4media_write_epoch = g4media_verified_epoch = 0u;
     g4media_slot1_media_id = G4MEDIA_G4_MEDIA_ID_SD_DEFAULT;
     g4media_simulate_media_id = 0u;
     memset(&g4media_g4_fsys, 0, sizeof(g4media_g4_fsys));
@@ -1351,12 +1365,13 @@ static void test_avbbc_reply_cb_bridge(void)
 
 static int s_mock_isp_send_calls = 0;
 static uint32_t s_mock_isp_last_qid = 0u;
+static uint8_t s_mock_isp_payload[12];
 
 static int mock_isp_send_and_wait_cmp(uint32_t queue_id, const void *req, uint32_t req_len,
                                       void *resp, uint32_t resp_len)
 {
-    (void)req;
-    (void)req_len;
+    if (req && req_len == sizeof(s_mock_isp_payload))
+        memcpy(s_mock_isp_payload, req, req_len);
     s_mock_isp_send_calls++;
     s_mock_isp_last_qid = queue_id;
     if (resp != NULL && resp_len >= 16u) {
@@ -1798,10 +1813,24 @@ static void test_media_cache_unmount_and_eject_clear(void)
     g4media_cache_store(0x1000u, "/dev/mmcaa", 'A');
     g4media_dev_cache_entry_t ce;
     TEST_ASSERT(g4media_cache_lookup_copy(0x1000u, &ce) == 1 && strcmp(ce.dev_name, "/dev/mmcaa") == 0);
+    uint32_t before_unmount = g4media_write_epoch;
     TEST_ASSERT(g4media_c_fsys_unmount('A', 0u) == 0);
+    TEST_ASSERT(g4media_recheck_slot1 && g4media_write_epoch != before_unmount);
     TEST_ASSERT(s_mock_fsys_unmount_calls == 1 && s_mock_fsys_unmount_last_drv == 'A');
     TEST_ASSERT(s_mock_on_unmount_cb_calls == 1);
     TEST_ASSERT(g4media_cache_lookup_copy(0x1000u, &ce) == 0);
+
+    /* 空缓存、无盘符缓存、小写盘符都不能保留旧卡的写许可。 */
+    for (int i = 0; i < 3; ++i) {
+        if (i) g4media_cache_store(0x1000u, "/dev/mmcaa", i == 1 ? 0u : 'A');
+        before_unmount = g4media_write_epoch;
+        TEST_ASSERT(g4media_c_fsys_unmount(i == 2 ? 'a' : 'A', 0u) == 0);
+        TEST_ASSERT(g4media_write_epoch != before_unmount);
+        TEST_ASSERT(!g4media_cache_lookup_copy(0x1000u, &ce));
+    }
+    g4media_cache_store(0x1000u, "/dev/mmcaa", 'A');
+    g4media_cache_store(0x1000u, "/dev/mmca", 0u);
+    TEST_ASSERT(g4media_cache_lookup_copy(0x1000u, &ce) && !ce.drv_letter);
 
     /* 2. 换卡插入 /dev/mmca -> 重新缓存为 /dev/mmca */
     g_mock_real_dev = "/dev/mmca";
@@ -2028,6 +2057,23 @@ static void test_avbbc_210_dump_and_adf_peak_tbl(void)
     TEST_ASSERT(s_mock_isp_last_qid == G4ISP_QUEUE_STILL_AUX_DN);
     TEST_ASSERT(g_g4isp_ctx.adf_peak_log_count == 21u);
 
+    /* Test what the actual synchronous sender receives, including adjacent bytes. */
+    int prev_safe = g4astra_safe_mode;
+    g4astra_safe_mode = 0;
+    uint8_t audio_req[12] = {4, 32, 2, 2, 12, 0, 1, 0, 7, 9, 10, 11};
+    TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, audio_req, 12, resp, 16) == 0);
+    TEST_ASSERT(s_mock_isp_send_calls == 3 && audio_req[8] == 7 && s_mock_isp_payload[8] == 3);
+    s_mock_isp_payload[8] = 7;
+    TEST_ASSERT(!memcmp(audio_req, s_mock_isp_payload, 12));
+    audio_req[2] = 14;
+    TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, audio_req, 12, resp, 16) == 0);
+    TEST_ASSERT(s_mock_isp_send_calls == 4 && !memcmp(audio_req, s_mock_isp_payload, 12));
+
+    g4astra_safe_mode = 1;
+    audio_req[2] = 2;
+    TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, audio_req, 12, resp, 16) == 0);
+    TEST_ASSERT(s_mock_isp_send_calls == 5 && !memcmp(audio_req, s_mock_isp_payload, 12));
+    g4astra_safe_mode = prev_safe;
     g_g4isp_ctx = saved_isp_ctx;
     g_orig_g4isp_send_and_wait_cmp = saved_isp_orig;
     g4media_avbbc_log_budget = saved_budget;
@@ -5795,6 +5841,14 @@ static int mock_ns24_ok(uint32_t qid, void *msg)
     return 0;
 }
 
+static int mock_ble_reply(uint32_t qid, void *msg)
+{
+    TEST_ASSERT(qid == 0x01a00581u);
+    uint32_t *words = (uint32_t *)msg;
+    words[1] = words[2];
+    return words[2] == 0x80000000u ? -1 : 0;
+}
+
 static int mock_p2_ns_ble_sync(uint32_t qid, void *msg)
 {
     uint32_t *u32 = (uint32_t *)msg;
@@ -5998,6 +6052,19 @@ static void test_phase2_port_fixes_and_enhancements(void)
     uint32_t ble_msg[4] = { 3u, 1u, 0u, 2u };
     TEST_ASSERT(g4wls_handle_osal_snd_sync_msg_with_orig(0x01a00581u, ble_msg, mock_p2_ns_ble_sync) == 0);
     TEST_ASSERT(ble_msg[1] == 0u); /* 容忍四代不支持 GATT 属性清零 */
+
+    const uint32_t cases[][4] = {
+        {3,2,0x80040001u,0}, {3,6,17,0}, {3,6,4,4}, {3,2,17,17},
+        {0x10005,1,4,0}, {0x10005,3,4,0}, {0x10005,8,4,0}, {0x10005,9,4,0},
+        {0x10005,2,4,4}, {0x10005,8,17,17}, {0x10005,8,0x99,0x99},
+        {0x10000000,1,4,4}, {3,6,0x80000000u,0x80000000u}
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        uint32_t words[4] = {cases[i][0],0,cases[i][2],cases[i][1]};
+        int result = g4wls_process_ble_01a00581(words, mock_ble_reply);
+        TEST_ASSERT(result == (cases[i][2] == 0x80000000u ? -1 : 0));
+        TEST_ASSERT(words[1] == cases[i][3]);
+    }
 
     /* 4. P1-3: 休眠息屏 S1/S2 唤醒防盲拍 + 480ms 守卫 + 重力传感器 0x13000001 双写 */
     g4pwr_reset_wake_orient_for_test();
@@ -6534,7 +6601,11 @@ int main(void)
     TEST_ASSERT(info_out.err == 27u && info_out.valid == 0u);
 
     g4media_hook_mount(&mid_sd, &st);
-    TEST_ASSERT(st == 0u && tbl[1].mounted == 1u);
+    TEST_ASSERT(st == 0u && tbl[1].mounted == 0u);
+    memset(fake_seq_self, 0, sizeof(fake_seq_self));
+    g4media_hook_notify_media_status(fake_seq_self, 0u, 0u);
+    TEST_ASSERT(g_mock_notify_slot1 == 0u && fake_seq_self[0x32d] == 0u);
+    TEST_ASSERT(!g4media_hook_check_media_status(&p_seq_self) && !fake_seq_self[0x32f]);
 
     g4media_get_status_out_t st_out;
     g4media_hook_get_status(&mid_sd, &st_out);
@@ -6566,9 +6637,29 @@ int main(void)
     g4media_hook_fsys_mount(&fin, &fout);
     TEST_ASSERT(fout.status == 0u && fout.drv_letter == 'A');
 
-    /* 传入不匹配设备名("/dev/mmca")时自适应命中真实挂载节点("/dev/mmcaa") */
+    /* 不借用不同节点的盘符，也不主动逐个试挂。 */
     g4media_fsys_mount_in_t fin_wrong = { "/dev/mmca", 1u, {0} };
+    uint32_t calls_before = g_mock_mount_calls;
     g4media_hook_fsys_mount(&fin_wrong, &fout);
+    TEST_ASSERT(fout.status == 0x29u && fout.drv_letter == 0u);
+    TEST_ASSERT(g_mock_mount_calls == calls_before + 1u);
+
+    uint8_t mount_drv = 0;
+    g_mock_drive_letter = ' ';
+    g4media_hook_fsys_mount(&fin, &fout);
+    TEST_ASSERT(fout.status == G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G5 && !fout.drv_letter);
+    TEST_ASSERT(!g4media_probe_real_sd(mid_sd, NULL, 0u, &mount_drv));
+    g_mock_drive_letter = 'A';
+    g_mock_mount_mask = 2u; /* B 在线不能使 A 盘有效 */
+    g4media_hook_fsys_mount(&fin, &fout);
+    TEST_ASSERT(fout.status == G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G5 && !fout.drv_letter);
+    TEST_ASSERT(!g4media_probe_real_sd(mid_sd, NULL, 0u, &mount_drv));
+    g_mock_mount_mask = 1u;
+    g4media_g4_fsys.get_mount_drives = NULL;
+    g4media_hook_fsys_mount(&fin, &fout);
+    TEST_ASSERT(fout.status == G4MEDIA_FSYS_ERR_ALREADY_MOUNT_G5 && !fout.drv_letter);
+    g4media_g4_fsys.get_mount_drives = mock_g4_get_mount_drives;
+    g4media_hook_fsys_mount(&fin, &fout);
     TEST_ASSERT(fout.status == 0u && fout.drv_letter == 'A');
 
     /* Fsys_Mount 完成后，GetStatus 应基于真实盘符 'A' 补全 status=0 && mounted=1 */
@@ -6613,17 +6704,34 @@ int main(void)
     TEST_ASSERT(fs2.status == 0x29u && fs2.avail_lo == 0u && fs2.total_hi == 0u);
     g_mock_fsys_err = 0;
 
+    memset(fake_seq_self, 0, sizeof(fake_seq_self));
+    TEST_ASSERT(!g4media_hook_check_media_status(&p_seq_self)); /* flags=0x25: ro */
+    g_mock_drive_flags = 0x40u;
+    g_mock_fsys_err = -1;
+    TEST_ASSERT(!g4media_hook_check_media_status(&p_seq_self));
+    g_mock_fsys_err = 0;
+    g4media_request_slot1_recheck();
+    g4media_hook_rpc_11000(&mid_sd, &st);
+    TEST_ASSERT(g_mock_in_cb_calls == 1u); /* mounted wake */
     /* check_media_status 在真卡在位且 valid==0 时补全返回 1；若显式写保护(valid=1,slot1=1,w1=0)保持返回 0 */
     memset(fake_seq_self, 0, sizeof(fake_seq_self));
     TEST_ASSERT(g4media_hook_check_media_status(&p_seq_self) == 1);
     TEST_ASSERT(fake_seq_self[0x32f] == 1u && fake_seq_self[0x32d] == 1u);
+    g4media_request_slot1_recheck();
+    g_mock_sd_mounted = 0;
+    TEST_ASSERT(!g4media_hook_check_media_status(&p_seq_self)); /* stale valid */
+    g_mock_sd_mounted = 1;
+    TEST_ASSERT(g4media_hook_check_media_status(&p_seq_self));
     fake_seq_self[0x32d] = 0u; /* 只读锁定卡 */
     TEST_ASSERT(g4media_hook_check_media_status(&p_seq_self) == 0);
 
+    g4media_hook_notify_media_status(fake_seq_self, 0u, 0u);
+    TEST_ASSERT(!fake_seq_self[0x32d]); /* preserve explicit lock */
     /* notify_initial_media_status 有卡校准 */
     memset(fake_seq_self, 0, sizeof(fake_seq_self));
     g4media_hook_notify_media_status(fake_seq_self, 0u, 0u);
     TEST_ASSERT(g_mock_notify_slot1 == 1u && fake_seq_self[0x32d] == 1u && fake_seq_self[0x32f] == 1u);
+    g_mock_drive_flags = 0x25u;
     printf("[PASS 8] Fsys 全套接口 (>4GB)、check_media_status 条件联锁及 notify_initial_media_status 通过\n");
 
     /* 9. g4host_bridge_usb.h GetMediaIDByAttribute 与 MscConfigureFunc v29 隔离与映射测试 */
@@ -6744,11 +6852,15 @@ int main(void)
     g4media_hook_fsys_get_device_info(&dslot2, &dinfo);
     TEST_ASSERT(dinfo.status != 0u && dinfo.volume_label[0] == '\0');
 
+    tbl[1].mounted = 1u;
+    fake_seq_self[0x32d] = fake_seq_self[0x32f] = 1u;
+    *(uint32_t *)(fake_seq_self + 0x330) = 1u;
     /* 热拔出 -> StartInOut 清理注入位 -> 再插卡 -> StartInOut 再次投递 MEDIA_IN */
     g_mock_sd_inserted = 0;
     g_mock_sd_mounted = 0;
     st = 99u;
     g4media_hook_rpc_11000(&mid_sd, &st);
+    TEST_ASSERT(!tbl[1].mounted && !g4media_hook_check_media_status(&p_seq_self));
     TEST_ASSERT(st == 0u && g_mock_in_cb_calls == 1u);
     {
         g4media_dev_cache_entry_t ce;
@@ -6759,6 +6871,17 @@ int main(void)
     st = 99u;
     g4media_hook_rpc_11000(&mid_sd, &st);
     TEST_ASSERT(st == 0u && g_mock_in_cb_calls == 2u);
+    g4media_request_slot1_recheck();
+    g4media_hook_rpc_11000(&mid_sd, &st);
+    g4media_hook_rpc_11000(&mid_sd, &st);
+    TEST_ASSERT(g_mock_in_cb_calls == 3u); /* unmounted wake: once */
+    g4media_injected_mask = 0;
+    fake_app[G4MEDIA_OFF_INFRA_INPUT_CB] ^= 1u;
+    g4media_hook_rpc_11000(&mid_sd, &st);
+    TEST_ASSERT(!g4media_injected_mask && g_mock_in_cb_calls == 3u);
+    fake_app[G4MEDIA_OFF_INFRA_INPUT_CB] ^= 1u;
+    g4media_hook_rpc_11000(&mid_sd, &st);
+    TEST_ASSERT(g_mock_in_cb_calls == 4u);
 
     /* 冷启动顺序倒置 (simulate_media_id == 0 且 g_media_cnt == 0): attr=8 走 0x42 回退仍能自动预缓存并剔除 0x4000 */
     g_g4usb_real_host_ready = 1;
@@ -7016,6 +7139,18 @@ int main(void)
     uint32_t sidb_rem = 0u;
     TEST_ASSERT(g4media_hook_sidb_get_remain(4096u, 4u, &sidb_rem) == 0 && g_mock_sidb_get_remain_calls == 1 && sidb_rem == 1234u);
     TEST_ASSERT(g4media_wrap_mpr_set_issue_event(0x1004u, evt4, sizeof(evt4)) == 0 && g_mock_mpr_last_evt == 0x1004u);
+    g4media_mov_remain_in_val_t time_in = {{0}};
+    g4media_orig_calc_recordable_time = mock_record_time;
+    TEST_ASSERT(g4media_hook_calc_recordable_time(time_in, &sidb_rem) == 0 && sidb_rem == 18662u);
+    time_in.w[0] = 1u;
+    TEST_ASSERT(g4media_hook_calc_recordable_time(time_in, &sidb_rem) == 11 && sidb_rem == 0u);
+    TEST_ASSERT(g4media_hook_calc_recordable_time(time_in, NULL) == 11);
+    g4media_orig_calc_recordable_time = NULL;
+    g4media_orig_mpr_get_movie_remain = NULL;
+    memset(mov_out, 0xab, sizeof(mov_out));
+    TEST_ASSERT(g4media_wrap_mpr_get_movie_remain(mov_in, mov_out) == -1);
+    TEST_ASSERT(g4media_rd32(mov_out+4) == 0 && mov_out[3] == 0xab && mov_out[8] == 0xab);
+    g4media_orig_mpr_get_movie_remain = mock_orig_get_movie_remain;
     printf("[PASS 15] v33 MovieRemain / SetMovieRecParam / SetPlaybackParam / CalcMovieRemain / sidb::GetRemain 探针通过\n");
 
     /* 16. v34 MovieRecParam / GetMovieRecParam / GetMovieRemain 码率与音频参数规范化测试 */
@@ -7114,6 +7249,23 @@ int main(void)
     g4media_get_status_out_t st_mounted;
     g4media_hook_get_status(&mid_sd, &st_mounted);
     TEST_ASSERT(st_mounted.status == 0u && st_mounted.mounted == 1u && st_mounted.badblk == 0u);
+    g4media_orig_get_status = NULL;
+    for (unsigned flag = 0; flag < 5; ++flag) {
+        memset(&st_mounted, 0, sizeof(st_mounted));
+        st_mounted.status = flag == 3 ? 41u : 37u;
+        st_mounted.badblk = flag == 0;
+        st_mounted.wp = flag == 1;
+        st_mounted.ro = flag == 2;
+        g4media_get_status_out_t before = st_mounted;
+        g4media_hook_get_status(&mid_sd, &st_mounted);
+        if (flag == 4) {
+            TEST_ASSERT(st_mounted.status == 0u && st_mounted.mounted == 1u);
+        } else {
+            TEST_ASSERT(st_mounted.status == before.status && !st_mounted.mounted);
+            TEST_ASSERT(st_mounted.badblk == before.badblk && st_mounted.wp == before.wp && st_mounted.ro == before.ro);
+        }
+    }
+    g4media_orig_get_status = mock_orig_get_status_zero;
     printf("[PASS 17] v35 GetStatus 真实盘符门槛校验通过\n");
 
     /* 18. v36 单卡槽 MovieRecParam 精确位宽置位(不踩踏相邻字节) 与 libmp5 按值传参结构体尺寸/对齐断言 */
@@ -7309,9 +7461,28 @@ int main(void)
         TEST_ASSERT(g4backup_hook_nread_setting_attr(2u, save_ids[10], &r_mr, 4u) == 4 && r_mr == 7u);
         TEST_ASSERT(g4backup_hook_nread_setting_attr(1u, save_ids[10], &r_mr, 4u) == -1);
 
+        /* FL2/FL3 默认与旧版零值只在普通设置区迁移，MR 区互不借用。 */
+        {
+            uint32_t id = G4BACKUP_BKID_CREATIVE_LOOK_OPT_STILL_14;
+            uint8_t val = 0, zero = 0;
+            int enabled = g4backup_enable_cokee_mymenu_default;
+            g4backup_enable_cokee_mymenu_default = 1;
+            TEST_ASSERT(g4backup_hook_nread_setting_attr(0, id, &val, 1) == 1 && val == 10);
+            TEST_ASSERT(g4backup_hook_nread_setting_attr(2, id, &val, 1) == -1);
+            pthread_mutex_lock(&g4backup_lock);
+            TEST_ASSERT(g4backup_kv_upsert_locked(0, id, 1, &zero) == 0);
+            TEST_ASSERT(g4backup_kv_upsert_locked(2, id, 1, &zero) == 0);
+            pthread_mutex_unlock(&g4backup_lock);
+            TEST_ASSERT(g4backup_hook_nread_setting_attr(0, id, &val, 1) == 1 && val == 10);
+            TEST_ASSERT(g4backup_hook_nread_setting_attr(2, id, &val, 1) == 1 && val == 0);
+            g4backup_enable_cokee_mymenu_default = enabled;
+        }
+
         /* 20d. 部分持久化叠写校验：save 返回 -1，appFw 填充出厂默认值，随即 mr 调用触发精准叠写 */
         memset(save_vals, 0, sizeof(save_vals));
+        save_sizes[1] = 4u; /* 旧版 2B 键在新版 4B 槽位恢复 */
         TEST_ASSERT(g4backup_hook_nread_multi(save_ids, save_bufs, save_sizes) == -1);
+        save_sizes[1] = 2u;
         for (size_t i = 0; i < N_SAVE; i++) {
             save_vals[i] = 0xA0000000u + (uint32_t)i; /* 模拟 appFw 出厂默认填充 */
         }
@@ -7321,7 +7492,7 @@ int main(void)
         uint32_t mr_sizes[2] = { 4u, 4u };
         (void)g4backup_hook_nread_multi(mr_ids, mr_bufs, mr_sizes);
         TEST_ASSERT((save_vals[0] & 0xffu) == 0x5au);
-        TEST_ASSERT((save_vals[1] & 0xffffu) == 0x1234u);
+        TEST_ASSERT(save_vals[1] == 0x1234u);
         TEST_ASSERT(save_vals[10] == 0xdeadbeefu);
         TEST_ASSERT(save_vals[5] == 0xA0000005u); /* 未修改键完整保留出厂默认 */
 
@@ -8713,6 +8884,32 @@ int main(void)
         TEST_ASSERT(orig_w == 0x20u && new_w == 0x24u);
         TEST_ASSERT(pkt4074[0x15au + 8u] == 0x24u);
         TEST_ASSERT(pkt4074[0x15au + 11u] == 0x0bu && pkt4074[0x15au + 12u] == 0x24u);
+    }
+    {
+        uint8_t pkt[14] = {5,0,0x32,0x40,0,0,0,0,0x20};
+        uint32_t seen = 0;
+        TEST_ASSERT(!g5_claim_boot_iso(&seen,0x4105,1000,1500,0) && !seen);
+        TEST_ASSERT(g5_claim_boot_iso(&seen,0x4074,1000,19500,0));
+        TEST_ASSERT(!g5_claim_boot_iso(&seen,0x4074,1000,19600,0));
+        seen = 0;
+        TEST_ASSERT(!g5_claim_boot_iso(&seen,0x4032,1000,1500,0));
+        TEST_ASSERT(!g5_claim_boot_iso(&seen,0x4074,1000,2000,0));
+        seen = 0;
+        TEST_ASSERT(!g5_claim_boot_iso(&seen,0x4074,1000,31001,0));
+        seen = 0;
+        TEST_ASSERT(!g5_claim_boot_iso(&seen,0x4074,1000,5000,1));
+        uint32_t target = g5_boot_iso_target(1,26,32,0x20,2,0,0,41,4,0,0);
+        TEST_ASSERT(target == 32);
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt,14,target,32,41,4,0,2,0,NULL,NULL));
+        TEST_ASSERT(pkt[8] == 0x26);
+        TEST_ASSERT(g5_boot_iso_target(1,30,31,0x24,2,0,0,32,4,0,0) == 31);
+        TEST_ASSERT(g5_boot_iso_target(0,26,32,0x20,2,0,0,41,4,0,0) == 26);
+        TEST_ASSERT(g5_boot_iso_target(1,26,32,0x20,2,0,0,30,4,0,0) == 26);
+        TEST_ASSERT(g5_boot_iso_target(1,26,32,0x20,3,1,0,41,4,0,0) == 26);
+        TEST_ASSERT(g5_boot_iso_target(1,26,32,0x20,2,0,1,41,4,0,0) == 26);
+        TEST_ASSERT(g5_boot_iso_target(1,26,32,0x20,2,0,0,41,4,1,0) == 26);
+        TEST_ASSERT(g5_boot_iso_target(1,26,32,0x20,2,0,0,41,4,0,1) == 26);
+        TEST_ASSERT(g5_boot_iso_target(1,26,32,0,2,0,0,41,4,0,0) == 26);
     }
     printf("[PASS 75] Round 9 SD 临时挂载释放与高 ISO (0x4032/0x4074) 修正测试通过\n");
 
