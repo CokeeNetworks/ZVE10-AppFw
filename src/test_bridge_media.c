@@ -245,6 +245,13 @@ static int g_mock_sd_mnt_dev_present = 1;
 static int g_mock_sd_mnt_mount_calls = 0;
 static int g_mock_sd_mnt_umount_calls = 0;
 
+static int g_mock_mount_id = 17;
+static int g_mock_umount_fail;
+static int mock_sd_mount_id(void)
+{
+    return g_mock_sd_mnt_is_mounted ? g_mock_mount_id : 0;
+}
+
 static int mock_sd_mnt_is_mounted(void)
 {
     return g_mock_sd_mnt_is_mounted;
@@ -265,6 +272,7 @@ static int mock_sd_mnt_mount_ro(void)
 static int mock_sd_mnt_umount_detach(void)
 {
     g_mock_sd_mnt_umount_calls++;
+    if (g_mock_umount_fail) return -1;
     g_mock_sd_mnt_is_mounted = 0;
     return 0;
 }
@@ -273,6 +281,7 @@ static const g4astra_sd_mnt_ops_t g_mock_sd_mnt_ops = {
     .is_mounted    = mock_sd_mnt_is_mounted,
     .dev_present   = mock_sd_mnt_dev_present,
     .mount_ro      = mock_sd_mnt_mount_ro,
+    .mount_id = mock_sd_mount_id,
     .umount_detach = mock_sd_mnt_umount_detach
 };
 
@@ -2068,11 +2077,14 @@ static void test_avbbc_210_dump_and_adf_peak_tbl(void)
     audio_req[2] = 14;
     TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, audio_req, 12, resp, 16) == 0);
     TEST_ASSERT(s_mock_isp_send_calls == 4 && !memcmp(audio_req, s_mock_isp_payload, 12));
+    uint8_t audio_020e[16] = {4, 32, 14, 2, 16, 0, 1, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, audio_020e, 16, resp, 16) == 0);
+    TEST_ASSERT(s_mock_isp_send_calls == 5 && !memcmp(audio_020e, s_mock_isp_payload, 16));
 
     g4astra_safe_mode = 1;
     audio_req[2] = 2;
     TEST_ASSERT(g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, audio_req, 12, resp, 16) == 0);
-    TEST_ASSERT(s_mock_isp_send_calls == 5 && !memcmp(audio_req, s_mock_isp_payload, 12));
+    TEST_ASSERT(s_mock_isp_send_calls == 6 && !memcmp(audio_req, s_mock_isp_payload, 12));
     g4astra_safe_mode = prev_safe;
     g_g4isp_ctx = saved_isp_ctx;
     g_orig_g4isp_send_and_wait_cmp = saved_isp_orig;
@@ -5600,18 +5612,31 @@ static void test_phase01_port_fixes_and_enhancements(void)
     int32_t pll_tmo = g4ui60_compute_pll_tmo_ms(20, 1000000000ULL, &next_ns, 0ULL, 1000ULL);
     TEST_ASSERT(pll_tmo >= 1 && pll_tmo <= 16);
 
-    uint8_t ws_buf[0x600];
-    memset(ws_buf, 0, sizeof(ws_buf));
+    uint32_t ws_buf_u32[0x600u / 4u];
+    uint8_t *ws_buf = (uint8_t *)ws_buf_u32;
+    memset(ws_buf, 0, sizeof(ws_buf_u32));
     uint16_t *ga = (uint16_t *)(ws_buf + 0x20u);
     ga[0] = 1000u; ga[1] = 300u; ga[5] = 8u; ga[6] = 100u;
+    *(uint32_t *)(ws_buf + 0x4b0u) = 1u;
     *(uint32_t *)(ws_buf + 0x4e0u) = 0x5a5a5a5au;
+    g4ui60_reset_ws_frame_step();
+    TEST_ASSERT(g4ui60_apply_ws_frame_step(NULL, 1) == 0);
+    TEST_ASSERT(g4ui60_apply_ws_frame_step(ws_buf + 1u, 1) == 0);
+    TEST_ASSERT(g4ui60_apply_ws_frame_step(ws_buf, 0) == 0 && *(uint32_t *)(ws_buf + 0x4b0u) == 1u);
+    TEST_ASSERT(g4ui60_apply_ws_frame_step(ws_buf, 1) == 1 && *(uint32_t *)(ws_buf + 0x4b0u) == 0u);
+    TEST_ASSERT(g4ui60_apply_ws_frame_step(ws_buf, 1) == 0);
+    *(uint32_t *)(ws_buf + 0x4b0u) = 2u;
+    g4ui60_reset_ws_frame_step();
+    g4ui60_enabled = 1;
     g4ui60_prep_ws_touch(ws_buf, 0u, 0x10u, 1);
+    TEST_ASSERT(*(uint32_t *)(ws_buf + 0x4b0u) == 0u);
     g4ui60_prep_ws_touch(ws_buf, 0u, 0x10u, 0);
     TEST_ASSERT(*(int16_t *)(ws_buf + 0x4dcu) == 0x7fff && *(int16_t *)(ws_buf + 0x4deu) == 0x7fff);
     TEST_ASSERT(*(uint32_t *)(ws_buf + 0x4e0u) == 0x5a5a5a5au);
     TEST_ASSERT(ga[0] == 800u && ga[1] == 35u && ga[5] == 24u && ga[6] == 280u);
     g4ui60_prep_ws_touch(ws_buf, 0u, 0x25u, 0);
     TEST_ASSERT(ga[1] == 240u);
+    g4ui60_enabled = 0;
 
     /* 7. LIRO 黑白取景矩阵同步、128 帧休眠自愈与 YAP 五档硬件颗粒 */
     test_p01_liro_yap_mem_t *ly = (test_p01_liro_yap_mem_t *)calloc(1u, sizeof(*ly));
@@ -6735,6 +6760,10 @@ int main(void)
     printf("[PASS 8] Fsys 全套接口 (>4GB)、check_media_status 条件联锁及 notify_initial_media_status 通过\n");
 
     /* 9. g4host_bridge_usb.h GetMediaIDByAttribute 与 MscConfigureFunc v29 隔离与映射测试 */
+    g_g4usb_real_host_ready = 0;
+    uint32_t unmount_err = 1u;
+    TEST_ASSERT(g4usb_hook_FsysUnmount((void *)(uintptr_t)'A', &unmount_err) == 0);
+    TEST_ASSERT(unmount_err == 0u);
     g_g4usb_real_host_ready = 1;
     g_g4usb_real_media_seen = 0;
     g_g4usb_cached_slot1_media_id = 0x1000u;
@@ -8792,6 +8821,16 @@ int main(void)
      * ===================================================================== */
     {
         /* 75.1 临时只读挂载嵌套引用计数：仅首次挂载、归零即 MNT_DETACH 卸载 */
+        FILE *mounts = tmpfile();
+        TEST_ASSERT(mounts != NULL);
+        fputs("17 8 250:11 / /mnt/sd ro,nosuid - vfat /dev/mmca1 ro\n", mounts);
+        rewind(mounts);
+        TEST_ASSERT(g4astra_sd_parse_mounts(mounts) == 17);
+        TEST_ASSERT(fseek(mounts, 0, SEEK_END) == 0);
+        fputs("18 8 250:11 / /mnt/sd ro - vfat /dev/mmca1 ro\n", mounts);
+        rewind(mounts);
+        TEST_ASSERT(g4astra_sd_parse_mounts(mounts) < 0);
+        fclose(mounts);
         g_mock_sd_mnt_is_mounted = 0;
         g_mock_sd_mnt_dev_present = 1;
         g_mock_sd_mnt_mount_calls = 0;
@@ -8801,13 +8840,13 @@ int main(void)
         g4astra_sd_we_mounted = 0;
 
         int tok1 = g4astra_sd_mount_ro_acquire("early_boot");
-        TEST_ASSERT(tok1 == 1);
+        TEST_ASSERT(tok1 == 17);
         TEST_ASSERT(g_mock_sd_mnt_mount_calls == 1);
         TEST_ASSERT(g_mock_sd_mnt_umount_calls == 0);
         TEST_ASSERT(g_mock_sd_mnt_is_mounted == 1);
 
         int tok2 = g4astra_sd_mount_ro_acquire("sd_gate");
-        TEST_ASSERT(tok2 == 1);
+        TEST_ASSERT(tok2 == 17);
         TEST_ASSERT(g_mock_sd_mnt_mount_calls == 1);
         TEST_ASSERT(g_mock_sd_mnt_umount_calls == 0);
 
@@ -8825,7 +8864,7 @@ int main(void)
         TEST_ASSERT(g_mock_sd_mnt_mount_calls == 1);
         g_mock_sd_mnt_dev_present = 1;
 
-        /* 75.3 外部已挂载时 acquire 返回 0 且 release 不误卸载；Fsys_Unmount 兜底强制释放 */
+        /* 75.3 外部已挂载时 acquire 返回 0 且 release 不误卸载；Fsys_Unmount 也不得卸载 */
         g_mock_sd_mnt_is_mounted = 1;
         int tok_ext = g4astra_sd_mount_ro_acquire("liro_pack");
         TEST_ASSERT(tok_ext == 0);
@@ -8835,8 +8874,32 @@ int main(void)
         TEST_ASSERT(g_mock_sd_mnt_is_mounted == 1);
 
         g4astra_sd_release_kernel_mount("Fsys_Unmount");
-        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 2);
-        TEST_ASSERT(g_mock_sd_mnt_is_mounted == 0);
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 1 && g_mock_sd_mnt_is_mounted);
+        g_mock_sd_mnt_is_mounted = 0;
+        g_mock_mount_id = 18;
+        int own = g4astra_sd_mount_ro_acquire("reader");
+        TEST_ASSERT(own == 18);
+        g4astra_sd_release_kernel_mount("active");
+        g4astra_sd_mount_ro_release(tok1, "stale");
+        TEST_ASSERT(g4astra_sd_mnt_refcnt == 1 && g_mock_sd_mnt_umount_calls == 1);
+        g_mock_mount_id = 19;
+        TEST_ASSERT(g4astra_sd_mount_ro_acquire("replaced") < 0);
+        g4astra_sd_mount_ro_release(own, "replaced");
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 1 && g_mock_sd_mnt_is_mounted);
+        g_mock_sd_mnt_is_mounted = 0;
+        own = g4astra_sd_mount_ro_acquire("retry");
+        TEST_ASSERT(own == 19);
+        g_mock_mount_id = -1;
+        g4astra_sd_mount_ro_release(own, "unknown");
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 1 && g4astra_sd_we_mounted);
+        g_mock_mount_id = 19;
+        g_mock_umount_fail = 1;
+        g4astra_sd_release_kernel_mount("failed");
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 2 && g4astra_sd_we_mounted);
+        g_mock_umount_fail = 0;
+        g4astra_sd_release_kernel_mount("retry");
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 3 && !g4astra_sd_we_mounted);
+        g_mock_mount_id = 17;
 
         g4astra_sd_mnt_ops = NULL;
         g4astra_sd_mnt_refcnt = 0;

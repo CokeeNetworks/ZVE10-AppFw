@@ -2501,10 +2501,9 @@ static int g4usb_hook_MscRegCb2(void *a0, void *a1)
 
 static int g4usb_hook_FsysUnmount(void *a0, void *a1)
 {
-    uint32_t arg0 = a0 ? *(const volatile uint32_t *)a0 : 0u;
     int rc = g4usb_wrap_msc_2arg("Fsys_Unmount(0x02b1b1e4)", g4usb_orig_FsysUnmount, a0, a1);
     if (g_g4usb_real_host_ready) {
-        g4usb_log("Fsys_Unmount 详情: arg0=0x%x rc=%d", arg0, rc);
+        g4usb_log("Fsys_Unmount 详情: arg0=%p rc=%d caller=%p", a0, rc, __builtin_return_address(0));
     }
     return rc;
 }

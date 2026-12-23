@@ -1331,8 +1331,10 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
         if (subsys == G4ISP_SUBSYS_ADF && (cmd == 0x0202u || cmd == 0x020eu)) {
             static volatile uint32_t audio_results;
             if (__sync_add_and_fetch(&audio_results, 1u) <= 16u) {
-                logf_("G4ISP: AUDIO_RESULT cmd=0x%04x copied=%d dt=%llu ms rc=%d r2=0x%08x",
-                      (unsigned)cmd, req == a0202, (unsigned long long)dt, orig_rc, r2);
+                uint32_t w2 = (req != NULL && req_len >= 12u) ? g4isp_rd32((const uint8_t *)req + 8u) : 0u;
+                uint32_t w3 = (req != NULL && req_len >= 16u) ? g4isp_rd32((const uint8_t *)req + 12u) : 0u;
+                logf_("G4ISP: AUDIO_RESULT cmd=0x%04x len=%u copied=%d w2=0x%08x w3=0x%08x dt=%llu ms rc=%d r2=0x%08x",
+                      (unsigned)cmd, req_len, req == a0202, w2, w3, (unsigned long long)dt, orig_rc, r2);
             }
         }
         int timed_out = (dt >= 2500ULL) || (resp != NULL && resp_len >= 12u && (int32_t)r2 == -31);

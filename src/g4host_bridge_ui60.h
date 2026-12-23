@@ -37,10 +37,13 @@ extern "C" {
 #define G4UI60_TOUCH_TDOWN_OFF   0x0054dcacu
 #define G4UI60_TOUCH_CORNER_OFF  0x0054dd30u
 #define G4UI60_TOUCH_RECT_OFF    0x03d53ad0u
+#define G4UI60_WS_FRAME_STEP_OFF 0x000004b0u
 
 static uintptr_t         g4ui60_app_base          = 0u;
 static volatile int      g4ui60_enabled           = 0;
 static volatile int      g4ui60_tick_ok           = 0;
+static volatile int      g4ui60_ws_step_applied   = 0;
+static volatile uint32_t g4ui60_ws_step_log_cnt   = 0u;
 static volatile uint64_t g4ui60_touch_wake_until_ms = 0ULL;
 static volatile uint32_t g4ui60_pll_log_cnt       = 0u;
 static volatile uint32_t g4ui60_cur_scr           = 0u;
@@ -122,6 +125,39 @@ static inline int32_t g4ui60_adjust_rcv_tmo(uintptr_t caller_lr, int32_t tmout_m
     return eff;
 }
 
+static inline void g4ui60_reset_ws_frame_step(void)
+{
+    __atomic_store_n(&g4ui60_ws_step_applied, 0, __ATOMIC_RELEASE);
+}
+
+/* 延迟应用 WidgetSystem 60fps 帧步进 ([ws+0x4b0] -> 0)：
+ * 启动早期 hook 阶段 WidgetSystem 单例尚未构造，改为在首帧/触控拿到有效 ws 后幂等生效。 */
+static inline int g4ui60_apply_ws_frame_step(void *ws, int enabled)
+{
+    if (!enabled) {
+        return 0;
+    }
+    uintptr_t wp = (uintptr_t)ws;
+#if UINTPTR_MAX == 0xffffffffu
+    if (wp < 0x10000u || wp >= 0xc0000000u || (wp & 3u) != 0u) return 0;
+#else
+    if (ws == NULL || (wp & 3u) != 0u) return 0;
+#endif
+    volatile uint32_t *step = (volatile uint32_t *)(wp + G4UI60_WS_FRAME_STEP_OFF);
+    uint32_t prev = *step;
+    __atomic_store_n(&g4ui60_ws_step_applied, 1, __ATOMIC_RELEASE);
+    if (prev != 0u) {
+        *step = 0u;
+        uint32_t n = __sync_add_and_fetch(&g4ui60_ws_step_log_cnt, 1u);
+        if (n <= 4u) {
+            logf_("G4UI60_WS_STEP #%u: WidgetSystem frame step %u -> 0 (60fps, ws=%p)",
+                  n, (unsigned)prev, ws);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 /* 优化 WidgetSystem 手势参数，并于抬手时清零 last_x/y 坐标槽 (+0x4dc/+0x4de)，严禁覆写 +0x4e0 按键掩码 */
 static inline void g4ui60_prep_ws_touch(void *ws, uint8_t id, uint32_t scr, int is_down)
 {
@@ -131,6 +167,10 @@ static inline void g4ui60_prep_ws_touch(void *ws, uint8_t id, uint32_t scr, int 
 #else
     if (ws == NULL || (wp & 3u) != 0u) return;
 #endif
+    if (__atomic_load_n(&g4ui60_enabled, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&g4ui60_ws_step_applied, __ATOMIC_ACQUIRE)) {
+        (void)g4ui60_apply_ws_frame_step(ws, 1);
+    }
     uint64_t until = g4ui60_mono_ms() + 250ULL;
     __atomic_store_n(&g4ui60_touch_wake_until_ms, until, __ATOMIC_RELEASE);
 
@@ -223,6 +263,7 @@ static inline int g4ui60_patch_tick_9900(uintptr_t app_base)
 static inline void g4ui60_install(uintptr_t app_base, int enabled)
 {
     g4ui60_app_base = app_base;
+    __atomic_store_n(&g4ui60_ws_step_applied, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g4ui60_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
     if (!app_base || !enabled) {
         logf_("G4UI60_INIT: disabled (app=%p en=%d)", (void *)app_base, enabled);

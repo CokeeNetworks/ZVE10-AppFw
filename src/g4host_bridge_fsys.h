@@ -564,9 +564,9 @@ static int g4media_c_fsys_unmount(uint8_t drv_letter, uint32_t opt)
             g4media_on_unmount_cb(drv_letter);
         }
     }
-    logf_("G4_MEDIA_CFYS: Unmount(drv='%c'/0x%02x, opt=0x%x) -> rc=0x%x",
+    logf_("G4_MEDIA_CFYS: Unmount(drv='%c'/0x%02x, opt=0x%x) -> rc=0x%x caller=%p",
           (drv_letter >= 0x20u && drv_letter < 0x7fu) ? (int)drv_letter : '.',
-          (unsigned)drv_letter, opt, (unsigned)rc);
+          (unsigned)drv_letter, opt, (unsigned)rc, __builtin_return_address(0));
     return rc;
 }
 
@@ -596,8 +596,8 @@ static int g4media_c_fsys_stat(const char *path, void *out_stat)
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
     int rc = api->f_stat ? api->f_stat(path, out_stat) : (int)0x80010002u;
     if (g4media_cfys_take_log_slot(rc != 0 && rc != 2)) {
-        logf_("G4_MEDIA_CFYS: Stat('%s') -> rc=0x%x",
-              g4media_is_plausible_cstr(path) ? path : "", (unsigned)rc);
+        logf_("G4_MEDIA_CFYS: Stat('%s') -> rc=0x%x caller=%p",
+              g4media_is_plausible_cstr(path) ? path : "", (unsigned)rc, __builtin_return_address(0));
     }
     return rc;
 }

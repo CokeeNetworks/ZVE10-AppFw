@@ -1025,6 +1025,9 @@ static inline void g4menu_apply_ui60fps(void *h_ob5)
     if (h_ob5 == NULL) {
         return;
     }
+    if (g4menu_cokee_ops.get_ui60 != NULL && !g4menu_cokee_ops.get_ui60()) {
+        return;
+    }
     g4menu_ws_get_instance_fn_t get_inst = (g4menu_ws_get_instance_fn_t)g4menu_resolve_sym(
         h_ob5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceFU", NULL);
     if (get_inst == NULL) {
@@ -1033,7 +1036,7 @@ static inline void g4menu_apply_ui60fps(void *h_ob5)
     }
     void *ws = get_inst();
     if (ws == NULL) {
-        logf_("G4_MENU_WARN: UI60FPS WidgetSystem 实例为空");
+        logf_("G4_MENU: UI60FPS WidgetSystem 尚未构造，延迟至首帧绘制/触控时应用");
         return;
     }
     volatile uint32_t *step = (volatile uint32_t *)((uintptr_t)ws + 0x4b0u);

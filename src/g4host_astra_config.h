@@ -156,6 +156,7 @@ typedef struct {
     int (*dev_present)(void);
     int (*mount_ro)(void);
     int (*umount_detach)(void);
+    int (*mount_id)(void);
 } g4astra_sd_mnt_ops_t;
 
 static volatile int              g4astra_sd_gate_state = -1; /* -1=未判定, 0=off, 1=on */
@@ -163,6 +164,44 @@ static pthread_mutex_t           g4astra_sd_mnt_mu     = PTHREAD_MUTEX_INITIALIZ
 static int                       g4astra_sd_mnt_refcnt = 0;
 static int                       g4astra_sd_we_mounted = 0;
 static const g4astra_sd_mnt_ops_t *g4astra_sd_mnt_ops  = NULL;
+
+/* mountinfo 的前五列为 ID、父 ID、设备、根、挂载点。0 表示没有挂载，
+ * -1 表示无法唯一确认。相同设备重新挂载也必须重新核对 ID。 */
+static int g4astra_sd_owned_id;
+
+static inline int g4astra_sd_parse_mounts(FILE *fp)
+{
+    char line[1024];
+    int found = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (!strchr(line, '\n')) return -1;
+        char *end;
+        long id = strtol(line, &end, 10);
+        if (id <= 0 || id > 0x7fffffffL || *end != ' ') return -1;
+        const char *field = end + 1;
+        for (int i = 0; i < 3; ++i) {
+            field = strchr(field, ' ');
+            if (!field) return -1;
+            ++field;
+        }
+        if (strncmp(field, "/mnt/sd ", 8) != 0) continue;
+        if (found || (strncmp(field + 8, "ro,", 3) && strncmp(field + 8, "ro ", 3)) ||
+            !strstr(field, " - vfat /dev/mmca1 ")) return -1;
+        found = (int)id;
+    }
+    return ferror(fp) ? -1 : found;
+}
+
+static inline int g4astra_sd_mount_id(void)
+{
+    if (g4astra_sd_mnt_ops)
+        return g4astra_sd_mnt_ops->mount_id ? g4astra_sd_mnt_ops->mount_id() : -1;
+    FILE *fp = fopen("/proc/self/mountinfo", "r");
+    if (!fp) return -1;
+    int id = g4astra_sd_parse_mounts(fp);
+    fclose(fp);
+    return id;
+}
 
 static inline int g4astra_sd_is_mounted_raw(void)
 {
@@ -187,7 +226,20 @@ static inline int g4astra_sd_do_mount_ro_raw(void)
     if (g4astra_sd_mnt_ops && g4astra_sd_mnt_ops->mount_ro) {
         return g4astra_sd_mnt_ops->mount_ro();
     }
-    (void)mkdir("/mnt/sd", 0777);
+    if (mkdir("/mnt/sd", 0777) != 0 && errno != EEXIST) {
+        int err = errno;
+        logf_("ASTRA_SD_MNT: mkdir /mnt/sd failed errno=%d", err);
+        errno = err;
+        return -1;
+    }
+    struct stat target;
+    int sr = stat("/mnt/sd", &target);
+    if (sr || !S_ISDIR(target.st_mode)) {
+        int err = sr ? errno : ENOTDIR;
+        logf_("ASTRA_SD_MNT: invalid /mnt/sd target errno=%d", err);
+        errno = err;
+        return -1;
+    }
     errno = 0;
     return mount("/dev/mmca1", "/mnt/sd", "vfat",
                  MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOATIME, NULL);
@@ -207,17 +259,26 @@ static inline int g4astra_sd_do_umount_detach_raw(void)
 }
 
 /* 引用计数式临时只读挂载 /dev/mmca1 -> /mnt/sd:
- * 返回 1 = 由本层持有临时挂载（调用方用完必须配对调用 g4astra_sd_mount_ro_release）
+ * 返回正数挂载 ID = 由本层持有临时挂载（调用方用完必须配对调用 g4astra_sd_mount_ro_release）
  * 返回 0 = 外部已挂载（无需本层卸载）
  * 返回 -1 = 设备不存在或挂载失败
  */
 static inline int g4astra_sd_mount_ro_acquire(const char *tag)
 {
     pthread_mutex_lock(&g4astra_sd_mnt_mu);
-    if (g4astra_sd_mnt_refcnt > 0 && g4astra_sd_we_mounted) {
-        g4astra_sd_mnt_refcnt++;
-        pthread_mutex_unlock(&g4astra_sd_mnt_mu);
-        return 1;
+    if (g4astra_sd_we_mounted) {
+        int id = g4astra_sd_mount_id();
+        if (id > 0 && id == g4astra_sd_owned_id) {
+            g4astra_sd_mnt_refcnt++;
+            pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+            return id;
+        }
+        if (g4astra_sd_mnt_refcnt || id < 0) {
+            pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+            logf_("ASTRA_SD_MNT: ownership uncertain, skip acquire id=%d", id);
+            return -1;
+        }
+        g4astra_sd_we_mounted = g4astra_sd_owned_id = 0;
     }
     if (g4astra_sd_is_mounted_raw()) {
         pthread_mutex_unlock(&g4astra_sd_mnt_mu);
@@ -227,14 +288,26 @@ static inline int g4astra_sd_mount_ro_acquire(const char *tag)
         pthread_mutex_unlock(&g4astra_sd_mnt_mu);
         return -1;
     }
+    if (g4astra_sd_mount_id() != 0) {
+        pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+        logf_("ASTRA_SD_MNT: cannot confirm empty mountpoint, skip temp mount");
+        return -1;
+    }
     int mrc = g4astra_sd_do_mount_ro_raw();
     int me = errno;
     if (mrc == 0) {
+        g4astra_sd_owned_id = g4astra_sd_mount_id();
+        if (g4astra_sd_owned_id <= 0) {
+            pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+            logf_("ASTRA_SD_MNT: new mount unverified, retained tag=%s", tag ? tag : "?");
+            return -1;
+        }
         g4astra_sd_we_mounted = 1;
         g4astra_sd_mnt_refcnt = 1;
+        int id = g4astra_sd_owned_id;
         pthread_mutex_unlock(&g4astra_sd_mnt_mu);
         logf_("ASTRA_SD_MNT: temp RO mount /dev/mmca1 -> /mnt/sd ok (tag=%s)", tag ? tag : "?");
-        return 1;
+        return id;
     }
     pthread_mutex_unlock(&g4astra_sd_mnt_mu);
     logf_("ASTRA_SD_MNT: temp RO mount /dev/mmca1 failed rc=%d errno=%d (tag=%s)",
@@ -242,46 +315,40 @@ static inline int g4astra_sd_mount_ro_acquire(const char *tag)
     return -1;
 }
 
-static inline void g4astra_sd_mount_ro_release(int token, const char *tag)
+/* 普通释放和 Fsys_Unmount 共用归属检查。回调不能消耗读取者的引用。 */
+static inline void g4astra_sd_cleanup(int token, const char *tag)
 {
-    if (token <= 0) {
-        return;
-    }
     pthread_mutex_lock(&g4astra_sd_mnt_mu);
-    if (g4astra_sd_mnt_refcnt > 0) {
-        g4astra_sd_mnt_refcnt--;
+    if (token) {
+        if (token != g4astra_sd_owned_id || !g4astra_sd_mnt_refcnt) {
+            pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+            return;
+        }
+        --g4astra_sd_mnt_refcnt;
     }
-    int should_umount = (g4astra_sd_mnt_refcnt == 0 && g4astra_sd_we_mounted) ? 1 : 0;
-    int urc = 0, ue = 0;
-    if (should_umount) {
-        urc = g4astra_sd_do_umount_detach_raw();
-        ue = errno;
-        g4astra_sd_we_mounted = 0;
-    }
+    int refs = g4astra_sd_mnt_refcnt;
+    int owned = g4astra_sd_we_mounted ? g4astra_sd_owned_id : 0;
+    int current = owned && !refs ? g4astra_sd_mount_id() : -1;
+    int detach = owned > 0 && current == owned;
+    int rc = detach ? g4astra_sd_do_umount_detach_raw() : 0;
+    int err = rc ? errno : 0;
+    /* 卸载失败时保留归属，后续回调可在重新验证后重试。 */
+    if (!refs && current >= 0 && !rc)
+        g4astra_sd_we_mounted = g4astra_sd_owned_id = 0;
     pthread_mutex_unlock(&g4astra_sd_mnt_mu);
-    if (should_umount) {
-        logf_("ASTRA_SD_UMOUNT: released /mnt/sd (rc=%d errno=%d tag=%s)",
-              urc, ue, tag ? tag : "?");
-    }
+    if (!refs || !token)
+        logf_("ASTRA_SD_UMOUNT: detach=%d owned=%d current=%d refs=%d rc=%d errno=%d tag=%s",
+              detach, owned, current, refs, rc, err, tag ? tag : "?");
 }
 
-/* 拔卡 / Fsys_Unmount 兜底：若 /mnt/sd 仍残留内核挂载，立即 MNT_DETACH 释放 mmca10p1 */
+static inline void g4astra_sd_mount_ro_release(int token, const char *tag)
+{
+    if (token > 0) g4astra_sd_cleanup(token, tag);
+}
+
 static inline void g4astra_sd_release_kernel_mount(const char *reason)
 {
-    pthread_mutex_lock(&g4astra_sd_mnt_mu);
-    int need = (g4astra_sd_we_mounted || g4astra_sd_is_mounted_raw()) ? 1 : 0;
-    int urc = 0, ue = 0;
-    if (need) {
-        urc = g4astra_sd_do_umount_detach_raw();
-        ue = errno;
-        g4astra_sd_we_mounted = 0;
-        g4astra_sd_mnt_refcnt = 0;
-    }
-    pthread_mutex_unlock(&g4astra_sd_mnt_mu);
-    if (need) {
-        logf_("ASTRA_SD_UMOUNT: forced release /mnt/sd (rc=%d errno=%d reason=%s)",
-              urc, ue, reason ? reason : "?");
-    }
+    g4astra_sd_cleanup(0, reason);
 }
 
 static inline int g4astra_sd_gate_init(void)

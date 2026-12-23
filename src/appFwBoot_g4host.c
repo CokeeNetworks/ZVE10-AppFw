@@ -4697,6 +4697,7 @@ static void g5_on_wbi_wake(const char *stage, int resync_runtime_tables)
         g4media_request_slot1_recheck();
         if (!g4astra_is_safe_mode()) {
             g4cal_request_resume();
+            g4ui60_reset_ws_frame_step();
             if (g4astra_cfg_get_creative_look_liro()) {
                 g4liro_request_resume();
             }

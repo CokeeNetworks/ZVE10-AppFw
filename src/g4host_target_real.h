@@ -108,6 +108,11 @@ static void g4_stop_one_input_thread(uintptr_t g4base, void *obj, uint32_t handl
     }
 
     int before_cnt = real_count_threads_with_prefix(comm_prefix);
+    if (before_cnt == 0) {
+        logf_("G4_INPUT_RETIRE: %s 线程已不存在 (%s before=0, qid=0x%08x)，跳过发哨兵",
+              tag, comm_prefix, qid);
+        return;
+    }
     uint8_t zero_buf[32];
     memset(zero_buf, 0, sizeof(zero_buf));
 
@@ -138,6 +143,10 @@ static void g4_stop_one_input_thread(uintptr_t g4base, void *obj, uint32_t handl
         *(volatile uint32_t *)((uintptr_t)obj + handle_off) = 0u;
         logf_("G4_INPUT_RETIRE: %s 已优雅退役 (%s %d->%d, qid=0x%08x, wait_rc=%d, %llu ms)",
               tag, comm_prefix, before_cnt, after_cnt, qid, wrc, (unsigned long long)dt);
+    } else if (before_cnt < 0) {
+        logf_("G4_INPUT_RETIRE_WARN: %s 无法读取线程列表 (%s before=%d, qid=0x%08x)，跳过 wait 并排空哨兵",
+              tag, comm_prefix, before_cnt, qid);
+        real_drain_sentinel_queue(qid, pRcvTmo, pFreeMsg, pSndMsg, tag);
     } else {
         logf_("G4_INPUT_RETIRE_WARN: %s 300ms 等待线程数未下降 (%s before=%d after=%d, qid=0x%08x)，跳过 wait 并排空哨兵",
               tag, comm_prefix, before_cnt, after_cnt, qid);
@@ -403,6 +412,14 @@ static void real_ob5_draw_framebuffer(void *ge)
     }
     g_real_orig_ob5_drawfb(ge);
     uint32_t done = __sync_add_and_fetch(&g_real_drawfb_done_cnt, 1u);
+    if (__atomic_load_n(&g4ui60_enabled, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&g4ui60_ws_step_applied, __ATOMIC_ACQUIRE) &&
+        g_ws_syms_ready && g_pGetWS) {
+        void *ws = g_pGetWS();
+        if (ws != NULL) {
+            (void)g4ui60_apply_ws_frame_step(ws, 1);
+        }
+    }
     g4sched_on_frame_drawn(done);
     g4cal_poll_frame_tick(done, g5_msec_now());
 #ifndef ZVE10_USB_SANDBOX
