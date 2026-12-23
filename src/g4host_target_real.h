@@ -1167,24 +1167,29 @@ static void g5_real_try_sync_sd_once(const char *stage)
         pthread_mutex_unlock(&g_real_sd_sync_mu);
         return;
     }
+    int sd_tok = g4astra_sd_mount_ro_acquire(stage ? stage : "REAL_SD_SYNC");
     (void)g4astra_sd_gate_init();
     g4astra_check_safe_flag("/mnt/sd");
     if (access("/mnt/sd", R_OK | X_OK) != 0) {
+        g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
         pthread_mutex_unlock(&g_real_sd_sync_mu);
         return;
     }
     struct stat st_sd, st_mnt;
     if (stat("/mnt/sd", &st_sd) != 0 || stat("/mnt", &st_mnt) != 0) {
+        g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
         pthread_mutex_unlock(&g_real_sd_sync_mu);
         return;
     }
     if (!(st_sd.st_dev != st_mnt.st_dev ||
           access("/mnt/sd/DCIM", F_OK) == 0 ||
           access("/mnt/sd/ASTRA", F_OK) == 0)) {
+        g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
         pthread_mutex_unlock(&g_real_sd_sync_mu);
         return;
     }
     if (g4astra_cfg_sync_with_sd_root("/mnt/sd", ASTRA_INI_PATH, LOG_DIR) != 0) {
+        g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
         pthread_mutex_unlock(&g_real_sd_sync_mu);
         return;
     }
@@ -1214,6 +1219,7 @@ static void g5_real_try_sync_sd_once(const char *stage)
         g4menu_cokee_notify_dirty(0x0455u);
         g4menu_cokee_notify_dirty(0x058bu);
     }
+    g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
     __atomic_store_n(&g4astra_sd_synced, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_real_sd_sync_mu);
     logf_("REAL_SD_SYNC: synced from /mnt/sd (stage=%s)", stage ? stage : "?");

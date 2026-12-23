@@ -235,6 +235,42 @@ static int mock_g4_fsys_find_first(const char *pattern, uint32_t attr, void *out
     return 0;
 }
 
+static int g_mock_sd_mnt_is_mounted = 0;
+static int g_mock_sd_mnt_dev_present = 1;
+static int g_mock_sd_mnt_mount_calls = 0;
+static int g_mock_sd_mnt_umount_calls = 0;
+
+static int mock_sd_mnt_is_mounted(void)
+{
+    return g_mock_sd_mnt_is_mounted;
+}
+
+static int mock_sd_mnt_dev_present(void)
+{
+    return g_mock_sd_mnt_dev_present;
+}
+
+static int mock_sd_mnt_mount_ro(void)
+{
+    g_mock_sd_mnt_mount_calls++;
+    g_mock_sd_mnt_is_mounted = 1;
+    return 0;
+}
+
+static int mock_sd_mnt_umount_detach(void)
+{
+    g_mock_sd_mnt_umount_calls++;
+    g_mock_sd_mnt_is_mounted = 0;
+    return 0;
+}
+
+static const g4astra_sd_mnt_ops_t g_mock_sd_mnt_ops = {
+    .is_mounted    = mock_sd_mnt_is_mounted,
+    .dev_present   = mock_sd_mnt_dev_present,
+    .mount_ro      = mock_sd_mnt_mount_ro,
+    .umount_detach = mock_sd_mnt_umount_detach
+};
+
 static int mock_g4_fsys_stat(const char *path, void *out_stat)
 {
     if (!g_mock_sd_inserted || !g_mock_sd_mounted) {
@@ -8580,7 +8616,107 @@ int main(void)
     }
     printf("[PASS 74] Round 8 mpr 防空桩、Backup 损坏恢复、无线 0 长度写、PTP 短读与电池懒挂载测试通过\n");
 
+    /* =====================================================================
+     * 测试 75：Round 9 SD 临时只读挂载引用计数/拔卡释放与高 ISO (0x4032/0x4074) 修正
+     * ===================================================================== */
+    {
+        /* 75.1 临时只读挂载嵌套引用计数：仅首次挂载、归零即 MNT_DETACH 卸载 */
+        g_mock_sd_mnt_is_mounted = 0;
+        g_mock_sd_mnt_dev_present = 1;
+        g_mock_sd_mnt_mount_calls = 0;
+        g_mock_sd_mnt_umount_calls = 0;
+        g4astra_sd_mnt_ops = &g_mock_sd_mnt_ops;
+        g4astra_sd_mnt_refcnt = 0;
+        g4astra_sd_we_mounted = 0;
+
+        int tok1 = g4astra_sd_mount_ro_acquire("early_boot");
+        TEST_ASSERT(tok1 == 1);
+        TEST_ASSERT(g_mock_sd_mnt_mount_calls == 1);
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 0);
+        TEST_ASSERT(g_mock_sd_mnt_is_mounted == 1);
+
+        int tok2 = g4astra_sd_mount_ro_acquire("sd_gate");
+        TEST_ASSERT(tok2 == 1);
+        TEST_ASSERT(g_mock_sd_mnt_mount_calls == 1);
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 0);
+
+        g4astra_sd_mount_ro_release(tok2, "sd_gate");
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 0);
+        TEST_ASSERT(g_mock_sd_mnt_is_mounted == 1);
+
+        g4astra_sd_mount_ro_release(tok1, "early_boot");
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 1);
+        TEST_ASSERT(g_mock_sd_mnt_is_mounted == 0);
+
+        /* 75.2 设备不存在时返回 -1 且不挂载 */
+        g_mock_sd_mnt_dev_present = 0;
+        TEST_ASSERT(g4astra_sd_mount_ro_acquire("no_card") == -1);
+        TEST_ASSERT(g_mock_sd_mnt_mount_calls == 1);
+        g_mock_sd_mnt_dev_present = 1;
+
+        /* 75.3 外部已挂载时 acquire 返回 0 且 release 不误卸载；Fsys_Unmount 兜底强制释放 */
+        g_mock_sd_mnt_is_mounted = 1;
+        int tok_ext = g4astra_sd_mount_ro_acquire("liro_pack");
+        TEST_ASSERT(tok_ext == 0);
+        TEST_ASSERT(g_mock_sd_mnt_mount_calls == 1);
+        g4astra_sd_mount_ro_release(tok_ext, "liro_pack");
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 1);
+        TEST_ASSERT(g_mock_sd_mnt_is_mounted == 1);
+
+        g4astra_sd_release_kernel_mount("Fsys_Unmount");
+        TEST_ASSERT(g_mock_sd_mnt_umount_calls == 2);
+        TEST_ASSERT(g_mock_sd_mnt_is_mounted == 0);
+
+        g4astra_sd_mnt_ops = NULL;
+        g4astra_sd_mnt_refcnt = 0;
+        g4astra_sd_we_mounted = 0;
+
+        /* 75.4 PID 0x4032 扩展高感 ISO 40000 (0x1f->0x25) / 51200 (0x20->0x26) 在 wire=0x24 (32000) 时正常修正 */
+        uint8_t pkt4032[14];
+        memset(pkt4032, 0, sizeof(pkt4032));
+        pkt4032[0] = 5u;
+        pkt4032[2] = 0x32u;
+        pkt4032[3] = 0x40u;
+        pkt4032[8] = 0x24u; /* 被五代 normal_max 钳位在 32000 */
+        pkt4032[11] = 0x0bu;
+        pkt4032[12] = 0x24u;
+        uint8_t orig_w = 0u, new_w = 0u;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt4032, sizeof(pkt4032),
+            0x1fu, 0x1fu, 0x20u, 0x05u, 0u, 2u, 0u, &orig_w, &new_w) == 1);
+        TEST_ASSERT(orig_w == 0x24u && new_w == 0x25u && pkt4032[8] == 0x25u);
+
+        pkt4032[8] = 0x24u;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt4032, sizeof(pkt4032),
+            0x20u, 0x20u, 0x20u, 0x05u, 0u, 2u, 0u, &orig_w, &new_w) == 1);
+        TEST_ASSERT(orig_w == 0x24u && new_w == 0x26u && pkt4032[8] == 0x26u);
+
+        /* 视频模式拒绝超过 32000 (0x1e) 的扩展高感 */
+        pkt4032[8] = 0x24u;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(pkt4032, sizeof(pkt4032),
+            0x1fu, 0x1fu, 0x1eu, 0x05u, 0u, 3u, 1u, &orig_w, &new_w) == 0);
+        TEST_ASSERT(pkt4032[8] == 0x24u);
+
+        /* 75.5 PID 0x4074 内嵌 +0x15a 处的 14B PID 0x4032 同步修正 */
+        uint8_t pkt4074[0x704u];
+        memset(pkt4074, 0, sizeof(pkt4074));
+        pkt4074[0] = 5u;
+        pkt4074[2] = 0x74u;
+        pkt4074[3] = 0x40u;
+        pkt4074[0x15au + 0u] = 5u;
+        pkt4074[0x15au + 2u] = 0x32u;
+        pkt4074[0x15au + 3u] = 0x40u;
+        pkt4074[0x15au + 8u] = 0x20u; /* 被五代钳位在 12800 */
+        pkt4074[0x15au + 11u] = 0x0cu;
+        pkt4074[0x15au + 12u] = 0x20u;
+        TEST_ASSERT(g5_patch_pid_4032_iso_tx_inplace(&pkt4074[0x15au], 14u,
+            0x1eu, 0x1eu, 0x20u, 0x05u, 0u, 2u, 0u, &orig_w, &new_w) == 1);
+        TEST_ASSERT(orig_w == 0x20u && new_w == 0x24u);
+        TEST_ASSERT(pkt4074[0x15au + 8u] == 0x24u);
+        TEST_ASSERT(pkt4074[0x15au + 11u] == 0x0bu && pkt4074[0x15au + 12u] == 0x24u);
+    }
+    printf("[PASS 75] Round 9 SD 临时挂载释放与高 ISO (0x4032/0x4074) 修正测试通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 74 项单元测试全部通过！===\n");
+    printf("=== 全部 75 项单元测试全部通过！===\n");
     return 0;
 }

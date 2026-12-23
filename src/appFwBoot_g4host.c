@@ -1680,6 +1680,47 @@ static void g5_backup_write_cb(uint32_t id, uint16_t size, const uint8_t *data)
     }
 }
 
+static int g5_apply_pid_4032_iso_tx_fix(uint8_t *pkt14, uint32_t pkt_sz, const char *src_tag)
+{
+    if (pkt14 == NULL || pkt_sz < 14u || pkt14[0] != 5u || g5_probe_u16le(&pkt14[2]) != 0x4032u ||
+        g_appfw_base == 0u || g4astra_is_safe_mode()) {
+        return 0;
+    }
+    uintptr_t ab = g_appfw_base;
+    uint32_t iso_set = *(const volatile uint32_t *)(ab + 0x07435f80u);
+    uint8_t  iso_sav = *(const volatile uint8_t  *)(ab + 0x07a3f1a8u);
+    uint32_t lim_max_raw = *(const volatile uint32_t *)(ab + 0x07481a58u);
+    uint32_t lim_min = *(const volatile uint32_t *)(ab + 0x07481b00u);
+    uint32_t pp_mode = *(const volatile uint32_t *)(ab + G4OPTICS_APPFW_PP_MODE_OFF);
+    uint32_t app_m   = *(const volatile uint32_t *)(ab + G4OPTICS_APPFW_APP_MODE_OFF);
+    uint32_t s_fam   = *(const volatile uint32_t *)(ab + G4OPTICS_APPFW_SHOOT_FAMILY_OFF);
+    uint8_t orig_w = pkt14[8], new_w = pkt14[8];
+    uint32_t lim_max = g4optics_effective_max(lim_max_raw, s_fam, g4optics_has_user_ceiling(ab));
+    int user_floor = g4optics_has_user_floor(ab);
+    uint8_t lim_flag = (iso_set <= G4OPTICS_ISO_ENUM_51200)
+        ? *(const volatile uint8_t *)(ab + G4OPTICS_APPFW_ISO_LIMIT_ARR_OFF + iso_set)
+        : 0xffu;
+    int permitted = g4astra_cfg_get_unlock_emount() && iso_set <= G4OPTICS_ISO_ENUM_51200 &&
+        !(user_floor && iso_set < lim_min) && lim_flag == 0u;
+    int fixed = permitted && g5_patch_pid_4032_iso_tx_inplace(pkt14, pkt_sz, iso_set, iso_sav,
+                                                 lim_max, lim_min, pp_mode, app_m, s_fam,
+                                                 &orig_w, &new_w);
+    static volatile uint32_t s_iso_tx_cnt = 0u;
+    uint32_t ic = __sync_add_and_fetch(&s_iso_tx_cnt, 1u);
+    if (fixed || iso_set >= 0x1bu || ic <= 16u) {
+        if (ic <= 64u || (fixed && (ic % 25u) == 0u)) {
+            logf_("G5_ISO_TX #%u (%s): setting=%u save=%u wire=0x%02x->0x%02x auto=%02x/%02x std=%02x/%02x b13=%02x lim=%u/%u->%u flg=%u pp=%u app=%u fam=%u perm=%d fixed=%d",
+                  ic, src_tag ? src_tag : "?", iso_set, (unsigned)iso_sav,
+                  (unsigned)orig_w, (unsigned)new_w,
+                  (unsigned)pkt14[9], (unsigned)pkt14[10],
+                  (unsigned)pkt14[11], (unsigned)pkt14[12], (unsigned)pkt14[13],
+                  lim_max_raw, lim_min, lim_max, (unsigned)lim_flag,
+                  pp_mode, app_m, s_fam, permitted, fixed);
+        }
+    }
+    return fixed;
+}
+
 static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
 {
     if (g4wls_try_handle_osal_snd_msg(qid, msg)) {
@@ -1751,9 +1792,10 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                 }
                 int hi_plus_4074 = g5_apply_pid_4074_cont_hi_plus_inplace(
                     msg_rw, msz, g4astra_cfg_get_cont_hi_plus());
+                int iso_4074 = g5_apply_pid_4032_iso_tx_fix(&msg_rw[0x15au], 14u, "4074");
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_4074_fix_cnt, 1u);
                 if (fc <= 20u || (fc % 50u) == 0u) {
-                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u->%u shutter_4105=0x%04x:%u defocus_416f=0x%04x:%u lcomp=[%u,%u,%u] look=0x%02x liro=%d pp_syn=%d flk=%u hi_plus=%d want_silent=%u)",
+                    logf_("G5_CAM_TX_FIX_4074 #%u: inplace aligned (sz=%u nolens_4085=%d efcs_4099=0x%04x:%u->%u silent_40e3=0x%04x:%u->%u shutter_4105=0x%04x:%u defocus_416f=0x%04x:%u lcomp=[%u,%u,%u] look=0x%02x liro=%d pp_syn=%d flk=%u hi_plus=%d iso=%d want_silent=%u)",
                           fc, msz, info.nolens_filled,
                           (unsigned)info.pid_4099_before, (unsigned)info.val_4099_before, (unsigned)info.val_4099_after,
                           (unsigned)info.pid_40e3, (unsigned)info.val_40e3_before, (unsigned)info.val_40e3,
@@ -1761,7 +1803,7 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                           (unsigned)info.pid_416f, (unsigned)info.val_416f,
                           (unsigned)info.val_40a1, (unsigned)info.val_40a2, (unsigned)info.val_40a3,
                           (unsigned)raw_look, liro_applied, pp_applied, (unsigned)info.val_4116, hi_plus_4074,
-                          (unsigned)want_silent);
+                          iso_4074, (unsigned)want_silent);
                 }
             }
         } else if (color_handled == 0 && (qid == 0x00030001u || qid == 0x00040193u) && msg_rw[0] == 5u &&
@@ -1898,34 +1940,8 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                 logf_("G5_CAM_TX_AF_RAW #%u: pid=0x%04x sz=%u b8..11=[%u %u %u %u]",
                       ac, (unsigned)pid, msz, (unsigned)b8, (unsigned)b9, (unsigned)b10, (unsigned)b11);
             }
-        } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x4032u && msz >= 14u &&
-                   g_appfw_base != 0u && !g4astra_is_safe_mode()) {
-            uintptr_t ab = g_appfw_base;
-            uint32_t iso_set = *(const volatile uint32_t *)(ab + 0x07435f80u);
-            uint8_t  iso_sav = *(const volatile uint8_t  *)(ab + 0x07a3f1a8u);
-            uint32_t lim_max = *(const volatile uint32_t *)(ab + 0x07481a58u);
-            uint32_t lim_min = *(const volatile uint32_t *)(ab + 0x07481b00u);
-            uint32_t pp_mode = *(const volatile uint32_t *)(ab + G4OPTICS_APPFW_PP_MODE_OFF);
-            uint32_t app_m   = *(const volatile uint32_t *)(ab + G4OPTICS_APPFW_APP_MODE_OFF);
-            uint32_t s_fam   = *(const volatile uint32_t *)(ab + G4OPTICS_APPFW_SHOOT_FAMILY_OFF);
-            uint8_t orig_w = 0u, new_w = 0u;
-            lim_max = g4optics_effective_max(lim_max, s_fam, g4optics_has_user_ceiling(ab));
-            int user_floor = g4optics_has_user_floor(ab);
-            int permitted = g4astra_cfg_get_unlock_emount() && iso_set <= G4OPTICS_ISO_ENUM_51200 &&
-                !(user_floor && iso_set < lim_min) &&
-                *(const volatile uint8_t *)(ab + G4OPTICS_APPFW_ISO_LIMIT_ARR_OFF + iso_set) == 0u;
-            int fixed = permitted && g5_patch_pid_4032_iso_tx_inplace(msg_rw, msz, iso_set, iso_sav,
-                                                         lim_max, lim_min, pp_mode, app_m, s_fam,
-                                                         &orig_w, &new_w);
-            static volatile uint32_t s_iso_tx_cnt = 0u;
-            uint32_t ic = __sync_add_and_fetch(&s_iso_tx_cnt, 1u);
-            if (fixed || ic <= 16u) {
-                if (ic <= 48u || (fixed && (ic % 25u) == 0u)) {
-                    logf_("G5_ISO_TX #%u: setting=%u save=%u wire=0x%02x->0x%02x auto=%04x std=%04x fixed=%d",
-                          ic, iso_set, (unsigned)iso_sav, (unsigned)orig_w, (unsigned)new_w,
-                          (unsigned)g5_probe_u16le(&msg_rw[9]), (unsigned)g5_probe_u16le(&msg_rw[11]), fixed);
-                }
-            }
+        } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x4032u && msz >= 14u) {
+            (void)g5_apply_pid_4032_iso_tx_fix(msg_rw, msz, "4032");
         }
     }
 
@@ -3460,6 +3476,7 @@ _Static_assert(sizeof(g5_infra_input_ev_t) == 24u, "g5_infra_input_ev_t must be 
 static void g4astra_on_sd_unmounted_cb(uint8_t drv_letter)
 {
     (void)drv_letter;
+    g4astra_sd_release_kernel_mount("Fsys_Unmount");
     g4astra_cfg_reset_sd_sync_flag();
 }
 
@@ -5900,8 +5917,12 @@ int Application_System_Init(void *arg)
         }
     }
     g4astra_cfg_init(ASTRA_INI_PATH);
-    (void)g4astra_sd_gate_init();
-    (void)g4astra_check_sd_escape_flags("/mnt/sd", ASTRA_INI_PATH, LOG_DIR);
+    {
+        int boot_sd_tok = g4astra_sd_mount_ro_acquire("early_boot");
+        (void)g4astra_sd_gate_init();
+        (void)g4astra_check_sd_escape_flags("/mnt/sd", ASTRA_INI_PATH, LOG_DIR);
+        g4astra_sd_mount_ro_release(boot_sd_tok, "early_boot");
+    }
 
     if (access(DISABLE_PATH, F_OK) == 0)
         return fallback_g4("disable 标志存在");

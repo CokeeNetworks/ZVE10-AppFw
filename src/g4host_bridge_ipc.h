@@ -501,7 +501,7 @@ static inline int g5_patch_pid_4032_iso_tx_inplace(
         }
         uint8_t want_wire = (uint8_t)(iso_setting + 6u);
         if (wire != want_wire) {
-            if (wire != 0x20u) {
+            if (wire != 0x20u && !(wire == 0x24u && want_wire > 0x24u)) {
                 return 0;
             }
             buf[8] = want_wire;

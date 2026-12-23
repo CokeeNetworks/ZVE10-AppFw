@@ -321,9 +321,21 @@ static inline int g4liro_pack_read_entry_locked(
     if (g->stride == 0u || g->stride > G4LIRO_PACK_MAX_ENTRY_BYTES) {
         return -EINVAL;
     }
+    int sd_tok = 0;
+#ifdef G4HOST_ASTRA_CONFIG_H
+    if (strncmp(g->path, "/mnt/sd/", 8u) == 0) {
+        sd_tok = g4astra_sd_mount_ro_acquire("liro_pack");
+    }
+#endif
     int fd = open(g->path, O_RDONLY);
     if (fd < 0) {
-        return -errno;
+        int err = -errno;
+#ifdef G4HOST_ASTRA_CONFIG_H
+        g4astra_sd_mount_ro_release(sd_tok, "liro_pack");
+#else
+        (void)sd_tok;
+#endif
+        return err;
     }
     uint8_t ebuf[G4LIRO_PACK_MAX_ENTRY_BYTES];
     off_t off = (off_t)(g->hdr_size + (g->entry_base + local_idx) * g->stride);
@@ -332,11 +344,17 @@ static inline int g4liro_pack_read_entry_locked(
         ssize_t n = pread(fd, ebuf + done, (size_t)g->stride - done, off + (off_t)done);
         if (n <= 0) {
             close(fd);
+#ifdef G4HOST_ASTRA_CONFIG_H
+            g4astra_sd_mount_ro_release(sd_tok, "liro_pack");
+#endif
             return -EIO;
         }
         done += (size_t)n;
     }
     close(fd);
+#ifdef G4HOST_ASTRA_CONFIG_H
+    g4astra_sd_mount_ro_release(sd_tok, "liro_pack");
+#endif
 
     if (g->fmt == G4LIRO_PACK_FMT_ZPLOOK) {
         return g4liro_decode_zplook_entry(ebuf, g->ver, g->stride, dst, out_ident, out_name);

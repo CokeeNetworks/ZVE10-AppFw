@@ -697,13 +697,13 @@ static void g4menu_cokee_hiplus_set(uint32_t opt_id)
     g4menu_notify_prop_changed(G4MENU_NID_HIPLUS);
 }
 
-static uint32_t g4menu_cokee_ui60_get(void)
+static __attribute__((unused)) uint32_t g4menu_cokee_ui60_get(void)
 {
     int on = (g4menu_cokee_ops.get_ui60 != NULL) ? g4menu_cokee_ops.get_ui60() : 1;
     return on ? G4MENU_OPT_UI60_ON : G4MENU_OPT_UI60_OFF;
 }
 
-static void g4menu_cokee_ui60_set(uint32_t opt_id)
+static __attribute__((unused)) void g4menu_cokee_ui60_set(uint32_t opt_id)
 {
 #ifdef G4HOST_ASTRA_CONFIG_H
     if (g4astra_is_safe_mode()) return;

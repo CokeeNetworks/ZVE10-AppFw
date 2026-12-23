@@ -134,19 +134,155 @@ static char         g4astra_cfg_internal_path[256] = "/setting/astra/astra.ini";
 #endif
 
 /* =========================================================================
- * SD 卡危险功能开关（safe gate）
+ * SD 卡危险功能开关（safe gate）与临时只读挂载管理
  *
  * 4 代原厂 UI 已删除，ASTRA_FALLBACK 的“回退四代 UI”路径早已无效，
  * 一旦新功能在启动早期崩溃就会无限重启（变砖）。
  *
  * Normal mode needs no card. risky_on permits high-risk diagnostics only.
  *
- * 启动早期 4 代系统未把 SD 挂到 Linux VFS（Sony 用私有 PrFILE2 访问 A: 盘），
- * 这里自行用 mount() 把 /dev/mmca1 以只读方式挂到 /mnt/sd 后再检查开关文件。
+ * 关键硬件约束：4 代系统仅由用户态 IFsys (PrFILE2) 直接读写裸分区 /dev/mmca1，
+ * Linux VFS 不应长期挂载 /mnt/sd！若长期保持 vfat 挂载，热拔卡会锁死内核
+ * mmca10p1 (250:11) 节点，重插卡后 mmca10p1 消失导致 IFsys 报 ENXIO（「操作禁止」）。
+ * 因此所有 /mnt/sd 访问必须采用引用计数式「按需临时只读挂载 -> 用完立即 MNT_DETACH 卸载」。
  * ========================================================================= */
 #define G4ASTRA_SD_GATE_FILE "/mnt/sd/ASTRA/cfg/risky_on"
+#ifndef MNT_DETACH
+#define MNT_DETACH 2
+#endif
 
-static volatile int g4astra_sd_gate_state = -1; /* -1=未判定, 0=off, 1=on */
+typedef struct {
+    int (*is_mounted)(void);
+    int (*dev_present)(void);
+    int (*mount_ro)(void);
+    int (*umount_detach)(void);
+} g4astra_sd_mnt_ops_t;
+
+static volatile int              g4astra_sd_gate_state = -1; /* -1=未判定, 0=off, 1=on */
+static pthread_mutex_t           g4astra_sd_mnt_mu     = PTHREAD_MUTEX_INITIALIZER;
+static int                       g4astra_sd_mnt_refcnt = 0;
+static int                       g4astra_sd_we_mounted = 0;
+static const g4astra_sd_mnt_ops_t *g4astra_sd_mnt_ops  = NULL;
+
+static inline int g4astra_sd_is_mounted_raw(void)
+{
+    if (g4astra_sd_mnt_ops && g4astra_sd_mnt_ops->is_mounted) {
+        return g4astra_sd_mnt_ops->is_mounted();
+    }
+    struct stat sd, parent;
+    return (stat("/mnt/sd", &sd) == 0 && stat("/mnt", &parent) == 0 &&
+            sd.st_dev != parent.st_dev) ? 1 : 0;
+}
+
+static inline int g4astra_sd_dev_present_raw(void)
+{
+    if (g4astra_sd_mnt_ops && g4astra_sd_mnt_ops->dev_present) {
+        return g4astra_sd_mnt_ops->dev_present();
+    }
+    return (access("/dev/mmca1", F_OK) == 0) ? 1 : 0;
+}
+
+static inline int g4astra_sd_do_mount_ro_raw(void)
+{
+    if (g4astra_sd_mnt_ops && g4astra_sd_mnt_ops->mount_ro) {
+        return g4astra_sd_mnt_ops->mount_ro();
+    }
+    (void)mkdir("/mnt/sd", 0777);
+    errno = 0;
+    return mount("/dev/mmca1", "/mnt/sd", "vfat",
+                 MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOATIME, NULL);
+}
+
+static inline int g4astra_sd_do_umount_detach_raw(void)
+{
+    if (g4astra_sd_mnt_ops && g4astra_sd_mnt_ops->umount_detach) {
+        return g4astra_sd_mnt_ops->umount_detach();
+    }
+    errno = 0;
+    int rc = umount2("/mnt/sd", MNT_DETACH);
+    if (rc != 0 && errno == EINVAL) {
+        rc = 0; /* 已未挂载 */
+    }
+    return rc;
+}
+
+/* 引用计数式临时只读挂载 /dev/mmca1 -> /mnt/sd:
+ * 返回 1 = 由本层持有临时挂载（调用方用完必须配对调用 g4astra_sd_mount_ro_release）
+ * 返回 0 = 外部已挂载（无需本层卸载）
+ * 返回 -1 = 设备不存在或挂载失败
+ */
+static inline int g4astra_sd_mount_ro_acquire(const char *tag)
+{
+    pthread_mutex_lock(&g4astra_sd_mnt_mu);
+    if (g4astra_sd_mnt_refcnt > 0 && g4astra_sd_we_mounted) {
+        g4astra_sd_mnt_refcnt++;
+        pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+        return 1;
+    }
+    if (g4astra_sd_is_mounted_raw()) {
+        pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+        return 0;
+    }
+    if (!g4astra_sd_dev_present_raw()) {
+        pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+        return -1;
+    }
+    int mrc = g4astra_sd_do_mount_ro_raw();
+    int me = errno;
+    if (mrc == 0) {
+        g4astra_sd_we_mounted = 1;
+        g4astra_sd_mnt_refcnt = 1;
+        pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+        logf_("ASTRA_SD_MNT: temp RO mount /dev/mmca1 -> /mnt/sd ok (tag=%s)", tag ? tag : "?");
+        return 1;
+    }
+    pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+    logf_("ASTRA_SD_MNT: temp RO mount /dev/mmca1 failed rc=%d errno=%d (tag=%s)",
+          mrc, me, tag ? tag : "?");
+    return -1;
+}
+
+static inline void g4astra_sd_mount_ro_release(int token, const char *tag)
+{
+    if (token <= 0) {
+        return;
+    }
+    pthread_mutex_lock(&g4astra_sd_mnt_mu);
+    if (g4astra_sd_mnt_refcnt > 0) {
+        g4astra_sd_mnt_refcnt--;
+    }
+    int should_umount = (g4astra_sd_mnt_refcnt == 0 && g4astra_sd_we_mounted) ? 1 : 0;
+    int urc = 0, ue = 0;
+    if (should_umount) {
+        urc = g4astra_sd_do_umount_detach_raw();
+        ue = errno;
+        g4astra_sd_we_mounted = 0;
+    }
+    pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+    if (should_umount) {
+        logf_("ASTRA_SD_UMOUNT: released /mnt/sd (rc=%d errno=%d tag=%s)",
+              urc, ue, tag ? tag : "?");
+    }
+}
+
+/* 拔卡 / Fsys_Unmount 兜底：若 /mnt/sd 仍残留内核挂载，立即 MNT_DETACH 释放 mmca10p1 */
+static inline void g4astra_sd_release_kernel_mount(const char *reason)
+{
+    pthread_mutex_lock(&g4astra_sd_mnt_mu);
+    int need = (g4astra_sd_we_mounted || g4astra_sd_is_mounted_raw()) ? 1 : 0;
+    int urc = 0, ue = 0;
+    if (need) {
+        urc = g4astra_sd_do_umount_detach_raw();
+        ue = errno;
+        g4astra_sd_we_mounted = 0;
+        g4astra_sd_mnt_refcnt = 0;
+    }
+    pthread_mutex_unlock(&g4astra_sd_mnt_mu);
+    if (need) {
+        logf_("ASTRA_SD_UMOUNT: forced release /mnt/sd (rc=%d errno=%d reason=%s)",
+              urc, ue, reason ? reason : "?");
+    }
+}
 
 static inline int g4astra_sd_gate_init(void)
 {
@@ -155,28 +291,16 @@ static inline int g4astra_sd_gate_init(void)
     if (a0 == 0) {
         on = 1;
     } else {
-        struct stat sd, parent;
-        int mounted = stat("/mnt/sd", &sd) == 0 && stat("/mnt", &parent) == 0 &&
-                      sd.st_dev != parent.st_dev;
-        int da = access("/dev/mmca1", F_OK);
-        if (mounted) {
-            __atomic_store_n(&g4astra_sd_gate_state, 0, __ATOMIC_RELEASE);
-            return 0;
-        }
-        if (da == 0) {
-            (void)mkdir("/mnt/sd", 0777);
-            errno = 0;
-            int mrc = mount("/dev/mmca1", "/mnt/sd", "vfat",
-                            MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOATIME, NULL);
-            int me = errno;
-            int a1 = (mrc == 0) ? access(G4ASTRA_SD_GATE_FILE, F_OK) : -1;
+        int tok = g4astra_sd_mount_ro_acquire("sd_gate");
+        if (tok >= 0) {
+            int a1 = access(G4ASTRA_SD_GATE_FILE, F_OK);
             if (a1 == 0) {
                 on = 1;
             }
-            logf_("ASTRA_SDGATE: mount /dev/mmca1 -> %d errno=%d; file_after=%d",
-                  mrc, me, a1);
+            g4astra_sd_mount_ro_release(tok, "sd_gate");
+            logf_("ASTRA_SDGATE: temp_tok=%d file_after=%d", tok, a1);
         } else {
-            logf_("ASTRA_SDGATE: no /dev/mmca1 (access=%d errno=%d)", da, errno);
+            logf_("ASTRA_SDGATE: /dev/mmca1 unavailable");
         }
     }
     __atomic_store_n(&g4astra_sd_gate_state, on, __ATOMIC_RELEASE);
