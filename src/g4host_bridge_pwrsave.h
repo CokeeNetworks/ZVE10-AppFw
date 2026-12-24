@@ -1329,6 +1329,182 @@ static inline void g4pwr_install_hooks(uintptr_t app_base, uintptr_t ob5_base)
     g4pwr_install_appfw_pwrsave_hooks(app_base, ob5_base);
 }
 
+/* =========================================================================
+ * WBI1 原生多阶段 OFF_BY_BIS ({0x21,0x3,0x1} -> factor=0x99) 自动固化与可重入快照唤醒状态机
+ * ========================================================================= */
+#define G4PWR_IM_ELF_ADDR_FSCK_SETTING      0x00009b30u /* im.elf WBI 唤醒 /setting umount + fork/dosfsck */
+#define G4PWR_APPFW_OFF_SHUTDOWN_ACC_CTOR   0x01c7e69cu /* shutdown_accessor::ctor(void *self) */
+#define G4PWR_APPFW_OFF_SHUTDOWN_ACC_DTOR   0x01c7e6acu /* shutdown_accessor::dtor(void *self) */
+#define G4PWR_APPFW_OFF_REQUEST_SHUTDOWN    0x01d1b046u /* shutdown_accessor::request_shutdown(void *self, const uint32_t req[3]) */
+#define G4PWR_APPFW_OFF_BIS_SHUTDOWN_REQ    0x02e94194u /* rodata: { 0x21u (OFF_BY_BIS), 0x3u, 0x1u } */
+
+static inline const uint8_t *g4pwr_im_fsck_setting_sig16(void)
+{
+    static const uint8_t k_sig[16] = {
+        0xb0u, 0xb5u, 0xd2u, 0xb0u, 0x26u, 0x4cu, 0x02u, 0xafu,
+        0x00u, 0x21u, 0x4fu, 0xf4u, 0x80u, 0x72u, 0x38u, 0x46u
+    };
+    return k_sig;
+}
+
+static inline int g4pwr_verify_appfw_bis_shutdown_abi(uintptr_t app_base)
+{
+    if (app_base == 0u) {
+        return -1;
+    }
+    static const uint8_t k_sig_ctor[10] = {
+        0x02u, 0x4bu, 0x80u, 0xb5u, 0x7bu, 0x44u, 0x00u, 0xafu, 0x03u, 0x60u
+    };
+    static const uint8_t k_sig_dtor[6] = {
+        0x80u, 0xb5u, 0x00u, 0xafu, 0x80u, 0xbdu
+    };
+    static const uint8_t k_sig_req_shutdown[12] = {
+        0xb0u, 0xb5u, 0x86u, 0xb0u, 0x00u, 0xafu, 0x0cu, 0x23u, 0x01u, 0x22u, 0x05u, 0x46u
+    };
+    static const uint8_t k_sig_bis_rodata[12] = {
+        0x21u, 0x00u, 0x00u, 0x00u,
+        0x03u, 0x00u, 0x00u, 0x00u,
+        0x01u, 0x00u, 0x00u, 0x00u
+    };
+    if (memcmp((const void *)(app_base + G4PWR_APPFW_OFF_SHUTDOWN_ACC_CTOR), k_sig_ctor, sizeof(k_sig_ctor)) != 0) {
+        return -2;
+    }
+    if (memcmp((const void *)(app_base + G4PWR_APPFW_OFF_SHUTDOWN_ACC_DTOR), k_sig_dtor, sizeof(k_sig_dtor)) != 0) {
+        return -3;
+    }
+    if (memcmp((const void *)(app_base + G4PWR_APPFW_OFF_REQUEST_SHUTDOWN), k_sig_req_shutdown, sizeof(k_sig_req_shutdown)) != 0) {
+        return -4;
+    }
+    if (memcmp((const void *)(app_base + G4PWR_APPFW_OFF_BIS_SHUTDOWN_REQ), k_sig_bis_rodata, sizeof(k_sig_bis_rodata)) != 0) {
+        return -5;
+    }
+    return 0;
+}
+
+static inline int g4pwr_invoke_appfw_bis_shutdown(uintptr_t app_base)
+{
+    int vrc = g4pwr_verify_appfw_bis_shutdown_abi(app_base);
+    if (vrc != 0) {
+        return vrc;
+    }
+    typedef void (*acc_ctor_fn_t)(void *self);
+    typedef void (*acc_req_fn_t)(void *self, const uint32_t *req3);
+    typedef void (*acc_dtor_fn_t)(void *self);
+
+    acc_ctor_fn_t ctor_fn = (acc_ctor_fn_t)((app_base + G4PWR_APPFW_OFF_SHUTDOWN_ACC_CTOR) | 1u);
+    acc_req_fn_t  req_fn  = (acc_req_fn_t)((app_base + G4PWR_APPFW_OFF_REQUEST_SHUTDOWN) | 1u);
+    acc_dtor_fn_t dtor_fn = (acc_dtor_fn_t)((app_base + G4PWR_APPFW_OFF_SHUTDOWN_ACC_DTOR) | 1u);
+
+    uint64_t acc_storage[8];
+    memset(acc_storage, 0, sizeof(acc_storage));
+    const uint32_t bis_req[3] = { 0x21u, 0x3u, 0x1u };
+    ctor_fn(acc_storage);
+    req_fn(acc_storage, bis_req);
+    dtor_fn(acc_storage);
+    return 0;
+}
+
+static inline int g4pwr_is_bis_bootmode(const char *bm)
+{
+    if (!bm || bm[0] == '\0') {
+        return 0;
+    }
+    for (const char *p = bm; p[0] && p[1] && p[2]; ++p) {
+        if ((p[0] == 'B' || p[0] == 'b') &&
+            (p[1] == 'I' || p[1] == 'i') &&
+            (p[2] == 'S' || p[2] == 's')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline int g4pwr_is_wbi_or_bis_wake(uint32_t suspend_epoch, const char *bm, uint32_t im_mode)
+{
+    if (suspend_epoch > 0u || im_mode == 8u) {
+        return 1;
+    }
+    if (!bm || bm[0] == '\0') {
+        return 0;
+    }
+    if (g4pwr_is_bis_bootmode(bm)) {
+        return 1;
+    }
+    return (strstr(bm, "wbi") != NULL || strstr(bm, "WBI") != NULL ||
+            strstr(bm, "warm") != NULL || strstr(bm, "WARM") != NULL) ? 1 : 0;
+}
+
+/**
+ * @brief 评估 sequence_power_on(_wbi)::run EXIT 时的唤醒动作
+ * @return 0=非休眠唤醒；1=BIS 固化中间阶段（跳过 SD/LIRO/TP 重同步，且不推进 handled_epoch）；
+ *         2=正式进入 UI 的 WBI1 / STR 唤醒（按 out_first_for_epoch 执行单次唤醒重同步）
+ */
+static inline int g4pwr_wbi_wake_decide(
+    volatile uint32_t *p_suspend_epoch,
+    volatile uint32_t *p_handled_epoch,
+    const char *bm,
+    uint32_t im_mode,
+    int *out_is_bis_intermediate,
+    int *out_first_for_epoch,
+    uint32_t *out_epoch)
+{
+    if (out_is_bis_intermediate) *out_is_bis_intermediate = 0;
+    if (out_first_for_epoch) *out_first_for_epoch = 0;
+    if (out_epoch) *out_epoch = 0u;
+    if (!p_suspend_epoch || !p_handled_epoch) {
+        return 0;
+    }
+
+    uint32_t epoch = __atomic_load_n(p_suspend_epoch, __ATOMIC_ACQUIRE);
+    if (!g4pwr_is_wbi_or_bis_wake(epoch, bm, im_mode)) {
+        return 0;
+    }
+    if (epoch == 0u) {
+        epoch = __atomic_add_fetch(p_suspend_epoch, 1u, __ATOMIC_ACQ_REL);
+    }
+    if (out_epoch) {
+        *out_epoch = epoch;
+    }
+    if (g4pwr_is_bis_bootmode(bm)) {
+        if (out_is_bis_intermediate) *out_is_bis_intermediate = 1;
+        return 1;
+    }
+    uint32_t prev = __atomic_exchange_n(p_handled_epoch, epoch, __ATOMIC_ACQ_REL);
+    if (out_first_for_epoch) {
+        *out_first_for_epoch = (prev != epoch) ? 1 : 0;
+    }
+    return 2;
+}
+
+typedef struct {
+    int         make_wbi_exists;
+    int         safe_mode;
+    int         astra_running;
+    uint32_t    suspend_epoch;
+    const char *bootmode;
+    int         poweroff_active;
+    int         power_switch_on;
+    int         in_main_cnt;
+    uint32_t    ui_ok;
+    uint32_t    frames;
+    uint32_t    mpr_inflight_op;
+} g4pwr_bis_solidify_gate_t;
+
+static inline int g4pwr_eval_bis_solidify_gate(const g4pwr_bis_solidify_gate_t *g)
+{
+    if (!g || !g->make_wbi_exists) return -1;
+    if (g->safe_mode) return -2;
+    if (!g->astra_running) return -3;
+    if (g->suspend_epoch != 0u) return -4;
+    if (g4pwr_is_bis_bootmode(g->bootmode)) return -5;
+    if (g->poweroff_active) return -6;
+    if (!g->power_switch_on) return -7;
+    if (g->in_main_cnt > 1) return -8;
+    if (g->ui_ok == 0u || g->frames < 100u) return -9;
+    if (g->mpr_inflight_op != 0u) return -10;
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

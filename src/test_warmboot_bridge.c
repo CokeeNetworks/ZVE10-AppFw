@@ -898,6 +898,145 @@ static void test_bug8_coldboot_spurious_media_out_and_sd_make_wbi(void)
     printf("[PASS 8] 首次冷启动 1ms 伪 MEDIA_OUT 拦截、GetFreeSpace('_') 兜底与 SD make_wbi 单次布防测试通过\n");
 }
 
+/* =========================================================================
+ * 测试 9：五代原生 OFF_BY_BIS ({0x21,0x3,0x1}->0x99) 门控/签名校验、im.elf 0x9b30 签名与可重入 WBI1 快照 epoch 状态机
+ * ========================================================================= */
+static void test_bug9_native_bis_solidify_and_reusable_wbi1_epoch(void)
+{
+    /* 9.1 im.elf::fsck_setting(0x00009b30) 16B Thumb 序言签名校验 */
+    static const uint8_t k_exp_im_9b30[16] = {
+        0xb0u, 0xb5u, 0xd2u, 0xb0u, 0x26u, 0x4cu, 0x02u, 0xafu,
+        0x00u, 0x21u, 0x4fu, 0xf4u, 0x80u, 0x72u, 0x38u, 0x46u
+    };
+    TEST_ASSERT(G4PWR_IM_ELF_ADDR_FSCK_SETTING == 0x00009b30u);
+    TEST_ASSERT(memcmp(g4pwr_im_fsck_setting_sig16(), k_exp_im_9b30, 16u) == 0);
+
+    /* 9.2 appFw.so 原生 OFF_BY_BIS 四处 ABI 签名校验与破坏拒绝保护 */
+    size_t fake_sz = 0x02f00000u;
+    uint8_t *fake_app = (uint8_t *)mmap(NULL, fake_sz, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_ASSERT(fake_app != MAP_FAILED);
+
+    static const uint8_t k_ctor[10] = {
+        0x02u, 0x4bu, 0x80u, 0xb5u, 0x7bu, 0x44u, 0x00u, 0xafu, 0x03u, 0x60u
+    };
+    static const uint8_t k_dtor[6] = {
+        0x80u, 0xb5u, 0x00u, 0xafu, 0x80u, 0xbdu
+    };
+    static const uint8_t k_req[12] = {
+        0xb0u, 0xb5u, 0x86u, 0xb0u, 0x00u, 0xafu, 0x0cu, 0x23u, 0x01u, 0x22u, 0x05u, 0x46u
+    };
+    static const uint32_t k_bis_rodata[3] = { 0x21u, 0x3u, 0x1u };
+
+    memcpy(fake_app + G4PWR_APPFW_OFF_SHUTDOWN_ACC_CTOR, k_ctor, sizeof(k_ctor));
+    memcpy(fake_app + G4PWR_APPFW_OFF_SHUTDOWN_ACC_DTOR, k_dtor, sizeof(k_dtor));
+    memcpy(fake_app + G4PWR_APPFW_OFF_REQUEST_SHUTDOWN,  k_req,  sizeof(k_req));
+    memcpy(fake_app + G4PWR_APPFW_OFF_BIS_SHUTDOWN_REQ,  k_bis_rodata, sizeof(k_bis_rodata));
+
+    TEST_ASSERT(g4pwr_verify_appfw_bis_shutdown_abi(0u) == -1);
+    TEST_ASSERT(g4pwr_verify_appfw_bis_shutdown_abi((uintptr_t)fake_app) == 0);
+
+    fake_app[G4PWR_APPFW_OFF_SHUTDOWN_ACC_CTOR] ^= 0xffu;
+    TEST_ASSERT(g4pwr_verify_appfw_bis_shutdown_abi((uintptr_t)fake_app) == -2);
+    TEST_ASSERT(g4pwr_invoke_appfw_bis_shutdown((uintptr_t)fake_app) == -2);
+    fake_app[G4PWR_APPFW_OFF_SHUTDOWN_ACC_CTOR] ^= 0xffu;
+
+    fake_app[G4PWR_APPFW_OFF_SHUTDOWN_ACC_DTOR] ^= 0xffu;
+    TEST_ASSERT(g4pwr_verify_appfw_bis_shutdown_abi((uintptr_t)fake_app) == -3);
+    fake_app[G4PWR_APPFW_OFF_SHUTDOWN_ACC_DTOR] ^= 0xffu;
+
+    fake_app[G4PWR_APPFW_OFF_REQUEST_SHUTDOWN] ^= 0xffu;
+    TEST_ASSERT(g4pwr_verify_appfw_bis_shutdown_abi((uintptr_t)fake_app) == -4);
+    fake_app[G4PWR_APPFW_OFF_REQUEST_SHUTDOWN] ^= 0xffu;
+
+    fake_app[G4PWR_APPFW_OFF_BIS_SHUTDOWN_REQ] ^= 0xffu;
+    TEST_ASSERT(g4pwr_verify_appfw_bis_shutdown_abi((uintptr_t)fake_app) == -5);
+    TEST_ASSERT(g4pwr_invoke_appfw_bis_shutdown((uintptr_t)fake_app) == -5);
+    fake_app[G4PWR_APPFW_OFF_BIS_SHUTDOWN_REQ] ^= 0xffu;
+
+    TEST_ASSERT(g4pwr_verify_appfw_bis_shutdown_abi((uintptr_t)fake_app) == 0);
+    munmap(fake_app, fake_sz);
+
+    /* 9.3 Stage 0 原生 OFF_BY_BIS 触发健康门控全分支校验 */
+    g4pwr_bis_solidify_gate_t g;
+    memset(&g, 0, sizeof(g));
+    g.make_wbi_exists = 1;
+    g.safe_mode       = 0;
+    g.astra_running   = 1;
+    g.suspend_epoch   = 0u;
+    g.bootmode        = "NORM";
+    g.poweroff_active = 0;
+    g.power_switch_on = 1;
+    g.in_main_cnt     = 1;
+    g.ui_ok           = 1u;
+    g.frames          = 720u;
+    g.mpr_inflight_op = 0u;
+    TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == 0);
+
+    g.make_wbi_exists = 0; TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -1); g.make_wbi_exists = 1;
+    g.safe_mode = 1;       TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -2); g.safe_mode = 0;
+    g.astra_running = 0;   TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -3); g.astra_running = 1;
+    g.suspend_epoch = 1u;  TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -4); g.suspend_epoch = 0u;
+    g.bootmode = "BIS";    TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -5); g.bootmode = "NORM";
+    g.poweroff_active = 1; TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -6); g.poweroff_active = 0;
+    g.power_switch_on = 0; TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -7); g.power_switch_on = 1;
+    g.in_main_cnt = 2;     TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -8); g.in_main_cnt = 1;
+    g.frames = 50u;        TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -9); g.frames = 720u;
+    g.ui_ok = 0u;          TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -9); g.ui_ok = 1u;
+    g.mpr_inflight_op = 5u;TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -10);g.mpr_inflight_op = 0u;
+    TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == 0);
+
+    /* 9.4 完整模拟索尼 4 阶段 SSBI 固化 -> 可重入 WBI1 多次冷电唤醒 -> WBI1 后 STR 唤醒状态机 */
+    volatile uint32_t sim_epoch   = 0u;
+    volatile uint32_t sim_handled = 0u;
+    int is_bis = 0, first = 0;
+    uint32_t out_ep = 0u;
+
+    /* (a) 普通冷启动：epoch=0, bm="NORM", im_mode=1 -> 非唤醒 */
+    TEST_ASSERT(g4pwr_wbi_wake_decide(&sim_epoch, &sim_handled, "NORM", 1u, &is_bis, &first, &out_ep) == 0);
+    TEST_ASSERT(sim_epoch == 0u && sim_handled == 0u && is_bis == 0 && first == 0);
+
+    /* (b) Stage 0->1 (prof 唤醒剖析): write_power_state 返回使 epoch=1, bm="BIS", im_mode=8 -> 中间态静默且不推进 handled */
+    sim_epoch = 1u;
+    TEST_ASSERT(g4pwr_wbi_wake_decide(&sim_epoch, &sim_handled, "BIS", 8u, &is_bis, &first, &out_ep) == 1);
+    TEST_ASSERT(is_bis == 1 && first == 0 && out_ep == 1u && sim_handled == 0u);
+
+    /* (c) Stage 1->2 (stop_profiling 后唤醒): write_power_state 返回使 epoch=2, bm="BIS", im_mode=8 -> 中间态静默 */
+    sim_epoch = 2u;
+    TEST_ASSERT(g4pwr_wbi_wake_decide(&sim_epoch, &sim_handled, "BIS", 8u, &is_bis, &first, &out_ep) == 1);
+    TEST_ASSERT(is_bis == 1 && first == 0 && out_ep == 2u && sim_handled == 0u);
+
+    /* Stage 2 关机进入 write_power_state(1) 内核写出 WBI0 镜像：此刻冻结在 NAND nflasha5 中的快照变量值！ */
+    const uint32_t frozen_wbi1_epoch   = sim_epoch;   /* 2 */
+    const uint32_t frozen_wbi1_handled = sim_handled; /* 0 */
+    TEST_ASSERT(frozen_wbi1_epoch == 2u && frozen_wbi1_handled == 0u);
+
+    /* (d) Stage 2->3 ("SSBI Create Completed!", WBI0->WBI1): upm_set_boot_factor_for_oriks 切回 bm="NORM", im_mode=8, epoch=3 */
+    sim_epoch = 3u;
+    TEST_ASSERT(g4pwr_wbi_wake_decide(&sim_epoch, &sim_handled, "NORM", 8u, &is_bis, &first, &out_ep) == 2);
+    TEST_ASSERT(is_bis == 0 && first == 1 && out_ep == 3u && sim_handled == 3u);
+    /* 同一唤醒周期重复调用必须去重 first=0 */
+    TEST_ASSERT(g4pwr_wbi_wake_decide(&sim_epoch, &sim_handled, "NORM", 8u, &is_bis, &first, &out_ep) == 2);
+    TEST_ASSERT(is_bis == 0 && first == 0 && out_ep == 3u && sim_handled == 3u);
+
+    /* (e) 后续第 1、2、3 次从 0V 断电加载永久 WBI1 快照开机：每次均从 frozen(2,0) 恢复并在 write_power_state EXIT 递增至 3 */
+    for (int boot_idx = 1; boot_idx <= 3; ++boot_idx) {
+        sim_epoch   = frozen_wbi1_epoch;
+        sim_handled = frozen_wbi1_handled;
+        /* write_power_state(1) 返回时原子 +1 */
+        sim_epoch++;
+        TEST_ASSERT(g4pwr_wbi_wake_decide(&sim_epoch, &sim_handled, "NORM", 8u, &is_bis, &first, &out_ep) == 2);
+        TEST_ASSERT(is_bis == 0 && first == 1 && out_ep == 3u && sim_handled == 3u);
+    }
+
+    /* (f) WBI1 开机后用户短时间关机再开触发 STR ('mem') 热唤醒：RAM 保持 (3,3)，write_power_state(0) 返回递增至 4 */
+    sim_epoch++;
+    TEST_ASSERT(g4pwr_wbi_wake_decide(&sim_epoch, &sim_handled, "NORM", 4u, &is_bis, &first, &out_ep) == 2);
+    TEST_ASSERT(is_bis == 0 && first == 1 && out_ep == 4u && sim_handled == 4u);
+
+    printf("[PASS 9] 五代原生 OFF_BY_BIS 门控/ABI 签名、im.elf::fsck_setting 序言与可重入 WBI1 快照状态机测试通过\n");
+}
+
 int main(void)
 {
     printf("==== ZV-E10 Astra Warm-Boot / WBI Resume Unit Test Suite ====\n");
@@ -909,6 +1048,7 @@ int main(void)
     test_bug6_s1_stuck_hold_reconciliation();
     test_bug7_ui60_msectimdf_mouse_syms_and_touch_prep();
     test_bug8_coldboot_spurious_media_out_and_sd_make_wbi();
-    printf("==== ALL 8 WARM-BOOT & REAL-DEVICE REGRESSION TESTS PASSED ====\n");
+    test_bug9_native_bis_solidify_and_reusable_wbi1_epoch();
+    printf("==== ALL 9 WARM-BOOT & REAL-DEVICE REGRESSION TESTS PASSED ====\n");
     return 0;
 }

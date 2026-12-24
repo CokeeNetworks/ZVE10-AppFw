@@ -4160,6 +4160,7 @@ static void install_g4_key_intercept(uintptr_t libobj_base)
 #define IM_ELF_BASE_ADDR                   0x00008000u /* 真机宿主 /usr/bin/im.elf 加载基址 */
 #define IM_ELF_ADDR_CALL_SYM               0x0000ae1cu /* im.elf 模块 inact/sus 分发器: int(void *dl_h, const char *sym, int no_arg) */
 #define IM_ELF_ADDR_WRITE_POWER_STATE      0x00009548u /* im.elf /sys/power/state 写入器: int(int is_warm) */
+#define IM_ELF_ADDR_FSCK_SETTING           G4PWR_IM_ELF_ADDR_FSCK_SETTING /* im.elf WBI 唤醒 /setting umount + fork/dosfsck */
 #define APPFW_OFF_GPS_LAT_FMT              0x01be0968u /* GPS 纬度 EXIF 格式化 (prolog 12B, 含 0x5e/0x62/0x66 除法) */
 #define APPFW_OFF_GPS_DIR_FMT              0x01be0a30u /* GPS 方向/海拔 EXIF 格式化 (prolog 8B, 含 0xd2 除法) */
 #define APPFW_OFF_GPS_LON_FMT              0x01be0a80u /* GPS 经度 EXIF 格式化 (prolog 12B, 含 0x72/0x76/0x7a 除法) */
@@ -4204,6 +4205,8 @@ static volatile int g_in_poweroff_seq = 0;
 static volatile uint32_t g_poweroff_seq_ts_ms = 0u;
 static volatile uint32_t g_poweroff_off_ok_ts_ms = 0u;
 static volatile int g_poweroff_01000082_injected = 0;
+static volatile int g_pending_bis_solidify = 0;
+static volatile uint32_t g_im_fsck_skip_cnt = 0u;
 #define G5_POWEROFF_SEQ_TIMEOUT_MS       15000u
 #define G5_POWEROFF_01000082_FALLBACK_MS 4000u
 
@@ -4708,20 +4711,20 @@ static void g5_hook_mpr_power_on(const void *in, uint32_t *out_err)
           in0, in1);
 }
 
-#if defined(ZVE10_REAL_DEVICE) && !defined(ZVE10_USB_SANDBOX)
+#ifdef ZVE10_REAL_DEVICE
+static void g5_real_wake_touch_panel_post_wbi(const char *tag);
+#if !defined(ZVE10_USB_SANDBOX)
 static void g5_real_try_sync_sd_once(const char *stage);
 static void g5_real_request_sd_sync_async(const char *stage);
 #endif
+#endif
 static void g5_read_upm_bootmode(char *out, size_t out_sz);
 
-static void g5_on_wbi_wake(const char *stage, int resync_runtime_tables)
+static void g5_on_wbi_wake_apply(const char *stage, uint32_t epoch, int first_for_epoch, int resync_runtime_tables)
 {
-    uint32_t epoch = __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE);
     if (epoch == 0u) {
         return;
     }
-    uint32_t prev = __atomic_exchange_n(&g_wbi_wake_handled_epoch, epoch, __ATOMIC_ACQ_REL);
-    int first_for_epoch = (prev != epoch) ? 1 : 0;
     if (first_for_epoch) {
         pthread_mutex_lock(&g5_cam_tx_hdr_mu);
         g5_cam_tx_hdr_valid = 0;
@@ -4756,21 +4759,30 @@ static void g5_on_wbi_wake(const char *stage, int resync_runtime_tables)
 
 static void g5_finish_seq_power_on_wake(const char *stage)
 {
-    uint32_t cur_epoch = __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE);
-    int is_wbi_wake = (cur_epoch > 0u) ? 1 : 0;
-    if (!is_wbi_wake) {
-        char bm[32];
-        g5_read_upm_bootmode(bm, sizeof(bm));
-        if (strstr(bm, "wbi") != NULL || strstr(bm, "WBI") != NULL ||
-            strstr(bm, "warm") != NULL || strstr(bm, "WARM") != NULL) {
-            (void)__atomic_add_fetch(&g_wbi_suspend_epoch, 1u, __ATOMIC_ACQ_REL);
-            is_wbi_wake = 1;
-        }
-    }
-    if (is_wbi_wake) {
-        g5_on_wbi_wake(stage, 1);
+    char bm[32];
+    g5_read_upm_bootmode(bm, sizeof(bm));
+    uint32_t im_mode = 0u;
 #ifdef ZVE10_REAL_DEVICE
-        g5_real_ensure_touch_panel_awake("WBI_POWER_ON_EXIT", 1);
+    if (g_orig_im_write_power_state != NULL) {
+        im_mode = *(const volatile uint32_t *)0x00015430u;
+    }
+#endif
+    int is_bis_intermediate = 0;
+    int first_for_epoch = 0;
+    uint32_t epoch = 0u;
+    int wrc = g4pwr_wbi_wake_decide(
+        &g_wbi_suspend_epoch, &g_wbi_wake_handled_epoch,
+        bm, im_mode, &is_bis_intermediate, &first_for_epoch, &epoch);
+    if (wrc == 1 && is_bis_intermediate) {
+        logf_("WBI_WAKE: BIS 固化中间态 (stage=%s epoch=%u im_mode=%u bootmode=%s)，保持静默直通等待原厂 scr0039 自动推进下一阶段",
+              stage ? stage : "?", epoch, im_mode, bm);
+        logf_flush_sync();
+        return;
+    }
+    if (wrc == 2) {
+        g5_on_wbi_wake_apply(stage, epoch, first_for_epoch, 1);
+#ifdef ZVE10_REAL_DEVICE
+        g5_real_wake_touch_panel_post_wbi("WBI_POWER_ON_EXIT");
 #ifndef ZVE10_USB_SANDBOX
         g5_real_request_sd_sync_async("WBI_POWER_ON_EXIT");
 #endif
@@ -4888,6 +4900,7 @@ static int g5_is_im_power_sym(const char *sym_name)
             strstr(sym_name, "Inact") != NULL ||
             strstr(sym_name, "_res") != NULL ||
             strstr(sym_name, "_Res") != NULL ||
+            strstr(sym_name, "resume") != NULL ||
             strstr(sym_name, "Resume") != NULL ||
             strstr(sym_name, "_act") != NULL ||
             strstr(sym_name, "_Act") != NULL) ? 1 : 0;
@@ -4953,25 +4966,15 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
             if (__atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE) == 0u) {
                 (void)__atomic_add_fetch(&g_wbi_suspend_epoch, 1u, __ATOMIC_ACQ_REL);
             }
-            g5_on_wbi_wake("infra_tp_res", 0);
             void *tp = g_real_g5_tp_obj;
-            g5_ob5_send_msg_fn_t send_fn = g_g5tp_ob5_send_msg;
             if (tp != NULL) {
                 g5_apply_g4_tp_calib(tp, "WBI_WAKE");
             }
-            if (tp != NULL && send_fn != NULL) {
-                uint32_t cmd4[2] = { 4u, 1u };
-                uint32_t cmd3[2] = { 3u, 1u };
-                int rc4 = send_fn(tp, 0x01010227u, cmd4, (uint32_t)sizeof(cmd4), 2u, 0u);
-                usleep(50000);
-                int rc3 = send_fn(tp, 0x01010227u, cmd3, (uint32_t)sizeof(cmd3), 2u, 0u);
-                logf_("WBI_WAKE: infra_tp_res 后补发 LIRO 0x01010227 cmd=4(1)->rc=%d, cmd=3(1)->rc=%d",
-                      rc4, rc3);
-                __atomic_store_n(&g_g5tp_wake_epoch_vt4,
-                                 __atomic_load_n(&g_g5tp_vt4_cnt, __ATOMIC_ACQUIRE),
-                                 __ATOMIC_RELEASE);
-                __atomic_store_n(&g_g5tp_hb_retried, 0, __ATOMIC_RELEASE);
-            }
+            /* res_all 期间仅做纯内存校准复位；0x01010227 UIPC 唤醒延后至 sequence_power_on_wbi_run EXIT */
+            __atomic_store_n(&g_g5tp_wake_epoch_vt4,
+                             __atomic_load_n(&g_g5tp_vt4_cnt, __ATOMIC_ACQUIRE),
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&g_g5tp_hb_retried, 0, __ATOMIC_RELEASE);
         }
 #endif
 
@@ -4979,13 +4982,19 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
     }
     if (sym_name && (g5_is_im_power_sym(sym_name) || __atomic_load_n(&g_in_poweroff_seq, __ATOMIC_ACQUIRE) != 0)) {
         const char *tag = (strstr(sym_name, "_res") != NULL || strstr(sym_name, "_Res") != NULL ||
-                           strstr(sym_name, "Resume") != NULL || strstr(sym_name, "_act") != NULL ||
-                           strstr(sym_name, "_Act") != NULL) ? "POWEROFF_IM_RES" : "POWEROFF_IM_SUS";
+                           strstr(sym_name, "resume") != NULL || strstr(sym_name, "Resume") != NULL ||
+                           strstr(sym_name, "_act") != NULL || strstr(sym_name, "_Act") != NULL)
+                              ? "POWEROFF_IM_RES"
+                              : "POWEROFF_IM_SUS";
         uint64_t t0 = g5_msec_now();
         logf_("%s: ENTER '%s' (flag=%d)", tag, sym_name, no_arg_flag);
         int rc = g_orig_im_call_sym ? g_orig_im_call_sym(dl_handle, sym_name, no_arg_flag) : 0;
         logf_("%s: EXIT '%s' -> rc=%d (%llu ms)",
               tag, sym_name, rc, (unsigned long long)(g5_msec_now() - t0));
+        if (strcmp(sym_name, "InfraMediaPwrMgr_act") == 0 &&
+            __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE) <= 6u) {
+            logf_flush_sync();
+        }
         return rc;
     }
     return g_orig_im_call_sym ? g_orig_im_call_sym(dl_handle, sym_name, no_arg_flag) : 0;
@@ -5096,6 +5105,26 @@ static void g5_read_upm_bootmode(char *buf, size_t cap)
     buf[n] = '\0';
 }
 
+static int g5_hook_im_fsck_setting(void)
+{
+    uint32_t cnt = __sync_add_and_fetch(&g_im_fsck_skip_cnt, 1u);
+    uint32_t epoch = __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE);
+    uint32_t im_mode = 0u;
+#ifdef ZVE10_REAL_DEVICE
+    if (g_orig_im_write_power_state != NULL) {
+        im_mode = *(const volatile uint32_t *)0x00015430u;
+    }
+#endif
+    char bm[32];
+    g5_read_upm_bootmode(bm, sizeof(bm));
+    logf_("WBI_WAKE: 拦截 im.elf::fsck_setting(0x9b30) #%u epoch=%u im_mode=%u bootmode=%s: 跳过 /setting umount + fork/dosfsck 防 140MB 五代宿主 OOM/COW 崩溃",
+          cnt, epoch, im_mode, bm);
+    if (cnt <= 8u || epoch <= 6u) {
+        logf_flush_sync();
+    }
+    return 0;
+}
+
 static int g5_hook_im_write_power_state(int is_warm)
 {
     int fl = g4backup_flush_if_dirty();
@@ -5110,50 +5139,19 @@ static int g5_hook_im_write_power_state(int is_warm)
         im_mode = *(const volatile uint32_t *)0x00015430u;
     }
 #endif
-    int req_warm = is_warm;
-    if (req_warm != 1 && access(MAKE_WBI_PATH, F_OK) == 0) {
-#ifdef ZVE10_REAL_DEVICE
-        uint32_t frames = __atomic_load_n(&g_real_drawfb_done_cnt, __ATOMIC_ACQUIRE);
-#else
-        uint32_t frames = __atomic_load_n(&g_draw_fb_cnt, __ATOMIC_ACQUIRE);
-#endif
-        uint32_t ui_ok = __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_ACQUIRE);
-        int in_threads_clean = 1;
-#if defined(ZVE10_REAL_DEVICE) && !defined(ZVE10_USB_SANDBOX)
-        int in_main_cnt = real_count_threads_with_prefix("I-InputMain");
-        if (in_main_cnt > 1) {
-            in_threads_clean = 0;
-        }
-#endif
-        if (g_astra_running != 0 && in_threads_clean != 0 &&
-            (frames >= 100u || (frames >= 10u && ui_ok != 0u))) {
-            /* 先删除一次性触发文件防止死循环擦写 nflasha5，并确保 FAILCNT 真正归零避免冻结脏计数 */
-            (void)unlink(MAKE_WBI_PATH);
-            if (g4sched_clear_fail_v2_if_healthy(100u)) {
-                req_warm = 1;
-                logf_("POWEROFF_WBI: [make_wbi] 已消费 %s 且系统健康 (frames=%u ui_ok=%u)，将 is_warm 0 -> 1 写入 /sys/power/state='warm' 固化五代 WBI 热启动镜像",
-                      MAKE_WBI_PATH, frames, ui_ok);
-            } else {
-                logf_("POWEROFF_WBI_SKIP: 检测到 %s 但 %s 清零失败 (frames=%u ui_ok=%u)，保持 'mem' 避免冻结脏计数",
-                      MAKE_WBI_PATH, FAILCNT_PATH, frames, ui_ok);
-            }
-        } else {
-            logf_("POWEROFF_WBI_SKIP: 检测到 %s 但未通过健康校验 (running=%d frames=%u ui_ok=%u)，保持 'mem' 不写 WBI",
-                  MAKE_WBI_PATH, g_astra_running, frames, ui_ok);
-        }
-    }
-    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) ENTER orig_warm=%d eff_warm=%d im_factor=0x%x im_mode=%u bootmode=%s kv_flush=%d -> /sys/power/state='%s'",
-          is_warm, req_warm, im_off_factor, im_mode, bm_pre, fl, (req_warm == 1) ? "warm" : "mem");
+    /* 严禁在用户 OFF_BY_KEY (0x07) 上强改 is_warm=1（会导致 nflasha5 停留在单步 prof）；
+     * WBI1 多阶段固化统一由五代原生 OFF_BY_BIS ({0x21,0x3,0x1} -> im_factor=0x99 -> is_warm=1) 驱动 */
+    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) ENTER is_warm=%d im_factor=0x%x im_mode=%u bootmode=%s kv_flush=%d -> /sys/power/state='%s'",
+          is_warm, im_off_factor, im_mode, bm_pre, fl, (is_warm == 1) ? "warm" : "mem");
     logf_flush_sync();
-    int rc = g_orig_im_write_power_state ? g_orig_im_write_power_state(req_warm) : -1;
+    int rc = g_orig_im_write_power_state ? g_orig_im_write_power_state(is_warm) : -1;
     g5_reset_poweroff_watchdog_state();
     g4pwr_set_poweroff_active(0, g5_msec_now());
-    (void)__atomic_add_fetch(&g_wbi_suspend_epoch, 1u, __ATOMIC_ACQ_REL);
-    g5_on_wbi_wake("write_power_state_exit", 0);
+    uint32_t new_epoch = __atomic_add_fetch(&g_wbi_suspend_epoch, 1u, __ATOMIC_ACQ_REL);
     char bm_post[32];
     g5_read_upm_bootmode(bm_post, sizeof(bm_post));
-    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) EXIT (唤醒返回或失败) -> rc=%d bootmode=%s",
-          rc, bm_post);
+    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) EXIT (唤醒返回或失败) -> rc=%d epoch=%u bootmode=%s",
+          rc, new_epoch, bm_post);
     logf_flush_sync();
     return rc;
 }
@@ -5572,6 +5570,16 @@ static int g5_hook_app_get_next_evt(void *ctx, uint32_t *out_evt, int wait_flag,
     for (int hop = 0; hop < 4; hop++) {
         long pcm_tid = __atomic_load_n(&g_pcm_tid, __ATOMIC_ACQUIRE);
         if ((pcm_tid == 0 || pcm_tid == tid) &&
+            __atomic_load_n(&g_pending_bis_solidify, __ATOMIC_ACQUIRE) != 0) {
+            if (__atomic_exchange_n(&g_pending_bis_solidify, 0, __ATOMIC_ACQ_REL) != 0) {
+                logf_("POWEROFF_WBI_BIS: AppFw 主循环触发五代原生 OFF_BY_BIS ({0x21,0x3,0x1} -> factor=0x99) 自动多阶段 WBI1 固化...");
+                logf_flush_sync();
+                int brc = g4pwr_invoke_appfw_bis_shutdown(g_appfw_base);
+                logf_("POWEROFF_WBI_BIS: request_shutdown({0x21,0x3,0x1}) 返回 rc=%d", brc);
+                logf_flush_sync();
+            }
+        }
+        if ((pcm_tid == 0 || pcm_tid == tid) &&
             __atomic_load_n(&g_pending_switch_target, __ATOMIC_ACQUIRE) != 0 &&
             __atomic_load_n(&g_pcm_obj, __ATOMIC_ACQUIRE) != NULL) {
             int pending = __atomic_exchange_n(&g_pending_switch_target, 0, __ATOMIC_ACQ_REL);
@@ -5910,6 +5918,13 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
         } else {
             logf_("HOOK_WARN: im.elf 0x%x 签名不匹配，跳过 write_power_state hook",
                   (unsigned)IM_ELF_ADDR_WRITE_POWER_STATE);
+        }
+        if (memcmp((const void *)IM_ELF_ADDR_FSCK_SETTING, g4pwr_im_fsck_setting_sig16(), 16u) == 0) {
+            patch_thumb_jump((void *)IM_ELF_ADDR_FSCK_SETTING, (void *)g5_hook_im_fsck_setting,
+                             "im.elf fsck_setting_wbi");
+        } else {
+            logf_("HOOK_WARN: im.elf 0x%x 签名不匹配，跳过 fsck_setting_wbi hook",
+                  (unsigned)IM_ELF_ADDR_FSCK_SETTING);
         }
     } else {
         logf_("HOOK: 非真机 im.elf 宿主 (im_base=0x%lx)，跳过 im.elf 关机挂起钩子",

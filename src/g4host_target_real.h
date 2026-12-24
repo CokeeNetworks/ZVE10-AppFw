@@ -649,6 +649,20 @@ static void g5_real_ensure_touch_panel_awake(const char *tag, int only_if_idle)
           tag ? tag : "?", cur_vt4, base_vt4, rc3);
 }
 
+static void g5_real_wake_touch_panel_post_wbi(const char *tag)
+{
+    void *tp = g_real_g5_tp_obj;
+    g5_ob5_send_msg_fn_t send_fn = g_g5tp_ob5_send_msg;
+    if (!tp || !send_fn) return;
+    uint32_t cmd4[2] = { 4u, 1u };
+    uint32_t cmd3[2] = { 3u, 1u };
+    int rc4 = send_fn(tp, 0x01010227u, cmd4, (uint32_t)sizeof(cmd4), 2u, 0u);
+    usleep(20000);
+    int rc3 = send_fn(tp, 0x01010227u, cmd3, (uint32_t)sizeof(cmd3), 2u, 0u);
+    logf_("REAL_TP_WAKE[%s]: WBI 唤醒恢复 LIRO 0x01010227 cmd=4(1)->rc=%d, cmd=3(1)->rc=%d",
+          tag ? tag : "?", rc4, rc3);
+}
+
 #ifndef ZVE10_USB_SANDBOX
 static int real_g5tp_vt4_hook(void *self, uint32_t msg0)
 {
@@ -1545,6 +1559,83 @@ static void g5_real_request_sd_sync_async(const char *stage)
     pthread_attr_destroy(&attr);
 }
 
+static int g5_real_try_trigger_bis_solidify(unsigned elapsed_s, int is_final_hb)
+{
+    if (access(MAKE_WBI_PATH, F_OK) != 0) {
+        return 0;
+    }
+    uint64_t now_ms = g5_msec_now();
+    char bm[32];
+    g5_read_upm_bootmode(bm, sizeof(bm));
+
+    int sw_on = 1;
+    int32_t off_st = -1, on_st = -1;
+    if (g5_real_query_diag_ev_level(0x01d2u, &off_st) == 0 &&
+        g5_real_query_diag_ev_level(0x01d1u, &on_st) == 0) {
+        sw_on = (off_st == 0 && on_st == 1) ? 1 : 0;
+    }
+
+    uint32_t mpr_op = 0u;
+    long mpr_tid = 0L;
+    uint64_t mpr_since = 0ULL;
+    g4media_mpr_inflight_snapshot(&mpr_op, &mpr_tid, &mpr_since);
+
+    g4pwr_bis_solidify_gate_t gate;
+    memset(&gate, 0, sizeof(gate));
+    gate.make_wbi_exists = 1;
+    gate.safe_mode       = g4astra_is_safe_mode();
+    gate.astra_running   = g_astra_running;
+    gate.suspend_epoch   = __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE);
+    gate.bootmode        = bm;
+    gate.poweroff_active = (g4pwr_is_poweroff_active_at(now_ms) ||
+                            __atomic_load_n(&g_in_poweroff_seq, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+    gate.power_switch_on = sw_on;
+    gate.in_main_cnt     = real_count_threads_with_prefix("I-InputMain");
+    gate.ui_ok           = __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_ACQUIRE);
+    gate.frames          = __atomic_load_n(&g_real_drawfb_done_cnt, __ATOMIC_ACQUIRE);
+    gate.mpr_inflight_op = mpr_op;
+
+    int grc = g4pwr_eval_bis_solidify_gate(&gate);
+    if (grc != 0) {
+        logf_("POWEROFF_WBI_DEFER [+%us]: %s 暂缓触发 OFF_BY_BIS (gate=%d sw=%d/%d in_main=%d ui_ok=%u frames=%u mpr=%u bm=%s)",
+              elapsed_s, MAKE_WBI_PATH, grc, (int)on_st, (int)off_st,
+              gate.in_main_cnt, gate.ui_ok, gate.frames, gate.mpr_inflight_op, bm);
+        if (is_final_hb) {
+            (void)unlink(MAKE_WBI_PATH);
+            logf_("POWEROFF_WBI_ABORT [+%us]: 最终心跳仍未满足健康门控 (gate=%d)，清理 %s 防残留",
+                  elapsed_s, grc, MAKE_WBI_PATH);
+        }
+        logf_flush_sync();
+        return 0;
+    }
+
+    int abi_rc = g4pwr_verify_appfw_bis_shutdown_abi(g_appfw_base);
+    if (abi_rc != 0) {
+        (void)unlink(MAKE_WBI_PATH);
+        logf_("POWEROFF_WBI_ABORT [+%us]: appFw OFF_BY_BIS ABI 校验不匹配 (rc=%d)，清理 %s 放弃固化",
+              elapsed_s, abi_rc, MAKE_WBI_PATH);
+        logf_flush_sync();
+        return 0;
+    }
+
+    /* 先原子删除一次性触发标志防止任何循环触发，再校验并清零 fail_v2、落盘 KV */
+    (void)unlink(MAKE_WBI_PATH);
+    if (!g4sched_clear_fail_v2_if_healthy(100u)) {
+        logf_("POWEROFF_WBI_ABORT [+%us]: %s 清零失败，放弃 OFF_BY_BIS 避免冻结脏计数",
+              elapsed_s, FAILCNT_PATH);
+        logf_flush_sync();
+        return 0;
+    }
+    int fl = g4backup_flush_if_dirty();
+    sync();
+    __atomic_store_n(&g_pending_bis_solidify, 1, __ATOMIC_RELEASE);
+    int ev_rc = g5_send_internal_event(ASTRA_WAKE_EVT_ID);
+    logf_("POWEROFF_WBI_ARMED [+%us]: 已消费 %s (frames=%u ui_ok=%u kv_flush=%d ev_rc=%d)，投递五代原生 OFF_BY_BIS 多阶段 WBI1 固化并退出心跳线程",
+          elapsed_s, MAKE_WBI_PATH, gate.frames, gate.ui_ok, fl, ev_rc);
+    logf_flush_sync();
+    return 1;
+}
+
 /* 真机监控线程：低开销稀疏心跳（仅在 10s/20s/40s 采样，禁止扫描 /proc 发 SIGUSR2 干扰实时渲染） */
 static void *real_heartbeat_thread(void *unused)
 {
@@ -1602,6 +1693,10 @@ static void *real_heartbeat_thread(void *unused)
             dumped_stuck = 1;
             logf_("REAL_HB: 20s 仍未观察到 libOb5:drawFramebuffer 完成，转储线程状态快照...");
             dump_all_threads_status();
+        }
+        if (points[i].elapsed_s >= 20u &&
+            g5_real_try_trigger_bis_solidify(points[i].elapsed_s, (i + 1u == 3u) ? 1 : 0)) {
+            return NULL;
         }
     }
     return NULL;
