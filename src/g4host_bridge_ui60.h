@@ -315,6 +315,39 @@ static inline void g4ui60_install(uintptr_t app_base, int enabled)
           ok_tick, ok_e1, ok_e2, ok_sup, ok_t1, ok_t2, ok_crn, ok_tdown);
 }
 
+typedef void *(*g4ui60_sym_lookup_fn_t)(void *ctx, const char *sym);
+
+/* 生产版 libOb5.so 混淆符号为 ...MsecTimdf（与 sys_getInstanceFU 同批重命名），兼容回退未混淆名 ...MsecTimeE */
+static inline int g4ui60_resolve_ws_mouse_syms(g4ui60_sym_lookup_fn_t lookup_fn,
+                                               void *ctx,
+                                               void **out_press,
+                                               void **out_move,
+                                               void **out_rel)
+{
+    if (out_press) *out_press = NULL;
+    if (out_move)  *out_move  = NULL;
+    if (out_rel)   *out_rel   = NULL;
+    if (!lookup_fn) {
+        return 0;
+    }
+    void *p_press = lookup_fn(ctx, "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimdf");
+    if (!p_press) {
+        p_press = lookup_fn(ctx, "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimeE");
+    }
+    void *p_move = lookup_fn(ctx, "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimdf");
+    if (!p_move) {
+        p_move = lookup_fn(ctx, "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimeE");
+    }
+    void *p_rel = lookup_fn(ctx, "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimdf");
+    if (!p_rel) {
+        p_rel = lookup_fn(ctx, "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimeE");
+    }
+    if (out_press) *out_press = p_press;
+    if (out_move)  *out_move  = p_move;
+    if (out_rel)   *out_rel   = p_rel;
+    return (p_press != NULL ? 1 : 0) + (p_move != NULL ? 1 : 0) + (p_rel != NULL ? 1 : 0);
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -579,6 +579,8 @@ static volatile uint32_t g4pwr_sync_target         = 0xffffffffu;
 static volatile uint64_t g4pwr_enter_bb_ms         = 0ULL;
 static volatile uint64_t g4pwr_last_sync_ms        = 0ULL;
 static volatile uint64_t g4pwr_last_probe_ms       = 0ULL;
+static volatile uint32_t g4pwr_s1_logical_down     = 0u;
+static volatile uint64_t g4pwr_s1_down_since_ms    = 0ULL;
 
 static inline void g4pwr_set_wake_orient_enabled(int enabled)
 {
@@ -607,12 +609,16 @@ static inline void g4pwr_set_poweroff_active(int active, uint64_t now_ms)
         __atomic_store_n(&g4pwr_wake_guard_until_ms, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&g4pwr_swallow_s1, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4pwr_swallow_s2, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_s1_logical_down, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_s1_down_since_ms, 0ULL, __ATOMIC_RELEASE);
     } else {
         __atomic_store_n(&g4pwr_poweroff_active, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4pwr_poweroff_since_ms, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&g4pwr_panel_sleeping, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4pwr_panel_dimmed, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4pwr_menu_ps_active, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_s1_logical_down, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_s1_down_since_ms, 0ULL, __ATOMIC_RELEASE);
     }
 }
 
@@ -687,6 +693,43 @@ static inline void g4pwr_reset_wake_orient_for_test(void)
     __atomic_store_n(&g4pwr_prev_scr, 0xffffffffu, __ATOMIC_RELEASE);
     __atomic_store_n(&g4pwr_sync_tries, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4pwr_sync_target, 0xffffffffu, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_s1_logical_down, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4pwr_s1_down_since_ms, 0ULL, __ATOMIC_RELEASE);
+}
+
+static inline void g4pwr_note_appfw_s1_state(int32_t st, uint64_t now_ms)
+{
+    if (st != 0) {
+        uint64_t ts = (now_ms == 0ULL) ? 1ULL : now_ms;
+        if (__atomic_load_n(&g4pwr_s1_logical_down, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_store_n(&g4pwr_s1_down_since_ms, ts, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g4pwr_s1_logical_down, 1u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g4pwr_s1_logical_down, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g4pwr_s1_down_since_ms, 0ULL, __ATOMIC_RELEASE);
+    }
+}
+
+static inline int g4pwr_is_s1_marked_down(void)
+{
+    return (__atomic_load_n(&g4pwr_s1_logical_down, __ATOMIC_ACQUIRE) != 0u) ? 1 : 0;
+}
+
+static inline int g4pwr_should_reconcile_stuck_s1(uint64_t now_ms, uint64_t min_hold_ms, int hw_s1_released)
+{
+    if (!hw_s1_released || __atomic_load_n(&g4pwr_s1_logical_down, __ATOMIC_ACQUIRE) == 0u) {
+        return 0;
+    }
+    uint64_t since = __atomic_load_n(&g4pwr_s1_down_since_ms, __ATOMIC_ACQUIRE);
+    if (since == 0ULL || now_ms < since || (now_ms - since) < min_hold_ms) {
+        return 0;
+    }
+    if (__atomic_exchange_n(&g4pwr_s1_logical_down, 0u, __ATOMIC_ACQ_REL) == 0u) {
+        return 0;
+    }
+    __atomic_store_n(&g4pwr_s1_down_since_ms, 0ULL, __ATOMIC_RELEASE);
+    return 1;
 }
 
 static inline void g4pwr_ensure_osal_syms(void)

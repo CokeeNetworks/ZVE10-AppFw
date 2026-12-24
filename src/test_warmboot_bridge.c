@@ -639,6 +639,265 @@ static void test_bug5_post_wake_unmount_self_healing(void)
     printf("[PASS 5] WBI 唤醒后异常 Fsys_Unmount('A', 1) -> _:/DCIM 物理卡自愈重挂与拔卡/格式化隔离测试通过\n");
 }
 
+/* =========================================================================
+ * 测试 6：快门 S1 (0x01f1) 半按松开漏包后的硬件状态对账防卡死守卫
+ * ========================================================================= */
+static void test_bug6_s1_stuck_hold_reconciliation(void)
+{
+    g4pwr_reset_wake_orient_for_test();
+    TEST_ASSERT(g4pwr_is_s1_marked_down() == 0);
+
+    /* 半按快门 S1 (st=1) @ 1000ms */
+    g4pwr_note_appfw_s1_state(1, 1000ULL);
+    TEST_ASSERT(g4pwr_is_s1_marked_down() == 1);
+
+    /* 未达最小保持窗口 (1150ms < 1250ms)：不抢跑补发 */
+    TEST_ASSERT(g4pwr_should_reconcile_stuck_s1(1150ULL, 250ULL, 1) == 0);
+    TEST_ASSERT(g4pwr_is_s1_marked_down() == 1);
+
+    /* 用户真实持续半按对焦 (hw_s1_released == 0)：即使持续 5 秒也绝不误断连续对焦 */
+    TEST_ASSERT(g4pwr_should_reconcile_stuck_s1(6000ULL, 250ULL, 0) == 0);
+    TEST_ASSERT(g4pwr_is_s1_marked_down() == 1);
+
+    /* 物理快门实际已松开 (hw_s1_released == 1) 且超过阈值：精确触发 1 次补发并自动清零状态 */
+    TEST_ASSERT(g4pwr_should_reconcile_stuck_s1(1900ULL, 800ULL, 1) == 1);
+    TEST_ASSERT(g4pwr_is_s1_marked_down() == 0);
+    TEST_ASSERT(g4pwr_should_reconcile_stuck_s1(2000ULL, 800ULL, 1) == 0);
+
+    /* 正常收到 0x01f1 st=0 或进入关机态时立即复位 */
+    g4pwr_note_appfw_s1_state(1, 3000ULL);
+    TEST_ASSERT(g4pwr_is_s1_marked_down() == 1);
+    g4pwr_note_appfw_s1_state(0, 3100ULL);
+    TEST_ASSERT(g4pwr_is_s1_marked_down() == 0);
+
+    g4pwr_note_appfw_s1_state(1, 4000ULL);
+    g4pwr_set_poweroff_active(1, 4100ULL);
+    TEST_ASSERT(g4pwr_is_s1_marked_down() == 0);
+    g4pwr_set_poweroff_active(0, 4200ULL);
+    printf("[PASS 6] 快门 S1 (0x01f1) 物理松开对账自愈与真长按保护测试通过\n");
+}
+
+/* =========================================================================
+ * 测试 7：生产版 libOb5.so 混淆触控符号 ...MsecTimdf 解析与拍摄页单击保持窗校验
+ * ========================================================================= */
+static void *mock_ob5_lookup_obfuscated_only(void *ctx, const char *sym)
+{
+    (void)ctx;
+    if (strcmp(sym, "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimdf") == 0) {
+        return (void *)(uintptr_t)0x00106f71u;
+    }
+    if (strcmp(sym, "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimdf") == 0) {
+        return (void *)(uintptr_t)0x00106ee1u;
+    }
+    if (strcmp(sym, "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimdf") == 0) {
+        return (void *)(uintptr_t)0x00106fd9u;
+    }
+    return NULL;
+}
+
+static void *mock_ob5_lookup_plain_only(void *ctx, const char *sym)
+{
+    (void)ctx;
+    if (strcmp(sym, "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimeE") == 0) {
+        return (void *)(uintptr_t)0x00200001u;
+    }
+    if (strcmp(sym, "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimeE") == 0) {
+        return (void *)(uintptr_t)0x00200005u;
+    }
+    if (strcmp(sym, "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimeE") == 0) {
+        return (void *)(uintptr_t)0x00200009u;
+    }
+    return NULL;
+}
+
+static void test_bug7_ui60_msectimdf_mouse_syms_and_touch_prep(void)
+{
+    void *p_press = NULL, *p_move = NULL, *p_rel = NULL;
+    TEST_ASSERT(g4ui60_resolve_ws_mouse_syms(mock_ob5_lookup_obfuscated_only, NULL,
+                                             &p_press, &p_move, &p_rel) == 3);
+    TEST_ASSERT((uintptr_t)p_press == 0x00106f71u);
+    TEST_ASSERT((uintptr_t)p_move  == 0x00106ee1u);
+    TEST_ASSERT((uintptr_t)p_rel   == 0x00106fd9u);
+
+    TEST_ASSERT(g4ui60_resolve_ws_mouse_syms(mock_ob5_lookup_plain_only, NULL,
+                                             &p_press, &p_move, &p_rel) == 3);
+    TEST_ASSERT((uintptr_t)p_press == 0x00200001u);
+
+    /* 验证拍摄页 (0x2ec) GestureAnalyzer (+0x20: 300ms->35ms, 5px->24px) 与抬手 +0x4dc/+0x4de=0x7fff 防重，绝不覆写 +0x4e0 */
+    uint8_t fake_ws[0x540];
+    memset(fake_ws, 0, sizeof(fake_ws));
+    uint16_t *ga = (uint16_t *)(fake_ws + 0x20u);
+    ga[0] = 500u; /* long_press_ms */
+    ga[1] = 300u; /* tap_wait (default double-tap wait) */
+    ga[5] = 5u;   /* slop_px (default tight 5px jitter threshold) */
+    *(uint32_t *)(fake_ws + G4UI60_WS_FRAME_STEP_OFF) = 1u;
+    *(int16_t *)(fake_ws + 0x4dcu) = 120;
+    *(int16_t *)(fake_ws + 0x4deu) = 240;
+    *(uint32_t *)(fake_ws + 0x4e0u) = 0x12345678u;
+
+    __atomic_store_n(&g4ui60_enabled, 1, __ATOMIC_RELEASE);
+    g4ui60_reset_ws_frame_step();
+    g4ui60_prep_ws_touch(fake_ws, 0u, 0x2ecu, 1);
+    TEST_ASSERT(ga[0] == 800u && ga[1] == 35u && ga[5] == 24u && ga[6] == 280u);
+    TEST_ASSERT(*(uint32_t *)(fake_ws + G4UI60_WS_FRAME_STEP_OFF) == 0u);
+    /* 按下阶段保留真实坐标，抬手 (is_down=0) 后再置 0x7fff 哨兵且不污染 +0x4e0 button_down_mask */
+    TEST_ASSERT(*(int16_t *)(fake_ws + 0x4dcu) == 120 && *(int16_t *)(fake_ws + 0x4deu) == 240);
+    g4ui60_prep_ws_touch(fake_ws, 0u, 0x2ecu, 0);
+    TEST_ASSERT(*(int16_t *)(fake_ws + 0x4dcu) == 0x7fff);
+    TEST_ASSERT(*(int16_t *)(fake_ws + 0x4deu) == 0x7fff);
+    TEST_ASSERT(*(uint32_t *)(fake_ws + 0x4e0u) == 0x12345678u);
+    printf("[PASS 7] libOb5 混淆符号 ...MsecTimdf 解析与拍摄页触控预处理回归测试通过\n");
+}
+
+/* =========================================================================
+ * 测试 8：插电池首次冷启动 1~2ms 伪 MEDIA_OUT 竞态拦截、GetFreeSpace('_') 兜底与 SD make_wbi 防重
+ * ========================================================================= */
+static int mock_sim_get_free_space(uint8_t drv_letter, void *out_g4)
+{
+    if (drv_letter == (uint8_t)'A' && s_sim_sd_mounted) {
+        uint8_t *b = (uint8_t *)out_g4;
+        memset(b, 0, 64u);
+        *(uint32_t *)(b + 0x00u) = 476848u;
+        *(uint32_t *)(b + 0x04u) = 56093u;
+        *(uint32_t *)(b + 0x18u) = 256u;
+        *(uint32_t *)(b + 0x1cu) = 512u;
+        return 0;
+    }
+    return (int)0x80000040u;
+}
+
+static void test_bug8_coldboot_spurious_media_out_and_sd_make_wbi(void)
+{
+    const size_t fake_sz = 0x08400000u;
+    uint8_t *fake_app = (uint8_t *)mmap(NULL, fake_sz, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_ASSERT(fake_app != MAP_FAILED);
+
+    *(uint32_t *)(fake_app + G4MEDIA_OFF_MEDIA_CNT) = 1u;
+    g4media_tbl_entry_t *tbl = (g4media_tbl_entry_t *)(fake_app + G4MEDIA_OFF_MEDIA_TBL);
+    tbl[0].media_id = 0x1000u;
+    tbl[0].media_type = 0u;
+    static const uint8_t sig_in_cb[8] = { 0xb0u, 0xb5u, 0x0cu, 0x46u, 0x0du, 0x68u, 0x00u, 0xafu };
+    memcpy(fake_app + G4MEDIA_OFF_INFRA_INPUT_CB, sig_in_cb, sizeof(sig_in_cb));
+
+    g4media_fsys_api_t saved_fsys = g4media_g4_fsys;
+    memset(&g4media_g4_fsys, 0, sizeof(g4media_g4_fsys));
+    g4media_g4_fsys.resolved = 1;
+    g4media_g4_fsys.available = 1;
+    g4media_g4_fsys.get_mount_drives = mock_sim_get_mount_drives;
+    g4media_g4_fsys.get_drive_letter = mock_sim_get_drive_letter;
+    g4media_g4_fsys.get_free_space = mock_sim_get_free_space;
+    g4media_g4_fsys.f_stat = mock_sim_fsys_stat;
+
+    g4media_app_base = (uintptr_t)fake_app;
+    g4media_slot1_media_id = 0x1000u;
+    g4media_custom_input_cb = mock_sim_infra_input_cb;
+    g4media_custom_query_inout = mock_sim_query_inout;
+    g4media_custom_mono_ms = mock_sim_mono_ms;
+    g4media_mpr_inflight_reset_for_test();
+
+    /* 8.1 复现 boot.prev.log (+11.573s -> +11.574s)：StartInOut 投递 MEDIA_IN 后 1ms 到达伪 MEDIA_OUT(1,0) */
+    s_sim_now_ms = 11573ULL;
+    s_sim_sd_inserted = 1;
+    s_sim_sd_mounted = 1;
+    s_sim_media_in_calls = 0u;
+    g4media_injected_mask = 0u;
+    g4media_cache_store(0x1000u, "/dev/mmca", 'A');
+    g4media_inject_media_in_if_ready(0x1000u);
+    TEST_ASSERT(s_sim_media_in_calls == 1u);
+
+    s_sim_now_ms = 11574ULL;
+    /* 物理卡仍在槽内 (inserted=1)：必须吞掉伪 MEDIA_OUT */
+    TEST_ASSERT(g4media_should_swallow_spurious_media_out(1u, 0, 0) == 1);
+    TEST_ASSERT((g4media_injected_mask & 1u) != 0u);
+
+    /* 8.2 用户真拔卡：即使 PrFILE2 'A' 尚未卸载 (s_sim_sd_mounted=1)，但物理开关 inserted=0，必须原样放行 MEDIA_OUT */
+    s_sim_sd_inserted = 0;
+    s_sim_sd_mounted = 1;
+    TEST_ASSERT(g4media_should_swallow_spurious_media_out(1u, 0, 0) == 0);
+    TEST_ASSERT((g4media_injected_mask & 1u) == 0u);
+
+    /* 8.3 机内格式化 (mpr_op=13) 与关机态 (is_poweroff=1) 绝不拦截 */
+    s_sim_sd_inserted = 1;
+    g4media_mpr_inflight_enter(13u, g4media_mpr_cur_tid(), 12000ULL);
+    TEST_ASSERT(g4media_should_swallow_spurious_media_out(1u, 0, 0) == 0);
+    g4media_mpr_inflight_exit(13u);
+    TEST_ASSERT(g4media_should_swallow_spurious_media_out(1u, 0, 1) == 0);
+
+    /* 8.4 GetFreeSpace('_') 在真卡 'A' 已挂载时安全重映射，空槽未挂载时原样返回错误绝不造假 */
+    uint8_t free_g5[G4MEDIA_FSYS_G5_FREE_SPACE_SIZE];
+    memset(free_g5, 0, sizeof(free_g5));
+    s_sim_sd_mounted = 1;
+    g4media_cache_store(0x1000u, "/dev/mmca", 'A');
+    TEST_ASSERT(g4media_c_fsys_get_free_space((uint8_t)'_', free_g5) == 0);
+    TEST_ASSERT(g4media_rd32(free_g5 + 0x00u) == 476848u);
+
+    s_sim_sd_mounted = 0;
+    s_sim_sd_inserted = 0;
+    g4media_slot1_offline(0x1000u);
+    TEST_ASSERT(g4media_c_fsys_get_free_space((uint8_t)'_', free_g5) != 0);
+    TEST_ASSERT(g4media_rd32(free_g5 + 0x00u) == 0u);
+
+    /* 8.5 极端兜底：若 evt=0x1003 UnloadFinished 已发生且四代 'A' 仍挂载在线，600ms 后自动重发 MEDIA_IN 自愈 */
+    s_sim_sd_inserted = 1;
+    s_sim_sd_mounted = 1;
+    s_sim_now_ms = 15180ULL;
+    g4media_injected_mask = 1u;
+    g4media_cache_store(0x1000u, "/dev/mmca", 'A');
+    uint32_t evt1003[4] = { 0x1003u, 0u, 0u, 0x1000u };
+    (void)g4media_wrap_mpr_set_issue_event(0x1003u, evt1003, sizeof(evt1003));
+    TEST_ASSERT((g4media_injected_mask & 1u) == 0u);
+    s_sim_now_ms = 15850ULL;
+    (void)g4media_c_fsys_get_free_space((uint8_t)'_', free_g5);
+    TEST_ASSERT(s_sim_media_in_calls == 2u);
+
+    g4media_custom_mono_ms = NULL;
+    g4media_custom_input_cb = NULL;
+    g4media_custom_query_inout = NULL;
+    g4media_app_base = 0u;
+    g4media_g4_fsys = saved_fsys;
+    munmap(fake_app, fake_sz);
+
+    /* 8.6 SD ASTRA/cfg/make_wbi 受控单次布防（同固件版本防重擦写 nflasha5） */
+    char tmp_dir[] = "/tmp/astra_wbi_ut_XXXXXX";
+    TEST_ASSERT(mkdtemp(tmp_dir) != NULL);
+    char cfg_dir[256], flag_f[288], arm_f[288], done_f[288];
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/ASTRA", tmp_dir);
+    TEST_ASSERT(mkdir(cfg_dir, 0755) == 0);
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/ASTRA/cfg", tmp_dir);
+    TEST_ASSERT(mkdir(cfg_dir, 0755) == 0);
+    snprintf(flag_f, sizeof(flag_f), "%s/ASTRA/cfg/make_wbi", tmp_dir);
+    snprintf(arm_f,  sizeof(arm_f),  "%s/make_wbi", tmp_dir);
+    snprintf(done_f, sizeof(done_f), "%s/make_wbi.done", tmp_dir);
+
+    /* 无标志时不布防 */
+    TEST_ASSERT(g4astra_arm_make_wbi_from_sd_once(tmp_dir, "v1_20261224", arm_f, done_f) == 0);
+    TEST_ASSERT(access(arm_f, F_OK) != 0);
+
+    /* 写入 SD 标志后首次布防成功 */
+    TEST_ASSERT(g4astra_write_atomic_buf(flag_f, "once\n", 5u) == 0);
+    TEST_ASSERT(g4astra_arm_make_wbi_from_sd_once(tmp_dir, "v1_20261224", arm_f, done_f) == 1);
+    TEST_ASSERT(access(arm_f, F_OK) == 0 && access(done_f, F_OK) == 0);
+
+    /* 模拟关机消费并删除 make_wbi 后下次开机（用户未删 SD 卡标志）：必须拒绝重复布防 */
+    TEST_ASSERT(unlink(arm_f) == 0);
+    TEST_ASSERT(g4astra_arm_make_wbi_from_sd_once(tmp_dir, "v1_20261224", arm_f, done_f) == 0);
+    TEST_ASSERT(access(arm_f, F_OK) != 0);
+
+    /* 升级新固件版本后允许重新布防一次 */
+    TEST_ASSERT(g4astra_arm_make_wbi_from_sd_once(tmp_dir, "v2_20261225", arm_f, done_f) == 1);
+    TEST_ASSERT(access(arm_f, F_OK) == 0);
+
+    (void)unlink(flag_f);
+    (void)unlink(arm_f);
+    (void)unlink(done_f);
+    (void)rmdir(cfg_dir);
+    snprintf(cfg_dir, sizeof(cfg_dir), "%s/ASTRA", tmp_dir);
+    (void)rmdir(cfg_dir);
+    (void)rmdir(tmp_dir);
+    printf("[PASS 8] 首次冷启动 1ms 伪 MEDIA_OUT 拦截、GetFreeSpace('_') 兜底与 SD make_wbi 单次布防测试通过\n");
+}
+
 int main(void)
 {
     printf("==== ZV-E10 Astra Warm-Boot / WBI Resume Unit Test Suite ====\n");
@@ -647,6 +906,9 @@ int main(void)
     test_bug3_audio_020e_stub_and_0103_circuit_breaker();
     test_bug4_tmp_astra_sd_and_exfat_pf2_sync();
     test_bug5_post_wake_unmount_self_healing();
-    printf("==== ALL 5 WARM-BOOT REGRESSION TESTS PASSED ====\n");
+    test_bug6_s1_stuck_hold_reconciliation();
+    test_bug7_ui60_msectimdf_mouse_syms_and_touch_prep();
+    test_bug8_coldboot_spurious_media_out_and_sd_make_wbi();
+    printf("==== ALL 8 WARM-BOOT & REAL-DEVICE REGRESSION TESTS PASSED ====\n");
     return 0;
 }

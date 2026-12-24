@@ -3606,25 +3606,32 @@ static void *astra_thread(void *unused)
         }
 
         /* 提前在主线程中缓存 WidgetSystem 符号，避免辅助线程频繁调用 dlopen/dlsym 争抢锁 */
+        void *ws_press = NULL, *ws_move = NULL, *ws_rel = NULL;
         g_pGetWS = (void *(*)(void))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceFU");
         if (!g_pGetWS) g_pGetWS = (void *(*)(void))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceEv");
         g_pUpdateCurTime = (void (*)(void *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem17updateCurrentTimeEv");
         g_pProcessEvent  = (void (*)(void *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem12processEventEv");
         g_pUpdateFrame   = (void (*)(void *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem11updateFrameEv");
         g_pNotifyDraw    = (void (*)(void *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem10notifyDrawEv");
-        g_pPress         = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimeE");
-        g_pMove          = (void (*)(void *, uint8_t, int16_t, int16_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimeE");
-        g_pRel           = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimeE");
+        (void)g4ui60_resolve_ws_mouse_syms((g4ui60_sym_lookup_fn_t)dlsym, hOb5, &ws_press, &ws_move, &ws_rel);
+        g_pPress         = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))ws_press;
+        g_pMove          = (void (*)(void *, uint8_t, int16_t, int16_t, const uint64_t *))ws_move;
+        g_pRel           = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))ws_rel;
         __sync_synchronize();
         g_ws_syms_ready = 1;
-        logf_("SYM_CACHE: WidgetSystem 符号已缓存 (GetWS=%p Update=%p Notify=%p Press=%p)",
-              (void *)g_pGetWS, (void *)g_pUpdateFrame, (void *)g_pNotifyDraw, (void *)g_pPress);
+        logf_("SYM_CACHE: WidgetSystem 符号已缓存 (GetWS=%p Update=%p Notify=%p Press=%p Move=%p Rel=%p)",
+              (void *)g_pGetWS, (void *)g_pUpdateFrame, (void *)g_pNotifyDraw,
+              (void *)g_pPress, (void *)g_pMove, (void *)g_pRel);
 #else
+        void *ws_press = NULL, *ws_move = NULL, *ws_rel = NULL;
         g_pGetWS = (void *(*)(void))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceFU");
         if (!g_pGetWS) g_pGetWS = (void *(*)(void))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem15sys_getInstanceEv");
-        g_pPress = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem14postMousePressEhhNS_4core8MsecTimeE");
-        g_pMove  = (void (*)(void *, uint8_t, int16_t, int16_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem13postMouseMoveEhssNS_4core8MsecTimeE");
-        g_pRel   = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))dlsym(hOb5, "_ZN2ux6wgtsys12WidgetSystem16postMouseReleaseEhhNS_4core8MsecTimeE");
+        int mouse_ok = g4ui60_resolve_ws_mouse_syms((g4ui60_sym_lookup_fn_t)dlsym, hOb5, &ws_press, &ws_move, &ws_rel);
+        g_pPress = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))ws_press;
+        g_pMove  = (void (*)(void *, uint8_t, int16_t, int16_t, const uint64_t *))ws_move;
+        g_pRel   = (void (*)(void *, uint8_t, uint8_t, const uint64_t *))ws_rel;
+        logf_("REAL_OB5_WS_SYMS: GetWS=%p Press=%p Move=%p Rel=%p (%d/3)",
+              (void *)g_pGetWS, (void *)g_pPress, (void *)g_pMove, (void *)g_pRel, mouse_ok);
         Dl_info ob5_info = {0};
         if (g_pGetWS && dladdr((void *)g_pGetWS, &ob5_info) && ob5_info.dli_fbase) {
             uintptr_t ob5_base = (uintptr_t)ob5_info.dli_fbase;
@@ -5111,7 +5118,15 @@ static int g5_hook_im_write_power_state(int is_warm)
         uint32_t frames = __atomic_load_n(&g_draw_fb_cnt, __ATOMIC_ACQUIRE);
 #endif
         uint32_t ui_ok = __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_ACQUIRE);
-        if (g_astra_running != 0 && (frames >= 100u || (frames >= 10u && ui_ok != 0u))) {
+        int in_threads_clean = 1;
+#if defined(ZVE10_REAL_DEVICE) && !defined(ZVE10_USB_SANDBOX)
+        int in_main_cnt = real_count_threads_with_prefix("I-InputMain");
+        if (in_main_cnt > 1) {
+            in_threads_clean = 0;
+        }
+#endif
+        if (g_astra_running != 0 && in_threads_clean != 0 &&
+            (frames >= 100u || (frames >= 10u && ui_ok != 0u))) {
             /* 先删除一次性触发文件防止死循环擦写 nflasha5，并确保 FAILCNT 真正归零避免冻结脏计数 */
             (void)unlink(MAKE_WBI_PATH);
             if (g4sched_clear_fail_v2_if_healthy(100u)) {

@@ -1170,6 +1170,41 @@ static void g4media_inject_media_in_if_ready(uint32_t media_id)
     cb_fn(0, ev);
 }
 
+/**
+ * @brief 过滤冷启动 StartInOut 1~2ms 竞态及休眠唤醒 StartTemp 产生的伪拔卡 MEDIA_OUT (cb=2, logical=1, st=0)
+ *
+ * 严格直查底层 0x11002 GetInOutStatus 物理卡槽微动开关 (inserted)，不查 PrFILE2 挂载盘符缓存：
+ *  - inserted == 1（物理 SD 卡仍在槽内）且非机内格式化/非关机：吞掉伪 MEDIA_OUT，返回 1；
+ *  - inserted == 0（用户真拔卡）：立即将 Slot1 置离线并原样放行 MEDIA_OUT，返回 0。
+ */
+static inline int g4media_should_swallow_spurious_media_out(uint32_t logical_slot,
+                                                            int32_t status,
+                                                            int is_poweroff)
+{
+    if (logical_slot != 1u || status != 0 || is_poweroff != 0) {
+        return 0;
+    }
+    uint32_t mpr_op = 0u;
+    g4media_mpr_inflight_snapshot(&mpr_op, NULL, NULL);
+    if (mpr_op == 13u) {
+        return 0; /* 机内格式化期间严禁拦截原厂卸载事件 */
+    }
+    uint32_t s1_id = g4media_get_slot1_media_id();
+    uint8_t inserted = 0u;
+    uint16_t dev_id = 0u;
+    int qrc = g4media_query_inout_status_g4(s1_id, &inserted, &dev_id);
+    if (qrc != 0) {
+        return 0;
+    }
+    if (inserted != 0u) {
+        logf_("G4_MEDIA: 拦截伪拔卡 MEDIA_OUT(logical=%u, st=0): GetInOutStatus(0x11002, id=0x%x) 确认物理卡仍在槽内 (inserted=1, dev_id=0x%04x)",
+              logical_slot, s1_id, (unsigned)dev_id);
+        return 1;
+    }
+    g4media_slot1_offline(s1_id);
+    return 0;
+}
+
 /* ========================================================================= */
 /* 6. Hook 函数实现                                                           */
 /* ========================================================================= */
@@ -1682,11 +1717,11 @@ static inline int g4media_try_recover_unmounted_slot1(uint64_t now_ms)
     if (!g4media_probe_phys_card_present_in_g4(s1_id, dev_name, sizeof(dev_name), &drv)) {
         return 0; /* 物理卡已拔出，保持离线 */
     }
-    if (drv != 0u) {
-        return 0; /* PrFILE2 已重新挂载，无需重复投递 */
+    if (drv != 0u && (__atomic_load_n(&g4media_injected_mask, __ATOMIC_ACQUIRE) & 1u) != 0u) {
+        return 0; /* PrFILE2 与五代 MEDIA_IN 状态均已在线，无需重复投递 */
     }
-    logf_("G4_MEDIA: 唤醒/异常卸载后物理 SD 卡仍在位 (id=0x%x, dev='%s', drv=0x00)，补发 MEDIA_IN 自愈恢复 A:",
-          s1_id, dev_name);
+    logf_("G4_MEDIA: 唤醒/异常卸载后物理 SD 卡仍在位 (id=0x%x, dev='%s', drv=0x%02x)，补发 MEDIA_IN 自愈恢复 A:",
+          s1_id, dev_name, (unsigned)drv);
     g4media_inject_media_in_if_ready(s1_id);
     return 1;
 }
@@ -2200,6 +2235,16 @@ static int g4media_wrap_mpr_set_issue_event(uint32_t evt_id, const void *param, 
         logf_("G4_MEDIA_MPR: SetIssueEvent(0x1002 LoadFinished): r04=0x%x ev_err=0x%x slot=%u err_flag=%u rep_dcf=%u rep_m4=%u",
               g4media_rd32(ep + 0x04u), g4media_rd32(ep + 0x08u), g4media_rd32(ep + 0x0cu),
               (unsigned)ep[0x10u], (unsigned)ep[0x11u], (unsigned)ep[0x12u]);
+    } else if (evt_id == 0x1003u) {
+        uint32_t mpr_op = 0u;
+        g4media_mpr_inflight_snapshot(&mpr_op, NULL, NULL);
+        logf_("G4_MEDIA_MPR: SetIssueEvent(0x1003 UnloadFinished): param=%p size=0x%x mpr_op=%u",
+              param, size, mpr_op);
+        if (mpr_op != 13u) {
+            (void)__sync_fetch_and_and(&g4media_injected_mask, ~1u);
+            g4media_request_slot1_recheck();
+            g4media_arm_post_wake_unmount_recovery(1u, g4media_mpr_mono_ms());
+        }
     } else if (evt_id == 0x1004u) {
         const uint8_t *ep = (const uint8_t *)param;
         if (ep != NULL && size >= 0x10u) {

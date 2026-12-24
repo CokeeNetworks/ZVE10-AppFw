@@ -1688,6 +1688,62 @@ static inline int g4astra_cfg_persist_key_to_internal(const char *key, int val)
     return rc;
 }
 
+/* 从只读 SD 同步根检测受控一次性 ASTRA/cfg/make_wbi 标志：
+ * 以 "<build_stamp>:<token>" 记录至 done_stamp_path，防止用户未删 SD 标志导致每次关机重复写 nflasha5 */
+static inline int g4astra_arm_make_wbi_from_sd_once(const char *sd_root,
+                                                    const char *build_stamp,
+                                                    const char *make_wbi_path,
+                                                    const char *done_stamp_path)
+{
+    if (!sd_root || !make_wbi_path || !done_stamp_path) {
+        return 0;
+    }
+    char flag_path[320];
+    if (snprintf(flag_path, sizeof(flag_path), "%s/ASTRA/cfg/make_wbi", sd_root) >= (int)sizeof(flag_path)) {
+        return 0;
+    }
+    int fd = open(flag_path, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    char raw_tok[64];
+    memset(raw_tok, 0, sizeof(raw_tok));
+    ssize_t rn = read(fd, raw_tok, sizeof(raw_tok) - 1u);
+    close(fd);
+    if (rn > 0) {
+        raw_tok[rn] = '\0';
+    }
+    char *tok = g4astra_trim_inplace(raw_tok);
+    if (tok[0] == '\0') {
+        tok = (char *)"1";
+    }
+    char stamp[160];
+    int sn = snprintf(stamp, sizeof(stamp), "%s:%s\n",
+                      (build_stamp && build_stamp[0]) ? build_stamp : "astra", tok);
+    if (sn <= 0 || sn >= (int)sizeof(stamp)) {
+        return 0;
+    }
+    int dfd = open(done_stamp_path, O_RDONLY);
+    if (dfd >= 0) {
+        char prev[160];
+        memset(prev, 0, sizeof(prev));
+        ssize_t pn = read(dfd, prev, sizeof(prev) - 1u);
+        close(dfd);
+        if (pn == (ssize_t)sn && memcmp(prev, stamp, (size_t)sn) == 0) {
+            logf_("ASTRA_MAKE_WBI: SD 标志已在本版本消费过 (%s)，跳过重复布防防循环触发",
+                  done_stamp_path);
+            return 0;
+        }
+    }
+    if (g4astra_write_atomic_buf(done_stamp_path, stamp, (size_t)sn) != 0 ||
+        g4astra_write_atomic_buf(make_wbi_path, stamp, (size_t)sn) != 0) {
+        (void)unlink(make_wbi_path);
+        return -1;
+    }
+    logf_("ASTRA_MAKE_WBI: 检测到 SD 受控标志 %s，已一次性布防 %s", flag_path, make_wbi_path);
+    return 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

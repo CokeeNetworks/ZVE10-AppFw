@@ -9055,7 +9055,41 @@ int main(void)
     }
     printf("[PASS 76] exclusion_manager ISO 排他钳位解除与边界回归测试通过\n");
 
+    /* 77. 4e2b412 真机回归：首次冷启动伪 MEDIA_OUT 拦截、S1 松开对账与 libOb5 MsecTimdf 符号解析 */
+    {
+        g4pwr_reset_wake_orient_for_test();
+        g4pwr_note_appfw_s1_state(1, 500ULL);
+        TEST_ASSERT(g4pwr_should_reconcile_stuck_s1(900ULL, 800ULL, 1) == 0);
+        TEST_ASSERT(g4pwr_should_reconcile_stuck_s1(1400ULL, 800ULL, 0) == 0);
+        TEST_ASSERT(g4pwr_should_reconcile_stuck_s1(1400ULL, 800ULL, 1) == 1);
+        TEST_ASSERT(g4pwr_is_s1_marked_down() == 0);
+
+        void *mp = NULL, *mm = NULL, *mr = NULL;
+        TEST_ASSERT(g4ui60_resolve_ws_mouse_syms(NULL, NULL, &mp, &mm, &mr) == 0);
+
+        g4media_query_inout_fn_t old_q = g4media_custom_query_inout;
+        uint32_t old_s1 = g4media_slot1_media_id;
+        int old_ins = g_mock_sd_inserted;
+        uint16_t old_dev = g_mock_real_dev_id;
+        g4media_slot1_media_id = 0x1000u;
+        g_mock_sd_inserted = 1;
+        g_mock_real_dev_id = 0xd100u;
+        g4media_custom_query_inout = mock_query_inout_g4;
+        g4media_mpr_inflight_reset_for_test();
+        TEST_ASSERT(g4media_should_swallow_spurious_media_out(1u, 0, 0) == 1);
+        TEST_ASSERT(g4media_should_swallow_spurious_media_out(1u, 1, 0) == 0);
+        TEST_ASSERT(g4media_should_swallow_spurious_media_out(2u, 0, 0) == 0);
+        TEST_ASSERT(g4media_should_swallow_spurious_media_out(1u, 0, 1) == 0);
+        g_mock_sd_inserted = 0;
+        TEST_ASSERT(g4media_should_swallow_spurious_media_out(1u, 0, 0) == 0);
+        g_mock_sd_inserted = old_ins;
+        g_mock_real_dev_id = old_dev;
+        g4media_slot1_media_id = old_s1;
+        g4media_custom_query_inout = old_q;
+    }
+    printf("[PASS 77] 首次冷启动伪 MEDIA_OUT 拦截与 S1 对账守卫回归测试通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 76 项单元测试全部通过！===\n");
+    printf("=== 全部 77 项单元测试全部通过！===\n");
     return 0;
 }

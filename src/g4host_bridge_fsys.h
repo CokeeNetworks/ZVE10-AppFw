@@ -493,6 +493,15 @@ static int g4media_c_fsys_get_device_info(const char *dev_name, void *out_g5)
 
 static int g4media_c_fsys_get_free_space(uint8_t drv_letter, void *out_g5)
 {
+    uint8_t req_drv = drv_letter;
+    if (drv_letter == (uint8_t)'_' || drv_letter == 0u) {
+        (void)g4media_try_recover_unmounted_slot1(g4media_mpr_mono_ms());
+        uint8_t real_drv = 0u;
+        if (g4media_probe_real_sd(g4media_get_slot1_media_id(), NULL, 0u, &real_drv) &&
+            real_drv >= (uint8_t)'A' && real_drv <= (uint8_t)'Z') {
+            drv_letter = real_drv;
+        }
+    }
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
     if (!api->get_free_space) {
         if (out_g5) memset(out_g5, 0, G4MEDIA_FSYS_G5_FREE_SPACE_SIZE);
@@ -508,9 +517,11 @@ static int g4media_c_fsys_get_free_space(uint8_t drv_letter, void *out_g5)
         memset(out_g5, 0, G4MEDIA_FSYS_G5_FREE_SPACE_SIZE);
     }
 
-    if (g4media_cfys_take_log_slot(rc != 0)) {
+    if (g4media_cfys_take_log_slot(rc != 0 || req_drv != drv_letter)) {
         const uint8_t *g5 = (const uint8_t *)out_g5;
-        logf_("G4_MEDIA_CFYS: GetFreeSpace(drv='%c'/0x%02x) -> rc=0x%x total=%u free=%u spc=%u bps=%u",
+        logf_("G4_MEDIA_CFYS: GetFreeSpace(drv='%c'/0x%02x eff='%c'/0x%02x) -> rc=0x%x total=%u free=%u spc=%u bps=%u",
+              (req_drv >= 0x20u && req_drv < 0x7fu) ? (int)req_drv : '.',
+              (unsigned)req_drv,
               (drv_letter >= 0x20u && drv_letter < 0x7fu) ? (int)drv_letter : '.',
               (unsigned)drv_letter, (unsigned)rc,
               g5 ? g4media_rd32(g5 + 0x00u) : 0u,

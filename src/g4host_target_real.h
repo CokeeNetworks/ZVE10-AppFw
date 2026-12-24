@@ -24,6 +24,7 @@ typedef int (*real_wait_thread_exit_fn_t)(uint32_t th_handle);
 typedef int (*real_osal_rcv_msg_tmo_fn_t)(uint32_t qid, void **out_msg, int32_t tmo);
 typedef int (*real_osal_snd_msg_fn_t)(uint32_t qid, void *msg);
 typedef int (*real_osal_free_msg_fn_t)(uint32_t qid, void *msg);
+typedef int (*real_osal_unreg_cb_fn_t)(uint32_t qid, uint32_t cb_handle);
 typedef int (*g4_send_sentinel_fn_t)(void *self, uint32_t qid, const void *buf,
                                      uint32_t len, uint32_t flags, uint32_t sender_qid);
 
@@ -154,6 +155,76 @@ static void g4_stop_one_input_thread(uintptr_t g4base, void *obj, uint32_t handl
     }
 }
 
+static void g4_unreg_g4_input_uipc_callbacks(uintptr_t g4base, void *pIn)
+{
+    if (!g4base || (uintptr_t)pIn <= 0x10000u) return;
+    real_osal_unreg_cb_fn_t pUnreg = (real_osal_unreg_cb_fn_t)dlsym(RTLD_DEFAULT, "osal_unreg_msg_queue_cb");
+    if (pUnreg) {
+        static const struct {
+            uint32_t qid;
+            uint32_t off;
+        } cbs[3] = {
+            { 0x007a0027u, 0x214u },
+            { 0x007a0029u, 0x218u },
+            { 0x007a0028u, 0x21cu },
+        };
+        for (unsigned i = 0u; i < 3u; i++) {
+            volatile uint32_t *p_h = (volatile uint32_t *)((uintptr_t)pIn + cbs[i].off);
+            uint32_t h = *p_h;
+            if (h != 0u) {
+                int urc = pUnreg(cbs[i].qid, h);
+                *p_h = 0u;
+                logf_("G4_INPUT_RETIRE: 注销 Gen4 InfraInput UIPC 回调 qid=0x%08x handle=0x%x -> rc=%d",
+                      cbs[i].qid, h, urc);
+            }
+        }
+    }
+    /* 对齐 ~InfraInput(0x8c1b66 -> 0x8c166c) 释放 0x007a018c 同步队列回调 */
+    static const uint8_t sig_unreg_7a018c[4] = { 0x90u, 0xb5u, 0x85u, 0xb0u };
+    uintptr_t fn_unreg_8c = g4base + 0x008c166cu;
+    if (memcmp((const void *)fn_unreg_8c, sig_unreg_7a018c, sizeof(sig_unreg_7a018c)) == 0) {
+        ((void (*)(void))(fn_unreg_8c | 1u))();
+        logf_("G4_INPUT_RETIRE: 已调用 libObj+0x8c166c 释放 0x007a018c 同步回调");
+    }
+}
+
+static void g4_stop_flag_input_thread(void *obj, uint32_t handle_off, uint32_t flag_off,
+                                      const char *comm_prefix, const char *tag)
+{
+    if ((uintptr_t)obj <= 0x10000u) return;
+    volatile uint32_t *p_th = (volatile uint32_t *)((uintptr_t)obj + handle_off);
+    uint32_t th_handle = *p_th;
+    *(volatile uint8_t *)((uintptr_t)obj + flag_off) = 0u;
+    __sync_synchronize();
+    if (th_handle == 0u) return;
+
+    int before_cnt = real_count_threads_with_prefix(comm_prefix);
+    if (before_cnt <= 0) {
+        return;
+    }
+    int retired = 0;
+    int after_cnt = before_cnt;
+    uint64_t t0 = g5_msec_now();
+    for (int i = 0; i < 10; i++) {
+        usleep(10000);
+        after_cnt = real_count_threads_with_prefix(comm_prefix);
+        if (after_cnt >= 0 && after_cnt < before_cnt) {
+            retired = 1;
+            break;
+        }
+    }
+    if (retired) {
+        real_wait_thread_exit_fn_t pWaitExit = (real_wait_thread_exit_fn_t)dlsym(RTLD_DEFAULT, "osal_wait_thread_exit");
+        int wrc = pWaitExit ? pWaitExit(th_handle) : -1;
+        *p_th = 0u;
+        logf_("G4_INPUT_RETIRE: %s 已优雅退役 (%s %d->%d, wait_rc=%d, %llu ms)",
+              tag, comm_prefix, before_cnt, after_cnt, wrc, (unsigned long long)(g5_msec_now() - t0));
+    } else {
+        logf_("G4_INPUT_RETIRE: %s 已置停机标志 (+0x%x=0, %s=%d)，跳过阻塞等待",
+              tag, flag_off, comm_prefix, after_cnt);
+    }
+}
+
 static void g4_retire_duplicate_input_threads(uintptr_t g4base)
 {
     if (!g4base) return;
@@ -172,8 +243,12 @@ static void g4_retire_duplicate_input_threads(uintptr_t g4base)
         g4_stop_one_input_thread(g4base, pTp, 0x24u, 0x007b0026u, 0x10u, "I-TpRecv", "I-TpRecv");
     }
     if ((uintptr_t)pIn > 0x10000u) {
+        /* 对齐 ~InfraInput(0x008c1b1c): 先卸 UIPC 回调与 Repeat/ILog 线程，再用真实内核线程名前缀 "I-InputMain" 退役 0x007a804c */
+        g4_unreg_g4_input_uipc_callbacks(g4base, pIn);
+        g4_stop_flag_input_thread(pIn, 0x60u, 0x64u, "I-InputILog", "I-InputILog");
+        g4_stop_flag_input_thread(pIn, 0x48u, 0x4cu, "I-InputRepeat", "I-InputRepeat");
         g4_stop_one_input_thread(g4base, pIn, 0x2cu, 0x007a0020u, 0x10u, "I-InputRecv", "I-InputRecv");
-        g4_stop_one_input_thread(g4base, pIn, 0x78u, 0x007a804cu, 0x18u, "I-InputRecv", "I-InputRecv2");
+        g4_stop_one_input_thread(g4base, pIn, 0x78u, 0x007a804cu, 0x18u, "I-InputMain", "I-InputMain");
     }
 
     real_osal_rcv_msg_tmo_fn_t pRcvTmo  = (real_osal_rcv_msg_tmo_fn_t)dlsym(RTLD_DEFAULT, "osal_rcv_msg_tmo");
@@ -186,7 +261,7 @@ static void g4_retire_duplicate_input_threads(uintptr_t g4base)
         { 0x007b002bu, "final-TpMain" },
         { 0x007b0026u, "final-TpRecv" },
         { 0x007a0020u, "final-InputRecv" },
-        { 0x007a804cu, "final-InputRecv2" },
+        { 0x007a804cu, "final-InputMain" },
     };
     for (unsigned i = 0; i < 4; i++) {
         real_drain_sentinel_queue(qs[i].qid, pRcvTmo, pFreeMsg, pSndMsg, qs[i].name);
@@ -397,9 +472,14 @@ static void g4_handoff_real_device(void)
 static void * volatile g_real_g5_in_obj = NULL;
 static volatile int    g_poweroff_pending_before_main = 0;
 static volatile int    g_boot_power_sw_checked = 0;
+static int             g_real_g5_diag_cb_id = -1;
 #ifndef ZVE10_USB_SANDBOX
 static int g5_inject_raw_infra_event(uint32_t raw_code, int32_t status, uint32_t prev_status);
 static void g5_trigger_poweroff_bridge(uint32_t prev_st, const char *reason);
+#endif
+
+#ifndef ZVE10_USB_SANDBOX
+static void g5_real_poll_s1_and_power_switch(uint32_t frame_done);
 #endif
 
 static void real_ob5_draw_framebuffer(void *ge)
@@ -414,7 +494,7 @@ static void real_ob5_draw_framebuffer(void *ge)
     uint32_t done = __sync_add_and_fetch(&g_real_drawfb_done_cnt, 1u);
     if (__atomic_load_n(&g4ui60_enabled, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&g4ui60_ws_step_applied, __ATOMIC_ACQUIRE) &&
-        g_ws_syms_ready && g_pGetWS) {
+        g_pGetWS != NULL) {
         void *ws = g_pGetWS();
         if (ws != NULL) {
             (void)g4ui60_apply_ws_frame_step(ws, 1);
@@ -428,28 +508,31 @@ static void real_ob5_draw_framebuffer(void *ge)
             g5_trigger_poweroff_bridge(0u, "deferred_boot_01d2");
         } else if (__atomic_exchange_n(&g_boot_power_sw_checked, 1, __ATOMIC_ACQ_REL) == 0 &&
                    g4pwr_get_ev_status != NULL && g_real_g5_in_obj != NULL) {
+            int ev_cb_id = (g_real_g5_diag_cb_id >= 0) ? g_real_g5_diag_cb_id : 0;
             uint8_t off_buf[64], on_buf[64];
             memset(off_buf, 0, sizeof(off_buf));
             memset(on_buf, 0, sizeof(on_buf));
-            int off_rc = g4pwr_get_ev_status(g_real_g5_in_obj, 0, 0x01d2, off_buf);
-            int on_rc  = g4pwr_get_ev_status(g_real_g5_in_obj, 0, 0x01d1, on_buf);
+            int off_rc = g4pwr_get_ev_status(g_real_g5_in_obj, ev_cb_id, 0x01d2, off_buf);
+            int on_rc  = g4pwr_get_ev_status(g_real_g5_in_obj, ev_cb_id, 0x01d1, on_buf);
             /* Capture initial hinge state without duplicating native rotation events. */
             if (g4astra_cfg_get_wake_orient_fix() && !g4astra_is_safe_mode()) {
                 for (int code = G4INPUT_RAW_PANEL_FLIP_V; code <= (int)G4INPUT_RAW_PANEL_POS_SIDEWAY; ++code) {
                     union { g4pwr_infra_ev_layout_t ev; uint8_t buf[64]; } panel = {0};
-                    int rc = g4pwr_get_ev_status(g_real_g5_in_obj, 0, code, panel.buf);
+                    int rc = g4pwr_get_ev_status(g_real_g5_in_obj, ev_cb_id, code, panel.buf);
                     logf_("G5_BOOT_PANEL: code=%x rc=%d reported=%x status=%d prev=%u",
                           (unsigned)code, rc, panel.ev.event_code, panel.ev.status, panel.ev.prev_status);
                 }
             }
             const g4pwr_infra_ev_layout_t *off_ev = (const g4pwr_infra_ev_layout_t *)off_buf;
             const g4pwr_infra_ev_layout_t *on_ev  = (const g4pwr_infra_ev_layout_t *)on_buf;
-            logf_("G5_BOOT_PWR_SW_CHECK: off_rc=%d off_st=%d on_rc=%d on_st=%d",
-                  off_rc, (int)off_ev->status, on_rc, (int)on_ev->status);
+            logf_("G5_BOOT_PWR_SW_CHECK: cb=%d off_rc=%d off_st=%d on_rc=%d on_st=%d",
+                  ev_cb_id, off_rc, (int)off_ev->status, on_rc, (int)on_ev->status);
             if ((off_rc == 0 || off_rc == 1) && off_ev->status == 1 &&
                 (on_rc == 0 || on_rc == 1) && on_ev->status == 0) {
                 g5_trigger_poweroff_bridge(0u, "boot_switch_already_off");
             }
+        } else {
+            g5_real_poll_s1_and_power_switch(done);
         }
     }
     g4pwr_poll_wake_orient_tick(done, g4ui60_get_cur_scr(), g5_msec_now(),
@@ -626,7 +709,6 @@ static int g5_send_internal_event(uint32_t event_id);
 static g5_infra_set_cb_fn_t          g_orig_g5_in_set_cb = NULL;
 static g5_infra_set_keylist_fn_t     g_orig_g5_in_set_keylist = NULL;
 static g5_infra_set_keylist_all_fn_t g_g5_in_set_keylist_all = NULL;
-static int                           g_real_g5_diag_cb_id = -1;
 static volatile uint32_t             g_g5_in_raw_cnt = 0;
 
 #define G5_APPFW_IN_MAX_SLOTS 8
@@ -710,19 +792,96 @@ static __attribute__((unused)) void g4real_wake_refresh_cb(void)
     (void)g5_send_internal_event(0x5a564551u);
 }
 
+#ifndef ZVE10_USB_SANDBOX
+static int g5_real_query_diag_ev_level(uint32_t ev_code, int32_t *out_status)
+{
+    if (out_status) *out_status = -1;
+    if (!g4pwr_get_ev_status || !g_real_g5_in_obj || g_real_g5_diag_cb_id < 0) {
+        return -1;
+    }
+    union { g4pwr_infra_ev_layout_t ev; uint8_t buf[64]; } u = {0};
+    int rc = g4pwr_get_ev_status(g_real_g5_in_obj, g_real_g5_diag_cb_id, (int)ev_code, u.buf);
+    if ((rc == 0 || rc == 1) && u.ev.event_code == ev_code && (uint32_t)u.ev.status < 0x7ffffff0u) {
+        if (out_status) *out_status = u.ev.status;
+        return 0;
+    }
+    return -1;
+}
+
+static void g5_real_try_reconcile_s1_release(uint64_t now_ms, uint64_t min_hold_ms, const char *why)
+{
+    if (!g4pwr_is_s1_marked_down()) {
+        return;
+    }
+    int32_t hw_st = -1;
+    if (g5_real_query_diag_ev_level(0x01f1u, &hw_st) != 0) {
+        return;
+    }
+    if (g4pwr_should_reconcile_stuck_s1(now_ms, min_hold_ms, (hw_st == 0) ? 1 : 0)) {
+        int irc = g5_inject_raw_infra_event(0x01f1u, 0, 1u);
+        logf_("G5_S1_RECONCILE [%s]: 物理 S1 已松开(hw_st=0)但逻辑态悬空，自动补发 0x01f1 st=0 -> rc=%d",
+              why ? why : "?", irc);
+    }
+}
+
+static void g5_real_poll_s1_and_power_switch(uint32_t frame_done)
+{
+    uint64_t now_ms = g5_msec_now();
+    if ((frame_done % 30u) == 0u && g4pwr_is_s1_marked_down()) {
+        g5_real_try_reconcile_s1_release(now_ms, 800ULL, "frame_tick");
+    }
+    if ((frame_done % 60u) == 0u &&
+        !g4pwr_is_poweroff_active_at(now_ms)) {
+        static volatile uint32_t s_off_hits = 0u;
+        int32_t off_st = -1, on_st = -1;
+        if (g5_real_query_diag_ev_level(0x01d2u, &off_st) == 0 &&
+            g5_real_query_diag_ev_level(0x01d1u, &on_st) == 0 &&
+            off_st == 1 && on_st == 0) {
+            if (__sync_add_and_fetch(&s_off_hits, 1u) >= 2u) {
+                __atomic_store_n(&s_off_hits, 0u, __ATOMIC_RELEASE);
+                g5_trigger_poweroff_bridge(1u, "poll_01d2");
+            }
+        } else {
+            __atomic_store_n(&s_off_hits, 0u, __ATOMIC_RELEASE);
+        }
+    }
+}
+#endif
+
 static void g5_appfw_in_dispatch(unsigned slot, int ch, void *ev_ptr)
 {
+    g5_in_user_cb_t orig = (slot < G5_APPFW_IN_MAX_SLOTS) ? g_g5_appfw_in_orig_cbs[slot] : NULL;
     if (ev_ptr) {
         g5_infra_input_ev_t *ev = (g5_infra_input_ev_t *)ev_ptr;
+        uint64_t now_ms = g5_msec_now();
+        uintptr_t orig_va = (uintptr_t)orig & ~(uintptr_t)1u;
+        if (g_appfw_base != 0u && orig_va == (g_appfw_base + G4MEDIA_OFF_INFRA_INPUT_CB)) {
+            if (g4media_should_swallow_spurious_media_out(
+                    ev->event_code, ev->status,
+                    g4pwr_is_poweroff_active_at(now_ms))) {
+                return;
+            }
+        }
         int need_wake = 0;
         int swallow = g4pwr_filter_infra_ev_fields_slot(
             slot, ev->event_code, &ev->status, &ev->prev_status, &ev->ex_info, &ev->repeat,
-            g4ui60_get_cur_scr(), g5_msec_now(), &need_wake);
+            g4ui60_get_cur_scr(), now_ms, &need_wake);
         if (need_wake) {
-            g4pwr_send_upm_wake_20b(ev->event_code, g5_msec_now());
+            g4pwr_send_upm_wake_20b(ev->event_code, now_ms);
         }
         if (swallow != 0) {
             return;
+        }
+        if (g_appfw_base != 0u && orig_va == (g_appfw_base + 0x0054e788u)) {
+            if (ev->event_code == 0x01f1u) {
+                g4pwr_note_appfw_s1_state(ev->status, now_ms);
+            } else if (ev->event_code != 0x00a7u && ev->event_code != 0x18000001u &&
+                       !g5_is_high_freq_dial_code(ev->event_code) &&
+                       g4pwr_is_s1_marked_down()) {
+#ifndef ZVE10_USB_SANDBOX
+                g5_real_try_reconcile_s1_release(now_ms, 250ULL, "peer_input");
+#endif
+            }
         }
         if (ev->event_code == 0x00a7u && ev->status == 1 && !ev->repeat) {
             static volatile uint64_t s_last_s2_note_ms = 0ULL;
@@ -746,7 +905,6 @@ static void g5_appfw_in_dispatch(unsigned slot, int ch, void *ev_ptr)
                   (int)ev->tp_x, (int)ev->tp_y);
         }
     }
-    g5_in_user_cb_t orig = (slot < G5_APPFW_IN_MAX_SLOTS) ? g_g5_appfw_in_orig_cbs[slot] : NULL;
     if (orig) orig(ch, ev_ptr);
 }
 
@@ -1242,6 +1400,7 @@ static int g5_real_stage_sd_cfg_via_prfile2(const char *stage_root)
         { "A:/ASTRA/safe_mode",     "/ASTRA/safe_mode",     64u },
         { "A:/ASTRA/cfg/reset_cfg", "/ASTRA/cfg/reset_cfg", 64u },
         { "A:/ASTRA/reset_cfg",     "/ASTRA/reset_cfg",     64u },
+        { "A:/ASTRA/cfg/make_wbi",  "/ASTRA/cfg/make_wbi",  64u },
     };
 
     int staged_any = 0;
@@ -1345,6 +1504,13 @@ static void g5_real_try_sync_sd_once(const char *stage)
             g4menu_cokee_notify_dirty(0x058bu);
         }
     }
+    if (!g4astra_is_safe_mode()) {
+        (void)g4astra_arm_make_wbi_from_sd_once(
+            sync_root,
+            ASTRA_STR_(ASTRA_GIT_SHA) "_" ASTRA_STR_(ASTRA_BUILD_TIME),
+            MAKE_WBI_PATH,
+            LOG_DIR "/make_wbi.done");
+    }
     g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
     __atomic_store_n(&g4astra_sd_synced, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_real_sd_sync_mu);
@@ -1405,7 +1571,7 @@ static void *real_heartbeat_thread(void *unused)
         if (__atomic_load_n(&g_remote_regist_hooked_cnt, __ATOMIC_ACQUIRE) == 0u) {
             (void)g5_try_hook_remote_regist_board_info(NULL, "REAL_HB");
         }
-        void *ws = (g_ws_syms_ready && g_pGetWS) ? g_pGetWS() : NULL;
+        void *ws = (g_pGetWS != NULL) ? g_pGetWS() : NULL;
         logf_("REAL_HB [+%us]: stage=%s running=%d ws=%p in_ok=%d drawfb=%u/%u grm_chk=%u pres=%u rpc=%u fast_t=%u wait=%u/%u mmap_err=%u",
               points[i].elapsed_s, g_real_handoff_stage, g_astra_running, ws, g_real_in_init_done,
               g_draw_fb_cnt, g_real_drawfb_done_cnt, g_grm_chk_cnt,
