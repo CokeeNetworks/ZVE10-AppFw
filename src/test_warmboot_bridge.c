@@ -69,8 +69,12 @@ static void hook_got_slot(uintptr_t fbase, uintptr_t got_off, void *new_fn, cons
 
 #include "g4host_core_hook.h"
 #include "g4host_bridge_ipc.h"
-#include "g4host_astra_config.h"
 #include "g4host_bridge_media.h"
+#include "g4host_bridge_usb.h"
+#include "g4host_bridge_backup.h"
+#include "g4host_astra_config.h"
+#include "g4host_bridge_net.h"
+#include "g4host_bridge_wireless.h"
 #define G4HOST_TOOL_DECLS
 #include "g4host_bridge_isp.h"
 #include "g4host_bridge_pwrsave.h"
@@ -1037,6 +1041,176 @@ static void test_bug9_native_bis_solidify_and_reusable_wbi1_epoch(void)
     printf("[PASS 9] 五代原生 OFF_BY_BIS 门控/ABI 签名、im.elf::fsck_setting 序言与可重入 WBI1 快照状态机测试通过\n");
 }
 
+/* =========================================================================
+ * 测试 10：多轮 STR ('mem', im_mode=4) 唤醒 VDF EE 防黑屏、关机 BLE 静默、BSA_MgtClose(105->0) 与蓝牙补丁校验
+ * ========================================================================= */
+static uint32_t s_ut10_vdf_seen_path = 0xffu;
+static void mock_ut10_vdf_path(const uint32_t *in_3u32, uint32_t *out_err)
+{
+    (void)in_3u32;
+    volatile uint8_t *p_path = (volatile uint8_t *)(g4pwr_app_base + G4PWR_APPFW_OFF_VDF_PATH_STATE);
+    s_ut10_vdf_seen_path = *p_path;
+    *p_path = 1u;
+    if (out_err) *out_err = 0u;
+}
+static void mock_ut10_panel_out(const uint32_t *p_mode, int *out_err)
+{
+    (void)p_mode;
+    if (out_err) *out_err = 0;
+}
+static uint32_t s_ut10_sync_calls = 0u;
+static int mock_ut10_ble_sync(uint32_t qid, void *msg)
+{
+    (void)qid;
+    s_ut10_sync_calls++;
+    ((uint32_t *)msg)[1] = 0u;
+    return 0;
+}
+static uint32_t s_ut10_wait_calls = 0u;
+static int mock_ut10_async_wait(void *out_resp, uint32_t resp_size, uint32_t waiter_id)
+{
+    (void)out_resp; (void)resp_size; (void)waiter_id;
+    s_ut10_wait_calls++;
+    return 0;
+}
+static int s_ut10_mgt_close_ret = 105;
+static int mock_ut10_bsa_mgt_close(void *p_req)
+{
+    (void)p_req;
+    return s_ut10_mgt_close_ret;
+}
+
+static void test_bug10_str_multicycle_vdf_ee_quiesce_and_bt_fixes(void)
+{
+    /* 10.1 关机期 (in_poff==1) vdf_set_panel_out(mode=2) 与 set_poweroff_active(1) 必须置位 EE 重建防亮背光黑屏 */
+    const size_t fake_sz = 0x08400000u;
+    uint8_t *fake_app = (uint8_t *)mmap(NULL, fake_sz, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_ASSERT(fake_app != MAP_FAILED);
+    uintptr_t saved_app = g4pwr_app_base;
+    g4pwr_vdf_set_path_fn_t saved_vdf = g4pwr_orig_vdf_path;
+    g4pwr_g5_panel_out_fn_t saved_po = g4pwr_orig_panel_out;
+    g4pwr_app_base = (uintptr_t)fake_app;
+    g4pwr_orig_vdf_path = mock_ut10_vdf_path;
+    g4pwr_orig_panel_out = mock_ut10_panel_out;
+
+    for (uint32_t cycle = 1u; cycle <= 5u; ++cycle) {
+        __atomic_store_n(&g4pwr_need_ee_rebuild, 0u, __ATOMIC_RELEASE);
+        fake_app[G4PWR_APPFW_OFF_VDF_PATH_STATE] = 1u;
+        g4pwr_set_poweroff_active(1, 10000ULL * cycle);
+        TEST_ASSERT(__atomic_load_n(&g4pwr_need_ee_rebuild, __ATOMIC_ACQUIRE) == 1u);
+        __atomic_store_n(&g4pwr_need_ee_rebuild, 0u, __ATOMIC_RELEASE);
+        uint32_t mode2 = 2u;
+        int perr = 0;
+        g4pwr_hook_g5_panel_out(&mode2, &perr);
+        TEST_ASSERT(__atomic_load_n(&g4pwr_need_ee_rebuild, __ATOMIC_ACQUIRE) == 1u);
+        g4pwr_set_poweroff_active(0, 10000ULL * cycle + 500ULL);
+        uint32_t req_ee[3] = { 2u, 0u, 0u };
+        uint32_t verr = 0u;
+        s_ut10_vdf_seen_path = 0xffu;
+        g4pwr_hook_vdf_path(req_ee, &verr);
+        TEST_ASSERT(s_ut10_vdf_seen_path == 0u);
+    }
+
+    g4pwr_orig_vdf_path = saved_vdf;
+    g4pwr_orig_panel_out = saved_po;
+    g4pwr_app_base = saved_app;
+    munmap(fake_app, fake_sz);
+
+    /* 10.2 连续 5 轮 STR ('mem', im_mode=4, bootmode="NORM") 唤醒判定：含 epoch=0 初始态与多轮递增去重 */
+    TEST_ASSERT(g4pwr_is_wbi_or_bis_wake(0u, "NORM", 4u) == 1);
+    TEST_ASSERT(g4pwr_is_wbi_or_bis_wake(0u, "NORM", 1u) == 0);
+    volatile uint32_t str_ep = 0u, str_hd = 0u;
+    for (uint32_t cycle = 1u; cycle <= 5u; ++cycle) {
+        str_ep++;
+        int is_bis = 0, first = 0;
+        uint32_t out_ep = 0u;
+        TEST_ASSERT(g4pwr_wbi_wake_decide(&str_ep, &str_hd, "NORM", 4u, &is_bis, &first, &out_ep) == 2);
+        TEST_ASSERT(is_bis == 0 && first == 1 && out_ep == cycle && str_hd == cycle);
+        TEST_ASSERT(g4pwr_wbi_wake_decide(&str_ep, &str_hd, "NORM", 4u, &is_bis, &first, &out_ep) == 2);
+        TEST_ASSERT(is_bis == 0 && first == 0 && out_ep == cycle);
+    }
+
+    /* 10.3 关机期 BLE 0x01a00581 同步风暴静默与 0x01e1e022 5000ms 等待立即短路，唤醒后恢复正常转发 */
+    g4wls_reset_state_for_test();
+    g4wls_async_wait_fn_t saved_wait = g4wls_orig_async_wait;
+    g4wls_orig_async_wait = mock_ut10_async_wait;
+    s_ut10_sync_calls = 0u;
+    s_ut10_wait_calls = 0u;
+    g4wls_set_poweroff_quiesce(1);
+
+    uint32_t ble_msg[8] = { 0x00010005u, 0xffffffffu, 0u, 1u, 0u, 0u, 0u, 0u };
+    TEST_ASSERT(g4wls_process_ble_01a00581(ble_msg, mock_ut10_ble_sync) == 0);
+    TEST_ASSERT(ble_msg[1] == 0u && s_ut10_sync_calls == 0u);
+
+    uint8_t wait_rsp[32];
+    memset(wait_rsp, 0xaa, sizeof(wait_rsp));
+    TEST_ASSERT(g4wls_hook_async_wait(wait_rsp, sizeof(wait_rsp), 0x01e1e022u) == 0);
+    TEST_ASSERT(wait_rsp[0] == 0u && s_ut10_wait_calls == 0u);
+    /* 非 BLE waiter (如 Wi-Fi 0x013exxxx) 不受 BLE 静默影响 */
+    TEST_ASSERT(g4wls_hook_async_wait(wait_rsp, sizeof(wait_rsp), 0x013e0001u) == 0);
+    TEST_ASSERT(s_ut10_wait_calls == 1u);
+
+    g4wls_set_poweroff_quiesce(0);
+    ble_msg[0] = 0x00010005u;
+    ble_msg[1] = 0xffffffffu;
+    ble_msg[3] = 1u;
+    TEST_ASSERT(g4wls_process_ble_01a00581(ble_msg, mock_ut10_ble_sync) == 0);
+    TEST_ASSERT(s_ut10_sync_calls == 1u && ble_msg[1] == 0u);
+    g4wls_orig_async_wait = saved_wait;
+
+    /* 10.4 原厂蓝牙三库签名内存补丁（幂等+防篡改校验）、BSA_MgtClose(105->0) 归一化与 /proc/<pid>/stat 僵尸识别 */
+    uint8_t *bt_buf  = (uint8_t *)calloc(1u, 0x14000u);
+    uint8_t *ble_buf = (uint8_t *)calloc(1u, 0x24000u);
+    uint8_t *btc_buf = (uint8_t *)calloc(1u, 0x14000u);
+    TEST_ASSERT(bt_buf && ble_buf && btc_buf);
+
+    static const uint8_t k_bt_6f30[8]   = { 0x04u, 0xb9u, 0x24u, 0x70u, 0x07u, 0xf1u, 0x0cu, 0x07u };
+    static const uint8_t k_bt_dd3a[8]   = { 0xbau, 0xf1u, 0x00u, 0x0fu, 0x1cu, 0xd1u, 0x2fu, 0x4bu };
+    static const uint8_t k_bt_f2ce[8]   = { 0x7bu, 0x7bu, 0x93u, 0xb1u, 0x01u, 0x20u, 0x31u, 0x46u };
+    static const uint8_t k_ble_229b2[6] = { 0xbcu, 0xb9u, 0x24u, 0x70u, 0x16u, 0xe0u };
+    static const uint8_t k_btc_115f2[12]= {
+        0x7cu, 0x44u, 0x20u, 0x46u, 0xf7u, 0xf7u, 0x4cu, 0xe9u, 0xc4u, 0xf8u, 0xd4u, 0x51u
+    };
+    memcpy(bt_buf + 0x006f30u,  k_bt_6f30,   sizeof(k_bt_6f30));
+    memcpy(bt_buf + 0x00dd3au,  k_bt_dd3a,   sizeof(k_bt_dd3a));
+    memcpy(bt_buf + 0x00f2ceu,  k_bt_f2ce,   sizeof(k_bt_f2ce));
+    memcpy(ble_buf + 0x0229b2u, k_ble_229b2, sizeof(k_ble_229b2));
+    memcpy(btc_buf + 0x0115f2u, k_btc_115f2, sizeof(k_btc_115f2));
+
+    TEST_ASSERT(g4usb_bt_apply_mem_patches(bt_buf, ble_buf, btc_buf, 0) == 0x1fu);
+    /* 二次调用必须 100% 幂等通过 */
+    TEST_ASSERT(g4usb_bt_apply_mem_patches(bt_buf, ble_buf, btc_buf, 0) == 0x1fu);
+    TEST_ASSERT(bt_buf[0x006f32u] == 0x00u && bt_buf[0x006f33u] == 0xbfu);
+    TEST_ASSERT(bt_buf[0x00dd3eu] == 0x00u && bt_buf[0x00dd3fu] == 0xbfu);
+    TEST_ASSERT(bt_buf[0x00f2d0u] == 0x00u && bt_buf[0x00f2d1u] == 0xbfu &&
+                bt_buf[0x00f2d2u] == 0x02u && bt_buf[0x00f2d3u] == 0x20u);
+    TEST_ASSERT(ble_buf[0x0229b4u] == 0x00u && ble_buf[0x0229b5u] == 0xbfu);
+    TEST_ASSERT(btc_buf[0x0115f6u] == 0x00u && btc_buf[0x0115f7u] == 0xbfu &&
+                btc_buf[0x0115f8u] == 0x00u && btc_buf[0x0115f9u] == 0xbfu);
+    /* 签名不匹配时必须安全跳过，绝不覆写 */
+    bt_buf[0x00dd3au] = 0xffu;
+    TEST_ASSERT((g4usb_bt_apply_mem_patches(bt_buf, NULL, NULL, 0) & 0x02u) == 0u);
+    free(bt_buf);
+    free(ble_buf);
+    free(btc_buf);
+
+    g4usb_bsa_mgt_close_fn_t saved_mgt = g4usb_orig_bsa_mgt_close;
+    g4usb_orig_bsa_mgt_close = mock_ut10_bsa_mgt_close;
+    s_ut10_mgt_close_ret = 105; /* BSA_ERROR_SRV_NOT_CONNECTED */
+    uint32_t dummy_req = 0u;
+    TEST_ASSERT(g4usb_hook_bsa_mgt_close(&dummy_req) == 0);
+    s_ut10_mgt_close_ret = 0;
+    TEST_ASSERT(g4usb_hook_bsa_mgt_close(&dummy_req) == 0);
+    g4usb_orig_bsa_mgt_close = saved_mgt;
+
+    TEST_ASSERT(g4usb_bt_parse_proc_stat_is_dead("704 (bsa_server) S 164 704 704 0 -1") == 0);
+    TEST_ASSERT(g4usb_bt_parse_proc_stat_is_dead("704 (bsa_server) Z 164 704 704 0 -1") == 1);
+    TEST_ASSERT(g4usb_bt_parse_proc_stat_is_dead("704 (bsa (srv)) X 164 704 704 0 -1") == 1);
+    TEST_ASSERT(g4usb_bt_parse_proc_stat_is_dead("malformed") == -1);
+    printf("[PASS 10] 多轮 STR('mem') 唤醒防黑屏、关机 BLE 静默、BSA_MgtClose(105->0) 与原厂蓝牙内存补丁测试通过\n");
+}
+
 int main(void)
 {
     printf("==== ZV-E10 Astra Warm-Boot / WBI Resume Unit Test Suite ====\n");
@@ -1049,6 +1223,7 @@ int main(void)
     test_bug7_ui60_msectimdf_mouse_syms_and_touch_prep();
     test_bug8_coldboot_spurious_media_out_and_sd_make_wbi();
     test_bug9_native_bis_solidify_and_reusable_wbi1_epoch();
-    printf("==== ALL 9 WARM-BOOT & REAL-DEVICE REGRESSION TESTS PASSED ====\n");
+    test_bug10_str_multicycle_vdf_ee_quiesce_and_bt_fixes();
+    printf("==== ALL 10 WARM-BOOT & REAL-DEVICE REGRESSION TESTS PASSED ====\n");
     return 0;
 }

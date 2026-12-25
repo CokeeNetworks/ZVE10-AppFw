@@ -17,6 +17,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <signal.h>
+#include <dirent.h>
 #include <errno.h>
 
 #ifndef RTLD_NOLOAD
@@ -743,6 +745,9 @@ static g4usb_action_gadget_fn_t g4usb_orig_actionGStopGadget     = NULL;
 #define G4USB_BTCORE_GOT_BLE_SE_CREATE_SVC 0x00030a48u /* libInfraBluetoothCore.so GOT[BSA_BleSeCreateService] */
 #define G4USB_BTCORE_GOT_BLE_SE_SEND_RSP   0x00030ae4u /* libInfraBluetoothCore.so GOT[BSA_BleSeSendRsp] */
 #define G4USB_BTCORE_GOT_BLE_SE_START_SVC  0x00030bfcu /* libInfraBluetoothCore.so GOT[BSA_BleSeStartService] */
+#define G4USB_BT_GOT_BSA_MGT_CLOSE         0x0001d86cu /* libInfraBluetooth.so GOT[BSA_MgtClose] */
+#define G4USB_BTCORE_GOT_STOP_PROC         0x0002a844u /* libInfraBluetoothCore.so GOT[BTUtils_::CProcess::stopProcess] */
+#define G4USB_BTCORE_GOT_BSA_MGT_CLOSE     0x0002ab5cu /* libInfraBluetoothCore.so GOT[BSA_MgtClose] */
 #define G4USB_BSA_CFG_STRUCT_SZ            0x2d0u
 #define G4USB_BSA_CFG_OFF_MASK             0x000u
 #define G4USB_BSA_CFG_OFF_NAME             0x00du
@@ -769,6 +774,8 @@ typedef int      (*g4usb_ble_se_add_char_fn_t)(void *p_req);
 typedef int      (*g4usb_ble_se_start_svc_fn_t)(void *p_req);
 typedef int      (*g4usb_ble_se_init_fn_t)(void *p_req);
 typedef int      (*g4usb_bt_start_proc_im_fn_t)(void *this_ptr, uint16_t proc_id);
+typedef int      (*g4usb_bt_stop_proc_fn_t)(void *this_ptr, int pid, const char *name);
+typedef int      (*g4usb_bsa_mgt_close_fn_t)(void *p_req);
 typedef void     (*g4usb_ptp_got_hook_cb_t)(uintptr_t mod_base, uintptr_t got_off, void *new_fn, const char *label);
 
 static pthread_mutex_t        g_g4usb_ptp_spoof_mu       = PTHREAD_MUTEX_INITIALIZER;
@@ -786,8 +793,10 @@ static uintptr_t              g_g4usb_ptp_mtp_base        = 0u;
 static uintptr_t              g_g4usb_ptp_ptpctrl_base    = 0u;
 static int                    g_g4usb_ble_adv_hooked      = 0;
 static int                    g_g4usb_ble_btcore_hooked   = 0;
+static int                    g_g4usb_bt_hooked           = 0;
 static uintptr_t              g_g4usb_ble_adv_base        = 0u;
 static uintptr_t              g_g4usb_ble_btcore_base     = 0u;
+static uintptr_t              g_g4usb_bt_base             = 0u;
 static volatile uint32_t      g_g4usb_ptp_spoof_logs     = 0u;
 static volatile uint32_t      g_g4usb_ble_spoof_logs     = 0u;
 static volatile uint32_t      g_g4usb_ble_pass_logs      = 0u;
@@ -851,6 +860,8 @@ static uint32_t          g_g4ble_inj_head = 0u;
 static uint32_t          g_g4ble_inj_cnt  = 0u;
 static g4ble_g5_handle_t g_g4ble_g5_handles[24];
 static g4usb_bt_start_proc_im_fn_t g4usb_orig_bt_start_proc_im = NULL;
+static g4usb_bt_stop_proc_fn_t     g4usb_orig_bt_stop_proc     = NULL;
+static g4usb_bsa_mgt_close_fn_t    g4usb_orig_bsa_mgt_close    = NULL;
 static g4usb_ptp_got_hook_cb_t g4usb_ptp_got_hook_cb     = NULL;
 
 static inline void g4usb_set_usb_spoof_zv1m2(int enabled)
@@ -897,8 +908,10 @@ static inline void g4usb_reset_ptp_spoof_for_test(void)
     g_g4usb_ptp_ptpctrl_base = 0u;
     g_g4usb_ble_adv_hooked = 0;
     g_g4usb_ble_btcore_hooked = 0;
+    g_g4usb_bt_hooked = 0;
     g_g4usb_ble_adv_base = 0u;
     g_g4usb_ble_btcore_base = 0u;
+    g_g4usb_bt_base = 0u;
     g4usb_orig_ptp_put_str = NULL;
     g4usb_orig_mrpw_read_backup = NULL;
     g4usb_orig_mtp_read_backup = NULL;
@@ -925,6 +938,8 @@ static inline void g4usb_reset_ptp_spoof_for_test(void)
     memset(g_g4ble_g5_handles, 0, sizeof(g_g4ble_g5_handles));
     pthread_mutex_unlock(&g_g4ble_g5_mu);
     g4usb_orig_bt_start_proc_im = NULL;
+    g4usb_orig_bt_stop_proc = NULL;
+    g4usb_orig_bsa_mgt_close = NULL;
     g4usb_ptp_got_hook_cb = NULL;
     pthread_mutex_unlock(&g_g4usb_ptp_spoof_mu);
     __atomic_store_n(&g_g4usb_usb_spoof_zv1m2, 1, __ATOMIC_RELEASE);
@@ -1641,8 +1656,290 @@ static inline int g4usb_arm_bt_debug_token(void)
     return 0;
 }
 
+/* 解析 /proc/<pid>/stat 状态字符（跳过最后一个 ')' 防止进程名含空格/括号）：
+ * 返回 1 = 已退出或僵尸态 ('Z'/'X'/'x')，0 = 仍存活 ('R'/'S'/'D'/'T' 等)，-1 = 格式非法 */
+static inline int g4usb_bt_parse_proc_stat_is_dead(const char *stat_buf)
+{
+    if (stat_buf == NULL || stat_buf[0] == '\0') {
+        return -1;
+    }
+    const char *rp = strrchr(stat_buf, ')');
+    if (rp == NULL) {
+        return -1;
+    }
+    const char *p = rp + 1;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p == '\0') {
+        return -1;
+    }
+    return (*p == 'Z' || *p == 'X' || *p == 'x') ? 1 : 0;
+}
+
+static inline int g4usb_bt_is_pid_alive(int pid)
+{
+    if (pid <= 1) {
+        return 0;
+    }
+#if defined(_WIN32)
+    return 0;
+#else
+    if (kill(pid, 0) != 0 && errno == ESRCH) {
+        return 0;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return 0;
+    }
+    char buf[160];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) {
+        return 0;
+    }
+    buf[n] = '\0';
+    return (g4usb_bt_parse_proc_stat_is_dead(buf) == 1) ? 0 : 1;
+#endif
+}
+
+static inline int g4usb_bt_terminate_pid_sync(int pid, int send_initial_sigterm, const char *tag)
+{
+    if (pid <= 1 || !g4usb_bt_is_pid_alive(pid)) {
+        return 0;
+    }
+#if !defined(_WIN32)
+    if (send_initial_sigterm) {
+        (void)kill(pid, SIGTERM);
+    }
+    uint32_t waited_ms = 0u;
+    int escalated = 0;
+    for (int i = 0; i < 80; ++i) {
+        if (!g4usb_bt_is_pid_alive(pid)) {
+            break;
+        }
+        usleep(10000);
+        waited_ms += 10u;
+    }
+    if (g4usb_bt_is_pid_alive(pid)) {
+        escalated = 1;
+        (void)kill(pid, SIGKILL);
+        for (int i = 0; i < 30; ++i) {
+            if (!g4usb_bt_is_pid_alive(pid)) {
+                break;
+            }
+            usleep(10000);
+            waited_ms += 10u;
+        }
+    }
+    int still_alive = g4usb_bt_is_pid_alive(pid);
+    logf_("G4BLE_BSA_WAIT[%s]: pid=%d exited=%d waited_ms=%u sigkill=%d",
+          tag ? tag : "?", pid, still_alive ? 0 : 1, waited_ms, escalated);
+    return still_alive ? -1 : 1;
+#else
+    (void)send_initial_sigterm;
+    (void)tag;
+    return 0;
+#endif
+}
+
+/* 扫描 /proc 清理所有残留存活的 bsa_server 守护进程（修复 STR 多轮挂起前串口/唤醒锁占用与双实例冲突）。
+ * 注意：在 CBTCoreProcess::stopBcmBsaServer 内部的 stopProcess 回调中传 unlink_pid_file=0，
+ * 保留 /tmp_bt/bsa_s_pid 供原厂 0x00c4da deletePidFile 正常删除并触发 ~CTmpDir umount("/tmp_bt")。 */
+static inline int g4usb_reap_all_bsa_servers(const char *stage, int unlink_pid_file)
+{
+#if defined(_WIN32)
+    (void)stage;
+    (void)unlink_pid_file;
+    return 0;
+#else
+    DIR *dir = opendir("/proc");
+    if (dir == NULL) {
+        return 0;
+    }
+    int self_pid = (int)getpid();
+    int reaped = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        char c0 = de->d_name[0];
+        if (c0 < '1' || c0 > '9') {
+            continue;
+        }
+        int pid = 0;
+        int valid = 1;
+        for (const char *p = de->d_name; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                valid = 0;
+                break;
+            }
+            pid = pid * 10 + (*p - '0');
+        }
+        if (!valid || pid <= 1 || pid == self_pid) {
+            continue;
+        }
+        char cpath[64];
+        snprintf(cpath, sizeof(cpath), "/proc/%d/comm", pid);
+        int fd = open(cpath, O_RDONLY);
+        if (fd < 0) {
+            continue;
+        }
+        char comm[32];
+        ssize_t n = read(fd, comm, sizeof(comm) - 1u);
+        close(fd);
+        if (n < 10) {
+            continue;
+        }
+        comm[n] = '\0';
+        if (strncmp(comm, "bsa_server", 10u) == 0 &&
+            (comm[10] == '\0' || comm[10] == '\n' || comm[10] == '\r')) {
+            if (g4usb_bt_is_pid_alive(pid)) {
+                (void)g4usb_bt_terminate_pid_sync(pid, 1, stage ? stage : "reap");
+                ++reaped;
+            }
+        }
+    }
+    closedir(dir);
+    if (reaped > 0) {
+        (void)unlink("/tmp_bt/bt-daemon-socket");
+        if (unlink_pid_file) {
+            (void)unlink("/tmp_bt/bsa_s_pid");
+        }
+        logf_("G4BLE_BSA_REAP[%s]: reaped=%d unlink_pid=%d",
+              stage ? stage : "?", reaped, unlink_pid_file);
+    }
+    return reaped;
+#endif
+}
+
+static inline int g4usb_bt_patch_site(
+    uint8_t *base,
+    uintptr_t off,
+    const uint8_t *exp_orig,
+    const uint8_t *exp_patched,
+    size_t sig_len,
+    size_t patch_rel,
+    const uint8_t *patch_bytes,
+    size_t patch_len,
+    int do_mprotect,
+    const char *label)
+{
+    if (base == NULL || exp_orig == NULL || exp_patched == NULL || patch_bytes == NULL) {
+        return 0;
+    }
+    uint8_t *site = base + off;
+    if (memcmp(site, exp_patched, sig_len) == 0) {
+        return 1;
+    }
+    if (memcmp(site, exp_orig, sig_len) != 0) {
+        logf_("G4BLE_PATCH_SKIP: %s (+0x%lx) 签名不匹配 (%02x %02x %02x %02x)",
+              label ? label : "?", (unsigned long)off,
+              site[0], site[1], site[2], site[3]);
+        return 0;
+    }
+    uintptr_t target = (uintptr_t)(site + patch_rel);
+    uintptr_t page_lo = target & ~(uintptr_t)4095u;
+    uintptr_t page_hi = (target + patch_len - 1u) & ~(uintptr_t)4095u;
+    size_t mlen = (page_hi > page_lo) ? 8192u : 4096u;
+    if (do_mprotect && mprotect((void *)page_lo, mlen, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        logf_("G4BLE_PATCH_ERR: %s (+0x%lx) mprotect 失败 errno=%d",
+              label ? label : "?", (unsigned long)off, errno);
+        return 0;
+    }
+    memcpy((void *)target, patch_bytes, patch_len);
+#if defined(__arm__)
+    __builtin___clear_cache((char *)target, (char *)(target + patch_len));
+#endif
+    if (do_mprotect) {
+        (void)mprotect((void *)page_lo, mlen, PROT_READ | PROT_EXEC);
+    }
+    return 1;
+}
+
+/* 对原厂未篡改蓝牙库施加签名校验的内存级多轮 STR 挂起/唤醒补丁（严禁离线改盘上原厂 .so）：
+ *  bit0 (0x01): libInfraBluetooth.so + 0x006f30 解除 *NULL=0 主动崩溃陷阱
+ *  bit1 (0x02): libInfraBluetooth.so + 0x00dd3a 使 pvtStopBT 在 jobSuspend(type=1) 时调用 stopProcess 停止 bsa_server
+ *  bit2 (0x04): libInfraBluetooth.so + 0x00f2ce 使 jobResume 无条件以 START_TYPE=2 重新拉起 bsa_server
+ *  bit3 (0x08): libInfraBluetoothLowEnergy.so + 0x0229b2 解除 pvtCoreDmSetConfigAdvData 断连时 *NULL=0 崩溃陷阱
+ *  bit4 (0x10): libInfraBluetoothCore.so + 0x0115f2 阻止 uipc_cl_socket_init 重连时 memset 清空活动通道表 */
+static inline uint32_t g4usb_bt_apply_mem_patches(
+    uint8_t *bt_base, uint8_t *ble_base, uint8_t *btcore_base, int do_mprotect)
+{
+    static const uint8_t k_nop2[2] = { 0x00u, 0xbfu };
+    static const uint8_t k_nop4[4] = { 0x00u, 0xbfu, 0x00u, 0xbfu };
+    static const uint8_t k_res4[4] = { 0x00u, 0xbfu, 0x02u, 0x20u };
+    uint32_t mask = 0u;
+
+    if (bt_base != NULL) {
+        static const uint8_t s_bt_6f30_orig[8] = { 0x04u, 0xb9u, 0x24u, 0x70u, 0x07u, 0xf1u, 0x0cu, 0x07u };
+        static const uint8_t s_bt_6f30_pat[8]  = { 0x04u, 0xb9u, 0x00u, 0xbfu, 0x07u, 0xf1u, 0x0cu, 0x07u };
+        if (g4usb_bt_patch_site(bt_base, 0x006f30u, s_bt_6f30_orig, s_bt_6f30_pat, 8u, 2u, k_nop2, 2u,
+                                do_mprotect, "libInfraBluetooth:null_guard_6f32")) {
+            mask |= 0x01u;
+        }
+        static const uint8_t s_bt_dd3a_orig[8] = { 0xbau, 0xf1u, 0x00u, 0x0fu, 0x1cu, 0xd1u, 0x2fu, 0x4bu };
+        static const uint8_t s_bt_dd3a_pat[8]  = { 0xbau, 0xf1u, 0x00u, 0x0fu, 0x00u, 0xbfu, 0x2fu, 0x4bu };
+        if (g4usb_bt_patch_site(bt_base, 0x00dd3au, s_bt_dd3a_orig, s_bt_dd3a_pat, 8u, 4u, k_nop2, 2u,
+                                do_mprotect, "libInfraBluetooth:pvtStopBT_sus_stop")) {
+            mask |= 0x02u;
+        }
+        static const uint8_t s_bt_f2ce_orig[8] = { 0x7bu, 0x7bu, 0x93u, 0xb1u, 0x01u, 0x20u, 0x31u, 0x46u };
+        static const uint8_t s_bt_f2ce_pat[8]  = { 0x7bu, 0x7bu, 0x00u, 0xbfu, 0x02u, 0x20u, 0x31u, 0x46u };
+        if (g4usb_bt_patch_site(bt_base, 0x00f2ceu, s_bt_f2ce_orig, s_bt_f2ce_pat, 8u, 2u, k_res4, 4u,
+                                do_mprotect, "libInfraBluetooth:jobResume_start2")) {
+            mask |= 0x04u;
+        }
+    }
+    if (ble_base != NULL) {
+        static const uint8_t s_ble_229b2_orig[6] = { 0xbcu, 0xb9u, 0x24u, 0x70u, 0x16u, 0xe0u };
+        static const uint8_t s_ble_229b2_pat[6]  = { 0xbcu, 0xb9u, 0x00u, 0xbfu, 0x16u, 0xe0u };
+        if (g4usb_bt_patch_site(ble_base, 0x0229b2u, s_ble_229b2_orig, s_ble_229b2_pat, 6u, 2u, k_nop2, 2u,
+                                do_mprotect, "libInfraBLE:null_guard_229b4")) {
+            mask |= 0x08u;
+        }
+    }
+    if (btcore_base != NULL) {
+        static const uint8_t s_btc_115f2_orig[12] = {
+            0x7cu, 0x44u, 0x20u, 0x46u, 0xf7u, 0xf7u, 0x4cu, 0xe9u, 0xc4u, 0xf8u, 0xd4u, 0x51u
+        };
+        static const uint8_t s_btc_115f2_pat[12]  = {
+            0x7cu, 0x44u, 0x20u, 0x46u, 0x00u, 0xbfu, 0x00u, 0xbfu, 0xc4u, 0xf8u, 0xd4u, 0x51u
+        };
+        if (g4usb_bt_patch_site(btcore_base, 0x0115f2u, s_btc_115f2_orig, s_btc_115f2_pat, 12u, 4u, k_nop4, 4u,
+                                do_mprotect, "libInfraBTCore:uipc_init_no_memset")) {
+            mask |= 0x10u;
+        }
+    }
+    return mask;
+}
+
+/* 归一化 BSA_MgtClose 断连返回码 (例如 ret=105 BSA_ERROR_SRV_NOT_CONNECTED -> 0)：
+ * 防止二次热启动关机时 pvtCoreMgtClose(0x00918a) 返回 7 触发 pvtSendFatalErrToMyself(7) 并跳过 stopProcess() */
+static int g4usb_hook_bsa_mgt_close(void *p_req)
+{
+    int rc = g4usb_orig_bsa_mgt_close ? g4usb_orig_bsa_mgt_close(p_req) : 0;
+    if (rc != 0) {
+        logf_("G4BLE_MGT_CLOSE_FIX: BSA_MgtClose orig_rc=%d -> 0 (继续执行 stopProcess 与 m_isBsaOpen=0)", rc);
+        return 0;
+    }
+    return 0;
+}
+
+/* 同步等待 bsa_server 进程真正退出后再返回 stopBcmBsaServer：
+ * 保留 /tmp_bt/bsa_s_pid 供 0x00c4da deletePidFile 删除并顺利完成 ~CTmpDir umount("/tmp_bt") */
+static int g4usb_hook_bt_stop_proc(void *this_ptr, int pid, const char *name)
+{
+    int rc = g4usb_orig_bt_stop_proc ? g4usb_orig_bt_stop_proc(this_ptr, pid, name) : -1;
+    (void)g4usb_bt_terminate_pid_sync(pid, (rc != 0) ? 1 : 0, "stopProcess");
+    (void)unlink("/tmp_bt/bt-daemon-socket");
+    return 0;
+}
+
 static int g4usb_hook_bt_start_proc_im(void *this_ptr, uint16_t proc_id)
 {
+    (void)g4usb_reap_all_bsa_servers("pre_start_im", 0);
+    (void)unlink("/tmp_bt/bt-daemon-socket");
     if (g4usb_get_bt_debug() || access(G4USB_BT_DEBUG_SD_FLAG, F_OK) == 0) {
         int armed = g4usb_arm_bt_debug_token();
         logf_("G4BLE_BT_DEBUG: armed=%d /tmp_bt/DEBUG before startProcessViaIM(id=%u)",
@@ -1803,6 +2100,39 @@ static inline void g4usb_try_install_ptp_model_spoof_hooks(void)
     }
 }
 
+static inline void g4usb_bt_install_for_base(uintptr_t bt_base)
+{
+    if (bt_base == 0u) {
+        return;
+    }
+    pthread_mutex_lock(&g_g4usb_ptp_spoof_mu);
+    if (!g_g4usb_bt_hooked || g_g4usb_bt_base != bt_base) {
+        int mock_mode = (g4usb_ptp_got_hook_cb != NULL);
+        uint32_t pmask = mock_mode ? 0u : g4usb_bt_apply_mem_patches((uint8_t *)bt_base, NULL, NULL, 1);
+        if (!mock_mode && !g4usb_orig_bsa_mgt_close) {
+            g4usb_orig_bsa_mgt_close = (g4usb_bsa_mgt_close_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothCore.so", "BSA_MgtClose");
+        }
+        if (!mock_mode && !g4usb_orig_bsa_mgt_close) {
+            g4usb_orig_bsa_mgt_close = (g4usb_bsa_mgt_close_fn_t)g4usb_ptp_resolve_sym(
+                "libbsa.so", "BSA_MgtClose");
+        }
+        uintptr_t off = 0u;
+        if (mock_mode || g4usb_orig_bsa_mgt_close != NULL) {
+            off = g4hook_resolve_got_or_fallback(
+                bt_base, "BSA_MgtClose", G4USB_BT_GOT_BSA_MGT_CLOSE, mock_mode);
+            g4usb_ptp_apply_got_slot(bt_base, off,
+                                     (void *)g4usb_hook_bsa_mgt_close,
+                                     "libInfraBluetooth.so GOT[BSA_MgtClose]");
+        }
+        g_g4usb_bt_base = bt_base;
+        g_g4usb_bt_hooked = 1;
+        logf_("G4BLE_BT_STR_FIX: 已挂载 libInfraBluetooth.so (base=0x%lx, patch_mask=0x%x, mgt_close_got=0x%lx)",
+              (unsigned long)bt_base, pmask, (unsigned long)off);
+    }
+    pthread_mutex_unlock(&g_g4usb_ptp_spoof_mu);
+}
+
 static inline void g4usb_ble_install_for_base(uintptr_t ble_base)
 {
     if (ble_base == 0u) {
@@ -1811,6 +2141,7 @@ static inline void g4usb_ble_install_for_base(uintptr_t ble_base)
     pthread_mutex_lock(&g_g4usb_ptp_spoof_mu);
     if (!g_g4usb_ble_adv_hooked || g_g4usb_ble_adv_base != ble_base) {
         int mock_mode = (g4usb_ptp_got_hook_cb != NULL);
+        uint32_t pmask = mock_mode ? 0u : g4usb_bt_apply_mem_patches(NULL, (uint8_t *)ble_base, NULL, 1);
         if (!mock_mode && !g4usb_orig_ble_set_adv_data) {
             g4usb_orig_ble_set_adv_data = (g4usb_ble_set_adv_fn_t)g4usb_ptp_resolve_sym(
                 "libInfraBluetoothLowEnergy.so",
@@ -1830,8 +2161,8 @@ static inline void g4usb_ble_install_for_base(uintptr_t ble_base)
                                      "libInfraBluetoothLowEnergy.so GOT[pvtCoreDmSetConfigAdvData]");
             g_g4usb_ble_adv_base = ble_base;
             g_g4usb_ble_adv_hooked = 1;
-            logf_("G4BLE_ADV_SPOOF: 已挂载 libInfraBluetoothLowEnergy.so (base=0x%lx, got_off=0x%lx, pair_sym=%d)",
-                  (unsigned long)ble_base, (unsigned long)off, g4usb_ble_set_pairing_enable != NULL ? 1 : 0);
+            logf_("G4BLE_ADV_SPOOF: 已挂载 libInfraBluetoothLowEnergy.so (base=0x%lx, got_off=0x%lx, pair_sym=%d, patch=0x%x)",
+                  (unsigned long)ble_base, (unsigned long)off, g4usb_ble_set_pairing_enable != NULL ? 1 : 0, pmask);
         } else {
             logf_("G4BLE_ADV_SPOOF_WARN: 解析 pvtCoreDmSetConfigAdvData 失败，跳过 GOT[0x%x]",
                   G4USB_BLE_GOT_SET_ADV_DATA);
@@ -1848,6 +2179,8 @@ static inline void g4usb_ble_btcore_install_for_base(uintptr_t btcore_base)
     pthread_mutex_lock(&g_g4usb_ptp_spoof_mu);
     if (!g_g4usb_ble_btcore_hooked || g_g4usb_ble_btcore_base != btcore_base) {
         int mock_mode = (g4usb_ptp_got_hook_cb != NULL);
+        uint32_t pmask = mock_mode ? 0u : g4usb_bt_apply_mem_patches(NULL, NULL, (uint8_t *)btcore_base, 1);
+        (void)pmask;
         if (!mock_mode && !g4usb_orig_bsa_dm_set_config) {
             g4usb_orig_bsa_dm_set_config = (g4usb_bsa_dm_set_config_fn_t)g4usb_ptp_resolve_sym(
                 "libInfraBluetoothCore.so", "BSA_DmSetConfig");
@@ -1966,6 +2299,33 @@ static inline void g4usb_ble_btcore_install_for_base(uintptr_t btcore_base)
                                      (void *)g4usb_hook_bt_start_proc_im,
                                      "libInfraBluetoothCore.so GOT[startProcessViaIM]");
         }
+        if (!mock_mode && !g4usb_orig_bt_stop_proc) {
+            g4usb_orig_bt_stop_proc = (g4usb_bt_stop_proc_fn_t)g4usb_ptp_resolve_sym(
+                "libBTUtils.so", "_ZN8BTUtils_8CProcess11stopProcessEiPKc");
+        }
+        if (g4usb_orig_bt_stop_proc != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                btcore_base, "_ZN8BTUtils_8CProcess11stopProcessEiPKc",
+                G4USB_BTCORE_GOT_STOP_PROC, mock_mode);
+            g4usb_ptp_apply_got_slot(btcore_base, off,
+                                     (void *)g4usb_hook_bt_stop_proc,
+                                     "libInfraBluetoothCore.so GOT[stopProcess]");
+        }
+        if (!mock_mode && !g4usb_orig_bsa_mgt_close) {
+            g4usb_orig_bsa_mgt_close = (g4usb_bsa_mgt_close_fn_t)g4usb_ptp_resolve_sym(
+                "libInfraBluetoothCore.so", "BSA_MgtClose");
+        }
+        if (!mock_mode && !g4usb_orig_bsa_mgt_close) {
+            g4usb_orig_bsa_mgt_close = (g4usb_bsa_mgt_close_fn_t)g4usb_ptp_resolve_sym(
+                "libbsa.so", "BSA_MgtClose");
+        }
+        if (g4usb_orig_bsa_mgt_close != NULL) {
+            uintptr_t off = g4hook_resolve_got_or_fallback(
+                btcore_base, "BSA_MgtClose", G4USB_BTCORE_GOT_BSA_MGT_CLOSE, mock_mode);
+            g4usb_ptp_apply_got_slot(btcore_base, off,
+                                     (void *)g4usb_hook_bsa_mgt_close,
+                                     "libInfraBluetoothCore.so GOT[BSA_MgtClose]");
+        }
     }
     pthread_mutex_unlock(&g_g4usb_ptp_spoof_mu);
 }
@@ -1980,6 +2340,12 @@ static inline void g4usb_try_install_ble_adv_spoof_hook(void)
         (__atomic_load_n(&g_g4usb_ble_btcore_hooked, __ATOMIC_RELAXED) == 0 ||
          __atomic_load_n(&g_g4usb_ble_btcore_base, __ATOMIC_RELAXED) != c_base)) {
         g4usb_ble_btcore_install_for_base(c_base);
+    }
+    uintptr_t bt_base = g4usb_get_module_base("libInfraBluetooth.so");
+    if (bt_base != 0u &&
+        (__atomic_load_n(&g_g4usb_bt_hooked, __ATOMIC_RELAXED) == 0 ||
+         __atomic_load_n(&g_g4usb_bt_base, __ATOMIC_RELAXED) != bt_base)) {
+        g4usb_bt_install_for_base(bt_base);
     }
     uintptr_t b_base = g4usb_get_module_base("libInfraBluetoothLowEnergy.so");
     if (b_base != 0u) {
@@ -2012,7 +2378,8 @@ static void *g4usb_hook_ondemand_dlopen(const char *filename, int flags)
             g4usb_try_install_ptp_model_spoof_hooks();
         }
         if (strstr(filename, "libInfraBluetoothLowEnergy.so") != NULL ||
-            strstr(filename, "libInfraBluetoothCore.so") != NULL) {
+            strstr(filename, "libInfraBluetoothCore.so") != NULL ||
+            strstr(filename, "libInfraBluetooth.so") != NULL) {
             g4usb_try_install_ble_adv_spoof_hook();
         }
         if (g4usb_on_ondemand_dlopen_cb != NULL) {

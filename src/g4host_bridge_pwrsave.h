@@ -611,6 +611,7 @@ static inline void g4pwr_set_poweroff_active(int active, uint64_t now_ms)
         __atomic_store_n(&g4pwr_swallow_s2, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4pwr_s1_logical_down, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4pwr_s1_down_since_ms, 0ULL, __ATOMIC_RELEASE);
+        g4pwr_arm_ee_rebuild();
     } else {
         __atomic_store_n(&g4pwr_poweroff_active, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4pwr_poweroff_since_ms, 0ULL, __ATOMIC_RELEASE);
@@ -1061,8 +1062,10 @@ static void g4pwr_hook_g5_panel_ps(const uint8_t *p_ps, int *out_err)
 {
     uint32_t ps = p_ps ? (uint32_t)(*p_ps) : 0u;
     int in_poff = g4pwr_is_poweroff_active_at(g4pwr_mono_ms());
-    if (ps != 0u && !in_poff) {
-        __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
+    if (ps != 0u) {
+        if (!in_poff) {
+            __atomic_store_n(&g4pwr_panel_sleeping, 1u, __ATOMIC_RELEASE);
+        }
         g4pwr_arm_ee_rebuild();
     }
     if (g4pwr_orig_panel_ps != NULL) {
@@ -1102,8 +1105,10 @@ static void g4pwr_hook_g5_panel_out(const uint32_t *p_mode, int *out_err)
 {
     uint32_t mode = p_mode ? *p_mode : 1u;
     int in_poff = g4pwr_is_poweroff_active_at(g4pwr_mono_ms());
-    if (mode == 2u && !in_poff) {
-        (void)g4pwr_apply_panel_out_mode(mode, in_poff);
+    if (mode == 2u) {
+        if (!in_poff) {
+            (void)g4pwr_apply_panel_out_mode(mode, in_poff);
+        }
         g4pwr_arm_ee_rebuild();
     }
     if (g4pwr_orig_panel_out != NULL) {
@@ -1421,7 +1426,7 @@ static inline int g4pwr_is_bis_bootmode(const char *bm)
 
 static inline int g4pwr_is_wbi_or_bis_wake(uint32_t suspend_epoch, const char *bm, uint32_t im_mode)
 {
-    if (suspend_epoch > 0u || im_mode == 8u) {
+    if (suspend_epoch > 0u || im_mode == 4u || im_mode == 8u) {
         return 1;
     }
     if (!bm || bm[0] == '\0') {

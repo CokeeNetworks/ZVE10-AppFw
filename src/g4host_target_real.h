@@ -1088,6 +1088,7 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
     /* ZV-E10 二段电源拨片 OFF (0x01d2): 异步交由工作线程刷盘 KV 并发送 0x0002 st=1->0，避免在输入回调内阻塞休眠 */
     if (ev->event_code == 0x01d1u && ev->status == 1 && ev->prev_status != 1u) {
         __atomic_store_n(&g_poweroff_pending_before_main, 0, __ATOMIC_RELEASE);
+        g4wls_set_poweroff_quiesce(0);
         g4pwr_set_poweroff_active(0, g5_msec_now());
     }
     if (ev->event_code == 0x01d2u && ev->status == 1 && ev->prev_status != 1u) {
@@ -1104,6 +1105,7 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
 #ifndef ZVE10_USB_SANDBOX
 static void g5_trigger_poweroff_bridge(uint32_t prev_st, const char *reason)
 {
+    g4wls_set_poweroff_quiesce(1);
     g4pwr_set_poweroff_active(1, g5_msec_now());
     if (__atomic_exchange_n(&g_poweroff_pulse_inflight, 1, __ATOMIC_ACQ_REL) == 0) {
         logf_("G5_IN_POWER_OFF_BRIDGE [%s]: 触发关机桥接 (prev=%u)，异步唤醒 poweroff_pulse 注入 KEY_TACT_POWER (0x0002)",
@@ -1518,13 +1520,9 @@ static void g5_real_try_sync_sd_once(const char *stage)
             g4menu_cokee_notify_dirty(0x058bu);
         }
     }
-    if (!g4astra_is_safe_mode()) {
-        (void)g4astra_arm_make_wbi_from_sd_once(
-            sync_root,
-            ASTRA_STR_(ASTRA_GIT_SHA) "_" ASTRA_STR_(ASTRA_BUILD_TIME),
-            MAKE_WBI_PATH,
-            LOG_DIR "/make_wbi.done");
-    }
+    /* 严禁自动布防或自动触发 OFF_BY_BIS (0x99 -> "warm") 写 /dev/nflasha5 快照：
+     * 日常热启动统一使用 STR ("mem", im_mode=4)，保持 NAND bootmode=NORM 每次断电冷启动 100% 干净一致 */
+    (void)unlink(MAKE_WBI_PATH);
     g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
     __atomic_store_n(&g4astra_sd_synced, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_real_sd_sync_mu);
@@ -1559,7 +1557,7 @@ static void g5_real_request_sd_sync_async(const char *stage)
     pthread_attr_destroy(&attr);
 }
 
-static int g5_real_try_trigger_bis_solidify(unsigned elapsed_s, int is_final_hb)
+static __attribute__((unused)) int g5_real_try_trigger_bis_solidify(unsigned elapsed_s, int is_final_hb)
 {
     if (access(MAKE_WBI_PATH, F_OK) != 0) {
         return 0;
@@ -1693,10 +1691,6 @@ static void *real_heartbeat_thread(void *unused)
             dumped_stuck = 1;
             logf_("REAL_HB: 20s 仍未观察到 libOb5:drawFramebuffer 完成，转储线程状态快照...");
             dump_all_threads_status();
-        }
-        if (points[i].elapsed_s >= 20u &&
-            g5_real_try_trigger_bis_solidify(points[i].elapsed_s, (i + 1u == 3u) ? 1 : 0)) {
-            return NULL;
         }
     }
     return NULL;

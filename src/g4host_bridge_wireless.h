@@ -182,6 +182,8 @@ static volatile uint32_t g4wls_016a_cmd_cnt   = 0u;
 static volatile uint32_t g4wls_0169_cb_cnt    = 0u;
 static volatile uint32_t g4wls_1052_poll_cnt  = 0u;
 static volatile uint32_t g4wls_gcm_log_cnt    = 0u;
+static volatile uint32_t g4wls_ble_poff_cnt   = 0u;
+static volatile int      g4wls_poweroff_quiesce = 0;
 static volatile int      g4wls_g4_rem_rel     = 0;
 static volatile int      g4wls_hooks_inited   = 0;
 
@@ -214,6 +216,16 @@ static inline void g4wls_set_ble_spoof_u0(int enabled)
 static inline int g4wls_get_ble_spoof_u0(void)
 {
     return (__atomic_load_n(&g4wls_ble_spoof_u0, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+}
+
+static inline void g4wls_set_poweroff_quiesce(int active)
+{
+    __atomic_store_n(&g4wls_poweroff_quiesce, active ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static inline int g4wls_is_poweroff_quiesce(void)
+{
+    return (__atomic_load_n(&g4wls_poweroff_quiesce, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
 }
 
 static inline void g4wls_set_wifi_band(uint8_t band, uint8_t ch)
@@ -271,6 +283,8 @@ static inline void g4wls_reset_state_for_test(void)
     __atomic_store_n(&g4wls_ns_err_cnt, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4wls_bk_ap_log_cnt, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4wls_wlib_ov_cnt, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4wls_ble_poff_cnt, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4wls_poweroff_quiesce, 0, __ATOMIC_RELEASE);
     g4wls_ir_ufw_hooked_base = 0u;
     memset(g4wls_hooked_bases, 0, sizeof(g4wls_hooked_bases));
     memset(g4wls_hooked_got_rd, 0, sizeof(g4wls_hooked_got_rd));
@@ -1046,6 +1060,17 @@ static inline int g4wls_process_ble_01a00581(uint32_t *u32, g4wls_osal_sync_fn_t
 {
     uint32_t ct_id     = u32[0];
     uint32_t info_type = u32[3];
+    if (g4wls_is_poweroff_quiesce()) {
+        u32[1] = 0u;
+        if ((ct_id & 0xf0000000u) == 0x10000000u) {
+            g4wls_set_virt_async(0x01a0u);
+        }
+        uint32_t n = __sync_add_and_fetch(&g4wls_ble_poff_cnt, 1u);
+        if (n <= 16u) {
+            logf_("G4WLS_BLE_POFF_QUIESCE #%u: ct=0x%x info=%u -> 0", n, ct_id, info_type);
+        }
+        return 0;
+    }
     if (g4wls_should_bypass_ble_01a00581(ct_id, info_type) != 0) {
         u32[1] = 0u;
         if (ct_id == 0x1000000cu) {
@@ -1341,14 +1366,14 @@ static int g4wls_hook_async_wait(void *out_resp, uint32_t resp_size, uint32_t wa
 {
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
     uint32_t vtag = g4wls_take_virt_async();
-    if (vtag != 0u) {
+    if (vtag != 0u || (g4wls_is_poweroff_quiesce() && (waiter_id >> 16) == 0x01e1u)) {
         if (g4wls_buf_ok(out_resp) && resp_size > 0u && resp_size <= 0x10000u) {
             memset(out_resp, 0, (size_t)resp_size);
         }
         uint32_t n = __sync_add_and_fetch(&g4wls_async_virt_cnt, 1u);
         if (n <= 32u) {
             logf_("G4WLS_ASYNC_VIRT_OK #%u: prg=0x%04x sz=0x%x wid=0x%x -> 0",
-                  n, vtag, resp_size, waiter_id);
+                  n, vtag ? vtag : (waiter_id >> 16), resp_size, waiter_id);
         }
         return 0;
     }

@@ -4645,6 +4645,7 @@ static void g5_hook_mpr_power_off(const void *in, uint32_t *out_err)
     __atomic_store_n(&g_poweroff_01000082_injected, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_poweroff_seq_ts_ms, (now_ms == 0u) ? 1u : now_ms, __ATOMIC_RELEASE);
     __atomic_store_n(&g_in_poweroff_seq, 1, __ATOMIC_RELEASE);
+    g4wls_set_poweroff_quiesce(1);
     g4pwr_set_poweroff_active(1, g5_msec_now());
     int fl = g4backup_flush_if_dirty();
     if (out_err) {
@@ -4696,6 +4697,7 @@ static void g5_hook_upm_cmp_on_ok(const void *in, uint32_t *out_err)
 static void g5_hook_mpr_power_on(const void *in, uint32_t *out_err)
 {
     g5_reset_poweroff_watchdog_state();
+    g4wls_set_poweroff_quiesce(0);
     g4pwr_set_poweroff_active(0, g5_msec_now());
     uint32_t in0 = 0u;
     uint32_t in1 = 0u;
@@ -4726,6 +4728,8 @@ static void g5_on_wbi_wake_apply(const char *stage, uint32_t epoch, int first_fo
         return;
     }
     if (first_for_epoch) {
+        g4wls_set_poweroff_quiesce(0);
+        g4pwr_arm_ee_rebuild();
         pthread_mutex_lock(&g5_cam_tx_hdr_mu);
         g5_cam_tx_hdr_valid = 0;
         pthread_mutex_unlock(&g5_cam_tx_hdr_mu);
@@ -4794,6 +4798,7 @@ static void g5_finish_seq_power_on_wake(const char *stage)
 static void g5_hook_seq_power_on_run(void *self)
 {
     g5_reset_poweroff_watchdog_state();
+    g4wls_set_poweroff_quiesce(0);
     g4pwr_set_poweroff_active(0, g5_msec_now());
     uint8_t  f100 = 0u;
     uint32_t f104 = 0u;
@@ -4821,6 +4826,7 @@ static void g5_hook_seq_power_on_run(void *self)
 static void g5_hook_seq_power_on_wbi_run(void *self)
 {
     g5_reset_poweroff_watchdog_state();
+    g4wls_set_poweroff_quiesce(0);
     g4pwr_set_poweroff_active(0, g5_msec_now());
     uint32_t f11c = 0u;
     if (self != NULL) {
@@ -4929,6 +4935,11 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
     if (sym_name != NULL && strncmp(sym_name, "InfraRemote_", 12) == 0) {
         (void)g5_try_hook_remote_regist_board_info(dl_handle, sym_name);
     }
+    if (sym_name != NULL &&
+        (strncmp(sym_name, "InfraBluetooth", 14) == 0 ||
+         strncmp(sym_name, "ResourceBluetooth", 17) == 0)) {
+        g4usb_try_install_ble_adv_spoof_hook();
+    }
     const char *ob5_sym = g5_map_ob5_power_sym(sym_name);
     if (ob5_sym != NULL) {
         const char *tag = (strstr(sym_name, "_res") != NULL) ? "POWEROFF_IM_RES" : "POWEROFF_IM_SUS";
@@ -4989,6 +5000,9 @@ static int g5_hook_im_call_sym(void *dl_handle, const char *sym_name, int no_arg
         uint64_t t0 = g5_msec_now();
         logf_("%s: ENTER '%s' (flag=%d)", tag, sym_name, no_arg_flag);
         int rc = g_orig_im_call_sym ? g_orig_im_call_sym(dl_handle, sym_name, no_arg_flag) : 0;
+        if (strcmp(sym_name, "InfraBluetooth_sus") == 0) {
+            (void)g4usb_reap_all_bsa_servers("post_bt_sus", 1);
+        }
         logf_("%s: EXIT '%s' -> rc=%d (%llu ms)",
               tag, sym_name, rc, (unsigned long long)(g5_msec_now() - t0));
         if (strcmp(sym_name, "InfraMediaPwrMgr_act") == 0 &&
@@ -5141,17 +5155,28 @@ static int g5_hook_im_write_power_state(int is_warm)
 #endif
     /* 严禁在用户 OFF_BY_KEY (0x07) 上强改 is_warm=1（会导致 nflasha5 停留在单步 prof）；
      * WBI1 多阶段固化统一由五代原生 OFF_BY_BIS ({0x21,0x3,0x1} -> im_factor=0x99 -> is_warm=1) 驱动 */
-    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) ENTER is_warm=%d im_factor=0x%x im_mode=%u bootmode=%s kv_flush=%d -> /sys/power/state='%s'",
-          is_warm, im_off_factor, im_mode, bm_pre, fl, (is_warm == 1) ? "warm" : "mem");
+    int pre_reaped = (is_warm == 0) ? g4usb_reap_all_bsa_servers("pre_write_mem", 1) : 0;
+    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) ENTER is_warm=%d im_factor=0x%x im_mode=%u bootmode=%s kv_flush=%d bt_reaped=%d -> /sys/power/state='%s'",
+          is_warm, im_off_factor, im_mode, bm_pre, fl, pre_reaped, (is_warm == 1) ? "warm" : "mem");
     logf_flush_sync();
+    uint64_t t_enter_ms = g5_msec_now();
     int rc = g_orig_im_write_power_state ? g_orig_im_write_power_state(is_warm) : -1;
+    uint64_t dt_ms = g5_msec_now() - t_enter_ms;
+    g4pwr_arm_ee_rebuild();
+    g4wls_set_poweroff_quiesce(0);
     g5_reset_poweroff_watchdog_state();
     g4pwr_set_poweroff_active(0, g5_msec_now());
     uint32_t new_epoch = __atomic_add_fetch(&g_wbi_suspend_epoch, 1u, __ATOMIC_ACQ_REL);
+    uint32_t im_mode_post = 0u;
+#ifdef ZVE10_REAL_DEVICE
+    if (g_orig_im_write_power_state != NULL) {
+        im_mode_post = *(const volatile uint32_t *)0x00015430u;
+    }
+#endif
     char bm_post[32];
     g5_read_upm_bootmode(bm_post, sizeof(bm_post));
-    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) EXIT (唤醒返回或失败) -> rc=%d epoch=%u bootmode=%s",
-          rc, new_epoch, bm_post);
+    logf_("POWEROFF_STAGE: [4/4] im.elf::write_power_state(0x9548) EXIT -> rc=%d dt_ms=%llu epoch=%u im_mode=%u bootmode=%s",
+          rc, (unsigned long long)dt_ms, new_epoch, im_mode_post, bm_post);
     logf_flush_sync();
     return rc;
 }
@@ -6064,6 +6089,7 @@ int Application_System_Init(void *arg)
     g_init_arg = arg;
     mkdir(LOG_DIR, 0755);
     mkdir(STATE_DIR, 0755);
+    (void)unlink(MAKE_WBI_PATH);
 
     /* 对齐 SD 卡多路径挂载点，确保五代访问 /mnt/sdcard 或 /media/sdcard 时能命中 /tmp/astra_sd */
     (void)mkdir("/mnt/sdcard", 0777);
