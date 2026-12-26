@@ -637,6 +637,51 @@ static inline int g5_sanitize_audio_0202_inplace(uint8_t *buf, uint32_t sz)
     return 1;
 }
 
+/* #13: 过滤五代 0x02b54184 随每次 PID 0x402a / sequence_spot_focus 附加下发的冗余 PID 0x408b (b8=0)。
+ * 四代 libObj.so ActionExeSpotFocusStart (0x00b5e678) 仅发送 0x402a -> 0x4065，绝不下发 0x408b；
+ * 四代仅在用户显式触发 AF/MF Control 切换 (0x6524 ON / 0x6522 OFF) 时下发 0x408b。
+ * 跟踪 *in_out_active（初始 0）：仅在状态真实变化或 ON(1) 时放行，丢弃无意义重复 OFF(0)。 */
+static inline int g5_should_drop_redundant_pid_408b(const uint8_t *buf, uint32_t sz, int *in_out_active)
+{
+    if (buf == NULL || in_out_active == NULL || (sz != 0u && sz < 9u)) {
+        return 0;
+    }
+    if (buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x408bu) {
+        return 0;
+    }
+    uint8_t val = buf[8];
+    if (val == 0u && *in_out_active == 0) {
+        return 1;
+    }
+    *in_out_active = (val != 0u) ? 1 : 0;
+    return 0;
+}
+
+/* #13: 五代 PID 0x4122 (PID_SET_MOVIE_AF_REFOCUS_POINT, appFw+0x02b58b08/0x02b58b78) 为 13B，
+ * 四代 libObj.so (0x00b5b05c / 0x00b1a9a4) 严格为 12B (8B hdr + u16 x + u16 y)。
+ * 清零五代尾部多出的 byte[12]，若精确长度为 13B 则缩容至 12B。 */
+static inline int g5_sanitize_pid_4122_refocus_inplace(uint8_t *buf, uint32_t sz, uint32_t *out_new_sz)
+{
+    if (out_new_sz != NULL) {
+        *out_new_sz = sz;
+    }
+    if (buf == NULL || buf[0] != 5u || g5_ipc_u16le(&buf[2]) != 0x4122u) {
+        return 0;
+    }
+    if (sz < 13u) {
+        return 0;
+    }
+    int changed = (buf[12] != 0u) ? 1 : 0;
+    buf[12] = 0u;
+    if (sz == 13u) {
+        if (out_new_sz != NULL) {
+            *out_new_sz = 12u;
+        }
+        return 1;
+    }
+    return changed;
+}
+
 #ifdef __cplusplus
 }
 #endif

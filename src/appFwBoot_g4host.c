@@ -1670,10 +1670,17 @@ static void g5_cokee_set_ui60(int en)
     logf_("G5_UI60_CFG: ui60_touch_opt=%d (apply next boot)", en);
 }
 
+#ifdef ZVE10_REAL_DEVICE
+static void g5_real_sync_tp_mode_for_fullscreen(int touch_fs, const char *tag);
+#endif
+
 static void g5_cokee_set_touch_fs(int en)
 {
     g4astra_cfg_set_touch_fullscreen(en);
     g4ui60_set_touch_fullscreen(en);
+#ifdef ZVE10_REAL_DEVICE
+    g5_real_sync_tp_mode_for_fullscreen(en, "cokee_live");
+#endif
     (void)g4astra_cfg_persist_key_to_internal("touch_fullscreen", en);
     logf_("G5_TOUCH_FS_CFG: touch_fullscreen=%d (live)", en);
 }
@@ -1993,9 +2000,50 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                           fc, qid, from_kv);
                 }
             }
-        } else if (qid == 0x00030001u && msg_rw[0] == 5u &&
-                   (pid == 0x4036u || pid == 0x402au || pid == 0x4029u || pid == 0x412du || pid == 0x407au || pid == 0x408bu)) {
+        } else if (qid == 0x00030001u &&
+                   ((msg_rw[0] == 5u &&
+                     (pid == 0x4036u || pid == 0x402au || pid == 0x4029u || pid == 0x412du ||
+                      pid == 0x407au || pid == 0x408bu || pid == 0x4065u || pid == 0x4064u ||
+                      pid == 0x4122u || pid == 0x4009u)) ||
+                    (msg_rw[0] == 0u && pid == 0x3019u))) {
             static volatile uint32_t s_af_raw_tx_cnt = 0u;
+            static int s_pid_408b_active = 0;
+            if (pid == 0x408bu && !g4astra_is_safe_mode() &&
+                g5_should_drop_redundant_pid_408b(msg_rw, msz, &s_pid_408b_active)) {
+                static volatile uint32_t s_408b_drop_cnt = 0u;
+                uint32_t dc = __sync_add_and_fetch(&s_408b_drop_cnt, 1u);
+                if (dc <= 32u || (dc % 50u) == 0u) {
+                    logf_("G5_CAM_TX_DROP_408B #%u: sz=%u val=0 hdmi=%d",
+                          dc, msz, g4usb_is_hdmi_connected());
+                }
+                if (g_probe_osal_free_msg != NULL) {
+                    (void)g_probe_osal_free_msg(qid, msg);
+                }
+                return 0;
+            }
+            if (pid == 0x4122u && !g4astra_is_safe_mode()) {
+                uint32_t new_sz = msz;
+                if (g5_sanitize_pid_4122_refocus_inplace(msg_rw, msz, &new_sz)) {
+                    if (new_sz < msz && g_probe_osal_valloc_msg_wait && g_probe_osal_free_msg) {
+                        void *p12 = NULL;
+                        if (g_probe_osal_valloc_msg_wait(qid, &p12, new_sz, 0u) == 0 && p12 != NULL) {
+                            uint32_t sqid = *(const uint32_t *)((uintptr_t)msg - 4u);
+                            *(uint32_t *)((uintptr_t)p12 - 4u) = sqid;
+                            memcpy(p12, msg_rw, new_sz);
+                            (void)g_probe_osal_free_msg(qid, msg);
+                            msg = p12;
+                            msg_rw = (uint8_t *)p12;
+                        }
+                    }
+                    static volatile uint32_t s_4122_fix_cnt = 0u;
+                    uint32_t fc = __sync_add_and_fetch(&s_4122_fix_cnt, 1u);
+                    if (fc <= 32u || (fc % 50u) == 0u) {
+                        logf_("G5_CAM_TX_FIX_4122 #%u: sz=%u->%u hdmi=%d",
+                              fc, msz, new_sz, g4usb_is_hdmi_connected());
+                    }
+                    msz = new_sz;
+                }
+            }
             uint32_t ac = __sync_add_and_fetch(&s_af_raw_tx_cnt, 1u);
             if ((pid == 0x4029u || pid == 0x412du) && ac <= 128u) {
                 uint16_t af_x = (msz >= 11u) ? g5_probe_u16le(&msg_rw[9]) : 0u;
@@ -2007,13 +2055,21 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                 logf_("G5_CAM_TX_AF_%04X #%u: sz=%u mode=%u xy=(%u,%u) b16=%u b17=%u b18=%u hdmi=%d",
                       (unsigned)pid, ac, msz, (unsigned)b8, (unsigned)af_x, (unsigned)af_y,
                       (unsigned)b16, (unsigned)b17, (unsigned)b18, g4usb_is_hdmi_connected());
-            } else if (ac <= 32u) {
+            } else if ((pid == 0x4065u || pid == 0x4122u) && ac <= 128u) {
+                uint16_t fx = (msz >= 10u) ? g5_probe_u16le(&msg_rw[8]) : 0u;
+                uint16_t fy = (msz >= 12u) ? g5_probe_u16le(&msg_rw[10]) : 0u;
+                uint8_t  b12 = (msz >= 13u) ? msg_rw[12] : 0u;
+                logf_("G5_CAM_TX_AF_%04X #%u: sz=%u xy=(%u,%u) b12=%u hdmi=%d",
+                      (unsigned)pid, ac, msz, (unsigned)fx, (unsigned)fy, (unsigned)b12,
+                      g4usb_is_hdmi_connected());
+            } else if (ac <= 128u) {
                 uint8_t b8  = (msz >= 9u)  ? msg_rw[8]  : 0u;
                 uint8_t b9  = (msz >= 10u) ? msg_rw[9]  : 0u;
                 uint8_t b10 = (msz >= 11u) ? msg_rw[10] : 0u;
                 uint8_t b11 = (msz >= 12u) ? msg_rw[11] : 0u;
-                logf_("G5_CAM_TX_AF_RAW #%u: pid=0x%04x sz=%u b8..11=[%u %u %u %u]",
-                      ac, (unsigned)pid, msz, (unsigned)b8, (unsigned)b9, (unsigned)b10, (unsigned)b11);
+                logf_("G5_CAM_TX_AF_RAW #%u: pid=0x%04x sz=%u b8..11=[%u %u %u %u] hdmi=%d",
+                      ac, (unsigned)pid, msz, (unsigned)b8, (unsigned)b9, (unsigned)b10, (unsigned)b11,
+                      g4usb_is_hdmi_connected());
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u && pid == 0x4032u && msz >= 14u) {
             (void)g5_apply_pid_4032_iso_tx_fix(msg_rw, msz, "4032", 0);
@@ -2241,6 +2297,14 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
 #endif /* ASTRA_ENABLE_IPC_PROBE */
 
         g4optics_diag_log_nid_2014_2040(mtype, mid, msg_rw, msz);
+        if (mtype == 6u && mid == 0x203eu && msz >= 9u) {
+            static volatile uint32_t s_203e_log_cnt = 0u;
+            uint32_t sc = __sync_add_and_fetch(&s_203e_log_cnt, 1u);
+            if (sc <= 64u) {
+                logf_("G5_CAM_RX_203E #%u: sz=%u st=%u hdmi=%d",
+                      sc, msz, (unsigned)msg_rw[8], g4usb_is_hdmi_connected());
+            }
+        }
         if (mtype == 6u && mid == 0x2006u && msz >= 0x84u && !g4astra_is_safe_mode()) {
             g5_handle_nid_2006_af_beep(msg_rw, msz);
         }

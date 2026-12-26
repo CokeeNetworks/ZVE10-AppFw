@@ -632,9 +632,27 @@ typedef int (*g5_tp_vt4_fn_t)(void *self, uint32_t msg0);
 static g5_tp_vt4_fn_t      g_g5tp_orig_vt4 = NULL;
 typedef int (*g5_ob5_send_msg_fn_t)(void *pThis, uint32_t qid, void *buf, uint32_t size, uint32_t flags, uint32_t magic_hdr);
 static g5_ob5_send_msg_fn_t g_g5tp_ob5_send_msg = NULL;
+typedef int (*g5_tp_mode_fn_t)(void *self, uint32_t mode);
+static g5_tp_mode_fn_t      g_real_g5_tp_mode_fn = NULL;
 static volatile int         g_g5tp_hb_retried = 0;
 static volatile uint32_t    g_g5tp_ui_ready_woken = 0u;
 static volatile uint32_t    g_g5tp_wake_epoch_vt4 = 0u;
+
+static void g5_real_sync_tp_mode_for_fullscreen(int touch_fs, const char *tag)
+{
+    void *tp = g_real_g5_tp_obj;
+    g5_tp_mode_fn_t mode_fn = g_real_g5_tp_mode_fn;
+    uint32_t target_mode = g4input_target_tp_mode(touch_fs, g_g4_tp_saved_valid, g_g4_tp_saved_mode);
+    if (!tp || !mode_fn) {
+        logf_("REAL_INPUT: SetResourceTpMode[%s](%u) touch_fs=%d 跳过 (tp=%p fn=%p)",
+              tag ? tag : "?", target_mode, touch_fs, tp, (void *)mode_fn);
+        return;
+    }
+    int rc = mode_fn(tp, target_mode);
+    uint32_t cur_mode = *(const volatile uint32_t *)((uintptr_t)tp + 0x44u);
+    logf_("REAL_INPUT: SetResourceTpMode[%s](%u) touch_fs=%d -> rc=%d (new mode=%u)",
+          tag ? tag : "?", target_mode, touch_fs, rc, cur_mode);
+}
 
 static void g5_real_ensure_touch_panel_awake(const char *tag, int only_if_idle)
 {
@@ -662,6 +680,7 @@ static void g5_real_wake_touch_panel_post_wbi(const char *tag)
     int rc3 = send_fn(tp, 0x01010227u, cmd3, (uint32_t)sizeof(cmd3), 2u, 0u);
     logf_("REAL_TP_WAKE[%s]: WBI 唤醒恢复 LIRO 0x01010227 cmd=4(1)->rc=%d, cmd=3(1)->rc=%d",
           tag ? tag : "?", rc4, rc3);
+    g5_real_sync_tp_mode_for_fullscreen(g4astra_cfg_get_touch_fullscreen(), "wbi_wake");
 }
 
 #ifndef ZVE10_USB_SANDBOX
@@ -669,7 +688,7 @@ static int real_g5tp_vt4_hook(void *self, uint32_t msg0)
 {
     int idx = g_g5tp_orig_vt4 ? g_g5tp_orig_vt4(self, msg0) : -1;
     uint32_t cnt = __sync_add_and_fetch(&g_g5tp_vt4_cnt, 1u);
-    if (cnt <= 12u) {
+    if (cnt <= 24u) {
         uint8_t sus_b = *(const volatile uint8_t  *)((uintptr_t)self + 0x20u);
         uint8_t sw_b  = *(const volatile uint8_t  *)((uintptr_t)self + 0x32u);
         uint8_t raw_b = *(const volatile uint8_t  *)((uintptr_t)self + 0x35u);
@@ -1227,7 +1246,6 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
         if (memcmp((const void *)get_va, exp_get, sizeof(exp_get)) == 0) {
             typedef void *(*g5_tp_get_fn_t)(void);
             typedef void  (*g5_tp_sw_fn_t)(void *self, uint32_t enable);
-            typedef int   (*g5_tp_mode_fn_t)(void *self, uint32_t mode);
             typedef int   (*g5_tp_set_fn_t)(void *self, uint32_t a, uint32_t b, uint32_t c);
             void *pG5Tp = ((g5_tp_get_fn_t)(get_va | 1u))();
             if (pG5Tp) {
@@ -1258,12 +1276,13 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
                           g_g4_tp_saved_s0, g_g4_tp_saved_s1, g_g4_tp_saved_s2, set_rc);
                 }
 
-                uint32_t target_mode = (g_g4_tp_saved_valid && g_g4_tp_saved_mode >= 1u && g_g4_tp_saved_mode <= 4u)
-                                           ? g_g4_tp_saved_mode : 1u;
+                int touch_fs = g4astra_cfg_get_touch_fullscreen();
+                uint32_t target_mode = g4input_target_tp_mode(touch_fs, g_g4_tp_saved_valid, g_g4_tp_saved_mode);
                 if (memcmp((const void *)mode_va, exp_mode, sizeof(exp_mode)) == 0) {
-                    int mode_rc = ((g5_tp_mode_fn_t)(mode_va | 1u))(pG5Tp, target_mode);
-                    logf_("REAL_INPUT: libOb5 InfraTp::SetResourceTpMode(%u) -> rc=%d (new mode=%u)",
-                          target_mode, mode_rc, *(const volatile uint32_t *)((uintptr_t)pG5Tp + 0x44u));
+                    g_real_g5_tp_mode_fn = (g5_tp_mode_fn_t)(mode_va | 1u);
+                    int mode_rc = g_real_g5_tp_mode_fn(pG5Tp, target_mode);
+                    logf_("REAL_INPUT: libOb5 InfraTp::SetResourceTpMode(%u) touch_fs=%d -> rc=%d (new mode=%u)",
+                          target_mode, touch_fs, mode_rc, *(const volatile uint32_t *)((uintptr_t)pG5Tp + 0x44u));
                 } else {
                     logf_("REAL_INPUT_WARN: SetResourceTpMode (+0x1ff060) 前言不匹配，跳过");
                 }

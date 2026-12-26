@@ -514,6 +514,18 @@ static inline int g4input_expand_af_enable_area(
     return 0;
 }
 
+/* #11: LIRO 0x01010227 InfraTp::SetResourceTpMode 目标模式:
+ * 四代 libObj.so (InputService::setQuadPositionEvent 0x11bf40 + InfraTp init/resume 0x8b98d4/0x8b9bba)
+ * 实证 mode=0 为标准全屏 LCD 触控，mode=1..4 为 QuadPosition/边缘死区滤波模式 (会拦截 X<37/X>601/Y<46/Y>443)。
+ * 开启全屏触控时恢复原厂 mode=0 消除硬件边缘死区；关闭时维持边缘滤波模式 (saved 1..4 或 1)。 */
+static inline uint32_t g4input_target_tp_mode(int touch_fs, int saved_valid, uint32_t saved_mode)
+{
+    if (touch_fs != 0) {
+        return 0u;
+    }
+    return (saved_valid != 0 && saved_mode >= 1u && saved_mode <= 4u) ? saved_mode : 1u;
+}
+
 typedef struct {
     uint32_t wake_count;
     uint32_t last_reason; /* 1=UI_READY, 2=WBI_WAKE */

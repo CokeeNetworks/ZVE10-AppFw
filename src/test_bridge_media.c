@@ -9171,6 +9171,40 @@ int main(void)
         TEST_ASSERT(rt_fac[0] == 16 && rt_fac[1] == 623 && rt_fac[2] == 12 && rt_fac[3] == 467 && rt_fac[4] == 8 && rt_fac[5] == 8);
         TEST_ASSERT(g4ui60_apply_touch_rect_for_buf(rt_fac, 1, &rt_has_saved, rt_saved) == 1);
         TEST_ASSERT(rt_fac[0] == 0 && rt_fac[1] == 639 && rt_fac[2] == 0 && rt_fac[3] == 479 && rt_fac[4] == 0 && rt_fac[5] == 0);
+        /* #11 硬件 LIRO 0x01010227 SetResourceTpMode 目标模式: 全屏触控 ON -> 0 (无边缘死区), OFF -> 1..4 */
+        TEST_ASSERT(g4input_target_tp_mode(1, 0, 0u) == 0u);
+        TEST_ASSERT(g4input_target_tp_mode(1, 1, 1u) == 0u);
+        TEST_ASSERT(g4input_target_tp_mode(1, 1, 3u) == 0u);
+        TEST_ASSERT(g4input_target_tp_mode(0, 0, 0u) == 1u);
+        TEST_ASSERT(g4input_target_tp_mode(0, 1, 0u) == 1u);
+        TEST_ASSERT(g4input_target_tp_mode(0, 1, 2u) == 2u);
+        TEST_ASSERT(g4input_target_tp_mode(0, 1, 5u) == 1u);
+
+        /* (c2) #13: HDMI 触摸对焦/Spot Focus 协议对齐 (冗余 PID 0x408b 丢弃 + PID 0x4122 13B->12B 缩容) */
+        {
+            int act408b = 0;
+            uint8_t p408b[12] = { 5u, 0u, 0x8bu, 0x40u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+            TEST_ASSERT(g5_should_drop_redundant_pid_408b(p408b, 9u, &act408b) == 1 && act408b == 0);
+            TEST_ASSERT(g5_should_drop_redundant_pid_408b(p408b, 20u, &act408b) == 1 && act408b == 0);
+            p408b[8] = 1u; /* 真实 AF/MF 切换 ON 放行 */
+            TEST_ASSERT(g5_should_drop_redundant_pid_408b(p408b, 9u, &act408b) == 0 && act408b == 1);
+            p408b[8] = 0u; /* 真实 AF/MF 切换 OFF 放行一次 */
+            TEST_ASSERT(g5_should_drop_redundant_pid_408b(p408b, 9u, &act408b) == 0 && act408b == 0);
+            /* 紧接着重复 OFF(0) 再次拦截 */
+            TEST_ASSERT(g5_should_drop_redundant_pid_408b(p408b, 9u, &act408b) == 1 && act408b == 0);
+            /* 非 0x408b 包不误拦 */
+            uint8_t p402a[10] = { 5u, 0u, 0x2au, 0x40u, 0u, 0u, 0u, 0u, 0u, 0u };
+            TEST_ASSERT(g5_should_drop_redundant_pid_408b(p402a, 10u, &act408b) == 0 && act408b == 0);
+
+            uint8_t p4122[20] = { 5u, 0u, 0x22u, 0x41u, 0u, 0u, 0u, 0u, 0x17u, 0x01u, 0xe3u, 0x00u, 0x01u };
+            uint32_t nsz = 0u;
+            TEST_ASSERT(g5_sanitize_pid_4122_refocus_inplace(p4122, 13u, &nsz) == 1 && nsz == 12u &&
+                        p4122[12] == 0u && p4122[8] == 0x17u && p4122[9] == 0x01u && p4122[10] == 0xe3u);
+            TEST_ASSERT(g5_sanitize_pid_4122_refocus_inplace(p4122, 12u, &nsz) == 0 && nsz == 12u);
+            p4122[12] = 0x02u;
+            TEST_ASSERT(g5_sanitize_pid_4122_refocus_inplace(p4122, 20u, &nsz) == 1 && nsz == 20u && p4122[12] == 0u);
+            TEST_ASSERT(g5_sanitize_pid_4122_refocus_inplace(p4122, 20u, &nsz) == 0 && nsz == 20u);
+        }
 
         /* (d) #9: 冷启动翻转屏霍尔传感器基线校准与物理边沿接管 */
         g4usb_panel_hall_reset_for_test();
