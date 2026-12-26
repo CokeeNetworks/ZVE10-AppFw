@@ -2392,10 +2392,16 @@ static inline int g4media_synth_read_still_err_event(const char *why, int err_co
     if (!g4media_orig_mpr_set_issue_event) {
         return -1;
     }
-    uint32_t ev[4] = { 0x100fu, (err_code != 0) ? (uint32_t)err_code : 2u, 0u, 0u };
-    int ev_rc = g4media_orig_mpr_set_issue_event(0x100fu, ev, 0x10u);
-    logf_("G4_MEDIA_PB: [%s] synth EVTID 0x100f(err=%u) -> ev_rc=%d",
-          why ? why : "?", (unsigned)ev[1], ev_rc);
+    /* libmp5.so+0xbf398 派发 EVTID 0x100f 时要求完整 0xb60B 载荷并检查 [ev+0xb58] 回调指针；
+     * 全零初始化 0xb60B 可确保 [ev+0xb58]==0，安全走全局默认回调分支 */
+    uint8_t ev[0xb60u];
+    memset(ev, 0, sizeof(ev));
+    uint32_t ec = (err_code != 0) ? (uint32_t)err_code : 2u;
+    g4media_wr32(ev + 0x00u, 0x100fu);
+    g4media_wr32(ev + 0x04u, ec);
+    int ev_rc = g4media_orig_mpr_set_issue_event(0x100fu, ev, (uint32_t)sizeof(ev));
+    logf_("G4_MEDIA_PB: [%s] synth EVTID 0x100f(err=%u, sz=0x%x) -> ev_rc=%d",
+          why ? why : "?", (unsigned)ec, (unsigned)sizeof(ev), ev_rc);
     return ev_rc;
 }
 

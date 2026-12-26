@@ -729,16 +729,9 @@ static int g4media_c_fsys_lock(void *fd, uint32_t mode)
     if (fd == NULL) {
         return (int)0x80000030u;
     }
-    const char *maybe_path = (const char *)fd;
-    if (g4media_is_plausible_cstr(maybe_path)) {
-        if (maybe_path[1] == ':' && !g4media_is_drive_mounted_in_g4((uint8_t)maybe_path[0])) {
-            return (int)0x80010002u;
-        }
-        if (g4media_cfys_take_log_slot(0)) {
-            logf_("G4_MEDIA_CFYS: Fsys_Lock('%s', mode=0x%x) -> 0", maybe_path, mode);
-        }
-        return 0;
-    }
+    /* 五代 libmp5.so 调用 Fsys_Lock(uint32_t fd, uint32_t mode) 始终传入 Fsys_Open 返回的
+     * 32 位句柄 (每次打开以 +0x20 递增，回放约 512 张后跨过 0x10000 -> 0x10001)。
+     * 严禁按地址阈值解引用 fd 为字符串，否则 fd=0x10001 时会在 libmp5 读图线程立即 SIGSEGV！ */
     if (g4media_cfys_take_log_slot(0)) {
         logf_("G4_MEDIA_CFYS: Fsys_Lock(fd=%p, mode=0x%x) -> 0", fd, mode);
     }

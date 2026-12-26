@@ -501,7 +501,6 @@ static int astra_cond_timedwait_slice(pthread_cond_t *cond, pthread_mutex_t *mtx
 
 static inline void g4media_mpr_inflight_snapshot(uint32_t *out_op, long *out_tid, uint64_t *out_since_ms);
 static inline const char *g4media_mpr_op_name(uint32_t op_id);
-static inline int g4media_synth_read_still_err_event(const char *why, int err_code);
 static void logf_flush_sync(void);
 
 static inline int g5_is_shutdown_seq_cond_wait_off(uintptr_t off)
@@ -520,7 +519,6 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                              (off >= 0x25c934cu && off <= 0x25c9358u);
         int is_commit_wait = (off >= 0x277b808u && off <= 0x277b8e0u);
         int is_shutdown_seq_wait = g5_is_shutdown_seq_cond_wait_off(off);
-        int is_mpr_readstill_wait = (off >= 0x2874710u && off <= 0x2874728u);
         int is_model_lock_wait = (off >= 0x25c98e0u && off <= 0x25c9910u) ||
                                  (off >= 0x25c9490u && off <= 0x25c94a4u);
         if (is_model_lock_wait) {
@@ -557,41 +555,6 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                     }
                     return;
                 }
-            }
-        }
-        if (is_mpr_readstill_wait) {
-            pthread_cond_t *cond = (pthread_cond_t *)cv;
-            pthread_mutex_t *mtx = *(pthread_mutex_t **)lk;
-            if (mtx != NULL) {
-                uint64_t t_start = astra_monotonic_ms();
-                int rc = 0;
-                for (;;) {
-                    uint64_t now_ms = astra_monotonic_ms();
-                    uint64_t elapsed = (now_ms >= t_start) ? (now_ms - t_start) : 0ULL;
-                    if (elapsed >= 4000ULL) {
-                        rc = ETIMEDOUT;
-                        break;
-                    }
-                    uint64_t rem = 4000ULL - elapsed;
-                    uint64_t slice_ms = (rem < 250ULL) ? rem : 250ULL;
-                    rc = astra_cond_timedwait_slice(cond, mtx, slice_ms);
-                    if (rc != ETIMEDOUT) {
-                        break;
-                    }
-                }
-                if (rc == ETIMEDOUT) {
-                    uint32_t mpr_op = 0u;
-                    long mpr_tid = 0L;
-                    uint64_t mpr_since = 0ULL;
-                    g4media_mpr_inflight_snapshot(&mpr_op, &mpr_tid, &mpr_since);
-                    logf_("PATCH: mpr_ReadStillImage cond_wait 超时 4000ms (off=0x%lx tid=%ld mpr_inflight=%s(tid=%ld)) -> 合成 0x100f 脱困",
-                          (unsigned long)off, (long)syscall(SYS_gettid), g4media_mpr_op_name(mpr_op), mpr_tid);
-                    logf_flush_sync();
-                    pthread_mutex_unlock(mtx);
-                    (void)g4media_synth_read_still_err_event("cond_wait_tmo", 2);
-                    pthread_mutex_lock(mtx);
-                }
-                return;
             }
         }
         if (is_future_wait || is_commit_wait || is_shutdown_seq_wait) {

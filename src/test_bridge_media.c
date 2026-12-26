@@ -3475,9 +3475,11 @@ static void test_audio_toctou_shotmark_lock_and_cokee_menu(void)
     uint8_t binary_pf_file[32] = { 0x01u, 0x00u, 0xfeu, 0xffu, 0x80u, 0x00u, 0x20u, 0x11u };
     TEST_ASSERT(g4media_c_fsys_lock((void *)binary_pf_file, 6u) == 0);
     TEST_ASSERT((uint32_t)g4media_c_fsys_lock(NULL, 6u) == 0x80000030u);
-    TEST_ASSERT((uint32_t)g4media_c_fsys_lock((void *)"A:/DCIM", 1u) == 0x80010002u);
-    g_mock_sd_mounted = 1;
-    TEST_ASSERT(g4media_c_fsys_lock((void *)"A:/DCIM", 1u) == 0);
+    /* #10 516 张回放崩溃回归：Fsys_Open 句柄跨过 0x10000 (0x10001/0x20001/0x80000001) 绝不解引用 */
+    TEST_ASSERT(g4media_c_fsys_lock((void *)(uintptr_t)0x81u, 1u) == 0);
+    TEST_ASSERT(g4media_c_fsys_lock((void *)(uintptr_t)0x10001u, 1u) == 0);
+    TEST_ASSERT(g4media_c_fsys_lock((void *)(uintptr_t)0x20001u, 1u) == 0);
+    TEST_ASSERT(g4media_c_fsys_lock((void *)(uintptr_t)0x80000001u, 1u) == 0);
     g_mock_sd_mounted = saved_mnt;
     g4media_g4_fsys = saved_lock_api;
     g_mock_sd_inserted = saved_lock_inserted;
@@ -7024,7 +7026,7 @@ int main(void)
 
     g_mock_sd_mounted = 0;
     TEST_ASSERT((uint32_t)g4media_c_fsys_pg_enter('A') == 0x80010002u);
-    TEST_ASSERT((uint32_t)g4media_c_fsys_lock("A:/DCIM", 1u) == 0x80010002u);
+    TEST_ASSERT(g4media_c_fsys_lock((void *)(uintptr_t)0x10001u, 1u) == 0);
 
     g_mock_got_rec_cnt = 0u;
     g4media_custom_got_hook_cb = mock_record_got_hook;
@@ -9144,6 +9146,19 @@ int main(void)
         int32_t cx0 = 176, cx1 = 464, cy0 = 78, cy1 = 402;
         TEST_ASSERT(g4input_expand_af_enable_area(&cx0, &cx1, &cy0, &cy1, 1) == 0 && cx0 == 176);
         TEST_ASSERT(g4menu_lookup_custom_str(G4MENU_STRID_COKEE_TOUCH_FS_TITLE) != NULL);
+        /* Cokee 原生供体 row 6 (0x0072 UI 60Hz) 与 row 7 (0x0073 全屏触控) 文案与回调校验 */
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff0016u) != NULL &&
+                    strstr(g4menu_lookup_custom_str(0x02ff0016u), "60Hz") != NULL);
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff0017u) != NULL &&
+                    strstr(g4menu_lookup_custom_str(0x02ff0017u), "全屏触控") != NULL);
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff0280u) != NULL &&
+                    g4menu_lookup_custom_str(0x02ff0281u) != NULL);
+        TEST_ASSERT(g4menu_lookup_custom_str(0x02ff02c0u) != NULL &&
+                    g4menu_lookup_custom_str(0x02ff02c1u) != NULL);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01c0u) == 1);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01c1u) == 1);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01c2u) == 1);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01c3u) == 1);
 
         /* (d) #9: 冷启动翻转屏霍尔传感器基线校准与物理边沿接管 */
         g4usb_panel_hall_reset_for_test();
