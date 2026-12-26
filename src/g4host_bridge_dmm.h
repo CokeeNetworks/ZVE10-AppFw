@@ -176,6 +176,10 @@ static void *g4media_hook_dmm_alloc_core(uint32_t unit_type, uint32_t a1, uint32
 static int g4media_hook_dmm_close_and_free(uint32_t unit_handle)
 {
     uint16_t h = (uint16_t)(unit_handle & 0xffffu);
+    if (h == 0xffffu) {
+        /* #10: 拦截 0x064d 分配失败残留的无效哨兵句柄 0xFFFF，避免反复向四代 DMM 发送非法释放 */
+        return 0;
+    }
     if (h >= G4MEDIA_DMM_HANDLE_BASE && h < G4MEDIA_DMM_HANDLE_BASE + G4MEDIA_DMM_MAX_SLOTS) {
         size_t idx = (size_t)(h - G4MEDIA_DMM_HANDLE_BASE);
         void *addr = NULL;

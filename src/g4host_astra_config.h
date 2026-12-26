@@ -812,7 +812,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
     g4astra_cfg_t snap = g4astra_cfg;
     pthread_mutex_unlock(&g4astra_cfg_lock);
 
-    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d usb_spoof=%d ble_spoof=%d bt_debug=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d ui60=%d yap=%d wifi5g=%d wake_ori=%d batt_pct=%d lcd_cal=%d/%d verbose=%d",
+    logf_("ASTRA_CFG: loaded=%u path=%s efcs=%d silent=%d hi_plus=%d force_photo=%d no_fallback=%d auto_logs=%d kv_deb=%dms rec_synth=%d usb_wait=%dms boot_still=%d hist=%d vlog_keys=%d mode_key=0x%04x osd_xor=%d tp_xor=%d emount=%d lcomp=%d model_wait=%dms fmt=%d look_pp=%d look_liro=%d flk=%d uvc=%d usb_spoof=%d ble_spoof=%d bt_debug=%d hdmi_clean=%d hide_iem=%d oobe_fresh=%d ui60=%d touch_fs=%d yap=%d wifi5g=%d wake_ori=%d batt_pct=%d lcd_cal=%d/%d verbose=%d",
           snap.loaded_from_internal,
           internal_path ? internal_path : "(null)",
           snap.efcs, snap.silent_shutter, snap.cont_hi_plus, snap.force_photo, snap.no_fallback,
@@ -824,7 +824,7 @@ static inline void g4astra_cfg_init(const char *internal_path)
           snap.unlock_emount, snap.lens_comp_auto, snap.model_wait_ms,
           snap.allow_in_camera_format, snap.creative_look_pp, snap.creative_look_liro,
           snap.anti_flicker, snap.uvc_streaming, snap.usb_spoof_zv1m2, snap.ble_spoof_u0, snap.bt_debug, snap.hdmi_clean_output,
-          snap.hide_iem_nag, snap.oobe_on_fresh_kv, snap.ui60_touch_opt, snap.yap_grain,
+          snap.hide_iem_nag, snap.oobe_on_fresh_kv, snap.ui60_touch_opt, snap.touch_fullscreen, snap.yap_grain,
           snap.wifi_5ghz_unlock, snap.wake_orient_fix, snap.battery_pct, snap.lcd_cal_preset, snap.lcd_cal_temp, snap.verbose_diag);
 }
 
@@ -1479,6 +1479,13 @@ static inline int g4astra_cfg_get_touch_fullscreen(void)
     int v = g4astra_cfg.touch_fullscreen;
     pthread_mutex_unlock(&g4astra_cfg_lock);
     return v;
+}
+
+static inline void g4astra_cfg_set_touch_fullscreen(int enabled)
+{
+    pthread_mutex_lock(&g4astra_cfg_lock);
+    g4astra_cfg.touch_fullscreen = enabled ? 1 : 0;
+    pthread_mutex_unlock(&g4astra_cfg_lock);
 }
 
 static inline int g4astra_cfg_get_ui60_touch_opt(void)

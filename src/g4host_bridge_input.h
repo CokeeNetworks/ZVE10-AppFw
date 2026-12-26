@@ -83,12 +83,17 @@ static inline int g4input_resolve_vlog_raw_key(
     return 0;
 }
 
-/* ZV-E10 侧翻屏霍尔姿态事件原码 (appFw.so 0x037db0ac 键码表确证) */
+/* ZV-E10 侧翻屏霍尔姿态事件原码 (逻辑码 0x01bb..0x01bf 与 libOb5 物理码 0x70ff/0x7102..0x7105) */
 #define G4INPUT_RAW_PANEL_POS_CLOSE   0x01bbu
 #define G4INPUT_RAW_PANEL_FLIP_V      0x01bcu
 #define G4INPUT_RAW_PANEL_FLIP_H      0x01bdu
 #define G4INPUT_RAW_PANEL_POS_SIDEWAY 0x01beu
 #define G4INPUT_RAW_PANEL_HINGE_DET   0x01bfu
+#define G4INPUT_PHY_PANEL_POSTURE     0x70ffu
+#define G4INPUT_PHY_PANEL_SELFIE_180  0x7102u
+#define G4INPUT_PHY_PANEL_NORMAL_REAR 0x7103u
+#define G4INPUT_PHY_PANEL_CLOSE_IN    0x7104u
+#define G4INPUT_PHY_PANEL_HINGE_OPEN  0x7105u
 
 #define G4DISP_PANEL_FLAG_CLOSE   (1u << 0)
 #define G4DISP_PANEL_FLAG_FLIP_V  (1u << 1)
@@ -113,13 +118,25 @@ static inline void g4disp_osd_rot_reset(g4disp_osd_rot_state_t *st)
 static inline int g4disp_update_panel_flip_flags(g4disp_osd_rot_state_t *st, uint32_t raw_code, int32_t status)
 {
     if (!st) return 0;
+    if (raw_code == G4INPUT_PHY_PANEL_POSTURE) {
+        /* 0x70ff 复合姿态: 1=正常朝后, 2=自拍180°, 4=合盖 */
+        if (status == 2) st->flip_flags |= G4DISP_PANEL_FLAG_FLIP_H;
+        else             st->flip_flags &= ~G4DISP_PANEL_FLAG_FLIP_H;
+        if (status == 4) st->flip_flags |= G4DISP_PANEL_FLAG_CLOSE;
+        else             st->flip_flags &= ~G4DISP_PANEL_FLAG_CLOSE;
+        return 1;
+    }
     uint32_t bit = 0u;
     switch (raw_code) {
-        case G4INPUT_RAW_PANEL_POS_CLOSE:   bit = G4DISP_PANEL_FLAG_CLOSE;   break;
-        case G4INPUT_RAW_PANEL_FLIP_V:      bit = G4DISP_PANEL_FLAG_FLIP_V;  break;
-        case G4INPUT_RAW_PANEL_FLIP_H:      bit = G4DISP_PANEL_FLAG_FLIP_H;  break;
+        case G4INPUT_RAW_PANEL_POS_CLOSE:
+        case G4INPUT_PHY_PANEL_CLOSE_IN:    bit = G4DISP_PANEL_FLAG_CLOSE;   break;
+        case G4INPUT_RAW_PANEL_FLIP_V:
+        case G4INPUT_PHY_PANEL_NORMAL_REAR: bit = G4DISP_PANEL_FLAG_FLIP_V;  break;
+        case G4INPUT_RAW_PANEL_FLIP_H:
+        case G4INPUT_PHY_PANEL_SELFIE_180:  bit = G4DISP_PANEL_FLAG_FLIP_H;  break;
         case G4INPUT_RAW_PANEL_POS_SIDEWAY: bit = G4DISP_PANEL_FLAG_SIDEWAY; break;
-        case G4INPUT_RAW_PANEL_HINGE_DET:   bit = G4DISP_PANEL_FLAG_HINGE;   break;
+        case G4INPUT_RAW_PANEL_HINGE_DET:
+        case G4INPUT_PHY_PANEL_HINGE_OPEN:  bit = G4DISP_PANEL_FLAG_HINGE;   break;
         default: return 0;
     }
     if (status != 0) {
@@ -471,6 +488,30 @@ static inline int g4input_touch_fullscreen(int32_t *r, uint32_t area, int enable
     r[1] = 639;
     r[3] = 479;
     return 1;
+}
+
+/* #11: 放开五代 YUV 触控对焦/跟踪有效区边缘死区 (appFw+0x01c7c6e8):
+ * 仅扩展常规全画幅外框 ([46..594, 41..439] / [12..628, 41..439] / [46..594, 4..476] 等,
+ * 满足 x0<=64, x1>=576, y0<=64, y1>=416)，不篡改数码变焦/裁切态的窄内框 ([176..464, 78..402])。
+ * 0x01c7e90c 仍会叠加半个对焦框边距，防止发送越界 AF 坐标。 */
+static inline int g4input_expand_af_enable_area(
+    int32_t *x0, int32_t *x1, int32_t *y0, int32_t *y1, int enabled)
+{
+    if (!enabled || !x0 || !x1 || !y0 || !y1) {
+        return 0;
+    }
+    if (*x0 < 0 || *y0 < 0 || *x1 > 640 || *y1 > 480 || *x0 >= *x1 || *y0 >= *y1) {
+        return 0;
+    }
+    if (*x0 <= 64 && *x1 >= 576 && *y0 <= 64 && *y1 >= 416 &&
+        (*x0 > 0 || *x1 < 640 || *y0 > 0 || *y1 < 480)) {
+        *x0 = 0;
+        *x1 = 640;
+        *y0 = 0;
+        *y1 = 480;
+        return 1;
+    }
+    return 0;
 }
 
 typedef struct {

@@ -89,6 +89,34 @@ static void *volatile          g4pwr_last_stdosd       = NULL;
 static volatile uint64_t       g4pwr_last_upd_ms       = 0ULL;
 static volatile uint64_t       g4pwr_busy_since_ms     = 0ULL;
 static volatile uint32_t       g_sdf_last_reply_qid    = 0u;
+#define G4PWR_SDF_QID_TRACK_SLOTS 8u
+static volatile uint32_t       g_sdf_known_reply_qids[G4PWR_SDF_QID_TRACK_SLOTS];
+static volatile uint32_t       g_sdf_known_qid_next    = 0u;
+
+static inline void g4pwr_sdf_note_reply_qid(uint32_t qid)
+{
+    if (qid == 0u) return;
+    __atomic_store_n(&g_sdf_last_reply_qid, qid, __ATOMIC_RELEASE);
+    for (unsigned i = 0u; i < G4PWR_SDF_QID_TRACK_SLOTS; i++) {
+        if (__atomic_load_n(&g_sdf_known_reply_qids[i], __ATOMIC_ACQUIRE) == qid) {
+            return;
+        }
+    }
+    uint32_t idx = __sync_fetch_and_add(&g_sdf_known_qid_next, 1u) % G4PWR_SDF_QID_TRACK_SLOTS;
+    __atomic_store_n(&g_sdf_known_reply_qids[idx], qid, __ATOMIC_RELEASE);
+}
+
+static inline int g4pwr_sdf_is_known_reply_qid(uint32_t qid)
+{
+    if (qid == 0u) return 0;
+    if (qid == __atomic_load_n(&g_sdf_last_reply_qid, __ATOMIC_ACQUIRE)) return 1;
+    for (unsigned i = 0u; i < G4PWR_SDF_QID_TRACK_SLOTS; i++) {
+        if (__atomic_load_n(&g_sdf_known_reply_qids[i], __ATOMIC_ACQUIRE) == qid) {
+            return 1;
+        }
+    }
+    return 0;
+}
 static volatile uint32_t       g_sdf_ipc_tx_cnt        = 0u;
 static volatile uint32_t       g_sdf_ipc_rx_cnt        = 0u;
 static volatile uint32_t       g4pwr_sdf_fix_cnt       = 0u;
@@ -371,7 +399,7 @@ static __attribute__((unused)) int g5_hook_sdf_ipc_tx(
     const void *payload, uint32_t size, uint32_t reply_qid, uint32_t dst_qid, uint32_t flag)
 {
     if (dst_qid == 0x0056000fu) {
-        __atomic_store_n(&g_sdf_last_reply_qid, reply_qid, __ATOMIC_RELEASE);
+        g4pwr_sdf_note_reply_qid(reply_qid);
         uint8_t fixed[0x60];
         uint16_t ack = 0u, cmp = 0u;
         uint32_t len = size & 0xffffu;
@@ -415,7 +443,7 @@ static inline int g4pwr_run_sdf_rx(g5_sdf_ipc_rx_fn_t orig_fn, void *out_buf, ui
                 pthread_setspecific(g4pwr_sdf_key, (void *)(intptr_t)syscall(SYS_gettid)) == 0;
     int rc = orig_fn ? orig_fn(out_buf, size, reply_qid) : -1;
     if (owner) (void)pthread_setspecific(g4pwr_sdf_key, NULL);
-    if (reply_qid != 0u && reply_qid == __atomic_load_n(&g_sdf_last_reply_qid, __ATOMIC_ACQUIRE)) {
+    if (g4pwr_sdf_is_known_reply_qid(reply_qid)) {
         uint32_t c = __sync_add_and_fetch(&g_sdf_ipc_rx_cnt, 1u);
         if (c <= 16u || rc != 0) {
             uint32_t w[6];
@@ -436,10 +464,13 @@ static __attribute__((unused)) int g5_hook_sdf_ipc_rx(void *out_buf, uint32_t si
 {
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     uintptr_t off = (g4pwr_app_base && lr >= g4pwr_app_base) ? (lr - g4pwr_app_base) : 0u;
+    /* #10: 修正 Site 4 (0x02b2a30a/1e -> bl 后返回地址 0x02b2a30e/22) 与 Site 5 (0x02b2a7b2/c6 -> 0x02b2a7b6/ca)
+     * 4 字节 LR 偏差，并用 8 槽多 QID 集合替代单标量，杜绝回放高速切图并发覆写导致无限 ReceiveASync(-1) */
     int is_sdf = (off == 0x02b28f12u || off == 0x02b28f24u || off == 0x02b292e6u || off == 0x02b292fau ||
-                  off == 0x02b29abcu || off == 0x02b29ad0u || off == 0x02b2a30au || off == 0x02b2a31eu ||
-                  off == 0x02b2a7b2u || off == 0x02b2a7c6u ||
-                  (reply_qid != 0u && reply_qid == __atomic_load_n(&g_sdf_last_reply_qid, __ATOMIC_ACQUIRE)));
+                  off == 0x02b29abcu || off == 0x02b29ad0u ||
+                  off == 0x02b2a30au || off == 0x02b2a30eu || off == 0x02b2a31eu || off == 0x02b2a322u ||
+                  off == 0x02b2a7b2u || off == 0x02b2a7b6u || off == 0x02b2a7c6u || off == 0x02b2a7cau ||
+                  g4pwr_sdf_is_known_reply_qid(reply_qid));
     return g4pwr_run_sdf_rx(g_orig_sdf_ipc_rx, out_buf, size, reply_qid, is_sdf);
 }
 
@@ -448,7 +479,7 @@ static __attribute__((unused)) int g4pwr_hook_sdf_ipc_rx_ex(void *out_buf, uint3
     uintptr_t lr = (uintptr_t)__builtin_return_address(0) & ~(uintptr_t)1u;
     uintptr_t off = (g4pwr_app_base && lr >= g4pwr_app_base) ? (lr - g4pwr_app_base) : 0u;
     int is_sdf = (off == 0x02b29f88u || off == 0x02b29f96u ||
-                  (reply_qid != 0u && reply_qid == __atomic_load_n(&g_sdf_last_reply_qid, __ATOMIC_ACQUIRE)));
+                  g4pwr_sdf_is_known_reply_qid(reply_qid));
     return g4pwr_run_sdf_rx(g4pwr_orig_sdf_ipc_rx_ex, out_buf, size, reply_qid, is_sdf);
 }
 
@@ -944,9 +975,11 @@ static inline int g4pwr_filter_infra_ev_fields_slot(
         } else if (in_m) {
             (void)__atomic_or_fetch(&g4pwr_swallow_s1, slot_bit, __ATOMIC_ACQ_REL);
         }
-        /* 仅息屏休眠、菜单省电或全按 S2 时布防 480ms 防盲拍守卫；仅屏幕调暗态下半按 S1 放行对焦并允许紧接全按拍摄 */
+        /* 仅息屏休眠、菜单省电或全按 S2 时布防 480ms 防盲拍守卫；仅屏幕调暗态下半按 S1 放行对焦并立即解除调暗态，避免紧接全按 S2 被误吞 */
         if (event_code == 0x00a7u || p_slp != 0u || in_m != 0) {
             __atomic_store_n(&g4pwr_wake_guard_until_ms, now_ms + 480ULL, __ATOMIC_RELEASE);
+        } else if (event_code == 0x01f1u && p_slp == 0u && in_m == 0) {
+            __atomic_store_n(&g4pwr_panel_dimmed, 0u, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&g4pwr_wake_fb_due_ms, now_ms + 150ULL, __ATOMIC_RELEASE);
         if (out_trigger_wake != NULL) {

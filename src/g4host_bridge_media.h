@@ -1842,6 +1842,8 @@ static g4media_mpr_get_movie_remain_fn_t             g4media_orig_mpr_get_movie_
 static g4media_mpr_set_movie_rec_param_fn_t          g4media_orig_mpr_set_movie_rec_param         = NULL;
 static g4media_mpr_get_movie_rec_param_fn_t          g4media_orig_mpr_get_movie_rec_param         = NULL;
 static g4media_mpr_set_playback_param_fn_t           g4media_orig_mpr_set_playback_param          = NULL;
+static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_read_still_image            = NULL;
+static g4media_mpr_in_only_fn_t                      g4media_orig_mpr_cancel_read_still_image     = NULL;
 static g4media_mpr_enter_rec_fn_t                    g4media_orig_mpr_enter_rec                   = NULL;
 static g4media_mpr_exit_rec_fn_t                     g4media_orig_mpr_exit_rec                    = NULL;
 static g4media_mpr_record_still_fn_t                 g4media_orig_mpr_record_still                = NULL;
@@ -1989,6 +1991,8 @@ static inline const char *g4media_mpr_op_name(uint32_t op_id)
         case 11u: return "Repair";
         case 12u: return "FlushDB";
         case 13u: return "Fsys_FormatV2";
+        case 14u: return "ReadStillImage";
+        case 15u: return "CancelReadStillImage";
         default:  return "none";
     }
 }
@@ -2378,6 +2382,60 @@ static int g4media_wrap_mpr_get_movie_rec_param(void *out_param)
                   fixed_mask, (unsigned)p[0x00u], (unsigned)p[0x38u], (unsigned)p[0x24u],
                   (unsigned)p[0x0cu], (unsigned)p[0x156u],
                   g4media_rd32(p + 0x12cu), g4media_rd32(p + 0x13cu), g4media_rd32(p + 0x140u));
+        }
+    }
+    return rc;
+}
+
+static inline int g4media_synth_read_still_err_event(const char *why, int err_code)
+{
+    if (!g4media_orig_mpr_set_issue_event) {
+        return -1;
+    }
+    uint32_t ev[4] = { 0x100fu, (err_code != 0) ? (uint32_t)err_code : 2u, 0u, 0u };
+    int ev_rc = g4media_orig_mpr_set_issue_event(0x100fu, ev, 0x10u);
+    logf_("G4_MEDIA_PB: [%s] synth EVTID 0x100f(err=%u) -> ev_rc=%d",
+          why ? why : "?", (unsigned)ev[1], ev_rc);
+    return ev_rc;
+}
+
+static int g4media_wrap_mpr_read_still_image(const void *in_param)
+{
+    uint64_t t0 = g4media_mpr_mono_ms();
+    g4media_mpr_inflight_enter(14u, g4media_mpr_cur_tid(), t0);
+    int rc = g4media_orig_mpr_read_still_image ? g4media_orig_mpr_read_still_image(in_param) : -1;
+    g4media_mpr_inflight_exit(14u);
+    uint64_t dt = g4media_mpr_mono_ms() - t0;
+    if (rc != 0) {
+        /* #10: appFw+0x02b8c374 忽略 ReadStillImage 返回值直接进入无限 cond_wait(0x100f)，
+         * 若 libmp5 返回失败则主动补发 0x100f 错误事件防止回放线程永久死锁 */
+        logf_("G4_MEDIA_PB_ERR: mpr::ReadStillImage(param=%p) -> rc=%d (%llums)",
+              in_param, rc, (unsigned long long)dt);
+        (void)g4media_synth_read_still_err_event("ReadStillImage_rc", 2);
+    } else if (dt >= 300ULL) {
+        static volatile uint32_t s_slow_rs = 0u;
+        uint32_t c = __sync_add_and_fetch(&s_slow_rs, 1u);
+        if (c <= 32u) {
+            logf_("G4_MEDIA_PB_SLOW #%u: mpr::ReadStillImage(param=%p) -> rc=0 (%llums)",
+                  c, in_param, (unsigned long long)dt);
+        }
+    }
+    return rc;
+}
+
+static int g4media_wrap_mpr_cancel_read_still_image(const void *in_param)
+{
+    uint64_t t0 = g4media_mpr_mono_ms();
+    g4media_mpr_inflight_enter(15u, g4media_mpr_cur_tid(), t0);
+    int rc = g4media_orig_mpr_cancel_read_still_image ? g4media_orig_mpr_cancel_read_still_image(in_param) : 0;
+    g4media_mpr_inflight_exit(15u);
+    uint64_t dt = g4media_mpr_mono_ms() - t0;
+    if (rc != 0 || dt >= 200ULL) {
+        static volatile uint32_t s_cancel_rs = 0u;
+        uint32_t c = __sync_add_and_fetch(&s_cancel_rs, 1u);
+        if (c <= 32u) {
+            logf_("G4_MEDIA_PB: mpr::CancelReadStillImage #%u(param=%p) -> rc=%d (%llums)",
+                  c, in_param, rc, (unsigned long long)dt);
         }
     }
     return rc;
@@ -3391,6 +3449,18 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
                 h_mp5, app_base, 0x0377b0ccu, mp5_base, 0x000eb0a9u,
                 "_ZN3mpr16SetPlaybackParamERKNS_13playbackParamE", (const void *)g4media_wrap_mpr_set_playback_param);
         }
+        if (!g4media_orig_mpr_read_still_image) {
+            g4media_orig_mpr_read_still_image = (g4media_mpr_in_only_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b350u, 0u, 0u,
+                "_ZN3mpr14ReadStillImageERKNS_21readStillImageInParamE",
+                (const void *)g4media_wrap_mpr_read_still_image);
+        }
+        if (!g4media_orig_mpr_cancel_read_still_image) {
+            g4media_orig_mpr_cancel_read_still_image = (g4media_mpr_in_only_fn_t)g4media_resolve_mp5_sym(
+                h_mp5, app_base, 0x0377b648u, 0u, 0u,
+                "_ZN3mpr20CancelReadStillImageERKNS_27cancelReadStillImageInParamE",
+                (const void *)g4media_wrap_mpr_cancel_read_still_image);
+        }
         if (!g4media_orig_mpr_enter_rec) {
             g4media_orig_mpr_enter_rec = (g4media_mpr_enter_rec_fn_t)g4media_resolve_mp5_sym(
                 h_mp5, app_base, 0x0377b34cu, 0u, 0u,
@@ -3417,6 +3487,12 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
         g4media_apply_got_slot(app_base, 0x0377b63cu, (void *)g4media_wrap_mpr_get_movie_remain, "appFw.so GOT[mpr::GetMovieRemain]");
         g4media_apply_got_slot(app_base, 0x0377b654u, (void *)g4media_wrap_mpr_set_movie_rec_param, "appFw.so GOT[mpr::SetMovieRecParam]");
         g4media_apply_got_slot(app_base, 0x0377b0ccu, (void *)g4media_wrap_mpr_set_playback_param, "appFw.so GOT[mpr::SetPlaybackParam]");
+        if (g4media_orig_mpr_read_still_image) {
+            g4media_apply_got_slot(app_base, 0x0377b350u, (void *)g4media_wrap_mpr_read_still_image, "appFw.so GOT[mpr::ReadStillImage]");
+        }
+        if (g4media_orig_mpr_cancel_read_still_image) {
+            g4media_apply_got_slot(app_base, 0x0377b648u, (void *)g4media_wrap_mpr_cancel_read_still_image, "appFw.so GOT[mpr::CancelReadStillImage]");
+        }
         g4media_apply_got_slot(app_base, 0x0377b34cu, (void *)g4media_wrap_mpr_enter_rec, "appFw.so GOT[mpr::EnterRec]");
         g4media_apply_got_slot(app_base, 0x0377b394u, (void *)g4media_wrap_mpr_exit_rec, "appFw.so GOT[mpr::ExitRec]");
         g4media_apply_got_slot(app_base, 0x0377b2ecu, (void *)g4media_wrap_mpr_record_still, "appFw.so GOT[mpr::RecordStill]");

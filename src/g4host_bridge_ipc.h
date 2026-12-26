@@ -208,6 +208,42 @@ static inline int g5_apply_pid_4074_lens_comp_inplace(uint8_t *buf, uint32_t sz,
     return 1;
 }
 
+/* #7: 四代 NID 0x2037 (13B) -> 五代 (14B) byte[13] (track_execute_status) 合成:
+ * 四代 msg[8]=uc_FaceTrackStatus, msg[9]=uc_ObjTrackStatus, msg[12]=mode (0/1/2), 缺失 byte[13]。
+ * 五代 convert_tracking_status_notify (0x02b437e0):
+ *   byte[13]==0 -> NOT_TRACKING (隐藏取消按钮)
+ *   byte[13]==1 -> S1_CUSTOM_TRACKING (半按跟踪, 不弹触屏取消按钮)
+ *   byte[13]==3 -> CENTER_TOUCH_TRACKING (置 PRM_is_on_touch_tracking_for_display=1, 显示原生取消跟踪按钮)
+ */
+static inline uint8_t g5_synthesize_nid_2037_tail(
+    const uint8_t *msg,
+    uint32_t msz,
+    int s1_pressed,
+    int *io_touch_tracking_active)
+{
+    if (msg == NULL || msz < 13u) {
+        if (io_touch_tracking_active != NULL) {
+            *io_touch_tracking_active = 0;
+        }
+        return 0u;
+    }
+    uint8_t obj_trk = msg[9];
+    if (obj_trk != 0u) {
+        int was_touch = (io_touch_tracking_active != NULL && *io_touch_tracking_active != 0) ? 1 : 0;
+        if (was_touch || !s1_pressed) {
+            if (io_touch_tracking_active != NULL) {
+                *io_touch_tracking_active = 1;
+            }
+            return 3u; /* TRACK_EXECUTE_STATUS_CENTER_TOUCH_TRACKING */
+        }
+        return 1u; /* TRACK_EXECUTE_STATUS_S1_CUSTOM_TRACKING */
+    }
+    if (io_touch_tracking_active != NULL) {
+        *io_touch_tracking_active = 0;
+    }
+    return 0u;
+}
+
 /* NID 0x204e 跨代包原地重排 (兼容池桶尺寸 sz >= 0x5b9):
  * 补齐 0x2037 缺失第 6 字节 (buf[0x20a] 补 0)，顺移 0x2038..0x20b3 并用 0x20b5 空项替换五代移除的 0x20b4
  */

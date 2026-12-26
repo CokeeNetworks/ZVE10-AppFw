@@ -501,6 +501,8 @@ static int astra_cond_timedwait_slice(pthread_cond_t *cond, pthread_mutex_t *mtx
 
 static inline void g4media_mpr_inflight_snapshot(uint32_t *out_op, long *out_tid, uint64_t *out_since_ms);
 static inline const char *g4media_mpr_op_name(uint32_t op_id);
+static inline int g4media_synth_read_still_err_event(const char *why, int err_code);
+static void logf_flush_sync(void);
 
 static inline int g5_is_shutdown_seq_cond_wait_off(uintptr_t off)
 {
@@ -518,6 +520,7 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                              (off >= 0x25c934cu && off <= 0x25c9358u);
         int is_commit_wait = (off >= 0x277b808u && off <= 0x277b8e0u);
         int is_shutdown_seq_wait = g5_is_shutdown_seq_cond_wait_off(off);
+        int is_mpr_readstill_wait = (off >= 0x2874710u && off <= 0x2874728u);
         int is_model_lock_wait = (off >= 0x25c98e0u && off <= 0x25c9910u) ||
                                  (off >= 0x25c9490u && off <= 0x25c94a4u);
         if (is_model_lock_wait) {
@@ -544,6 +547,9 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                                       (long)syscall(SYS_gettid), (unsigned long)off,
                                       (unsigned long long)(elapsed / 1000ULL), cv, (void *)mtx,
                                       g4media_mpr_op_name(mpr_op), mpr_tid, (unsigned long long)mpr_held);
+                                if (slice == 1u) {
+                                    logf_flush_sync();
+                                }
                             }
                             next_log_ms = elapsed + 3000ULL;
                         }
@@ -551,6 +557,41 @@ static void astra_cond_wait_hook(void *cv, void *lk) {
                     }
                     return;
                 }
+            }
+        }
+        if (is_mpr_readstill_wait) {
+            pthread_cond_t *cond = (pthread_cond_t *)cv;
+            pthread_mutex_t *mtx = *(pthread_mutex_t **)lk;
+            if (mtx != NULL) {
+                uint64_t t_start = astra_monotonic_ms();
+                int rc = 0;
+                for (;;) {
+                    uint64_t now_ms = astra_monotonic_ms();
+                    uint64_t elapsed = (now_ms >= t_start) ? (now_ms - t_start) : 0ULL;
+                    if (elapsed >= 4000ULL) {
+                        rc = ETIMEDOUT;
+                        break;
+                    }
+                    uint64_t rem = 4000ULL - elapsed;
+                    uint64_t slice_ms = (rem < 250ULL) ? rem : 250ULL;
+                    rc = astra_cond_timedwait_slice(cond, mtx, slice_ms);
+                    if (rc != ETIMEDOUT) {
+                        break;
+                    }
+                }
+                if (rc == ETIMEDOUT) {
+                    uint32_t mpr_op = 0u;
+                    long mpr_tid = 0L;
+                    uint64_t mpr_since = 0ULL;
+                    g4media_mpr_inflight_snapshot(&mpr_op, &mpr_tid, &mpr_since);
+                    logf_("PATCH: mpr_ReadStillImage cond_wait 超时 4000ms (off=0x%lx tid=%ld mpr_inflight=%s(tid=%ld)) -> 合成 0x100f 脱困",
+                          (unsigned long)off, (long)syscall(SYS_gettid), g4media_mpr_op_name(mpr_op), mpr_tid);
+                    logf_flush_sync();
+                    pthread_mutex_unlock(mtx);
+                    (void)g4media_synth_read_still_err_event("cond_wait_tmo", 2);
+                    pthread_mutex_lock(mtx);
+                }
+                return;
             }
         }
         if (is_future_wait || is_commit_wait || is_shutdown_seq_wait) {
@@ -1608,7 +1649,7 @@ static int g5_inject_cam_pid_u8(uint16_t pid, uint8_t value)
     uint8_t pkt[9] = { 5u, 0u, (uint8_t)(pid & 0xffu), (uint8_t)(pid >> 8), 0u, 0u, 0u, 0u, value };
     uint8_t hdr[4] = { 0u, 0u, 0u, 0u };
     uint32_t sender = 0u;
-    int rc = g5_inject_cam_pid_bytes(pkt, 9u, 16u, "G5_CAM_INJECT", hdr, &sender);
+    int rc = g5_inject_cam_pid_bytes(pkt, 9u, 20u, "G5_CAM_INJECT", hdr, &sender);
     if (rc >= 0) {
         logf_("G5_CAM_INJECT: pid=0x%04x val=%u rc=%d sender=0x%08x hdr=[%02x %02x %02x %02x]",
               (unsigned)pid, (unsigned)value, rc, (unsigned)sender, hdr[0], hdr[1], hdr[2], hdr[3]);
@@ -1664,6 +1705,13 @@ static void g5_cokee_set_ui60(int en)
     g4astra_cfg_set_ui60_touch_opt(en);
     (void)g4astra_cfg_persist_key_to_internal("ui60_touch_opt", en);
     logf_("G5_UI60_CFG: ui60_touch_opt=%d (apply next boot)", en);
+}
+
+static void g5_cokee_set_touch_fs(int en)
+{
+    g4astra_cfg_set_touch_fullscreen(en);
+    (void)g4astra_cfg_persist_key_to_internal("touch_fullscreen", en);
+    logf_("G5_TOUCH_FS_CFG: touch_fullscreen=%d (live)", en);
 }
 
 static void g5_inject_shutter_triplet(uint8_t w05, uint8_t w99, uint8_t we3)
@@ -1985,7 +2033,17 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                    (pid == 0x4036u || pid == 0x402au || pid == 0x4029u || pid == 0x407au || pid == 0x408bu)) {
             static volatile uint32_t s_af_raw_tx_cnt = 0u;
             uint32_t ac = __sync_add_and_fetch(&s_af_raw_tx_cnt, 1u);
-            if (ac <= 32u) {
+            if (pid == 0x4029u && ac <= 128u) {
+                uint16_t af_x = (msz >= 11u) ? g5_probe_u16le(&msg_rw[9]) : 0u;
+                uint16_t af_y = (msz >= 13u) ? g5_probe_u16le(&msg_rw[11]) : 0u;
+                uint8_t  b8   = (msz >= 9u)  ? msg_rw[8] : 0u;
+                uint8_t  b16  = (msz >= 0x17u) ? msg_rw[0x16u] : 0u;
+                uint8_t  b17  = (msz >= 0x18u) ? msg_rw[0x17u] : 0u;
+                uint8_t  b18  = (msz >= 0x19u) ? msg_rw[0x18u] : 0u;
+                logf_("G5_CAM_TX_AF_4029 #%u: sz=%u mode=%u xy=(%u,%u) b16=%u b17=%u b18=%u hdmi=%d",
+                      ac, msz, (unsigned)b8, (unsigned)af_x, (unsigned)af_y,
+                      (unsigned)b16, (unsigned)b17, (unsigned)b18, g4usb_is_hdmi_connected());
+            } else if (ac <= 32u) {
                 uint8_t b8  = (msz >= 9u)  ? msg_rw[8]  : 0u;
                 uint8_t b9  = (msz >= 10u) ? msg_rw[9]  : 0u;
                 uint8_t b10 = (msz >= 11u) ? msg_rw[10] : 0u;
@@ -2242,12 +2300,27 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
             }
         } else if (mtype == 6u && (mid == 0x2014u || mid == 0x2037u)) {
             uint32_t pad_off = (mid == 0x2014u) ? 35u : 13u;
+            uint8_t tail_val = 0u;
+            if (mid == 0x2037u && msz >= 13u) {
+                static int s_g5_touch_trk_active = 0;
+                int s1_down = g4pwr_is_s1_marked_down();
+                tail_val = g5_synthesize_nid_2037_tail(msg_rw, msz, s1_down, &s_g5_touch_trk_active);
+                static volatile uint32_t s_2037_log_cnt = 0u;
+                uint32_t tc = __sync_add_and_fetch(&s_2037_log_cnt, 1u);
+                if (tc <= 32u || tail_val != 0u) {
+                    if (tc <= 64u) {
+                        logf_("G5_CAM_RX_2037 #%u: sz=%u face=%u obj=%u m12=%u s1=%d -> b13=%u (touch_act=%d)",
+                              tc, msz, (unsigned)msg_rw[8], (unsigned)msg_rw[9], (unsigned)msg_rw[12],
+                              s1_down, (unsigned)tail_val, s_g5_touch_trk_active);
+                    }
+                }
+            }
             if (msz > pad_off) {
-                msg_rw[pad_off] = 0u;
+                msg_rw[pad_off] = tail_val;
                 uint32_t fc = __sync_add_and_fetch(&g_probe_g5_rxpad_fix_cnt, 1u);
                 if (fc <= 30u || (fc % 100u) == 0u) {
-                    logf_("G5_CAM_RX_FIX_PAD #%u: mid=0x%04x inplace sz=%u zero[%u]",
-                          fc, (unsigned)mid, msz, pad_off);
+                    logf_("G5_CAM_RX_FIX_PAD #%u: mid=0x%04x inplace sz=%u set[%u]=%u",
+                          fc, (unsigned)mid, msz, pad_off, (unsigned)tail_val);
                 }
             } else if (msz == pad_off && g_probe_osal_valloc_msg_wait && g_probe_osal_free_msg) {
                 void *new_msg = NULL;
@@ -2255,13 +2328,13 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
                 if (g_probe_osal_valloc_msg_wait(qid, &new_msg, new_sz, 1u) == 0 && new_msg != NULL) {
                     *(uint32_t *)((uintptr_t)new_msg - 4u) = *(const uint32_t *)((uintptr_t)msg_rw - 4u);
                     memcpy(new_msg, msg_rw, msz);
-                    ((uint8_t *)new_msg)[msz] = 0u;
+                    ((uint8_t *)new_msg)[msz] = tail_val;
                     (void)g_probe_osal_free_msg(qid, msg_rw);
                     *out_msg = new_msg;
                     uint32_t fc = __sync_add_and_fetch(&g_probe_g5_rxpad_fix_cnt, 1u);
                     if (fc <= 30u || (fc % 100u) == 0u) {
-                        logf_("G5_CAM_RX_FIX_PAD #%u: mid=0x%04x %uB -> %uB (tail=0)",
-                              fc, (unsigned)mid, msz, new_sz);
+                        logf_("G5_CAM_RX_FIX_PAD #%u: mid=0x%04x %uB -> %uB (tail=%u)",
+                              fc, (unsigned)mid, msz, new_sz, (unsigned)tail_val);
                     }
                 }
             }
@@ -3759,7 +3832,7 @@ static void *astra_thread(void *unused)
             }
         }
         g_astra_menu_app_base = app_base;
-        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL, g4extras_get_yap_grain, g4extras_set_yap_grain, g4extras_get_lcd_cal_preset, g4extras_set_lcd_cal_preset, g4extras_get_lcd_cal_temp_idx, g4extras_set_lcd_cal_temp_idx, g4extras_reset_defaults, g4extras_get_lut_grp_cnt, g4extras_get_lut_grp, g4extras_set_lut_grp, g4extras_get_lut_grp_name, g4extras_get_lut_look_cnt, g4extras_get_lut_look, g4extras_set_lut_look, g4extras_get_lut_look_name, g4astra_cfg_get_ui60_touch_opt, g5_cokee_set_ui60 }; g4menu_set_cokee_ops(&cops); }
+        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL, g4extras_get_yap_grain, g4extras_set_yap_grain, g4extras_get_lcd_cal_preset, g4extras_set_lcd_cal_preset, g4extras_get_lcd_cal_temp_idx, g4extras_set_lcd_cal_temp_idx, g4extras_reset_defaults, g4extras_get_lut_grp_cnt, g4extras_get_lut_grp, g4extras_set_lut_grp, g4extras_get_lut_grp_name, g4extras_get_lut_look_cnt, g4extras_get_lut_look, g4extras_set_lut_look, g4extras_get_lut_look_name, g4astra_cfg_get_ui60_touch_opt, g5_cokee_set_ui60, g4astra_cfg_get_touch_fullscreen, g5_cokee_set_touch_fs }; g4menu_set_cokee_ops(&cops); }
         if (!g4astra_is_safe_mode()) {
             g4menu_install_hooks(app_base, v30_ob5_base);
         } else {
@@ -4369,6 +4442,28 @@ static int32_t *g5_get_touch_area(int32_t *rect)
         logf_("G5_TOUCH_AREA: area=%u orig=%d,%d,%d,%d expanded=%d",
               area, prev[0], prev[1], prev[2], prev[3], changed);
     return out;
+}
+
+typedef void (*g5_af_enable_area_fn_t)(uint32_t mode, int32_t *x0, int32_t *x1, int32_t *y0, int32_t *y1);
+static g5_af_enable_area_fn_t g5_orig_af_enable_area = NULL;
+static void g5_hook_af_enable_area(uint32_t mode, int32_t *x0, int32_t *x1, int32_t *y0, int32_t *y1)
+{
+    if (g5_orig_af_enable_area) {
+        g5_orig_af_enable_area(mode, x0, x1, y0, y1);
+    }
+    if (!x0 || !x1 || !y0 || !y1 || !g4astra_cfg_get_touch_fullscreen()) {
+        return;
+    }
+    int32_t ox0 = *x0, ox1 = *x1, oy0 = *y0, oy1 = *y1;
+    int changed = g4input_expand_af_enable_area(x0, x1, y0, y1, 1);
+    if (changed) {
+        static volatile uint32_t af_area_logs = 0u;
+        uint32_t c = __sync_add_and_fetch(&af_area_logs, 1u);
+        if (c <= 16u) {
+            logf_("G5_AF_AREA_FS #%u: mode=%u orig=[%d..%d,%d..%d] -> [%d..%d,%d..%d]",
+                  c, mode, ox0, ox1, oy0, oy1, *x0, *x1, *y0, *y1);
+        }
+    }
 }
 
 static int g5_hook_shoot_dial_fn(void *self, uint32_t item_id, int32_t step, uint32_t dial_type);
@@ -5741,6 +5836,14 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
             area_entry, (void *)g5_get_touch_area, "touch_input_service::get_enable_area");
     } else {
         logf_("G5_TOUCH_AREA: native only (safe mode or layout mismatch)");
+    }
+
+    static const uint8_t af_area_sig[8] = {0x2du, 0xe9u, 0xf0u, 0x4fu, 0x8bu, 0xb0u, 0x00u, 0xafu};
+    uintptr_t af_area_entry = app_base + 0x01c7c6e8u;
+    if (!g4astra_is_safe_mode() &&
+        memcmp((const void *)af_area_entry, af_area_sig, sizeof(af_area_sig)) == 0) {
+        g5_orig_af_enable_area = (g5_af_enable_area_fn_t)make_thumb_trampoline_8(
+            af_area_entry, (void *)g5_hook_af_enable_area, "appFw:af_enable_area(touch_fs)");
     }
 
     static const uint8_t sig_shoot_dial_fn[8] = {

@@ -414,6 +414,7 @@ static void g4_handoff_real_device(void)
             g_g4_tp_saved_scale[0]    = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x80u);
             g_g4_tp_saved_scale[1]    = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x84u);
             g_g4_tp_saved_valid = 1;
+            g4usb_panel_hall_init_from_g4_tp_dir((int)g_g4_tp_saved_dir0, (int)g_g4_tp_saved_dir1);
             logf_("G4_HANDOFF [3/5]: 采集 Gen4 pInfraTp=%p 状态: sus=%u dir=(%u,%u) sw=%u raw=%u mode=%u settings=(%u,%u,%u)",
                   pG4Tp, (unsigned)g_g4_tp_saved_sus, (unsigned)g_g4_tp_saved_dir0, (unsigned)g_g4_tp_saved_dir1,
                   (unsigned)g_g4_tp_saved_sw, (unsigned)g_g4_tp_saved_raw,
@@ -1056,7 +1057,20 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
         }
     }
 
-    if (g4disp_update_panel_flip_flags(&g_real_osd_rot, ev->event_code, ev->status)) {
+    if (g4usb_is_hdmi_keycode(ev->event_code) ||
+        ev->event_code == G5_EVENT_INPUT_HDMI_JACK_ON ||
+        ev->event_code == G5_EVENT_INPUT_HDMI_JACK_OFF) {
+        int h_conn = (ev->event_code == G5_EVENT_INPUT_HDMI_JACK_ON) ? 1 :
+                     (ev->event_code == G5_EVENT_INPUT_HDMI_JACK_OFF) ? 0 :
+                     ((ev->status != 0) ? 1 : 0);
+        g4usb_set_hdmi_connected(h_conn);
+        logf_("G4HDMI_JACK_EDGE: code=0x%08x st=%d prev=0x%x -> hdmi_connected=%d",
+              ev->event_code, ev->status, ev->prev_status, h_conn);
+    }
+
+    if (g4usb_panel_hall_note_edge(ev->event_code, ev->status) ||
+        g4disp_update_panel_flip_flags(&g_real_osd_rot, ev->event_code, ev->status)) {
+        (void)g4disp_update_panel_flip_flags(&g_real_osd_rot, ev->event_code, ev->status);
         void *tp = g_real_g5_tp_obj;
         uint8_t d0 = tp ? *(const volatile uint8_t *)((uintptr_t)tp + 0x30u) : 0u;
         uint8_t d1 = tp ? *(const volatile uint8_t *)((uintptr_t)tp + 0x31u) : 0u;
@@ -1691,6 +1705,14 @@ static void *real_heartbeat_thread(void *unused)
             dumped_stuck = 1;
             logf_("REAL_HB: 20s 仍未观察到 libOb5:drawFramebuffer 完成，转储线程状态快照...");
             dump_all_threads_status();
+        }
+    }
+    /* #10: 40s 启动心跳后继续保留低频后台看门狗（脱离 tid=401），防止主线程回放阻塞时关机兜底同步瘫痪 */
+    while (g_astra_running) {
+        sleep(1);
+        if (!g_astra_running) break;
+        if (g_appfw_base != 0u) {
+            g5_check_poweroff_01000082_watchdog(g_appfw_base, (uint32_t)g5_msec_now());
         }
     }
     return NULL;

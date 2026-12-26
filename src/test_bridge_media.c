@@ -4593,7 +4593,7 @@ static void test_cokee_menu_stage3_cloning(void)
         mock_cokee_get_hiplus, mock_cokee_set_hiplus, mock_cokee_notify,
         NULL, NULL, NULL, NULL, NULL, NULL, NULL,
         NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-        NULL, NULL
+        NULL, NULL, NULL, NULL
     };
     g4menu_set_cokee_ops(&cops);
     g4menu_cokee_noop_seq();
@@ -9089,7 +9089,99 @@ int main(void)
     }
     printf("[PASS 77] 首次冷启动伪 MEDIA_OUT 拦截与 S1 对账守卫回归测试通过\n");
 
+    /* 78. #7/#8/#9/#10/#11/#12/#14/#15 综合回归测试 */
+    {
+        /* (a) #8 & #12 & #15: backup_menu_id -> runtime_menu_id 逆转换 + 98 项符号扩展 + FN ND 清洗 */
+        uint32_t mock_map[0x500];
+        for (uint32_t i = 0u; i < 0x500u; i++) mock_map[i] = 0x1000u + i;
+        mock_map[0x18cu] = 0x0117u; /* WB */
+        mock_map[0x0fau] = 0x00acu; /* Fn slot 8 */
+        mock_map[0x16eu] = 0x00feu; /* ND Filter */
+        mock_map[0x4bfu] = 0x0373u; /* Not Set */
+        const uint32_t mock_bkids[4] = { 0x02cf040du, 0x02cf044bu, 0x02cf0457u, 0x02cf0443u };
+        const g4backup_appfw_save_ent_t mock_stbl[2] = {
+            { 0u, 0x02cf11e4u, 0u, 1u, 0u, 0u },
+            { 0u, 0x02cf11eeu, 0u, 2u, 0u, 0u },
+        };
+        g4backup_set_menu_id_tables_for_test(mock_map, 0x500u, mock_bkids, 4u, mock_stbl, 2u);
+        TEST_ASSERT(g4backup_is_fn_slot_bkid(0x02cf044bu) == 1);
+        TEST_ASSERT(g4backup_is_fn_slot_bkid(0x02cf0457u) == 1);
+        TEST_ASSERT(g4backup_is_fn_slot_bkid(0x02cf040du) == 0);
+        TEST_ASSERT(g4backup_is_key_assignment(0x02cf045du) == 1);
+        TEST_ASSERT(g4backup_is_key_assignment(0x02cf0c84u) == 1);
+        TEST_ASSERT(g4backup_is_key_assignment(0x02cf0e23u) == 1);
+        uint8_t s1_neg[1] = { 0xfeu }; /* -2 */
+        uint8_t s2_neg[2] = { 0xf6u, 0xffu }; /* -10 */
+        TEST_ASSERT((int32_t)g4backup_sign_extend_le(s1_neg, 1u) == -2);
+        TEST_ASSERT((int32_t)g4backup_sign_extend_le(s2_neg, 2u) == -10);
+        uint32_t conv_rt = 0u;
+        TEST_ASSERT(g4backup_backup_to_runtime_menu_id_locked(0x0117u, &conv_rt) == 1 && conv_rt == 0x18cu);
+        TEST_ASSERT(g4backup_backup_to_runtime_menu_id_locked(0x00acu, &conv_rt) == 1 && conv_rt == 0x0fau);
+        TEST_ASSERT(g4backup_backup_to_runtime_menu_id_locked(0xdeadbeefu, &conv_rt) == 0);
+        g4backup_set_menu_id_tables_for_test(NULL, 0u, NULL, 0u, NULL, 0u);
+
+        /* (b) #7: NID 0x2037 byte[13] 触屏跟踪状态合成 */
+        uint8_t n2037[14];
+        memset(n2037, 0, sizeof(n2037));
+        int trk_act = 0;
+        n2037[9] = 1u; /* obj track ON, S1 not pressed -> touch tracking */
+        TEST_ASSERT(g5_synthesize_nid_2037_tail(n2037, 13u, 0, &trk_act) == 3u && trk_act == 1);
+        /* S1 half-press while touch tracking active -> stays 3 */
+        TEST_ASSERT(g5_synthesize_nid_2037_tail(n2037, 13u, 1, &trk_act) == 3u && trk_act == 1);
+        /* Tracking cancelled (obj=0) -> clears to 0 */
+        n2037[9] = 0u;
+        TEST_ASSERT(g5_synthesize_nid_2037_tail(n2037, 13u, 0, &trk_act) == 0u && trk_act == 0);
+        /* Normal S1-initiated tracking (s1=1, trk_act=0) -> 1 (S1_CUSTOM_TRACKING) */
+        n2037[9] = 1u;
+        TEST_ASSERT(g5_synthesize_nid_2037_tail(n2037, 13u, 1, &trk_act) == 1u && trk_act == 0);
+
+        /* (c) #11: 全屏触控 AF 有效区扩展 + Cokee 文案 */
+        int32_t ax0 = 46, ax1 = 594, ay0 = 41, ay1 = 439;
+        TEST_ASSERT(g4input_expand_af_enable_area(&ax0, &ax1, &ay0, &ay1, 0) == 0 && ax0 == 46);
+        TEST_ASSERT(g4input_expand_af_enable_area(&ax0, &ax1, &ay0, &ay1, 1) == 1 &&
+                    ax0 == 0 && ax1 == 640 && ay0 == 0 && ay1 == 480);
+        /* 裁切内框不被破坏 */
+        int32_t cx0 = 176, cx1 = 464, cy0 = 78, cy1 = 402;
+        TEST_ASSERT(g4input_expand_af_enable_area(&cx0, &cx1, &cy0, &cy1, 1) == 0 && cx0 == 176);
+        TEST_ASSERT(g4menu_lookup_custom_str(G4MENU_STRID_COKEE_TOUCH_FS_TITLE) != NULL);
+
+        /* (d) #9: 冷启动翻转屏霍尔传感器基线校准与物理边沿接管 */
+        g4usb_panel_hall_reset_for_test();
+        g4usb_panel_hall_init_from_g4_tp_dir(1, 1);
+        int32_t hv = -1; int hlive = -1;
+        TEST_ASSERT(g4usb_panel_hall_lookup(0x01bcu, &hv, &hlive) == 1 && hv == 1 && hlive == 0);
+        TEST_ASSERT(g4usb_panel_hall_lookup(0x70ffu, &hv, &hlive) == 1 && hv == 1 && hlive == 0);
+        TEST_ASSERT(g4usb_panel_hall_lookup(0x01bdu, &hv, &hlive) == 1 && hv == 0 && hlive == 0);
+        TEST_ASSERT(g4usb_panel_hall_note_edge(0x70ffu, 2) == 1);
+        TEST_ASSERT(g4usb_panel_hall_lookup(0x01b4u, &hv, &hlive) == 1 && hv == 2 && hlive == 1);
+        g4disp_osd_rot_state_t rot_st;
+        g4disp_osd_rot_reset(&rot_st);
+        TEST_ASSERT(g4disp_update_panel_flip_flags(&rot_st, 0x70ffu, 2) == 1 &&
+                    (rot_st.flip_flags & G4DISP_PANEL_FLAG_FLIP_H) != 0u);
+        g4usb_panel_hall_reset_for_test();
+
+        /* (e) #10: 多并发 SDF reply QID 追踪 + dmm_free(0xFFFF) 免疫 */
+        g4pwr_sdf_note_reply_qid(0x01cf60b4u);
+        g4pwr_sdf_note_reply_qid(0x01cf60b5u);
+        g4pwr_sdf_note_reply_qid(0x01cf60b2u);
+        TEST_ASSERT(g4pwr_sdf_is_known_reply_qid(0x01cf60b4u) == 1);
+        TEST_ASSERT(g4pwr_sdf_is_known_reply_qid(0x01cf60b5u) == 1);
+        TEST_ASSERT(g4pwr_sdf_is_known_reply_qid(0x01cf60b2u) == 1);
+        TEST_ASSERT(g4media_hook_dmm_close_and_free(0xffffu) == 0);
+
+        /* (f) #14: 屏幕调暗态下半按 S1 立即解除调暗态，紧接全按 S2 不被误吞 */
+        g4pwr_reset_wake_orient_for_test();
+        __atomic_store_n(&g4pwr_panel_dimmed, 1u, __ATOMIC_RELEASE);
+        int32_t st = 1; uint32_t prev_st = 0u, ex = 0u, rep = 0u; int trig = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields_slot(0u, 0x01f1u, &st, &prev_st, &ex, &rep, 0x2ecu, 5000ULL, &trig) == 0);
+        TEST_ASSERT(__atomic_load_n(&g4pwr_panel_dimmed, __ATOMIC_ACQUIRE) == 0u);
+        st = 1; trig = 0;
+        TEST_ASSERT(g4pwr_filter_infra_ev_fields_slot(0u, 0x00a7u, &st, &prev_st, &ex, &rep, 0x2ecu, 5040ULL, &trig) == 0);
+        g4pwr_reset_wake_orient_for_test();
+    }
+    printf("[PASS 78] #7-#15 全链路修复回归测试通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 77 项单元测试全部通过！===\n");
+    printf("=== 全部 78 项单元测试全部通过！===\n");
     return 0;
 }

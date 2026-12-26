@@ -431,7 +431,97 @@ static inline void g4usb_set_hdmi_connected(int connected)
     }
 }
 
-/* 拦截五代 appFw.so @ 0x01c7a89c (get_input_status)，直接校准 keycode=623/626/627 状态 */
+/* #9: ZV-E10 侧翻屏霍尔传感器冷启动初始状态校准器 (四代->五代交接后 libOb5 物理键缓存为 0x7fffffff)
+ * appFw.so (0x00530bc0..0x00530d84) 精确映射:
+ *   slot 0: phys 0x70ff <-> log 0x01b4 (436) 复合姿态 (1=正常朝后, 2=自拍180°, 4=合盖)
+ *   slot 1: phys 0x7104 <-> log 0x01bb (443) 合盖面朝内霍尔 (正常=0)
+ *   slot 2: phys 0x7103 <-> log 0x01bc (444) 正常朝后霍尔   (正常=1)
+ *   slot 3: phys 0x7102 <-> log 0x01bd (445) 自拍180°霍尔   (正常=0, 自拍=1)
+ *   slot 4: phys 0x7101 <-> log 0x01be (446) 扩展姿态霍尔   (正常=0)
+ *   slot 5: phys 0x7106 <-> log 0x01bf (447) 扩展姿态霍尔   (正常=0)
+ *   slot 6: phys 0x7100 <-> log 0x01c0 (448) 扩展姿态霍尔   (正常=0)
+ *   slot 7: phys 0x7105 <-> log 0x01c1 (449) 侧翻铰链展开   (贴机=0, 展开=1)
+ */
+#define G4USB_PANEL_HALL_SLOTS 8u
+static volatile int     g_g4usb_panel_hall_armed = 0;
+static volatile int32_t g_g4usb_panel_hall_val[G4USB_PANEL_HALL_SLOTS] = { 1, 0, 1, 0, 0, 0, 0, 0 };
+static volatile int     g_g4usb_panel_hall_live[G4USB_PANEL_HALL_SLOTS] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+static inline int g4usb_panel_hall_slot_from_code(uint32_t code)
+{
+    switch (code) {
+    case 0x70ffu: case 0x01b4u: return 0;
+    case 0x7104u: case 0x01bbu: return 1;
+    case 0x7103u: case 0x01bcu: return 2;
+    case 0x7102u: case 0x01bdu: return 3;
+    case 0x7101u: case 0x01beu: return 4;
+    case 0x7106u: case 0x01bfu: return 5;
+    case 0x7100u: case 0x01c0u: return 6;
+    case 0x7105u: case 0x01c1u: return 7;
+    default:                    return -1;
+    }
+}
+
+static inline void g4usb_panel_hall_reset_for_test(void)
+{
+    __atomic_store_n(&g_g4usb_panel_hall_armed, 0, __ATOMIC_RELEASE);
+    const int32_t defs[G4USB_PANEL_HALL_SLOTS] = { 1, 0, 1, 0, 0, 0, 0, 0 };
+    for (unsigned i = 0u; i < G4USB_PANEL_HALL_SLOTS; i++) {
+        __atomic_store_n(&g_g4usb_panel_hall_val[i], defs[i], __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_panel_hall_live[i], 0, __ATOMIC_RELEASE);
+    }
+}
+
+/* 依据四代 pInfraTp 交接前捕获的真实触摸方向 (dir=(1,1)=正常朝后, dir=(0,0)=自拍180°) 初始化霍尔基线 */
+static inline void g4usb_panel_hall_init_from_g4_tp_dir(int dir0, int dir1)
+{
+    int is_selfie = (dir0 == 0 && dir1 == 0) ? 1 : 0;
+    int32_t vals[G4USB_PANEL_HALL_SLOTS];
+    if (is_selfie) {
+        vals[0] = 2; vals[1] = 0; vals[2] = 0; vals[3] = 1;
+        vals[4] = 0; vals[5] = 0; vals[6] = 0; vals[7] = 1;
+    } else {
+        vals[0] = 1; vals[1] = 0; vals[2] = 1; vals[3] = 0;
+        vals[4] = 0; vals[5] = 0; vals[6] = 0; vals[7] = 0;
+    }
+    for (unsigned i = 0u; i < G4USB_PANEL_HALL_SLOTS; i++) {
+        if (__atomic_load_n(&g_g4usb_panel_hall_live[i], __ATOMIC_ACQUIRE) == 0) {
+            __atomic_store_n(&g_g4usb_panel_hall_val[i], vals[i], __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_store_n(&g_g4usb_panel_hall_armed, 1, __ATOMIC_RELEASE);
+    g4usb_log("G4PANEL_HALL_INIT: from Gen4 tp_dir=(%d,%d) -> selfie=%d (0x70ff=%d 0x7103=%d 0x7102=%d 0x7104=%d 0x7105=%d)",
+              dir0, dir1, is_selfie, (int)vals[0], (int)vals[2], (int)vals[3], (int)vals[1], (int)vals[7]);
+}
+
+/* 真机收到真实霍尔边沿事件后立即接管为实时硬件电平，后续完全尊重实机翻转 */
+static inline int g4usb_panel_hall_note_edge(uint32_t code, int32_t status)
+{
+    int slot = g4usb_panel_hall_slot_from_code(code);
+    if (slot < 0 || status < 0 || (uint32_t)status >= 0x7ffffff0u) {
+        return 0;
+    }
+    __atomic_store_n(&g_g4usb_panel_hall_val[slot], status, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_panel_hall_live[slot], 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4usb_panel_hall_armed, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static inline int g4usb_panel_hall_lookup(uint32_t code, int32_t *out_val, int *out_is_live)
+{
+    if (__atomic_load_n(&g_g4usb_panel_hall_armed, __ATOMIC_ACQUIRE) == 0) {
+        return 0;
+    }
+    int slot = g4usb_panel_hall_slot_from_code(code);
+    if (slot < 0) {
+        return 0;
+    }
+    if (out_val)     *out_val     = __atomic_load_n(&g_g4usb_panel_hall_val[slot], __ATOMIC_ACQUIRE);
+    if (out_is_live) *out_is_live = __atomic_load_n(&g_g4usb_panel_hall_live[slot], __ATOMIC_ACQUIRE);
+    return 1;
+}
+
+/* 拦截五代 appFw.so @ 0x01c7a89c (get_input_status)，直接校准 keycode=623/626/627 与侧翻屏霍尔 436/443..449 状态 */
 typedef uint32_t *(*g4usb_appfw_get_input_status_fn_t)(uint32_t *out_pair, uint32_t keycode);
 static g4usb_appfw_get_input_status_fn_t g4usb_orig_appfw_get_input_status = NULL;
 
@@ -442,6 +532,8 @@ static uint32_t *g4usb_hook_appfw_get_input_status(uint32_t *out_pair, uint32_t 
         : out_pair;
 
     uint32_t local = 0u;
+    int32_t hall_st = 0;
+    int hall_live = 0;
     if (g_g4usb_real_host_ready && out_pair && g4usb_keycode_to_local_jack(keycode, &local)) {
         uint32_t orig_st = out_pair[0];
         int real_st = g4usb_query_g4_jack_status(local);
@@ -458,6 +550,19 @@ static uint32_t *g4usb_hook_appfw_get_input_status(uint32_t *out_pair, uint32_t 
                __atomic_load_n(&g_g4usb_hdmi_seen, __ATOMIC_ACQUIRE) != 0) {
         out_pair[0] = (uint32_t)g4usb_is_hdmi_connected();
         out_pair[1] = 0u;
+    } else if (out_pair && g4usb_panel_hall_lookup(keycode, &hall_st, &hall_live)) {
+        /* 仅在尚未收到真实硬件边沿且原查询返回 0/错误时注入四代基线，或实时同步最新已知电平 */
+        uint32_t orig_st = out_pair[0];
+        if (!hall_live || orig_st == 0u || orig_st >= 0x7ffffff0u || out_pair[1] != 0u) {
+            out_pair[0] = (uint32_t)hall_st;
+            out_pair[1] = 0u;
+            static volatile uint32_t s_hall_gis_logs = 0u;
+            uint32_t hc = __sync_add_and_fetch(&s_hall_gis_logs, 1u);
+            if (hc <= 24u && orig_st != out_pair[0]) {
+                g4usb_log("G4PANEL_HALL_CAL[get_input_status]: key=0x%x (%u) orig=%u -> cal=%d (live=%d)",
+                          keycode, keycode, orig_st, (int)hall_st, hall_live);
+            }
+        }
     }
     return ret;
 }
@@ -498,6 +603,25 @@ static int g4usb_hook_ob5_GetPhyKeyStatus(void *self, int phys_keycode, uint32_t
             out_data[3] = 0u;
         }
         return hdmi_st;
+    }
+    {
+        int32_t hall_st = 0;
+        int hall_live = 0;
+        if ((orig_ret < 0 || (uint32_t)orig_ret >= 0x7ffffff0u) &&
+            g4usb_panel_hall_lookup((uint32_t)phys_keycode, &hall_st, &hall_live)) {
+            if (out_data) {
+                out_data[0] = (uint32_t)phys_keycode;
+                out_data[1] = 0u;
+                out_data[2] = (uint32_t)hall_st;
+                out_data[3] = 0u;
+            }
+            static volatile uint32_t s_hall_phy_logs = 0u;
+            if (__sync_add_and_fetch(&s_hall_phy_logs, 1u) <= 16u) {
+                g4usb_log("G4PANEL_HALL_CAL[GetPhyKeyStatus]: key=0x%x orig=0x%x -> cal=%d (live=%d)",
+                          (unsigned)phys_keycode, (unsigned)orig_ret, (int)hall_st, hall_live);
+            }
+            return (int)hall_st;
+        }
     }
     return orig_ret;
 }
@@ -543,6 +667,25 @@ static int g4usb_hook_ob5_GetPhyKeyStatusCache(void *self, int phys_keycode, uin
             out_data[3] = 0u;
         }
         return hdmi_st;
+    }
+    {
+        int32_t hall_st = 0;
+        int hall_live = 0;
+        if ((orig_ret < 0 || (uint32_t)orig_ret >= 0x7ffffff0u) &&
+            g4usb_panel_hall_lookup((uint32_t)phys_keycode, &hall_st, &hall_live)) {
+            if (out_data) {
+                out_data[0] = (uint32_t)phys_keycode;
+                out_data[1] = 0u;
+                out_data[2] = (uint32_t)hall_st;
+                out_data[3] = 0u;
+            }
+            static volatile uint32_t s_hall_cache_logs = 0u;
+            if (__sync_add_and_fetch(&s_hall_cache_logs, 1u) <= 16u) {
+                g4usb_log("G4PANEL_HALL_CAL[GetPhyKeyStatusCache]: key=0x%x orig=0x%x -> cal=%d (live=%d)",
+                          (unsigned)phys_keycode, (unsigned)orig_ret, (int)hall_st, hall_live);
+            }
+            return (int)hall_st;
+        }
     }
     return orig_ret;
 }
