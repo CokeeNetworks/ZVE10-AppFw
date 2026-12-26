@@ -9159,6 +9159,18 @@ int main(void)
         TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01c1u) == 1);
         TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01c2u) == 1);
         TEST_ASSERT(g4menu_cokee_dispatch_cid(0x01c3u) == 1);
+        /* 第 3 层底层死区表 (0x03d53ad0) 跟随全屏触控实时开/关切换与原厂值还原 */
+        int32_t rt_zero[6] = { 0, 0, 0, 0, 0, 0 };
+        int32_t rt_saved[6] = { 0 };
+        int rt_has_saved = 0;
+        TEST_ASSERT(g4ui60_apply_touch_rect_for_buf(rt_zero, 1, &rt_has_saved, rt_saved) == 0 && rt_has_saved == 0);
+        int32_t rt_fac[6] = { 16, 623, 12, 467, 8, 8 };
+        TEST_ASSERT(g4ui60_apply_touch_rect_for_buf(rt_fac, 1, &rt_has_saved, rt_saved) == 1 && rt_has_saved == 1);
+        TEST_ASSERT(rt_fac[0] == 0 && rt_fac[1] == 639 && rt_fac[2] == 0 && rt_fac[3] == 479 && rt_fac[4] == 0 && rt_fac[5] == 0);
+        TEST_ASSERT(g4ui60_apply_touch_rect_for_buf(rt_fac, 0, &rt_has_saved, rt_saved) == -1);
+        TEST_ASSERT(rt_fac[0] == 16 && rt_fac[1] == 623 && rt_fac[2] == 12 && rt_fac[3] == 467 && rt_fac[4] == 8 && rt_fac[5] == 8);
+        TEST_ASSERT(g4ui60_apply_touch_rect_for_buf(rt_fac, 1, &rt_has_saved, rt_saved) == 1);
+        TEST_ASSERT(rt_fac[0] == 0 && rt_fac[1] == 639 && rt_fac[2] == 0 && rt_fac[3] == 479 && rt_fac[4] == 0 && rt_fac[5] == 0);
 
         /* (d) #9: 冷启动翻转屏霍尔传感器基线校准与物理边沿接管 */
         g4usb_panel_hall_reset_for_test();

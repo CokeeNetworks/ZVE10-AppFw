@@ -192,24 +192,86 @@ static inline void g4ui60_prep_ws_touch(void *ws, uint8_t id, uint32_t scr, int 
 
 typedef int (*g4ui60_touch_down_fn_t)(int slot, int x, int y);
 static g4ui60_touch_down_fn_t g4ui60_orig_touch_down = NULL;
-static volatile int g4ui60_touch_rect_checked = 0;
+static int32_t                g4ui60_orig_touch_rect[6];
+static volatile int           g4ui60_orig_touch_rect_saved = 0;
+static volatile int           g4ui60_touch_fs_enabled = 1;
+static volatile uint32_t      g4ui60_touch_rect_sync_logs = 0u;
 
-/* ZV-1M2 原生边角防误触裁切 + 触摸有效区 rect_tbl 会裁掉屏幕边缘/右上胶囊首点。
- * 在首次 touch_down 时一次性把有效区净化成全屏 [0,639,0,479] 且死区 0，并旁路斜角裁切。 */
-static int g4ui60_hook_touch_down(int slot, int x, int y)
+/* 纯函数：将 appFw+0x03d53ad0 底层触摸有效区与死区表按全屏触控开关实时同步（首次捕获原厂值） */
+static inline int g4ui60_apply_touch_rect_for_buf(
+    int32_t rt[6], int enabled, int *io_saved, int32_t saved_orig[6])
 {
-    if (g4ui60_app_base &&
-        !__atomic_exchange_n(&g4ui60_touch_rect_checked, 1, __ATOMIC_ACQ_REL)) {
-        int32_t *rt = (int32_t *)(g4ui60_app_base + G4UI60_TOUCH_RECT_OFF);
-        logf_("G4UI60_TOUCH_RECT_RAW: rect=[%d,%d,%d,%d] dz=(%d,%d)",
-              (int)rt[0], (int)rt[1], (int)rt[2], (int)rt[3], (int)rt[4], (int)rt[5]);
-        if (rt[0] > 8 || rt[1] < 630 || rt[2] > 8 || rt[3] < 470 ||
+    if (!rt || !io_saved || !saved_orig) {
+        return 0;
+    }
+    if (*io_saved == 0) {
+        /* 仅在 appFw 已初始化出合理屏幕范围时快照原厂表，防止将未初始化全 0 误存为原厂值 */
+        if (rt[0] < 0 || rt[1] < 400 || rt[1] > 640 ||
+            rt[2] < 0 || rt[3] < 300 || rt[3] > 480 ||
+            rt[0] >= rt[1] || rt[2] >= rt[3]) {
+            return 0;
+        }
+        memcpy(saved_orig, rt, sizeof(int32_t) * 6u);
+        *io_saved = 1;
+    }
+    if (enabled != 0) {
+        if (rt[0] != 0 || rt[1] != 639 || rt[2] != 0 || rt[3] != 479 ||
             rt[4] != 0 || rt[5] != 0) {
             rt[0] = 0; rt[1] = 639; rt[2] = 0; rt[3] = 479; rt[4] = 0; rt[5] = 0;
-            __sync_synchronize();
-            logf_("G4UI60_TOUCH_RECT_FIX: rect=[0,639,0,479] dz=(0,0)");
+            return 1;
+        }
+        return 0;
+    }
+    if (memcmp(rt, saved_orig, sizeof(int32_t) * 6u) != 0) {
+        memcpy(rt, saved_orig, sizeof(int32_t) * 6u);
+        return -1;
+    }
+    return 0;
+}
+
+static inline void g4ui60_sync_touch_rect_live(const char *tag)
+{
+    if (!g4ui60_app_base) {
+        return;
+    }
+    int32_t *rt = (int32_t *)(g4ui60_app_base + G4UI60_TOUCH_RECT_OFF);
+    int en = __atomic_load_n(&g4ui60_touch_fs_enabled, __ATOMIC_ACQUIRE);
+    int saved = __atomic_load_n(&g4ui60_orig_touch_rect_saved, __ATOMIC_ACQUIRE);
+    int was_saved = saved;
+    int32_t raw_snap[6];
+    if (!was_saved) {
+        memcpy(raw_snap, rt, sizeof(raw_snap));
+    }
+    int rc = g4ui60_apply_touch_rect_for_buf(rt, en, &saved, g4ui60_orig_touch_rect);
+    if (!was_saved && saved) {
+        __atomic_store_n(&g4ui60_orig_touch_rect_saved, 1, __ATOMIC_RELEASE);
+        logf_("G4UI60_TOUCH_RECT_RAW: rect=[%d,%d,%d,%d] dz=(%d,%d)",
+              (int)raw_snap[0], (int)raw_snap[1], (int)raw_snap[2], (int)raw_snap[3],
+              (int)raw_snap[4], (int)raw_snap[5]);
+    }
+    if (rc != 0) {
+        __sync_synchronize();
+        uint32_t n = __sync_add_and_fetch(&g4ui60_touch_rect_sync_logs, 1u);
+        if (n <= 16u) {
+            logf_("G4UI60_TOUCH_RECT_SYNC #%u (%s en=%d): rect=[%d,%d,%d,%d] dz=(%d,%d)",
+                  n, tag ? tag : "?", en,
+                  (int)rt[0], (int)rt[1], (int)rt[2], (int)rt[3], (int)rt[4], (int)rt[5]);
         }
     }
+}
+
+static inline void g4ui60_set_touch_fullscreen(int enabled)
+{
+    __atomic_store_n(&g4ui60_touch_fs_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
+    if (g4ui60_app_base && __atomic_load_n(&g4ui60_orig_touch_rect_saved, __ATOMIC_ACQUIRE) != 0) {
+        g4ui60_sync_touch_rect_live("cfg");
+    }
+}
+
+/* ZV-1M2 原生触摸有效区 rect_tbl 随全屏触控开关实时切换：开=[0,639,0,479] dz=(0,0)，关=恢复原厂值 */
+static int g4ui60_hook_touch_down(int slot, int x, int y)
+{
+    g4ui60_sync_touch_rect_live("tdown");
     return g4ui60_orig_touch_down ? g4ui60_orig_touch_down(slot, x, y) : 0;
 }
 
@@ -265,8 +327,24 @@ static inline void g4ui60_install(uintptr_t app_base, int enabled)
     g4ui60_app_base = app_base;
     __atomic_store_n(&g4ui60_ws_step_applied, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g4ui60_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
-    if (!app_base || !enabled) {
-        logf_("G4UI60_INIT: disabled (app=%p en=%d)", (void *)app_base, enabled);
+    if (!app_base) {
+        logf_("G4UI60_INIT: disabled (app=0 en=%d)", enabled);
+        return;
+    }
+    static const uint8_t sig_tdown[8] = { 0x2du, 0xe9u, 0xf0u, 0x4fu, 0x2du, 0xedu, 0x04u, 0x8bu };
+    int ok_tdown = 0;
+    __atomic_store_n(&g4ui60_orig_touch_rect_saved, 0, __ATOMIC_RELEASE);
+    if (g4ui60_orig_touch_down == NULL &&
+        memcmp((const void *)(app_base + G4UI60_TOUCH_TDOWN_OFF), sig_tdown, 8u) == 0) {
+        g4ui60_orig_touch_down = (g4ui60_touch_down_fn_t)make_thumb_trampoline_8(
+            app_base + G4UI60_TOUCH_TDOWN_OFF, (void *)g4ui60_hook_touch_down, "appFw:touch_down");
+        ok_tdown = (g4ui60_orig_touch_down != NULL);
+    } else if (g4ui60_orig_touch_down != NULL) {
+        ok_tdown = 1;
+    }
+    if (!enabled) {
+        logf_("G4UI60_INIT: disabled (app=%p en=0 tdown=%d touch_fs=%d)",
+              (void *)app_base, ok_tdown, __atomic_load_n(&g4ui60_touch_fs_enabled, __ATOMIC_ACQUIRE));
         return;
     }
 
@@ -282,12 +360,11 @@ static inline void g4ui60_install(uintptr_t app_base, int enabled)
     static const uint8_t pat_sup8[8] = { 0x00u, 0xbfu, 0x00u, 0x20u, 0x00u, 0xbfu, 0x00u, 0xbfu };
     static const uint8_t exp_mtab[4] = { 0x4fu, 0xf4u, 0x96u, 0x72u };
     static const uint8_t pat_mtab[4] = { 0x4fu, 0xf0u, 0x50u, 0x02u };
-    static const uint8_t sig_tdown[8] = { 0x2du, 0xe9u, 0xf0u, 0x4fu, 0x2du, 0xedu, 0x04u, 0x8bu };
     static const uint8_t sig_crn[8] = { 0xb9u, 0xf1u, 0x02u, 0x0fu, 0x00u, 0xf0u, 0xbeu, 0x80u };
     static const uint8_t pat_crn[8] = { 0x2au, 0xe0u, 0x00u, 0xbfu, 0x00u, 0xbfu, 0x00u, 0xbfu };
 
     int ok_e1 = 0, ok_e2 = 0, ok_sup = 0, ok_t1 = 0, ok_t2 = 0;
-    int ok_crn = 0, ok_tdown = 0;
+    int ok_crn = 0;
     if (memcmp((const void *)(app_base + 0x0054ebdau), ctx_enq1, 8u) == 0) {
         ok_e1 = g4ui60_patch_bytes(app_base + 0x0054ebdeu, exp_enq1, pat_nop2, 2u, "tp_enq1_pass");
     }
@@ -303,12 +380,6 @@ static inline void g4ui60_install(uintptr_t app_base, int enabled)
     if (memcmp((const void *)(app_base + G4UI60_TOUCH_CORNER_OFF), sig_crn, 8u) == 0) {
         ok_crn = g4ui60_patch_bytes(app_base + G4UI60_TOUCH_CORNER_OFF, sig_crn, pat_crn, 8u,
                                     "touch_corner_bypass");
-    }
-    g4ui60_touch_rect_checked = 0;
-    if (memcmp((const void *)(app_base + G4UI60_TOUCH_TDOWN_OFF), sig_tdown, 8u) == 0) {
-        g4ui60_orig_touch_down = (g4ui60_touch_down_fn_t)make_thumb_trampoline_8(
-            app_base + G4UI60_TOUCH_TDOWN_OFF, (void *)g4ui60_hook_touch_down, "appFw:touch_down");
-        ok_tdown = (g4ui60_orig_touch_down != NULL);
     }
 
     logf_("G4UI60_INIT: tick_9900=%d enq=(%d,%d) sup26c=%d mtab=(%d,%d) corner=%d tdown=%d",

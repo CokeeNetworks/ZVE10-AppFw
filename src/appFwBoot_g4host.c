@@ -1673,6 +1673,7 @@ static void g5_cokee_set_ui60(int en)
 static void g5_cokee_set_touch_fs(int en)
 {
     g4astra_cfg_set_touch_fullscreen(en);
+    g4ui60_set_touch_fullscreen(en);
     (void)g4astra_cfg_persist_key_to_internal("touch_fullscreen", en);
     logf_("G5_TOUCH_FS_CFG: touch_fullscreen=%d (live)", en);
 }
@@ -1993,18 +1994,18 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                 }
             }
         } else if (qid == 0x00030001u && msg_rw[0] == 5u &&
-                   (pid == 0x4036u || pid == 0x402au || pid == 0x4029u || pid == 0x407au || pid == 0x408bu)) {
+                   (pid == 0x4036u || pid == 0x402au || pid == 0x4029u || pid == 0x412du || pid == 0x407au || pid == 0x408bu)) {
             static volatile uint32_t s_af_raw_tx_cnt = 0u;
             uint32_t ac = __sync_add_and_fetch(&s_af_raw_tx_cnt, 1u);
-            if (pid == 0x4029u && ac <= 128u) {
+            if ((pid == 0x4029u || pid == 0x412du) && ac <= 128u) {
                 uint16_t af_x = (msz >= 11u) ? g5_probe_u16le(&msg_rw[9]) : 0u;
                 uint16_t af_y = (msz >= 13u) ? g5_probe_u16le(&msg_rw[11]) : 0u;
                 uint8_t  b8   = (msz >= 9u)  ? msg_rw[8] : 0u;
                 uint8_t  b16  = (msz >= 0x17u) ? msg_rw[0x16u] : 0u;
                 uint8_t  b17  = (msz >= 0x18u) ? msg_rw[0x17u] : 0u;
                 uint8_t  b18  = (msz >= 0x19u) ? msg_rw[0x18u] : 0u;
-                logf_("G5_CAM_TX_AF_4029 #%u: sz=%u mode=%u xy=(%u,%u) b16=%u b17=%u b18=%u hdmi=%d",
-                      ac, msz, (unsigned)b8, (unsigned)af_x, (unsigned)af_y,
+                logf_("G5_CAM_TX_AF_%04X #%u: sz=%u mode=%u xy=(%u,%u) b16=%u b17=%u b18=%u hdmi=%d",
+                      (unsigned)pid, ac, msz, (unsigned)b8, (unsigned)af_x, (unsigned)af_y,
                       (unsigned)b16, (unsigned)b17, (unsigned)b18, g4usb_is_hdmi_connected());
             } else if (ac <= 32u) {
                 uint8_t b8  = (msz >= 9u)  ? msg_rw[8]  : 0u;
@@ -4429,6 +4430,23 @@ static void g5_hook_af_enable_area(uint32_t mode, int32_t *x0, int32_t *x1, int3
     }
 }
 
+typedef void (*g5_touch_osd2yuv_fn_t)(int32_t *out_x, int32_t *out_y, int32_t osd_x, int32_t osd_y);
+static g5_touch_osd2yuv_fn_t g5_orig_touch_osd2yuv = NULL;
+static void g5_hook_touch_osd2yuv(int32_t *out_x, int32_t *out_y, int32_t osd_x, int32_t osd_y)
+{
+    if (g5_orig_touch_osd2yuv) {
+        g5_orig_touch_osd2yuv(out_x, out_y, osd_x, osd_y);
+    }
+    static volatile uint32_t s_osd2yuv_logs = 0u;
+    uint32_t c = __sync_add_and_fetch(&s_osd2yuv_logs, 1u);
+    if (c <= 64u) {
+        logf_("G5_TOUCH_OSD2YUV #%u: osd=(%d,%d) -> yuv=(%d,%d) hdmi=%d",
+              c, (int)osd_x, (int)osd_y,
+              out_x ? (int)*out_x : -1, out_y ? (int)*out_y : -1,
+              g4usb_is_hdmi_connected());
+    }
+}
+
 static int g5_hook_shoot_dial_fn(void *self, uint32_t item_id, int32_t step, uint32_t dial_type);
 typedef int (*g5_shoot_dial_fn_t)(void *self, uint32_t item_id, int32_t step, uint32_t dial_type);
 static g5_shoot_dial_fn_t g_orig_shoot_dial_fn = NULL;
@@ -5809,6 +5827,14 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
             af_area_entry, (void *)g5_hook_af_enable_area, "appFw:af_enable_area(touch_fs)");
     }
 
+    static const uint8_t osd2yuv_sig[8] = {0x2du, 0xe9u, 0xf0u, 0x4fu, 0x95u, 0xb0u, 0x0au, 0xafu};
+    uintptr_t osd2yuv_entry = app_base + 0x01c7c128u;
+    if (!g4astra_is_safe_mode() &&
+        memcmp((const void *)osd2yuv_entry, osd2yuv_sig, sizeof(osd2yuv_sig)) == 0) {
+        g5_orig_touch_osd2yuv = (g5_touch_osd2yuv_fn_t)make_thumb_trampoline_8(
+            osd2yuv_entry, (void *)g5_hook_touch_osd2yuv, "appFw:touch_osd2yuv_diag");
+    }
+
     static const uint8_t sig_shoot_dial_fn[8] = {
         0x2du, 0xe9u, 0xf0u, 0x43u, 0xa1u, 0xb0u, 0x00u, 0xafu
     };
@@ -5980,6 +6006,7 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
     g4pwr_set_wake_orient_enabled(g4astra_cfg_get_wake_orient_fix());
     g4pwr_set_usb_connected_cb(g4usb_is_host_connected);
     g4pwr_install_hooks(app_base, get_module_base_maps("libOb5.so"));
+    g4ui60_set_touch_fullscreen(g4astra_cfg_get_touch_fullscreen());
     g4ui60_install(app_base, g4astra_cfg_get_ui60_touch_opt());
     g4wls_set_ble_spoof_u0(g4astra_cfg_get_ble_spoof_u0()); g4wls_install_hooks(app_base, g4astra_cfg_get_wifi_5ghz_unlock());
     if (!g4astra_is_safe_mode()) g4extras_install_hooks(app_base, g4astra_cfg_get_battery_pct(), g4astra_cfg_get_lcd_cal_preset(), g4astra_cfg_get_lcd_cal_temp());
