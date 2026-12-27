@@ -3835,6 +3835,7 @@ static void *astra_thread(void *unused)
         g4media_on_unmount_cb = g4astra_on_sd_unmounted_cb;
         g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
         g4media_set_allow_in_camera_format(g4astra_cfg_get_allow_in_camera_format());
+        g4media_set_appfw_dmm_remap_enabled(!g4astra_is_safe_mode());
         init_bridge_media(app_base, mpr_base);
         uintptr_t v30_mp5_base = get_module_base_maps("libmp5.so");
         uintptr_t v30_ob5_base = get_module_base_maps("libOb5.so");

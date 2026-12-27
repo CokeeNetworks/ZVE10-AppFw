@@ -445,6 +445,70 @@ static void *mock_codec_dmm_alloc(uint32_t unit_type, uint32_t a1, uint32_t cmd,
     return NULL;
 }
 
+static int      g_mock_appfw_dmm_389_used   = 0;
+static int      g_mock_appfw_dmm_50b3f_used = 0;
+static uint32_t g_mock_appfw_dmm_last_ut    = 0u;
+static uint32_t g_mock_appfw_dmm_size_ut    = 0u;
+
+static int mock_appfw_dmm_alloc_core(uint32_t unit_type, uint32_t flag, void *out_unit)
+{
+    (void)flag;
+    g_mock_appfw_dmm_last_ut = unit_type;
+    if (out_unit) {
+        uint8_t *uo = (uint8_t *)out_unit;
+        g4media_wr32(uo + 0u, unit_type);
+        g4media_wr32(uo + 4u, 0xffffu);
+        g4media_wr32(uo + 8u, 0u);
+        g4media_wr32(uo + 12u, 0u);
+        g4media_wr32(uo + 16u, 0u);
+    }
+    if (unit_type == 0x00000389u && g_mock_appfw_dmm_389_used < 4) {
+        int slot = ++g_mock_appfw_dmm_389_used;
+        if (out_unit) {
+            uint8_t *uo = (uint8_t *)out_unit;
+            g4media_wr32(uo + 4u, (uint32_t)(0x3890u + (uint32_t)slot));
+            g4media_wr32(uo + 8u, 0x40000000u + (uint32_t)slot * 0x00400000u);
+            g4media_wr32(uo + 12u, 0x003fc000u);
+        }
+        return 0;
+    }
+    if (unit_type == 0x00050b3fu && g_mock_appfw_dmm_50b3f_used < 1) {
+        ++g_mock_appfw_dmm_50b3f_used;
+        if (out_unit) {
+            uint8_t *uo = (uint8_t *)out_unit;
+            g4media_wr32(uo + 4u, 0x5b3fu);
+            g4media_wr32(uo + 8u, 0x41000000u);
+            g4media_wr32(uo + 12u, 0x003fc000u);
+        }
+        return 0;
+    }
+    if (unit_type == 0x000e0b00u) {
+        if (out_unit) {
+            uint8_t *uo = (uint8_t *)out_unit;
+            g4media_wr32(uo + 4u, 0x0b00u);
+            g4media_wr32(uo + 8u, 0x42000000u);
+            g4media_wr32(uo + 12u, 0x00001000u);
+        }
+        return 0;
+    }
+    return -1023;
+}
+
+static void mock_appfw_dmm_get_unit_size(const uint32_t *in_unit_type_ptr, uint32_t *out_pair)
+{
+    uint32_t ut = in_unit_type_ptr ? *in_unit_type_ptr : 0u;
+    g_mock_appfw_dmm_size_ut = ut;
+    if (out_pair) {
+        if (ut == 0x00000389u || ut == 0x00050b3fu) {
+            out_pair[0] = 0x003fc000u;
+            out_pair[1] = 0u;
+        } else {
+            out_pair[0] = 0u;
+            out_pair[1] = 1u;
+        }
+    }
+}
+
 static int g_mock_mpr_init_calls = 0;
 static int g_mock_mpr_load_calls = 0;
 static int g_mock_mpr_evt_calls  = 0;
@@ -7563,12 +7627,64 @@ int main(void)
     }
     printf("[PASS 20] Track 1 五代 Backup KV Overlay 持久化、部分叠写与 NVRAM 隔离通过\n");
 
-    /* 21. Track 2: appFw 回放滑屏 VGA 缓存 DMM unit_type=0x64d -> 0x00050b3f 映射校验
-     * （appFw:dmm_alloc_core / dmm_get_unit_size 挂钩已按回放回归证据拆除，运行时保持透传） */
-    TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x0000064du) == 0x00050b3fu);
+    /* 21. Track 2: appFw 回放滑屏缓存 DMM unit_type=0x64d -> 0x00000389 (4 槽) + 0x00050b3f (1 槽) 双池重映射与指针签名校验 */
+    TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x0000064du) == 0x00000389u);
+    TEST_ASSERT(g4media_remap_appfw_dmm_fallback_unit_type(0x0000064du) == 0x00050b3fu);
     TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x000e0b00u) == 0x000e0b00u);
+    TEST_ASSERT(g4media_remap_appfw_dmm_fallback_unit_type(0x000e0b00u) == 0u);
     TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x00000243u) == 0x00000243u);
-    printf("[PASS 21] Track 2 appFw DMM 0x64d -> 0x00050b3f 重映射校验通过\n");
+    {
+        g_mock_appfw_dmm_389_used = 0;
+        g_mock_appfw_dmm_50b3f_used = 0;
+        g_mock_appfw_dmm_last_ut = 0u;
+        g_mock_appfw_dmm_size_ut = 0u;
+        g4media_orig_appfw_dmm_alloc_core = mock_appfw_dmm_alloc_core;
+        g4media_orig_appfw_dmm_get_unit_size = mock_appfw_dmm_get_unit_size;
+        g4media_set_appfw_dmm_remap_enabled(1);
+
+        uint8_t uo[20];
+        /* 前 4 槽走主池 0x00000389 */
+        for (int i = 0; i < 4; i++) {
+            memset(uo, 0, sizeof(uo));
+            TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 1u, uo) == 0);
+            TEST_ASSERT(g4media_rd32(uo + 0u) == 0x00000389u);
+            TEST_ASSERT(g4media_rd32(uo + 4u) == (uint32_t)(0x3891u + (uint32_t)i));
+            TEST_ASSERT(g4media_rd32(uo + 12u) == 0x003fc000u);
+        }
+        /* 第 5 槽自动回退同 Bank 单槽池 0x00050b3f */
+        memset(uo, 0, sizeof(uo));
+        TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 1u, uo) == 0);
+        TEST_ASSERT(g4media_rd32(uo + 0u) == 0x00050b3fu);
+        TEST_ASSERT(g4media_rd32(uo + 4u) == 0x5b3fu);
+        TEST_ASSERT(g4media_rd32(uo + 12u) == 0x003fc000u);
+        /* 第 6 槽两池均满，如实返回失败与哨兵句柄 0xFFFF */
+        memset(uo, 0, sizeof(uo));
+        TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 1u, uo) == -1023);
+        TEST_ASSERT(g4media_rd32(uo + 4u) == 0xffffu);
+        /* 非 0x64d 透传不变 */
+        memset(uo, 0, sizeof(uo));
+        TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x000e0b00u, 1u, uo) == 0);
+        TEST_ASSERT(g4media_rd32(uo + 0u) == 0x000e0b00u);
+        /* dmm_get_unit_size 指针入参重映射且不篡改调用方入参 */
+        uint32_t query_ut = 0x0000064du;
+        uint32_t out_pair[2] = { 0u, 99u };
+        g4media_hook_appfw_dmm_get_unit_size(&query_ut, out_pair);
+        TEST_ASSERT(query_ut == 0x0000064du);
+        TEST_ASSERT(g_mock_appfw_dmm_size_ut == 0x00000389u);
+        TEST_ASSERT(out_pair[0] == 0x003fc000u && out_pair[1] == 0u);
+        /* 安全模式关闭重映射后直接透传 0x64d */
+        g4media_set_appfw_dmm_remap_enabled(0);
+        memset(uo, 0, sizeof(uo));
+        TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 1u, uo) == -1023);
+        TEST_ASSERT(g_mock_appfw_dmm_last_ut == 0x0000064du);
+        g4media_hook_appfw_dmm_get_unit_size(&query_ut, out_pair);
+        TEST_ASSERT(g_mock_appfw_dmm_size_ut == 0x0000064du && out_pair[1] == 1u);
+
+        g4media_set_appfw_dmm_remap_enabled(1);
+        g4media_orig_appfw_dmm_alloc_core = NULL;
+        g4media_orig_appfw_dmm_get_unit_size = NULL;
+    }
+    printf("[PASS 21] Track 2 appFw DMM 0x64d -> 0x00000389 + 0x00050b3f 双池重映射与指针签名校验通过\n");
 
     /* 22. DMM 透传验证（不再抢先重映射 codec unit_type，避免回放 munmap EINVAL）+ 纯映射表 & AvbbcApi BgmOpen/BgmStart 翻译 */
     {

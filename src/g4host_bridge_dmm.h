@@ -9,7 +9,9 @@
  * ============================================================================
  * 模块 1c：DMM 动态内存池跨代映射与 DCF 兜底分配器子模块 (A5 拆分)
  *   - 维护 DMM 0x660 (0x114000 B mmap) 合成句柄表，透传并保护 dmm_alloc_core / dmm_close_and_free
- *   - 保留 appFw (0x64d->0x50b3f) 与 libmp5 18 项五代 DmmMemInfo unit_type 映射表
+ *   - 挂钩 appFw:dmm_alloc_core (0x02b74098) 与 dmm_get_unit_size (0x02b747b0，首参为指针)，
+ *     将五代回放滑屏缓存 0x64d 双池映射至四代 0x00000389 (4 槽) + 0x00050b3f (1 槽)，消除滑屏花屏/SDF 0x5
+ *   - 保留 libmp5 18 项五代 DmmMemInfo unit_type 映射表
  * ============================================================================
  */
 
@@ -26,6 +28,8 @@ extern "C" {
 typedef void *(*g4media_dmm_alloc_core_fn_t)(uint32_t unit_type, uint32_t a1, uint32_t cmd, uint32_t a3,
                                              void *out_unit, uint32_t flag, void *p_munmap);
 typedef int (*g4media_dmm_close_and_free_fn_t)(uint32_t unit_handle);
+typedef int (*g4media_appfw_dmm_alloc_core_fn_t)(uint32_t unit_type, uint32_t flag, void *out_unit);
+typedef void (*g4media_appfw_dmm_get_unit_size_fn_t)(const uint32_t *in_unit_type_ptr, uint32_t *out_pair);
 
 typedef struct {
     void     *addr;
@@ -35,20 +39,39 @@ typedef struct {
     uint8_t   in_use;
 } g4media_dmm_slot_t;
 
-static g4media_dmm_alloc_core_fn_t     g4media_orig_dmm_alloc_core     = NULL;
-static g4media_dmm_close_and_free_fn_t g4media_orig_dmm_close_and_free = NULL;
-static g4media_dmm_slot_t              g4media_dmm_slots[G4MEDIA_DMM_MAX_SLOTS];
-static pthread_mutex_t                 g4media_dmm_lock                = PTHREAD_MUTEX_INITIALIZER;
+static g4media_dmm_alloc_core_fn_t          g4media_orig_dmm_alloc_core          = NULL;
+static g4media_dmm_close_and_free_fn_t      g4media_orig_dmm_close_and_free      = NULL;
+static g4media_appfw_dmm_alloc_core_fn_t    g4media_orig_appfw_dmm_alloc_core    = NULL;
+static g4media_appfw_dmm_get_unit_size_fn_t g4media_orig_appfw_dmm_get_unit_size = NULL;
+static volatile int                         g4media_appfw_dmm_remap_enabled      = 1;
+static g4media_dmm_slot_t                   g4media_dmm_slots[G4MEDIA_DMM_MAX_SLOTS];
+static pthread_mutex_t                      g4media_dmm_lock                     = PTHREAD_MUTEX_INITIALIZER;
+
+static inline void g4media_set_appfw_dmm_remap_enabled(int en)
+{
+    g4media_appfw_dmm_remap_enabled = en ? 1 : 0;
+}
 
 /**
- * @brief 将 appFw.so 五代回放滑屏缓存 DMM unit_type=0x64d 映射为四代物理槽位 0x00050b3f
+ * @brief 将 appFw.so 五代回放滑屏缓存 DMM unit_type=0x64d 优先映射为四代 4 槽物理池 0x00000389 (1920x1088x2 = 0x3fc000)
  */
 static inline uint32_t g4media_remap_appfw_dmm_unit_type(uint32_t unit_type)
 {
     if (unit_type == 0x0000064du) {
-        return 0x00050b3fu;
+        return 0x00000389u;
     }
     return unit_type;
+}
+
+/**
+ * @brief 当主池 0x00000389 (4 槽) 满时，将 0x64d 兜底回退至同 Bank 0x13 的单槽池 0x00050b3f (凑齐 5 槽)
+ */
+static inline uint32_t g4media_remap_appfw_dmm_fallback_unit_type(uint32_t unit_type)
+{
+    if (unit_type == 0x0000064du) {
+        return 0x00050b3fu;
+    }
+    return 0u;
 }
 
 /**
@@ -101,7 +124,8 @@ static inline int g4media_remap_mp5_dmm_unit_type(uint32_t unit_type,
         p1 = 0x000002c6u;
         break;
     case 0x0000064du:
-        p0 = 0x00050b3fu;
+        p0 = 0x00000389u;
+        p1 = 0x00050b3fu;
         break;
     default:
         return 0;
@@ -206,6 +230,53 @@ static int g4media_hook_dmm_close_and_free(uint32_t unit_handle)
         }
     }
     return g4media_orig_dmm_close_and_free ? g4media_orig_dmm_close_and_free(unit_handle) : 0;
+}
+
+static int g4media_hook_appfw_dmm_alloc_core(uint32_t unit_type, uint32_t flag, void *out_unit)
+{
+    if (!g4media_orig_appfw_dmm_alloc_core) {
+        return -1;
+    }
+    if (!g4media_appfw_dmm_remap_enabled) {
+        return g4media_orig_appfw_dmm_alloc_core(unit_type, flag, out_unit);
+    }
+    uint32_t primary  = g4media_remap_appfw_dmm_unit_type(unit_type);
+    uint32_t fallback = g4media_remap_appfw_dmm_fallback_unit_type(unit_type);
+    if (primary != unit_type) {
+        uint32_t used = primary;
+        int rc = g4media_orig_appfw_dmm_alloc_core(primary, flag, out_unit);
+        if (rc != 0 && fallback != 0u) {
+            rc = g4media_orig_appfw_dmm_alloc_core(fallback, flag, out_unit);
+            used = fallback;
+        }
+        static volatile uint32_t s_appfw_dmm_log = 0u;
+        uint32_t seq = __sync_add_and_fetch(&s_appfw_dmm_log, 1u);
+        if (seq <= 32u || (seq % 64u) == 0u) {
+            uint32_t hdl  = out_unit ? g4media_rd32((const uint8_t *)out_unit + 4u) : 0u;
+            uint32_t addr = out_unit ? g4media_rd32((const uint8_t *)out_unit + 8u) : 0u;
+            uint32_t sz   = out_unit ? g4media_rd32((const uint8_t *)out_unit + 12u) : 0u;
+            logf_("G4_MEDIA_DMM: appFw alloc_core #%u (0x%08x -> 0x%08x, flag=0x%x) -> rc=%d handle=0x%x addr=0x%x size=0x%x",
+                  seq, unit_type, used, flag, rc, hdl, addr, sz);
+        }
+        return rc;
+    }
+    return g4media_orig_appfw_dmm_alloc_core(unit_type, flag, out_unit);
+}
+
+static void g4media_hook_appfw_dmm_get_unit_size(const uint32_t *in_unit_type_ptr, uint32_t *out_pair)
+{
+    if (!g4media_orig_appfw_dmm_get_unit_size) {
+        return;
+    }
+    if (g4media_appfw_dmm_remap_enabled && in_unit_type_ptr != NULL) {
+        uint32_t orig_ut   = *in_unit_type_ptr;
+        uint32_t mapped_ut = g4media_remap_appfw_dmm_unit_type(orig_ut);
+        if (mapped_ut != orig_ut) {
+            g4media_orig_appfw_dmm_get_unit_size(&mapped_ut, out_pair);
+            return;
+        }
+    }
+    g4media_orig_appfw_dmm_get_unit_size(in_unit_type_ptr, out_pair);
 }
 
 #ifdef __cplusplus
