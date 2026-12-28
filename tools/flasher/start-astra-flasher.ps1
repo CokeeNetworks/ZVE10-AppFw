@@ -14,10 +14,19 @@ try {
     if ($NoBrowser) { $launchArgs += "--no-browser" }
     if ($BrowserTab) { $launchArgs += "--browser-tab" }
     if (-not $Hardware) {
+        $pyOk = $false
         if (Get-Command py -ErrorAction SilentlyContinue) {
+            & py -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
+            if ($LASTEXITCODE -eq 0) { $pyOk = $true }
+        }
+        if ($pyOk) {
             & py -3 -IB @launchArgs --offline
-        } else {
+        } elseif (Get-Command python -ErrorAction SilentlyContinue) {
             & python -IB @launchArgs --offline
+        } elseif (Test-Path (Join-Path $RepoRoot ".venv\Scripts\python.exe")) {
+            & (Join-Path $RepoRoot ".venv\Scripts\python.exe") -IB @launchArgs --offline
+        } else {
+            throw "未找到可用的 Python 3.10+ 解释器"
         }
         exit $LASTEXITCODE
     }

@@ -1,0 +1,176 @@
+//! ZV-E10 Astra Flasher — 纯 Rust 零依赖原生桌面刷机程序入口。
+//!
+//! 双击直接打开桌面窗口（Release 模式下隐藏黑框控制台），同时支持 CLI 离线自检与验收：
+//! - `--self-check`：核对内嵌开源 payload 摘要与安全护栏
+//! - `--audit <path>`：离线体检 .bin / .zip 并输出 JSON 报告
+//! - `--diff <image> <base> [chunk_kb]`：计算两份镜像差量与预估耗时
+//! - `--dry-run <image> [--base <base>] [--transport fastboot|wifi]`：执行零写入离线预演
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod ext2;
+mod image_audit;
+mod job_runner;
+mod models;
+mod payloads;
+mod safety;
+mod transports;
+mod ui;
+
+use crate::image_audit::{audit_image, compute_diff_preview, default_cache_dir, detect_work_root};
+use crate::models::{JobSnapshot, APP_VERSION, BUILD_CHANNEL, BUILD_CHANNEL_LABEL};
+use crate::payloads::verify_embedded_payloads;
+use crate::transports::fastboot::{FastbootFlashParams, FastbootTransport};
+use crate::transports::wifi::{WifiFlashParams, WifiFlashTransport, DEFAULT_WIFI_PORT};
+use crate::transports::ProgressSink;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+fn run_cli(args: &[String]) -> Option<i32> {
+    if args.is_empty() {
+        return None;
+    }
+    let work_root = detect_work_root();
+    let cache_dir = default_cache_dir(&work_root);
+
+    match args[0].as_str() {
+        "--version" | "-V" => {
+            println!("ZV-E10 Astra Flasher v{APP_VERSION} ({BUILD_CHANNEL} {BUILD_CHANNEL_LABEL})");
+            Some(0)
+        }
+        "--self-check" => match verify_embedded_payloads() {
+            Ok(()) => {
+                println!(
+                    "SELF_CHECK_OK version={APP_VERSION} channel={BUILD_CHANNEL} work_root={}",
+                    work_root.display()
+                );
+                Some(0)
+            }
+            Err(e) => {
+                eprintln!("SELF_CHECK_FAIL: {e}");
+                Some(1)
+            }
+        },
+        "--audit" => {
+            let Some(path) = args.get(1) else {
+                eprintln!("用法: astra-flasher --audit <path>");
+                return Some(2);
+            };
+            let res = audit_image(&PathBuf::from(path), &cache_dir);
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            Some(if res.ready_to_flash { 0 } else { 1 })
+        }
+        "--diff" => {
+            let (Some(img), Some(base)) = (args.get(1), args.get(2)) else {
+                eprintln!("用法: astra-flasher --diff <image> <base> [chunk_kb]");
+                return Some(2);
+            };
+            let chunk_kb = args.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(256);
+            match compute_diff_preview(&PathBuf::from(img), &PathBuf::from(base), chunk_kb, &cache_dir) {
+                Ok(res) => {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("DIFF_FAIL: {e}");
+                    Some(1)
+                }
+            }
+        }
+        "--dry-run" => {
+            let Some(img) = args.get(1) else {
+                eprintln!("用法: astra-flasher --dry-run <image> [--base <base>] [--transport fastboot|wifi]");
+                return Some(2);
+            };
+            let mut base: Option<PathBuf> = None;
+            let mut transport = "fastboot".to_string();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--base" {
+                    if let Some(v) = args.get(i + 1) {
+                        base = Some(PathBuf::from(v));
+                        i += 2;
+                        continue;
+                    }
+                } else if args[i] == "--transport" {
+                    if let Some(v) = args.get(i + 1) {
+                        transport = v.clone();
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            let sink = ProgressSink::new(
+                Arc::new(Mutex::new(JobSnapshot::default())),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let outcome = if transport == "wifi" {
+                let params = WifiFlashParams {
+                    ip: "127.0.0.1".into(),
+                    port: DEFAULT_WIFI_PORT,
+                    image_path: PathBuf::from(img),
+                    diff_from: base,
+                    chunk_kb: 256,
+                    verify: true,
+                    dry_run: true,
+                    reset_progress: false,
+                    expected_sha256: String::new(),
+                    auto_reset_fuse: true,
+                };
+                WifiFlashTransport::new(work_root).flash_image(&params, &sink)
+            } else {
+                let params = FastbootFlashParams {
+                    image_path: PathBuf::from(img),
+                    diff_from: base,
+                    chunk_kb: 256,
+                    verify: true,
+                    dry_run: true,
+                    reset_progress: false,
+                    expected_sha256: String::new(),
+                };
+                FastbootTransport::new(work_root).flash_with_client(&params, None, &sink)
+            };
+            match outcome {
+                Ok(lines) => {
+                    for l in lines {
+                        println!("{l}");
+                    }
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("DRY_RUN_FAIL: {e}");
+                    Some(1)
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = run_cli(&args) {
+        std::process::exit(code);
+    }
+
+    let title = format!(
+        "ZV-E10 Astra Flasher v{APP_VERSION} [{BUILD_CHANNEL_LABEL}]"
+    );
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([1180.0, 780.0])
+            .with_min_inner_size([920.0, 620.0])
+            .with_drag_and_drop(true)
+            .with_icon(Arc::new(ui::theme::build_app_icon())),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "astra_flasher",
+        native_options,
+        Box::new(|cc| Ok(Box::new(ui::app::AstraFlasherApp::new(cc)))),
+    )
+}

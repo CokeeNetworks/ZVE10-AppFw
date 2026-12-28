@@ -20,6 +20,8 @@ firmware/*
 build_out/*
 !build_out/.gitkeep
 release_builds/
+tools/flasher_rs/target/
+*.exe
 
 # Proprietary binaries, archives, images & logs
 *.bin
