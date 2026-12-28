@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 /// 当前编译的发布通道标识（编译期决定，区分正式版与开发版）。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PROJECT_URL: &str = "https://github.com/CokeeNetworks/ZVE10-AppFw";
 
 #[cfg(feature = "release-channel")]
 pub const BUILD_CHANNEL: &str = "RELEASE";

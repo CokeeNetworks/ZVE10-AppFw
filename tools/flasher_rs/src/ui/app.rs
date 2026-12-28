@@ -8,7 +8,7 @@ use crate::job_runner::JobRunner;
 use crate::models::{
     format_duration, human_size, AppMode, BackupOverview, DeviceProbeResult, DiffPreviewResult,
     FlashMode, ImageAuditResult, JobState, LocalImageEntry, SerialPortEntry, TransportKind,
-    UsbPresence, WifiCandidate, APP_VERSION, BUILD_CHANNEL, BUILD_CHANNEL_LABEL,
+    UsbPresence, WifiCandidate, APP_VERSION, BUILD_CHANNEL, BUILD_CHANNEL_LABEL, PROJECT_URL,
 };
 use crate::safety::{validate_safety_ack, SafetyAck};
 use crate::transports::fastboot::{
@@ -592,6 +592,12 @@ impl AstraFlasherApp {
                     .size(11.5)
                     .color(p.text_muted),
             );
+            ui.label(RichText::new("·").color(p.line_strong));
+            ui.hyperlink_to(
+                RichText::new("GitHub 开源项目").size(11.5).color(p.text_sub),
+                PROJECT_URL,
+            )
+            .on_hover_text(PROJECT_URL);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.app_mode == AppMode::Hardware {
@@ -1899,7 +1905,7 @@ impl AstraFlasherApp {
             });
     }
 
-    fn draw_guide_body(&mut self, ui: &mut Ui, p: &Palette) {
+    fn draw_guide_body(&mut self, ui: &mut Ui, p: &Palette, body_height: f32) {
         ui.horizontal(|ui| {
             if nav_tab(
                 ui,
@@ -1917,10 +1923,19 @@ impl AstraFlasherApp {
         subtle_divider(ui, p);
         ui.add_space(12.0);
 
+        let scroll_id = match self.guide_tab {
+            GuideTab::Disclaimer => "guide_scroll_disclaimer",
+            GuideTab::Manual => "guide_scroll_manual",
+        };
         ScrollArea::vertical()
-            .auto_shrink([false; 2])
-            .max_height(350.0)
-            .show(ui, |ui| match self.guide_tab {
+            .id_salt(scroll_id)
+            .auto_shrink([false, false])
+            .min_scrolled_height(body_height)
+            .max_height(body_height)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                ui.set_width((ui.available_width() - 10.0).max(200.0));
+                match self.guide_tab {
                 GuideTab::Disclaimer => {
                     soft_notice(
                         ui,
@@ -1953,6 +1968,13 @@ impl AstraFlasherApp {
                         ui.label(RichText::new(body).size(12.5).color(p.text_sub));
                         ui.add_space(10.0);
                     }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("项目开源地址：").size(12.5).color(p.text_sub));
+                        ui.hyperlink_to(
+                            RichText::new(PROJECT_URL).size(12.5).color(p.accent),
+                            PROJECT_URL,
+                        );
+                    });
                 }
                 GuideTab::Manual => {
                     for (title, body) in [
@@ -1979,85 +2001,98 @@ impl AstraFlasherApp {
                         ui.add_space(10.0);
                     }
                 }
+                }
             });
     }
 
     fn draw_startup_gate(&mut self, ctx: &egui::Context, p: &Palette) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(24, 28)))
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(0)))
             .show(ctx, |ui| {
-                let content_w = ui.available_width().min(720.0);
-                let side_pad = ((ui.available_width() - content_w) * 0.5).max(0.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(side_pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(content_w);
-                        surface_card(p).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                draw_minimal_logo(ui, p);
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label(
-                                        RichText::new("ZV-E10 Astra Flasher")
-                                            .size(18.0)
-                                            .strong()
-                                            .color(p.text),
-                                    );
+                let avail = ui.available_rect_before_wrap();
+                let card_w = (avail.width() - 48.0).clamp(480.0, 740.0);
+                let top_pad = 24.0_f32;
+                let left = avail.center().x - card_w * 0.5;
+                let card_rect = egui::Rect::from_min_max(
+                    egui::Pos2::new(left, avail.min.y + top_pad),
+                    egui::Pos2::new(left + card_w, (avail.max.y - 24.0).max(avail.min.y + 480.0)),
+                );
+                let body_h = (card_rect.height() - 235.0).clamp(240.0, 460.0);
+
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+                    surface_card(p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            draw_minimal_logo(ui, p);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new("ZV-E10 Astra Flasher")
+                                        .size(18.0)
+                                        .strong()
+                                        .color(p.text),
+                                );
+                                ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "v{APP_VERSION} · {BUILD_CHANNEL_LABEL} · 启动前必读免责声明与使用说明"
+                                            "v{APP_VERSION} · {BUILD_CHANNEL_LABEL} · 启动前必读免责声明与使用说明 ·"
                                         ))
                                         .size(11.5)
                                         .color(p.text_muted),
                                     );
-                                });
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let theme_text = match self.theme {
-                                        ThemeMode::Light => "深色",
-                                        ThemeMode::Dark => "浅色",
-                                    };
-                                    if ui.add(ghost_btn(theme_text, p)).clicked() {
-                                        self.theme = match self.theme {
-                                            ThemeMode::Light => ThemeMode::Dark,
-                                            ThemeMode::Dark => ThemeMode::Light,
-                                        };
-                                    }
+                                    ui.hyperlink_to(
+                                        RichText::new("GitHub 开源仓库").size(11.5).color(p.accent),
+                                        PROJECT_URL,
+                                    )
+                                    .on_hover_text(PROJECT_URL);
                                 });
                             });
-
-                            ui.add_space(14.0);
-                            self.draw_guide_body(ui, p);
-
-                            ui.add_space(12.0);
-                            subtle_divider(ui, p);
-                            ui.add_space(12.0);
-
-                            ui.checkbox(
-                                &mut self.startup_agreed,
-                                "我已完整阅读上述免责说明与详细使用指南，知悉刷机风险并自愿承担全部后果",
-                            );
-                            ui.add_space(12.0);
-
-                            ui.horizontal(|ui| {
-                                if ui.add(ghost_btn("不同意并退出", p)).clicked() {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let theme_text = match self.theme {
+                                    ThemeMode::Light => "深色",
+                                    ThemeMode::Dark => "浅色",
+                                };
+                                if ui.add(ghost_btn(theme_text, p)).clicked() {
+                                    self.theme = match self.theme {
+                                        ThemeMode::Light => ThemeMode::Dark,
+                                        ThemeMode::Dark => ThemeMode::Light,
+                                    };
                                 }
-                                if self.guide_tab == GuideTab::Disclaimer
-                                    && ui.add(ghost_btn("查看详细使用说明", p)).clicked()
+                            });
+                        });
+
+                        ui.add_space(12.0);
+                        self.draw_guide_body(ui, p, body_h);
+
+                        ui.add_space(12.0);
+                        subtle_divider(ui, p);
+                        ui.add_space(12.0);
+
+                        ui.checkbox(
+                            &mut self.startup_agreed,
+                            "我已完整阅读上述免责说明与详细使用指南，知悉刷机风险并自愿承担全部后果",
+                        );
+                        ui.add_space(12.0);
+
+                        ui.horizontal(|ui| {
+                            if ui.add(ghost_btn("不同意并退出", p)).clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            if self.guide_tab == GuideTab::Disclaimer
+                                && ui.add(ghost_btn("查看详细使用说明", p)).clicked()
+                            {
+                                self.guide_tab = GuideTab::Manual;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        self.startup_agreed,
+                                        primary_btn("同意并进入软件", p),
+                                    )
+                                    .clicked()
                                 {
-                                    self.guide_tab = GuideTab::Manual;
+                                    self.startup_gate_open = false;
                                 }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            self.startup_agreed,
-                                            primary_btn("同意并进入软件", p),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.startup_gate_open = false;
-                                    }
-                                });
                             });
                         });
                     });
@@ -2078,7 +2113,7 @@ impl AstraFlasherApp {
             .min_width(640.0)
             .max_width(680.0)
             .show(ctx, |ui| {
-                self.draw_guide_body(ui, p);
+                self.draw_guide_body(ui, p, 360.0);
                 ui.add_space(10.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add(primary_btn("我知道了", p)).clicked() {
@@ -2135,15 +2170,20 @@ impl eframe::App for AstraFlasherApp {
             .show(ctx, |ui| self.draw_footer(ui, &p));
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(20, 22)))
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(0)))
             .show(ctx, |ui| {
-                ScrollArea::vertical().show(ui, |ui| {
-                    // 居中通透单栏容器（最大 760px，告别满屏铺满的压迫感）
-                    let content_w = ui.available_width().min(760.0);
-                    let side_pad = ((ui.available_width() - content_w) * 0.5).max(0.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(side_pad);
-                        ui.vertical(|ui| {
+                let avail = ui.available_rect_before_wrap();
+                let content_w = (avail.width() - 40.0).clamp(480.0, 760.0);
+                let left = avail.center().x - content_w * 0.5;
+                let inner_rect = egui::Rect::from_min_max(
+                    egui::Pos2::new(left, avail.min.y + 18.0),
+                    egui::Pos2::new(left + content_w, avail.max.y - 14.0),
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("main_center_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                             ui.set_width(content_w);
 
                             if let Some(err) = self.toast_error.clone() {
@@ -2160,7 +2200,6 @@ impl eframe::App for AstraFlasherApp {
                                 NavPage::Logs => self.draw_logs_page(ui, &p),
                             }
                         });
-                    });
                 });
             });
 
