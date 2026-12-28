@@ -2,7 +2,7 @@
 
 **Sony ZV-E10 (Gen 4) × Gen 5 ASTRA オープンファームウェア拡張プロジェクト**
 
-[简体中文](README.md) | [English](README.en.md) | [繁體中文](README.zh-TW.md) | **日本語**
+[简体中文](README.md) | [English](README.en.md) | [繁體中文](README.zh-TW.md) | **日本語** | [更新履歴 (CHANGELOG)](CHANGELOG.md)
 
 > **CokeeNetworks/ZVE10-AppFw** は、**Sony ZV-1M2（Gen 5 ASTRA）** の新タッチメニュー UI および操作フレームワークを **Sony ZV-E10（Gen 4）** ハードウェアへ移植するコミュニティ継続メンテナンスリポジトリです。上流の [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public)（GNU GPLv3）を基盤として独立して開発を継続し、世代間プロトコルのリバースエンジニアリング、実機安定性修正、日常的な実用性向上を進めています。
 

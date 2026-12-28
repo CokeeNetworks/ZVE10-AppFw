@@ -1026,6 +1026,14 @@ impl AstraFlasherApp {
             ui.label(RichText::new("·").color(p.line_strong));
             self.external_link(
                 ui,
+                "版本更新说明 (CHANGELOG)",
+                &format!("{repo_web}/blob/{branch}/CHANGELOG.md"),
+                p.accent,
+                11.5,
+            );
+            ui.label(RichText::new("·").color(p.line_strong));
+            self.external_link(
+                ui,
                 "GitHub Releases",
                 &format!("{repo_web}/releases"),
                 p.text_sub,

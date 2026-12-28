@@ -2,7 +2,7 @@
 
 **Sony ZV-E10（Gen 4）× Gen 5 ASTRA 開放韌體增強專案**
 
-[简体中文](README.md) | [English](README.en.md) | **繁體中文** | [日本語](README.ja.md)
+[简体中文](README.md) | [English](README.en.md) | **繁體中文** | [日本語](README.ja.md) | [更新日誌 (CHANGELOG)](CHANGELOG.md)
 
 > **CokeeNetworks/ZVE10-AppFw** 是一個面向開發者的社群持續維護開源韌體增強工程，旨在將 **Sony ZV-1M2（Gen 5 ASTRA）** 的新版觸控選單 UI 與完整互動架構移植到 **Sony ZV-E10（Gen 4）** 硬體平台。本專案基於上游開源儲存庫 [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public)（GNU GPLv3）獨立演進，持續推進跨代協定逆向工程、實機穩定性修補與日常可用性強化。
 
