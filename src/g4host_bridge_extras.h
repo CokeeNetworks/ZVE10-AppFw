@@ -175,6 +175,9 @@ static inline void g4extras_reset_defaults(void)
 #endif
     g4cal_set_config(0u, 0);
     (void)g4cal_apply_now(g4extras_now_ms());
+#ifdef G4HOST_BRIDGE_INPUT_H
+    g4input_tp_cal_reset_default();
+#endif
 }
 
 static inline void g4extras_install_hooks(

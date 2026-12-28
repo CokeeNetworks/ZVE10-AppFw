@@ -4659,7 +4659,7 @@ static void test_cokee_menu_stage3_cloning(void)
         mock_cokee_get_hiplus, mock_cokee_set_hiplus, mock_cokee_notify,
         NULL, NULL, NULL, NULL, NULL, NULL, NULL,
         NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
-        NULL, NULL, NULL, NULL
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL
     };
     g4menu_set_cokee_ops(&cops);
     g4menu_cokee_noop_seq();
@@ -6497,6 +6497,123 @@ static int t66_mock_bk_read_1500(uint32_t id, void *buf)
         return 1500;
     }
     return -1;
+}
+
+/* ---- Tests 79/81/82 file-scope mocks (ISO C / Clang compatible) ---- */
+static int s_t79_probe_calls = 0;
+static int s_t79_open_calls  = 0;
+static int s_t79_close_calls = 0;
+static int s_t79_sleep_calls = 0;
+static int s_t79_mode        = 0;
+
+static int t79_mock_mmca_probe(const char *dev, uint64_t *out_bytes, int *out_stage)
+{
+    (void)dev;
+    s_t79_probe_calls++;
+    if (s_t79_open_calls == 0) {
+        if (out_stage) *out_stage = 1;
+        return -ENXIO;
+    }
+    if (s_t79_mode == 1) {
+        if (out_stage) *out_stage = 2;
+        if (out_bytes) *out_bytes = 513ULL;
+        return -EINVAL;
+    }
+    if (out_stage) *out_stage = 2;
+    if (out_bytes) *out_bytes = 64ULL * 1024ULL * 1024ULL * 1024ULL;
+    return 0;
+}
+static int t79_mock_mmca_open(const char *dev, uint32_t flags, void **out_handle)
+{
+    (void)dev; (void)flags;
+    s_t79_open_calls++;
+    if (out_handle) *out_handle = (void *)0xdeadbeefu;
+    return 0;
+}
+static int t79_mock_mmca_close(void *handle)
+{
+    TEST_ASSERT(handle == (void *)0xdeadbeefu);
+    s_t79_close_calls++;
+    return 0;
+}
+static void t79_mock_mmca_sleep(unsigned int usec)
+{
+    (void)usec;
+    s_t79_sleep_calls++;
+}
+
+static uint8_t s_t81_pf2_f1[G4LIRO_ZPLOOK_HDR_SIZE + 2u * G4LIRO_ZPLOOK_ENTRY_V1_CRC + 4u];
+static uint8_t s_t81_pf2_f2[G4LIRO_ZVLOOK_HDR_SIZE + 1u * G4LIRO_ZVLOOK_ENTRY_V2 + 4u];
+static int     s_t81_pf2_mounted  = 1;
+static int     s_t81_pf2_find_dir = 0;
+static int     s_t81_pf2_find_idx = 0;
+static size_t  s_t81_pf2_fd_pos[3] = { 0u, 0u, 0u };
+
+static int t81_mock_pf2_mounted(uint8_t drv) { return (drv == (uint8_t)'A') ? s_t81_pf2_mounted : 0; }
+static int t81_mock_pf2_find_first(const char *pat, uint32_t attr, void *dstat)
+{
+    (void)attr;
+    uint8_t *ds = (uint8_t *)dstat;
+    if (strcmp(pat, "A:/ZVP/*.ZPL*") == 0) {
+        s_t81_pf2_find_dir = 1; s_t81_pf2_find_idx = 0;
+        const char *nm = "SUBDIR.ZPL";
+        memcpy(ds, &nm, sizeof(nm));
+        ds[0x26u] = 0x10u;
+        return 0;
+    }
+    if (strcmp(pat, "A:/PRIVATE/SONY/PRO/LUT/*.*") == 0) {
+        s_t81_pf2_find_dir = 2; s_t81_pf2_find_idx = 0;
+        const char *nm = "02_pro.zvl";
+        memcpy(ds, &nm, sizeof(nm));
+        ds[0x26u] = 0x20u;
+        return 0;
+    }
+    return -1;
+}
+static int t81_mock_pf2_find_next(void *dstat)
+{
+    uint8_t *ds = (uint8_t *)dstat;
+    if (s_t81_pf2_find_dir == 1 && s_t81_pf2_find_idx == 0) {
+        s_t81_pf2_find_idx = 1;
+        const char *nm = "01_cine.zpl";
+        memcpy(ds, &nm, sizeof(nm));
+        ds[0x26u] = 0x20u;
+        return 0;
+    }
+    return -1;
+}
+static int t81_mock_pf2_open(const char *path, uint32_t *out_fd, uint32_t mode)
+{
+    (void)mode;
+    if (strcmp(path, "A:/ZVP/01_cine.zpl") == 0) {
+        *out_fd = 1u; s_t81_pf2_fd_pos[1] = 0u; return 0;
+    }
+    if (strcmp(path, "A:/PRIVATE/SONY/PRO/LUT/02_pro.zvl") == 0) {
+        *out_fd = 2u; s_t81_pf2_fd_pos[2] = 0u; return 0;
+    }
+    return -1;
+}
+static int t81_mock_pf2_read(uint32_t fd, void *buf, uint32_t len)
+{
+    const uint8_t *src = (fd == 1u) ? s_t81_pf2_f1 : ((fd == 2u) ? s_t81_pf2_f2 : NULL);
+    size_t total = (fd == 1u) ? sizeof(s_t81_pf2_f1) : ((fd == 2u) ? sizeof(s_t81_pf2_f2) : 0u);
+    if (!src || s_t81_pf2_fd_pos[fd] >= total) return 0;
+    size_t avail = total - s_t81_pf2_fd_pos[fd];
+    size_t take = (len < avail) ? (size_t)len : avail;
+    memcpy(buf, src + s_t81_pf2_fd_pos[fd], take);
+    s_t81_pf2_fd_pos[fd] += take;
+    return (int)take;
+}
+static int t81_mock_pf2_close(uint32_t fd) { (void)fd; return 0; }
+
+static int s_t82_act = -1;
+static const char *t82_mock_title(void) { return g4input_tp_cal_get_title(61000ULL); }
+static int t82_mock_armed(void) { return g4input_tp_cal_is_armed(); }
+static void t82_mock_set(int start)
+{
+    s_t82_act = start;
+    if (start) g4input_tp_cal_arm(61000ULL);
+    else g4input_tp_cal_cancel();
 }
 
 int main(void)
@@ -9358,7 +9475,259 @@ int main(void)
     }
     printf("[PASS 78] #7-#15 全链路修复回归测试通过\n");
 
+    /* =====================================================================
+     * 测试 79: Module A — USB MSC DG5 /dev/mmca 容量探测与驱动接管生命周期
+     * ===================================================================== */
+    {
+        const g4usb_msc_mmca_ops_t mops = {
+            t79_mock_mmca_probe, t79_mock_mmca_open, t79_mock_mmca_close, t79_mock_mmca_sleep
+        };
+        g4usb_msc_set_mmca_ops(&mops);
+        g4usb_set_mmca_safe_mode(0);
+
+        /* (a) 初次 -ENXIO 重试 3 次 -> 拉起 mcmn_drv_open -> 二次容量探测成功并保持 OPEN */
+        s_t79_probe_calls = s_t79_open_calls = s_t79_close_calls = s_t79_sleep_calls = 0;
+        s_t79_mode = 0;
+        TEST_ASSERT(g4usb_msc_prepare_mmca() == 0);
+        TEST_ASSERT(s_t79_open_calls == 1 && s_t79_close_calls == 0);
+        TEST_ASSERT(s_t79_probe_calls == 4 && s_t79_sleep_calls == 2);
+        TEST_ASSERT(g4usb_msc_mmca_is_open() == 1);
+        g4usb_msc_release_mmca("test_exit");
+        TEST_ASSERT(s_t79_close_calls == 1 && g4usb_msc_mmca_is_open() == 0);
+        /* 重复释放幂等 */
+        g4usb_msc_release_mmca("test_dup");
+        TEST_ASSERT(s_t79_close_calls == 1);
+
+        /* (b) 驱动打开后容量仍失败 -> 自动释放句柄不泄漏 */
+        s_t79_probe_calls = s_t79_open_calls = s_t79_close_calls = s_t79_sleep_calls = 0;
+        s_t79_mode = 1;
+        TEST_ASSERT(g4usb_msc_prepare_mmca() == -EINVAL);
+        TEST_ASSERT(s_t79_open_calls == 1 && s_t79_close_calls == 1 && g4usb_msc_mmca_is_open() == 0);
+
+        /* (c) 安全模式下完全旁路 */
+        s_t79_probe_calls = s_t79_open_calls = 0;
+        g4usb_set_mmca_safe_mode(1);
+        TEST_ASSERT(g4usb_msc_prepare_mmca() == 0 && s_t79_probe_calls == 0 && s_t79_open_calls == 0);
+        g4usb_set_mmca_safe_mode(0);
+        g4usb_msc_set_mmca_ops(NULL);
+    }
+    printf("[PASS 79] Module A: USB MSC DG5 /dev/mmca 容量预检与驱动接管生命周期测试通过\n");
+
+    /* =====================================================================
+     * 测试 80: Module B — Movie Rec Start/Stop 提示音 (DG6_REC_VOL / PLAY / GATE)
+     * ===================================================================== */
+    {
+        uint8_t req_vol[12] = { 0x04u, 0x20u, 0x04u, 0x02u, 0x0cu, 0x00u, 0u, 0u, 0u, 5u, 0u, 0u };
+        uint8_t slot = 0u, raw_v = 0xffu;
+        /* slot=5 raw_vol=0 未静音未落盘 -> 触发回退 */
+        TEST_ASSERT(g5_audio_rec_vol_should_fallback(req_vol, 12u, 1u, 1u, 0, &slot, &raw_v) == 1 &&
+                    slot == 5u && raw_v == 0u);
+        /* slot=6 同样触发 */
+        req_vol[9] = 6u;
+        TEST_ASSERT(g5_audio_rec_vol_should_fallback(req_vol, 12u, 0u, 0u, 0, &slot, &raw_v) == 1 &&
+                    slot == 6u && raw_v == 0u);
+        /* 已落盘 0x02cf12c4 或静音或 audio_sig>1 或 raw_vol!=0 -> 不回退 */
+        TEST_ASSERT(g5_audio_rec_vol_should_fallback(req_vol, 12u, 1u, 1u, 1, &slot, &raw_v) == 0 && slot == 6u);
+        TEST_ASSERT(g5_audio_rec_vol_should_fallback(req_vol, 12u, 2u, 1u, 0, &slot, &raw_v) == 0);
+        TEST_ASSERT(g5_audio_rec_vol_should_fallback(req_vol, 12u, 1u, 2u, 0, &slot, &raw_v) == 0);
+        req_vol[8] = 2u;
+        TEST_ASSERT(g5_audio_rec_vol_should_fallback(req_vol, 12u, 1u, 1u, 0, &slot, &raw_v) == 0 && raw_v == 2u);
+        /* 非录像槽位 (slot=4 AF beep) 忽略 */
+        req_vol[8] = 0u; req_vol[9] = 4u;
+        TEST_ASSERT(g5_audio_rec_vol_should_fallback(req_vol, 12u, 1u, 1u, 0, &slot, &raw_v) == 0 && slot == 0u);
+
+        /* DG6_REC_PLAY (cmd=0x0203, len=16, slot=req[10] in {5,6}, op=req[8]) */
+        uint8_t req_play[16] = { 0x04u, 0x20u, 0x03u, 0x02u, 0x10u, 0x00u, 0u, 0u, 1u, 0u, 5u, 0u, 0u, 0u, 0u, 0u };
+        uint8_t op = 0u;
+        TEST_ASSERT(g5_audio_rec_play_parse(req_play, 16u, &slot, &op) == 1 && slot == 5u && op == 1u);
+        req_play[10] = 6u; req_play[8] = 0u;
+        TEST_ASSERT(g5_audio_rec_play_parse(req_play, 16u, &slot, &op) == 1 && slot == 6u && op == 0u);
+        req_play[10] = 4u;
+        TEST_ASSERT(g5_audio_rec_play_parse(req_play, 16u, &slot, &op) == 0);
+
+        /* DG6_REC 兜底门控判定 */
+        TEST_ASSERT(g5_audio_rec_beep_gate(2u, 1u, 1u, 3u, 0, 0, 0u) == 1); /* Movie 模式正常 */
+        TEST_ASSERT(g5_audio_rec_beep_gate(3u, 0u, 1u, 5u, 0, 1, 1u) == 1); /* S&Q 模式 vol=5 未落盘 */
+        TEST_ASSERT(g5_audio_rec_beep_gate(3u, 0u, 1u, 5u, 1, 1, 1u) == 0); /* vol=5 且用户显式静音 */
+        TEST_ASSERT(g5_audio_rec_beep_gate(1u, 1u, 1u, 3u, 0, 0, 0u) == 0); /* 非录像模式 (回放/其它) */
+        TEST_ASSERT(g5_audio_rec_beep_gate(2u, 2u, 1u, 3u, 0, 0, 0u) == 0); /* audio_sig 关 */
+        TEST_ASSERT(g5_audio_rec_beep_gate(2u, 1u, 2u, 3u, 0, 0, 0u) == 0); /* 静音模式开 */
+        TEST_ASSERT(g5_audio_rec_beep_gate(2u, 1u, 1u, 3u, 0, 1, 0u) == 0); /* 0x02cf1013 明确关 */
+    }
+    printf("[PASS 80] Module B: 录像提示音 DG6_REC_VOL / DG6_REC_PLAY / 门控逻辑测试通过\n");
+
+    /* =====================================================================
+     * 测试 81: Module C — PrFILE2 A:/ 12目录多扩展名 LUT 扫描与流式读取
+     * ===================================================================== */
+    {
+        /* 构造两份内存包：A:/ZVP/01_cine.zpl (ZPLOOK01 v1 2604B, 2款) 和 A:/PRIVATE/SONY/PRO/LUT/02_pro.zvl (ZVLOOK01 v2, 1款) */
+        memset(s_t81_pf2_f1, 0, sizeof(s_t81_pf2_f1));
+        memset(s_t81_pf2_f2, 0, sizeof(s_t81_pf2_f2));
+        memcpy(s_t81_pf2_f1, "ZPLOOK01", 8u);
+        g4media_wr32(s_t81_pf2_f1 + 8u, 1u);
+        g4media_wr32(s_t81_pf2_f1 + 12u, 2u);
+        g4media_wr32(s_t81_pf2_f1 + 16u, G4LIRO_ZPLOOK_ENTRY_V1_CRC);
+        static const uint8_t k_exps81[9] = { 2u, 2u, 3u, 4u, 4u, 4u, 4u, 3u, 3u };
+        for (uint32_t i = 0u; i < 2u; i++) {
+            uint8_t *e = s_t81_pf2_f1 + G4LIRO_ZPLOOK_HDR_SIZE + (size_t)i * G4LIRO_ZPLOOK_ENTRY_V1_CRC;
+            (void)snprintf((char *)e, 32u, "pf2-zp-%u", (unsigned)(i + 1u));
+            (void)snprintf((char *)(e + 32u), 64u, "PF2 Cine %u", (unsigned)(i + 1u));
+            g4media_wr32(e + 112u, 0x0fu);
+            int16_t d = (int16_t)(1080 + (int)i * 20);
+            e[120u] = (uint8_t)(d & 0xff); e[121u] = (uint8_t)((d >> 8) & 0xff);
+            e[128u] = (uint8_t)(d & 0xff); e[129u] = (uint8_t)((d >> 8) & 0xff);
+            e[136u] = (uint8_t)(d & 0xff); e[137u] = (uint8_t)((d >> 8) & 0xff);
+            memcpy(e + 138u, e + 120u, 18u);
+            e[188u] = 32u; e[189u] = 32u; e[190u] = 1u;
+            memcpy(e + 2580u, k_exps81, 9u);
+            memcpy(e + 2589u, k_exps81, 9u);
+            g4media_wr32(e + 2600u, g4liro_crc32(e, 2600u));
+        }
+        g4media_wr32(s_t81_pf2_f1 + sizeof(s_t81_pf2_f1) - 4u, g4liro_crc32(s_t81_pf2_f1, sizeof(s_t81_pf2_f1) - 4u));
+
+        memcpy(s_t81_pf2_f2, "ZVLOOK01", 8u);
+        g4media_wr32(s_t81_pf2_f2 + 8u, 2u);
+        g4media_wr32(s_t81_pf2_f2 + 12u, 1u);
+        g4media_wr32(s_t81_pf2_f2 + 16u, G4LIRO_ZVLOOK_ENTRY_V2);
+        {
+            uint8_t *e = s_t81_pf2_f2 + G4LIRO_ZVLOOK_HDR_SIZE;
+            (void)snprintf((char *)e, 32u, "pf2-zv-1");
+            (void)snprintf((char *)(e + 32u), 64u, "PF2 Pro LUT");
+            g4media_wr32(e + 100u, 1u);
+            int16_t d = 1150;
+            e[112u] = (uint8_t)(d & 0xff); e[113u] = (uint8_t)((d >> 8) & 0xff);
+            e[120u] = (uint8_t)(d & 0xff); e[121u] = (uint8_t)((d >> 8) & 0xff);
+            e[128u] = (uint8_t)(d & 0xff); e[129u] = (uint8_t)((d >> 8) & 0xff);
+            for (uint32_t g = 0u; g < 96u; g++) {
+                g4media_wr32(e + 148u + g * 4u, (g * 1023u) / 95u);
+            }
+            g4media_wr32(e + G4LIRO_ZVLOOK_ENTRY_V2 - 4u, g4liro_crc32(e, G4LIRO_ZVLOOK_ENTRY_V2 - 4u));
+        }
+        g4media_wr32(s_t81_pf2_f2 + sizeof(s_t81_pf2_f2) - 4u, g4liro_crc32(s_t81_pf2_f2, sizeof(s_t81_pf2_f2) - 4u));
+
+        const g4liro_pf2_ops_t pf2_ops = {
+            t81_mock_pf2_mounted, t81_mock_pf2_find_first, t81_mock_pf2_find_next,
+            t81_mock_pf2_open, t81_mock_pf2_read, t81_mock_pf2_close
+        };
+        g4liro_set_pf2_ops(&pf2_ops);
+        g4liro_packs_reset_for_test();
+
+        /* A: 未挂载时返回 -EAGAIN 且不清空内置组 */
+        s_t81_pf2_mounted = 0;
+        TEST_ASSERT(g4liro_scan_pf2_packs() == -EAGAIN && g4liro_pack_get_grp_cnt() == 1);
+
+        /* A: 已挂载 -> 命中 *.ZPL* 回退与 PRIVATE/SONY/PRO/LUT 并跳过目录项 */
+        s_t81_pf2_mounted = 1;
+        TEST_ASSERT(g4liro_scan_pf2_packs() == 3);
+        TEST_ASSERT(g4liro_pack_get_grp_cnt() == 3);
+        TEST_ASSERT(g4liro_pack_get_look_cnt(1) == 2 && strcmp(g4liro_pack_get_look_name(1, 1), "PF2 Cine 2") == 0);
+        TEST_ASSERT(g4liro_pack_get_look_cnt(2) == 1 && strcmp(g4liro_pack_get_look_name(2, 0), "PF2 Pro LUT") == 0);
+
+        /* 切换并流式读取 A:/ 滤镜条目（零 /mnt/sd 依赖） */
+        (void)g4liro_pack_set_group(1);
+        TEST_ASSERT(g_g4liro_presets[0].photo_mat[0] == 1080 && g_g4liro_presets[1].photo_mat[0] == 1100);
+        (void)g4liro_pack_set_group(2);
+        TEST_ASSERT(g_g4liro_presets[0].photo_mat[0] == 1150);
+        TEST_ASSERT(strcmp(g_g4liro_presets[0].name, "PF2 Pro LUT") == 0);
+        g4liro_packs_reset_for_test();
+        g4liro_set_pf2_ops(NULL);
+    }
+    printf("[PASS 81] Module C: PrFILE2 A:/ 12目录多扩展名 LUT 扫描与流式读取测试通过\n");
+
+    /* =====================================================================
+     * 测试 82: Module D — 四点触摸边缘线性校准 (DG7-TP) 与 Cokee 第 12 项供体
+     * ===================================================================== */
+    {
+        const char *tp_bin = "/tmp/test_dg2tp_82.bin";
+        const char *tp_tmp = "/tmp/test_dg2tp_82.tmp";
+        (void)unlink(tp_bin);
+        (void)unlink(tp_tmp);
+        g4input_tp_cal_reset_state_for_test(tp_bin, tp_tmp);
+
+        /* (a) 默认未校准严格为 (0,0,0,0) 恒等映射，绝不覆盖 SetResourceTpMode(0) */
+        TEST_ASSERT(g4input_tp_cal_get_packed() == 0u);
+        TEST_ASSERT(strcmp(g4input_tp_cal_get_title(1000ULL), "触摸校准·待校准") == 0);
+
+        /* (b) 分段线性边缘拉伸：中心 [64..191] 零漂移，边缘 [0..inset] 夹零，[inset..63] 线性伸展 */
+        TEST_ASSERT(g4input_tp_cal_remap_axis(128u, 12u, 16u) == 128u);
+        TEST_ASSERT(g4input_tp_cal_remap_axis(64u, 12u, 16u) == 64u);
+        TEST_ASSERT(g4input_tp_cal_remap_axis(191u, 12u, 16u) == 191u);
+        TEST_ASSERT(g4input_tp_cal_remap_axis(10u, 12u, 16u) == 0u);
+        TEST_ASSERT(g4input_tp_cal_remap_axis(12u, 12u, 16u) == 0u);
+        TEST_ASSERT(g4input_tp_cal_remap_axis(245u, 12u, 16u) == 255u);
+        TEST_ASSERT(g4input_tp_cal_remap_axis(38u, 12u, 16u) == 32u); /* (38-12)*64/52 = 32 */
+        TEST_ASSERT(g4input_tp_cal_combine_pair(10u, 14u) == 12u);    /* diff=4 <= 14 -> avg */
+        TEST_ASSERT(g4input_tp_cal_combine_pair(10u, 26u) == 26u);    /* diff=16 in 15..18 -> max */
+        TEST_ASSERT(g4input_tp_cal_combine_pair(5u, 30u) == 0xffu);   /* diff=25 > 18 -> reject */
+
+        /* (c) 乱序四角采点（先右下、再左上、再左下、再右上）-> 原子落盘并立即生效 */
+        g4input_tp_cal_arm(1000ULL);
+        TEST_ASSERT(g4input_tp_cal_is_armed() == 1);
+        TEST_ASSERT(strcmp(g4input_tp_cal_get_title(1010ULL), "触摸校准·请补点") == 0);
+        int dirty = 0;
+        /* dir0=1, dir1=1: logical == raw */
+        uint32_t corners[4][2] = {
+            { 243u, 241u }, /* BR: R=12, B=14 */
+            {  10u,  12u }, /* TL: L=10, T=12 */
+            {  12u, 245u }, /* BL: L=12, B=10 */
+            { 241u,  14u }, /* TR: R=14, T=14 */
+        };
+        for (int c = 0; c < 4; ++c) {
+            uint64_t t_dn = 2000ULL + (uint64_t)c * 500ULL;
+            uint32_t p_dn[4] = { 0x01000000u, (corners[c][0] << 16u) | corners[c][1], 1u, 0u };
+            uint32_t p_up[4] = { 0x01000000u, (corners[c][0] << 16u) | corners[c][1], 0u, 0u };
+            (void)g4input_tp_cal_process_pkt(p_dn, 1u, 1u, 0, t_dn, &dirty);
+            (void)g4input_tp_cal_process_pkt(p_up, 1u, 1u, 0, t_dn + 120ULL, &dirty);
+            TEST_ASSERT(dirty == 1);
+            if (c == 0) TEST_ASSERT(strcmp(g4input_tp_cal_get_title(t_dn + 150ULL), "触摸校准·1/4") == 0);
+            if (c == 1) TEST_ASSERT(strcmp(g4input_tp_cal_get_title(t_dn + 150ULL), "触摸校准·2/4") == 0);
+            if (c == 2) TEST_ASSERT(strcmp(g4input_tp_cal_get_title(t_dn + 150ULL), "触摸校准·缺右上") == 0);
+        }
+        /* 四角采满：L=(10+12+1)/2=11, R=(12+14+1)/2=13, T=(12+14+1)/2=13, B=(14+10+1)/2=12 */
+        TEST_ASSERT(g4input_tp_cal_is_armed() == 0);
+        TEST_ASSERT(g4input_tp_cal_get_packed() == (11u | (13u << 8u) | (13u << 16u) | (12u << 24u)));
+        TEST_ASSERT(strcmp(g4input_tp_cal_get_title(5000ULL), "触摸校准·已校准") == 0);
+
+        /* 验证实时重映射与重启重新加载 dg2tp.bin */
+        uint32_t pkt_edge[4] = { 0x01000000u, (11u << 16u) | 243u, 1u, 0u };
+        TEST_ASSERT(g4input_tp_cal_process_pkt(pkt_edge, 1u, 1u, 0, 5100ULL, &dirty) == 1);
+        TEST_ASSERT((pkt_edge[1] >> 16u) == 0u && (pkt_edge[1] & 0xffu) == 255u);
+        uint32_t pkt_mid[4] = { 0x01000000u, (128u << 16u) | 128u, 1u, 0u };
+        TEST_ASSERT(g4input_tp_cal_process_pkt(pkt_mid, 1u, 1u, 0, 5200ULL, &dirty) == 0 &&
+                    pkt_mid[1] == ((128u << 16u) | 128u));
+
+        g4input_tp_cal_reset_state_for_test(tp_bin, tp_tmp);
+        TEST_ASSERT(g4input_tp_cal_get_packed() == (11u | (13u << 8u) | (13u << 16u) | (12u << 24u)));
+        TEST_ASSERT(strcmp(g4input_tp_cal_get_title(6000ULL), "触摸校准·已校准") == 0);
+
+        /* (d) 45s 超时进入 未完成，Cokee 第 12 项供体 (0x01d4 / 0x07af / 0x07b0) 动态文案与分发 */
+        g4input_tp_cal_arm(10000ULL);
+        TEST_ASSERT(strcmp(g4input_tp_cal_get_title(60000ULL), "触摸校准·未完成") == 0);
+        TEST_ASSERT(g4input_tp_cal_is_armed() == 0);
+
+        s_t82_act = -1;
+        g4menu_cokee_ops_t old_ops82 = g4menu_cokee_ops;
+        g4menu_cokee_ops_t ops82 = old_ops82;
+        ops82.get_tp_cal_title  = t82_mock_title;
+        ops82.get_tp_cal_armed  = t82_mock_armed;
+        ops82.set_tp_cal_action = t82_mock_set;
+        g4menu_set_cokee_ops(&ops82);
+        TEST_ASSERT(strcmp(g4menu_lookup_custom_str(0x02ff0018u), "触摸校准·未完成") == 0);
+        TEST_ASSERT(strcmp(g4menu_lookup_custom_str(0x02ff0028u), "横屏点齐四角，顺序不限") == 0);
+        TEST_ASSERT(strcmp(g4menu_lookup_custom_str(0x02ff0300u), "取消") == 0);
+        TEST_ASSERT(strcmp(g4menu_lookup_custom_str(0x02ff0301u), "开始校准") == 0);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x07b0u) == 1 && s_t82_act == 1 && g4input_tp_cal_is_armed() == 1);
+        TEST_ASSERT(g4menu_cokee_dispatch_cid(0x07afu) == 1 && s_t82_act == 0 && g4input_tp_cal_is_armed() == 0);
+        g4menu_set_cokee_ops(&old_ops82);
+
+        g4input_tp_cal_reset_default();
+        TEST_ASSERT(g4input_tp_cal_get_packed() == 0u && access(tp_bin, F_OK) != 0);
+        (void)unlink(tp_bin);
+        (void)unlink(tp_tmp);
+    }
+    printf("[PASS 82] Module D: 四点触摸校准 (DG7-TP) 与 Cokee 第 12 项供体测试通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 78 项单元测试全部通过！===\n");
+    printf("=== 全部 82 项单元测试全部通过！===\n");
     return 0;
 }

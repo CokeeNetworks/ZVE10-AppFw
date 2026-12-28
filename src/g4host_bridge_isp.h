@@ -1215,6 +1215,24 @@ static g4isp_send_cmp_fn_t g_orig_g4isp_send_and_wait_cmp = NULL;
  * 作用：选择性透传 0x0059000e 原生命令，仅拦截已知五代独有命令或连续超时达到阈值(普通 2 次，0x0204 保护 4 次)
  *       自动入黑名单的命令，避免全量伪造 ACK 阻断直方图 (0x0204) 及面板/YUV/OSD 配置，同时防住偶发抖动误拉黑。
  */
+/* DG6_REC_VOL / DG6_REC_PLAY 状态：记录原生录像提示音 (slot 5/6) 最近播放时间戳与音量键持久化回调 */
+typedef int (*g4isp_vol_key_persisted_fn_t)(uint32_t bkid);
+static g4isp_vol_key_persisted_fn_t g_g4isp_vol_key_persisted_cb = NULL;
+static volatile uint64_t g_g4isp_rec_native_play_ms[2] = { 0ULL, 0ULL };
+
+static inline void g4isp_set_vol_key_persisted_cb(g4isp_vol_key_persisted_fn_t fn)
+{
+    g_g4isp_vol_key_persisted_cb = fn;
+}
+
+static inline uint64_t g4isp_get_rec_native_play_ms(uint32_t slot)
+{
+    if (slot == 5u || slot == 6u) {
+        return __atomic_load_n(&g_g4isp_rec_native_play_ms[slot - 5u], __ATOMIC_ACQUIRE);
+    }
+    return 0ULL;
+}
+
 static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint32_t req_len,
                                         void *resp, uint32_t resp_len) {
     if (queue_id == G4ISP_QUEUE_VDF_DN) {
@@ -1321,6 +1339,37 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
                     }
                     req = a0202;
                 }
+            }
+        }
+        /* DG6_REC_VOL: 录像开始/结束提示音 (cmd=0x0204, slot=5/6) 若原生下发 raw_vol==0 且未静音/未落盘音量键，回退至 3 */
+        if (subsys == G4ISP_SUBSYS_ADF && cmd == 0x0204u && req != NULL && req_len >= 12u &&
+            !g4astra_is_safe_mode() && g_g4isp_ctx.app_base != 0u) {
+            uint32_t audio_sig   = *(const volatile uint32_t *)(g_g4isp_ctx.app_base + 0x074359ccu);
+            uint32_t silent_mode = *(const volatile uint32_t *)(g_g4isp_ctx.app_base + 0x07437a70u);
+            int vol_persisted = (g_g4isp_vol_key_persisted_cb != NULL)
+                ? g_g4isp_vol_key_persisted_cb(0x02cf12c4u) : 0;
+            uint8_t slot = 0u, raw_vol = 0u;
+            int fb = g5_audio_rec_vol_should_fallback(
+                (const uint8_t *)req, req_len, audio_sig, silent_mode, vol_persisted, &slot, &raw_vol);
+            if (slot == 5u || slot == 6u) {
+                if (fb) {
+                    memcpy(a0202, req, sizeof(audio_words));
+                    a0202[8] = 3u;
+                    req = a0202;
+                }
+                logf_("DG6_REC_VOL slot=%u raw=%u signal=%u silent=%u fallback=%d",
+                      (unsigned)slot, (unsigned)raw_vol, audio_sig, silent_mode, fb);
+            }
+        }
+        /* DG6_REC_PLAY: 追踪原生录像提示音 (cmd=0x0203, slot=5/6) 播放时间戳，防止兜底重复播音 */
+        if (subsys == G4ISP_SUBSYS_ADF && cmd == 0x0203u && req != NULL && req_len >= 16u &&
+            !g4astra_is_safe_mode()) {
+            uint8_t slot = 0u, op = 0u;
+            if (g5_audio_rec_play_parse((const uint8_t *)req, req_len, &slot, &op)) {
+                if (op == 1u) {
+                    __atomic_store_n(&g_g4isp_rec_native_play_ms[slot - 5u], g4isp_msec_now(), __ATOMIC_RELEASE);
+                }
+                logf_("DG6_REC_PLAY slot=%u op=%u", (unsigned)slot, (unsigned)op);
             }
         }
         if (subsys == G4ISP_SUBSYS_ADF &&

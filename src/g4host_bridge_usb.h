@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <signal.h>
 #include <dirent.h>
@@ -2830,6 +2831,224 @@ static int g4usb_hook_GetMediaMountInfo(uint32_t *req, uint32_t *status_out)
 typedef int (*g4usb_upm_set_fn_t)(uint32_t *req, uint32_t *err_out);
 static g4usb_upm_set_fn_t g4usb_orig_UpmSet = NULL;
 
+/* =========================================================================
+ * 6b. DG5 USB MSC /dev/mmca 块设备容量预检与 libInfraMediaCommon.so 驱动接管
+ * ========================================================================= */
+#define G4USB_MMCA_DEV_PATH        "/dev/mmca"
+#define G4USB_ARM_BLKGETSIZE64     0x80041272UL
+#define G4USB_MMCA_PROLOG_OPEN     0x4ff0e92du
+#define G4USB_MMCA_PROLOG_CLOSE    0x41f0e92du
+#define G4USB_MMCA_CLOSE_DELTA     0x0000052cu
+
+typedef int (*g4usb_mcmn_drv_open_fn_t)(const char *dev, uint32_t flags, void **out_handle);
+typedef int (*g4usb_mcmn_drv_close_fn_t)(void *handle);
+
+typedef struct {
+    int  (*probe_cap)(const char *dev, uint64_t *out_bytes, int *out_stage);
+    int  (*drv_open)(const char *dev, uint32_t flags, void **out_handle);
+    int  (*drv_close)(void *handle);
+    void (*sleep_us)(unsigned int usec);
+} g4usb_msc_mmca_ops_t;
+
+static volatile int                g_g4usb_mmca_drv_state  = 0; /* 0=IDLE, 1=OPENING, 2=OPEN, 3=CLOSING */
+static void                       *g_g4usb_mmca_drv_handle = NULL;
+static void                       *g_g4usb_mmca_dl_handle  = NULL;
+static g4usb_mcmn_drv_close_fn_t   g_g4usb_mmca_close_fn   = NULL;
+static const g4usb_msc_mmca_ops_t *g_g4usb_mmca_custom_ops = NULL;
+static volatile int                g_g4usb_mmca_safe_mode  = 0;
+
+static inline void g4usb_set_mmca_safe_mode(int safe_mode)
+{
+    __atomic_store_n(&g_g4usb_mmca_safe_mode, safe_mode ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+static inline void g4usb_msc_set_mmca_ops(const g4usb_msc_mmca_ops_t *ops)
+{
+    g_g4usb_mmca_custom_ops = ops;
+}
+
+static inline int g4usb_msc_mmca_is_open(void)
+{
+    return (__atomic_load_n(&g_g4usb_mmca_drv_state, __ATOMIC_ACQUIRE) == 2) ? 1 : 0;
+}
+
+static inline int g4usb_msc_probe_mmca_once(const char *dev, uint64_t *out_bytes, int *out_stage)
+{
+    if (out_bytes) *out_bytes = 0ULL;
+    if (out_stage) *out_stage = 1;
+    if (g_g4usb_mmca_custom_ops && g_g4usb_mmca_custom_ops->probe_cap) {
+        return g_g4usb_mmca_custom_ops->probe_cap(dev, out_bytes, out_stage);
+    }
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+    int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        return -errno;
+    }
+    if (out_stage) *out_stage = 2;
+    uint64_t bytes = 0ULL;
+    unsigned long req_cmd = (unsigned long)G4USB_ARM_BLKGETSIZE64;
+#if !defined(__arm__) && defined(BLKGETSIZE64)
+    req_cmd = (unsigned long)BLKGETSIZE64;
+#endif
+    int irc = ioctl(fd, req_cmd, &bytes);
+    int saved_err = (irc != 0) ? errno : 0;
+    close(fd);
+    if (irc != 0) {
+        return -(saved_err ? saved_err : EIO);
+    }
+    if (out_bytes) *out_bytes = bytes;
+    if (bytes == 0ULL || (bytes & 511ULL) != 0ULL) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static inline int g4usb_msc_is_retryable_mmca_err(int rc)
+{
+    return (rc == -ENXIO || rc == -EBUSY
+#ifdef ENOMEDIUM
+            || rc == -ENOMEDIUM
+#else
+            || rc == -123
+#endif
+    );
+}
+
+static inline int g4usb_msc_probe_mmca_cap(int step, uint64_t *out_bytes, int *out_stage)
+{
+    uint64_t bytes = 0ULL;
+    int stage = 1;
+    int rc = -EIO;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        rc = g4usb_msc_probe_mmca_once(G4USB_MMCA_DEV_PATH, &bytes, &stage);
+        if (rc == 0) {
+            break;
+        }
+        if (!g4usb_msc_is_retryable_mmca_err(rc) || attempt == 2) {
+            break;
+        }
+        if (g_g4usb_mmca_custom_ops && g_g4usb_mmca_custom_ops->sleep_us) {
+            g_g4usb_mmca_custom_ops->sleep_us(25000u);
+        } else {
+            usleep(25000);
+        }
+    }
+    if (out_bytes) *out_bytes = bytes;
+    if (out_stage) *out_stage = stage;
+    g4usb_log("DG5_CAP step=%d stage=%d rc=%d bytes=%08x%08x",
+              step, stage, rc, (unsigned)(bytes >> 32), (unsigned)(bytes & 0xffffffffULL));
+    return rc;
+}
+
+static inline void g4usb_msc_release_mmca(const char *why)
+{
+    int expected = 2;
+    if (!__atomic_compare_exchange_n(&g_g4usb_mmca_drv_state, &expected, 3, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    int rc = 0;
+    void *hdl = g_g4usb_mmca_drv_handle;
+    void *dlh = g_g4usb_mmca_dl_handle;
+    g4usb_mcmn_drv_close_fn_t close_fn = g_g4usb_mmca_close_fn;
+    g_g4usb_mmca_drv_handle = NULL;
+    g_g4usb_mmca_dl_handle  = NULL;
+    g_g4usb_mmca_close_fn   = NULL;
+
+    if (hdl != NULL) {
+        if (g_g4usb_mmca_custom_ops && g_g4usb_mmca_custom_ops->drv_close) {
+            rc = g_g4usb_mmca_custom_ops->drv_close(hdl);
+        } else if (close_fn != NULL) {
+            rc = close_fn(hdl);
+        }
+    }
+    if (dlh != NULL) {
+        dlclose(dlh);
+    }
+    __atomic_store_n(&g_g4usb_mmca_drv_state, 0, __ATOMIC_RELEASE);
+    g4usb_log("DG5_RELEASE why=%s rc=%d", why ? why : "?", rc);
+}
+
+static inline int g4usb_msc_prepare_mmca(void)
+{
+    if (__atomic_load_n(&g_g4usb_mmca_safe_mode, __ATOMIC_ACQUIRE) != 0) {
+        return 0;
+    }
+    uint64_t bytes = 0ULL;
+    int stage = 1;
+    int rc = g4usb_msc_probe_mmca_cap(0, &bytes, &stage);
+    if (rc == 0) {
+        return 0;
+    }
+    if (!(stage == 1 && rc == -ENXIO)) {
+        return rc;
+    }
+
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&g_g4usb_mmca_drv_state, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return (expected == 2) ? g4usb_msc_probe_mmca_cap(1, &bytes, &stage) : -EBUSY;
+    }
+
+    void *dlh = NULL;
+    g4usb_mcmn_drv_open_fn_t open_fn = NULL;
+    g4usb_mcmn_drv_close_fn_t close_fn = NULL;
+    if (g_g4usb_mmca_custom_ops && g_g4usb_mmca_custom_ops->drv_open && g_g4usb_mmca_custom_ops->drv_close) {
+        open_fn = g_g4usb_mmca_custom_ops->drv_open;
+        close_fn = g_g4usb_mmca_custom_ops->drv_close;
+    } else {
+        dlh = dlopen("libInfraMediaCommon.so", RTLD_LAZY | RTLD_NOLOAD);
+        if (!dlh) {
+            __atomic_store_n(&g_g4usb_mmca_drv_state, 0, __ATOMIC_RELEASE);
+            g4usb_log("DG5_DRIVER open=-1 valid=0 (libInfraMediaCommon.so not loaded)");
+            return -ENOENT;
+        }
+        open_fn  = (g4usb_mcmn_drv_open_fn_t)dlsym(dlh, "mcmn_drv_open");
+        close_fn = (g4usb_mcmn_drv_close_fn_t)dlsym(dlh, "mcmn_drv_close");
+        int valid = (open_fn != NULL && close_fn != NULL);
+#if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
+        if (valid) {
+            uintptr_t oa = ((uintptr_t)open_fn) & ~(uintptr_t)1u;
+            uintptr_t ca = ((uintptr_t)close_fn) & ~(uintptr_t)1u;
+            uint32_t po = *(const volatile uint32_t *)oa;
+            uint32_t pc = *(const volatile uint32_t *)ca;
+            valid = (po == G4USB_MMCA_PROLOG_OPEN && pc == G4USB_MMCA_PROLOG_CLOSE &&
+                     ca > oa && (ca - oa) == G4USB_MMCA_CLOSE_DELTA);
+        }
+#endif
+        if (!valid) {
+            dlclose(dlh);
+            __atomic_store_n(&g_g4usb_mmca_drv_state, 0, __ATOMIC_RELEASE);
+            g4usb_log("DG5_DRIVER open=-1 valid=0 (sym/prologue mismatch)");
+            return -ENOENT;
+        }
+    }
+
+    void *hdl = NULL;
+    int orc = open_fn(G4USB_MMCA_DEV_PATH, 0u, &hdl);
+    g4usb_log("DG5_DRIVER open=%d valid=%u", orc, (hdl != NULL) ? 1u : 0u);
+    if (orc != 0 || hdl == NULL) {
+        if (dlh) dlclose(dlh);
+        __atomic_store_n(&g_g4usb_mmca_drv_state, 0, __ATOMIC_RELEASE);
+        return (orc != 0) ? orc : -EIO;
+    }
+
+    g_g4usb_mmca_drv_handle = hdl;
+    g_g4usb_mmca_dl_handle  = dlh;
+    g_g4usb_mmca_close_fn   = close_fn;
+    __atomic_store_n(&g_g4usb_mmca_drv_state, 2, __ATOMIC_RELEASE);
+
+    rc = g4usb_msc_probe_mmca_cap(1, &bytes, &stage);
+    if (rc == 0) {
+        g4usb_log("DG5_DRIVER ready");
+        return 0;
+    }
+    g4usb_msc_release_mmca("cap_fail");
+    return rc;
+}
+
 /* appFw.so @ 0x02b1e450 -> infra_wrapper_upm(req, err_out) 防止 line 139 断言 */
 static int g4usb_hook_UpmSet(uint32_t *req, uint32_t *err_out)
 {
@@ -2840,6 +3059,9 @@ static int g4usb_hook_UpmSet(uint32_t *req, uint32_t *err_out)
             *err_out = 0u;
         }
         return 0;
+    }
+    if (cmd == 0u) {
+        g4usb_msc_release_mmca("upm_exit");
     }
     int rc = g4usb_orig_UpmSet(req, err_out);
     uint32_t err = err_out ? *err_out : 0u;
@@ -2932,6 +3154,10 @@ static int g4usb_hook_MscConfigureFunc(uint32_t *media_req, void *out)
               raw0, raw1, raw2, raw_cnt, clean_req[0], clean_req[1], clean_req[2], clean_req[3],
               g_g4usb_real_media_seen, phys_present);
 
+    if (phys_present && out_cnt > 0u) {
+        (void)g4usb_msc_prepare_mmca();
+    }
+
     int rc = g4usb_orig_MscConfigureFunc(clean_req, out);
     uint32_t out_err = out ? *(const volatile uint32_t *)out : 0u;
     if (out_cnt == 0u && !used_fallback && phys_present && (rc != 0 || out_err != 0u)) {
@@ -2981,7 +3207,9 @@ static int g4usb_hook_MscImOpen(void *a0, void *a1)
 
 static int g4usb_hook_MscImClose(void *a0, void *a1)
 {
-    return g4usb_wrap_msc_2arg("MscImClose(0x02b1eb34)", g4usb_orig_MscImClose, a0, a1);
+    int rc = g4usb_wrap_msc_2arg("MscImClose(0x02b1eb34)", g4usb_orig_MscImClose, a0, a1);
+    g4usb_msc_release_mmca("msc_close");
+    return rc;
 }
 
 static int g4usb_hook_MscStartOrExtCmd(void *a0, void *a1)

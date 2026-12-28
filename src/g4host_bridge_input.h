@@ -697,6 +697,359 @@ static inline uint32_t g4input_remap_shoot_dial_item(
     return dial_type == 1u ? 0x452u : 0x453u;
 }
 
+/* =========================================================================
+ * DG7-TP: 四点触摸边缘线性拉伸校准 (零中心漂移, 原子持久化 /setting/astra/dg2tp.bin)
+ *   - 默认未校准状态严格为恒等映射 (0,0,0,0)，避免与 SetResourceTpMode(0) 叠加过拉伸。
+ *   - 45 秒顺序无关四角采点，支持自拍翻转姿态映射，采满四角自动计算并原子落盘。
+ * ========================================================================= */
+#define G4INPUT_TP_CAL_MAGIC        0x32504744u /* "DGP2" */
+#define G4INPUT_TP_CAL_MAX_INSET    39u         /* 0x27 */
+#define G4INPUT_TP_CAL_ARM_MS       45000ULL
+#define G4INPUT_TP_CAL_TAP_MAX_MS   1908ULL     /* 0x774 */
+#define G4INPUT_TP_CAL_DRIFT_MAX    10u
+
+#define G4INPUT_TPCAL_IDLE_UNSET    0
+#define G4INPUT_TPCAL_SAVED         1
+#define G4INPUT_TPCAL_TEMP          2
+#define G4INPUT_TPCAL_INCOMPLETE    3
+
+typedef struct {
+    uint32_t magic;
+    uint32_t packed_lrtb;
+    uint32_t inv_lrtb;
+} g4input_tp_cal_disk_t;
+
+typedef struct {
+    int      loaded;
+    uint32_t packed_lrtb; /* L | (R<<8) | (T<<16) | (B<<24) */
+    int      status;
+    int      armed;
+    uint64_t arm_ms;
+    uint8_t  tracking;
+    uint8_t  bad;
+    uint8_t  track_dir;
+    uint8_t  track_x;
+    uint8_t  track_y;
+    uint64_t press_ms;
+    uint8_t  corner_mask; /* bit0=TL, bit1=TR, bit2=BR, bit3=BL */
+    uint8_t  pts_x[4];
+    uint8_t  pts_y[4];
+    const char *bin_path;
+    const char *tmp_path;
+} g4input_tp_cal_state_t;
+
+static g4input_tp_cal_state_t g_g4input_tp_cal = {
+    0, 0u, G4INPUT_TPCAL_IDLE_UNSET, 0, 0ULL,
+    0u, 0u, 0u, 0u, 0u, 0ULL, 0u, {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u},
+    "/setting/astra/dg2tp.bin", "/setting/astra/dg2tp.tmp"
+};
+
+static inline void g4input_tp_cal_set_paths(const char *bin_path, const char *tmp_path)
+{
+    g_g4input_tp_cal.bin_path = bin_path ? bin_path : "/setting/astra/dg2tp.bin";
+    g_g4input_tp_cal.tmp_path = tmp_path ? tmp_path : "/setting/astra/dg2tp.tmp";
+}
+
+static inline void g4input_tp_cal_reset_state_for_test(const char *bin_path, const char *tmp_path)
+{
+    memset(&g_g4input_tp_cal, 0, sizeof(g_g4input_tp_cal));
+    g4input_tp_cal_set_paths(bin_path, tmp_path);
+}
+
+static inline int g4input_tp_cal_valid_packed(uint32_t packed)
+{
+    uint32_t l = packed & 0xffu;
+    uint32_t r = (packed >> 8u) & 0xffu;
+    uint32_t t = (packed >> 16u) & 0xffu;
+    uint32_t b = (packed >> 24u) & 0xffu;
+    return (l < G4INPUT_TP_CAL_MAX_INSET &&
+            r < G4INPUT_TP_CAL_MAX_INSET &&
+            t < G4INPUT_TP_CAL_MAX_INSET &&
+            b < G4INPUT_TP_CAL_MAX_INSET) ? 1 : 0;
+}
+
+static inline uint32_t g4input_tp_cal_combine_pair(uint32_t a, uint32_t b)
+{
+    uint32_t diff = (a >= b) ? (a - b) : (b - a);
+    if (diff > 18u) {
+        return 0xffu;
+    }
+    if (diff <= 14u) {
+        return (a + b + 1u) >> 1u;
+    }
+    return (a >= b) ? a : b;
+}
+
+static inline uint32_t g4input_tp_cal_remap_axis(uint32_t raw, uint8_t lo_inset, uint8_t hi_inset)
+{
+    int hi = (raw > 127u) ? 1 : 0;
+    uint32_t d = hi ? (255u - raw) : raw;
+    uint32_t inset = hi ? (uint32_t)hi_inset : (uint32_t)lo_inset;
+    if (inset == 0u || d > 63u) {
+        return raw;
+    }
+    uint32_t m = 0u;
+    if (d > inset) {
+        uint32_t span = 64u - inset;
+        m = ((d - inset) * 64u + (span >> 1u)) / span;
+        if (m > 63u) m = 63u;
+    }
+    return hi ? (255u - m) : m;
+}
+
+static inline void g4input_tp_cal_load_once(void)
+{
+    if (__atomic_load_n(&g_g4input_tp_cal.loaded, __ATOMIC_ACQUIRE) != 0) {
+        return;
+    }
+    __atomic_store_n(&g_g4input_tp_cal.loaded, 1, __ATOMIC_RELEASE);
+    const char *path = g_g4input_tp_cal.bin_path ? g_g4input_tp_cal.bin_path : "/setting/astra/dg2tp.bin";
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        /* 未校准时严格保持 (0,0,0,0) 恒等映射，配合 SetResourceTpMode(0) 无过拉伸 */
+        __atomic_store_n(&g_g4input_tp_cal.packed_lrtb, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4input_tp_cal.status, G4INPUT_TPCAL_IDLE_UNSET, __ATOMIC_RELEASE);
+        return;
+    }
+    g4input_tp_cal_disk_t rec;
+    memset(&rec, 0, sizeof(rec));
+    ssize_t n = read(fd, &rec, sizeof(rec));
+    close(fd);
+    if (n == (ssize_t)sizeof(rec) &&
+        rec.magic == G4INPUT_TP_CAL_MAGIC &&
+        (rec.packed_lrtb ^ rec.inv_lrtb) == 0xffffffffu &&
+        g4input_tp_cal_valid_packed(rec.packed_lrtb)) {
+        __atomic_store_n(&g_g4input_tp_cal.packed_lrtb, rec.packed_lrtb, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4input_tp_cal.status, G4INPUT_TPCAL_SAVED, __ATOMIC_RELEASE);
+        logf_("DG7_LOAD %08x", rec.packed_lrtb);
+    } else {
+        __atomic_store_n(&g_g4input_tp_cal.packed_lrtb, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4input_tp_cal.status, G4INPUT_TPCAL_IDLE_UNSET, __ATOMIC_RELEASE);
+    }
+}
+
+static inline int g4input_tp_cal_save_atomic(uint32_t packed)
+{
+    const char *bin_p = g_g4input_tp_cal.bin_path ? g_g4input_tp_cal.bin_path : "/setting/astra/dg2tp.bin";
+    const char *tmp_p = g_g4input_tp_cal.tmp_path ? g_g4input_tp_cal.tmp_path : "/setting/astra/dg2tp.tmp";
+    g4input_tp_cal_disk_t rec;
+    rec.magic       = G4INPUT_TP_CAL_MAGIC;
+    rec.packed_lrtb = packed;
+    rec.inv_lrtb    = ~packed;
+    (void)unlink(tmp_p);
+    int fd = open(tmp_p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        return 0;
+    }
+    ssize_t nw = write(fd, &rec, sizeof(rec));
+    int frc = (nw == (ssize_t)sizeof(rec)) ? fsync(fd) : -1;
+    int crc = close(fd);
+    if (nw != (ssize_t)sizeof(rec) || frc != 0 || crc != 0) {
+        (void)unlink(tmp_p);
+        return 0;
+    }
+    if (rename(tmp_p, bin_p) != 0) {
+        (void)unlink(tmp_p);
+        return 0;
+    }
+    return 1;
+}
+
+static inline void g4input_tp_cal_arm(uint64_t now_ms)
+{
+    g4input_tp_cal_load_once();
+    g_g4input_tp_cal.tracking    = 0u;
+    g_g4input_tp_cal.bad         = 0u;
+    g_g4input_tp_cal.corner_mask = 0u;
+    g_g4input_tp_cal.arm_ms      = now_ms;
+    __atomic_store_n(&g_g4input_tp_cal.armed, 1, __ATOMIC_RELEASE);
+    logf_("DG7_ARM 45s");
+}
+
+static inline void g4input_tp_cal_cancel(void)
+{
+    if (__atomic_exchange_n(&g_g4input_tp_cal.armed, 0, __ATOMIC_ACQ_REL) != 0) {
+        g_g4input_tp_cal.tracking    = 0u;
+        g_g4input_tp_cal.bad         = 0u;
+        g_g4input_tp_cal.corner_mask = 0u;
+        if (__atomic_load_n(&g_g4input_tp_cal.packed_lrtb, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_store_n(&g_g4input_tp_cal.status, G4INPUT_TPCAL_IDLE_UNSET, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static inline void g4input_tp_cal_reset_default(void)
+{
+    __atomic_store_n(&g_g4input_tp_cal.armed, 0, __ATOMIC_RELEASE);
+    g_g4input_tp_cal.tracking    = 0u;
+    g_g4input_tp_cal.bad         = 0u;
+    g_g4input_tp_cal.corner_mask = 0u;
+    __atomic_store_n(&g_g4input_tp_cal.packed_lrtb, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4input_tp_cal.status, G4INPUT_TPCAL_IDLE_UNSET, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4input_tp_cal.loaded, 1, __ATOMIC_RELEASE);
+    const char *bin_p = g_g4input_tp_cal.bin_path ? g_g4input_tp_cal.bin_path : "/setting/astra/dg2tp.bin";
+    (void)unlink(bin_p);
+}
+
+static inline int g4input_tp_cal_is_armed(void)
+{
+    return __atomic_load_n(&g_g4input_tp_cal.armed, __ATOMIC_ACQUIRE);
+}
+
+static inline uint32_t g4input_tp_cal_get_packed(void)
+{
+    g4input_tp_cal_load_once();
+    return __atomic_load_n(&g_g4input_tp_cal.packed_lrtb, __ATOMIC_ACQUIRE);
+}
+
+static inline const char *g4input_tp_cal_get_title(uint64_t now_ms)
+{
+    g4input_tp_cal_load_once();
+    if (__atomic_load_n(&g_g4input_tp_cal.armed, __ATOMIC_ACQUIRE) != 0) {
+        if (now_ms >= g_g4input_tp_cal.arm_ms &&
+            (now_ms - g_g4input_tp_cal.arm_ms) >= G4INPUT_TP_CAL_ARM_MS) {
+            __atomic_store_n(&g_g4input_tp_cal.armed, 0, __ATOMIC_RELEASE);
+            g_g4input_tp_cal.corner_mask = 0u;
+            g_g4input_tp_cal.tracking    = 0u;
+            __atomic_store_n(&g_g4input_tp_cal.status, G4INPUT_TPCAL_INCOMPLETE, __ATOMIC_RELEASE);
+            return "触摸校准·未完成";
+        }
+        uint8_t m = g_g4input_tp_cal.corner_mask & 0x0fu;
+        if (m == 0u) return "触摸校准·请补点";
+        if (m == 0x0eu) return "触摸校准·缺左上";
+        if (m == 0x0du) return "触摸校准·缺右上";
+        if (m == 0x0bu) return "触摸校准·缺右下";
+        if (m == 0x07u) return "触摸校准·缺左下";
+        if ((m & (uint8_t)(m - 1u)) == 0u) return "触摸校准·1/4";
+        return "触摸校准·2/4";
+    }
+    int st = __atomic_load_n(&g_g4input_tp_cal.status, __ATOMIC_ACQUIRE);
+    if (st == G4INPUT_TPCAL_SAVED)      return "触摸校准·已校准";
+    if (st == G4INPUT_TPCAL_TEMP)       return "触摸校准·临时";
+    if (st == G4INPUT_TPCAL_INCOMPLETE) return "触摸校准·未完成";
+    return "触摸校准·待校准";
+}
+
+/* 在 libOb5 I-TpRecv 原始 16B 包 (pkt[0]=0x01000000, pkt[1]=(rx<<16)|ry, pkt[2]=state, pkt[3]=slot) 上执行采点与边缘拉伸 */
+static inline int g4input_tp_cal_process_pkt(
+    uint32_t *pkt, uint8_t dir0, uint8_t dir1,
+    int safe_mode, uint64_t now_ms, int *out_dirty_notify)
+{
+    if (out_dirty_notify) *out_dirty_notify = 0;
+    if (safe_mode || pkt == NULL || pkt[0] != 0x01000000u) {
+        return 0;
+    }
+    g4input_tp_cal_load_once();
+
+    uint32_t xy    = pkt[1];
+    uint32_t state = pkt[2];
+    uint32_t slot  = pkt[3] & 0x0fu;
+    int xy_valid   = (xy != 0xffffffffu && (xy >> 16u) <= 255u && (xy & 0xffffu) <= 255u);
+    uint32_t raw_x = xy_valid ? ((xy >> 16u) & 0xffu) : 0u;
+    uint32_t raw_y = xy_valid ? (xy & 0xffu) : 0u;
+    uint8_t  dir   = (uint8_t)((dir0 & 1u) | ((dir1 & 1u) << 1u));
+
+    if (__atomic_load_n(&g_g4input_tp_cal.armed, __ATOMIC_ACQUIRE) != 0) {
+        if (now_ms >= g_g4input_tp_cal.arm_ms &&
+            (now_ms - g_g4input_tp_cal.arm_ms) >= G4INPUT_TP_CAL_ARM_MS) {
+            __atomic_store_n(&g_g4input_tp_cal.armed, 0, __ATOMIC_RELEASE);
+            g_g4input_tp_cal.corner_mask = 0u;
+            g_g4input_tp_cal.tracking    = 0u;
+            g_g4input_tp_cal.bad         = 0u;
+            __atomic_store_n(&g_g4input_tp_cal.status, G4INPUT_TPCAL_INCOMPLETE, __ATOMIC_RELEASE);
+            if (out_dirty_notify) *out_dirty_notify = 1;
+            logf_("DG7_TIMEOUT");
+        } else {
+            uint32_t lx = (dir & 1u) ? raw_x : (255u - raw_x);
+            uint32_t ly = (dir & 2u) ? raw_y : (255u - raw_y);
+            if (state == 0u) {
+                /* 抬手确认单指无漂移角点 */
+                if (g_g4input_tp_cal.tracking != 0u && g_g4input_tp_cal.bad == 0u &&
+                    (xy_valid || xy == 0xffffffffu) &&
+                    g_g4input_tp_cal.track_dir == dir &&
+                    now_ms >= g_g4input_tp_cal.press_ms &&
+                    (now_ms - g_g4input_tp_cal.press_ms) <= G4INPUT_TP_CAL_TAP_MAX_MS) {
+                    uint32_t cx = (uint32_t)g_g4input_tp_cal.track_x;
+                    uint32_t cy = (uint32_t)g_g4input_tp_cal.track_y;
+                    int x_edge = (cx < G4INPUT_TP_CAL_MAX_INSET || cx >= (256u - G4INPUT_TP_CAL_MAX_INSET));
+                    int y_edge = (cy < G4INPUT_TP_CAL_MAX_INSET || cy >= (256u - G4INPUT_TP_CAL_MAX_INSET));
+                    if (x_edge && y_edge) {
+                        uint32_t idx = (cx < 128u) ? ((cy < 128u) ? 0u : 3u) : ((cy < 128u) ? 1u : 2u);
+                        g_g4input_tp_cal.pts_x[idx] = (uint8_t)cx;
+                        g_g4input_tp_cal.pts_y[idx] = (uint8_t)cy;
+                        g_g4input_tp_cal.corner_mask |= (uint8_t)(1u << idx);
+                        if (out_dirty_notify) *out_dirty_notify = 1;
+                        logf_("DG7_POINT #%u x=%u y=%u mask=%x",
+                              idx + 1u, cx, cy, (unsigned)g_g4input_tp_cal.corner_mask);
+
+                        if ((g_g4input_tp_cal.corner_mask & 0x0fu) == 0x0fu) {
+                            uint32_t l_log = g4input_tp_cal_combine_pair(g_g4input_tp_cal.pts_x[0], g_g4input_tp_cal.pts_x[3]);
+                            uint32_t r_log = g4input_tp_cal_combine_pair(255u - g_g4input_tp_cal.pts_x[1], 255u - g_g4input_tp_cal.pts_x[2]);
+                            uint32_t t_log = g4input_tp_cal_combine_pair(g_g4input_tp_cal.pts_y[0], g_g4input_tp_cal.pts_y[1]);
+                            uint32_t b_log = g4input_tp_cal_combine_pair(255u - g_g4input_tp_cal.pts_y[2], 255u - g_g4input_tp_cal.pts_y[3]);
+                            uint32_t raw_l = (g_g4input_tp_cal.track_dir & 1u) ? l_log : r_log;
+                            uint32_t raw_r = (g_g4input_tp_cal.track_dir & 1u) ? r_log : l_log;
+                            uint32_t raw_t = (g_g4input_tp_cal.track_dir & 2u) ? t_log : b_log;
+                            uint32_t raw_b = (g_g4input_tp_cal.track_dir & 2u) ? b_log : t_log;
+                            uint32_t packed = (raw_l & 0xffu) |
+                                              ((raw_r & 0xffu) << 8u) |
+                                              ((raw_t & 0xffu) << 16u) |
+                                              ((raw_b & 0xffu) << 24u);
+                            if (g4input_tp_cal_valid_packed(packed)) {
+                                __atomic_store_n(&g_g4input_tp_cal.armed, 0, __ATOMIC_RELEASE);
+                                g_g4input_tp_cal.corner_mask = 0u;
+                                int saved = g4input_tp_cal_save_atomic(packed);
+                                __atomic_store_n(&g_g4input_tp_cal.packed_lrtb, packed, __ATOMIC_RELEASE);
+                                __atomic_store_n(&g_g4input_tp_cal.status,
+                                                 saved ? G4INPUT_TPCAL_SAVED : G4INPUT_TPCAL_TEMP,
+                                                 __ATOMIC_RELEASE);
+                                logf_("DG7_CAL L=%u R=%u T=%u B=%u saved=%d",
+                                      raw_l, raw_r, raw_t, raw_b, saved);
+                            } else {
+                                g_g4input_tp_cal.corner_mask = 0u;
+                                logf_("DG7_REJECT inset=%08x retry=1", packed);
+                            }
+                        }
+                    }
+                }
+                g_g4input_tp_cal.tracking = 0u;
+                g_g4input_tp_cal.bad      = 0u;
+            } else if (!xy_valid || slot != 0u || state >= 3u) {
+                g_g4input_tp_cal.bad = 1u;
+            } else if (g_g4input_tp_cal.tracking == 0u) {
+                if (g_g4input_tp_cal.track_dir != dir) {
+                    g_g4input_tp_cal.corner_mask = 0u;
+                }
+                g_g4input_tp_cal.tracking  = 1u;
+                g_g4input_tp_cal.bad       = 0u;
+                g_g4input_tp_cal.track_dir = dir;
+                g_g4input_tp_cal.track_x   = (uint8_t)lx;
+                g_g4input_tp_cal.track_y   = (uint8_t)ly;
+                g_g4input_tp_cal.press_ms  = now_ms;
+            } else {
+                uint32_t dx = (lx >= g_g4input_tp_cal.track_x) ? (lx - g_g4input_tp_cal.track_x) : (g_g4input_tp_cal.track_x - lx);
+                uint32_t dy = (ly >= g_g4input_tp_cal.track_y) ? (ly - g_g4input_tp_cal.track_y) : (g_g4input_tp_cal.track_y - ly);
+                if (dx > G4INPUT_TP_CAL_DRIFT_MAX || dy > G4INPUT_TP_CAL_DRIFT_MAX ||
+                    g_g4input_tp_cal.track_dir != dir) {
+                    g_g4input_tp_cal.bad = 1u;
+                }
+            }
+        }
+    }
+
+    uint32_t packed = __atomic_load_n(&g_g4input_tp_cal.packed_lrtb, __ATOMIC_ACQUIRE);
+    if (packed != 0u && xy_valid && g4input_tp_cal_valid_packed(packed)) {
+        uint32_t nx = g4input_tp_cal_remap_axis(raw_x, (uint8_t)(packed & 0xffu), (uint8_t)((packed >> 8u) & 0xffu));
+        uint32_t ny = g4input_tp_cal_remap_axis(raw_y, (uint8_t)((packed >> 16u) & 0xffu), (uint8_t)((packed >> 24u) & 0xffu));
+        uint32_t new_xy = (nx << 16u) | ny;
+        if (new_xy != xy) {
+            pkt[1] = new_xy;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

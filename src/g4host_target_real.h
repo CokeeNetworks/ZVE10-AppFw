@@ -502,7 +502,9 @@ static void real_ob5_draw_framebuffer(void *ge)
         }
     }
     g4sched_on_frame_drawn(done);
-    g4cal_poll_frame_tick(done, g5_msec_now());
+    uint64_t fb_now_ms = g5_msec_now();
+    g4cal_poll_frame_tick(done, fb_now_ms);
+    g5_rec_beep_poll_tick(fb_now_ms);
 #ifndef ZVE10_USB_SANDBOX
     if (done >= 3u && g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
         if (__atomic_exchange_n(&g_poweroff_pending_before_main, 0, __ATOMIC_ACQ_REL) != 0) {
@@ -684,9 +686,27 @@ static void g5_real_wake_touch_panel_post_wbi(const char *tag)
 }
 
 #ifndef ZVE10_USB_SANDBOX
-static int real_g5tp_vt4_hook(void *self, uint32_t msg0)
+static int __attribute__((used, noinline)) real_g5tp_vt4_hook_impl(
+    void *self, uint32_t msg0, uint32_t *pkt, uintptr_t caller_lr)
 {
     int idx = g_g5tp_orig_vt4 ? g_g5tp_orig_vt4(self, msg0) : -1;
+    if (idx >= 0 && msg0 == 0x01000000u && self != NULL &&
+        g_g5tp_orig_vt4 != NULL &&
+        (caller_lr - (uintptr_t)g_g5tp_orig_vt4) == 0x3642u &&
+        pkt != NULL && (((uintptr_t)pkt & 3u) == 0u) && pkt[0] == msg0) {
+        uint8_t sus_b = *(const volatile uint8_t *)((uintptr_t)self + 0x20u);
+        uint8_t sw_b  = *(const volatile uint8_t *)((uintptr_t)self + 0x32u);
+        if (sus_b == 0u && sw_b == 1u) {
+            uint8_t dir0 = *(const volatile uint8_t *)((uintptr_t)self + 0x30u);
+            uint8_t dir1 = *(const volatile uint8_t *)((uintptr_t)self + 0x31u);
+            int dirty = 0;
+            (void)g4input_tp_cal_process_pkt(
+                pkt, dir0, dir1, g4astra_is_safe_mode(), g5_msec_now(), &dirty);
+            if (dirty != 0) {
+                g4menu_cokee_notify_dirty(0x0566u);
+            }
+        }
+    }
     uint32_t cnt = __sync_add_and_fetch(&g_g5tp_vt4_cnt, 1u);
     if (cnt <= 24u) {
         uint8_t sus_b = *(const volatile uint8_t  *)((uintptr_t)self + 0x20u);
@@ -698,6 +718,25 @@ static int real_g5tp_vt4_hook(void *self, uint32_t msg0)
     }
     return idx;
 }
+
+#if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
+__attribute__((naked)) static int real_g5tp_vt4_hook(
+    void *self __attribute__((unused)), uint32_t msg0 __attribute__((unused)))
+{
+    __asm__ volatile(
+        "push {r4, lr}\n\t"
+        "mov  r2, r8\n\t"
+        "mov  r3, lr\n\t"
+        "bl   real_g5tp_vt4_hook_impl\n\t"
+        "pop  {r4, pc}\n\t"
+    );
+}
+#else
+static int real_g5tp_vt4_hook(void *self, uint32_t msg0)
+{
+    return real_g5tp_vt4_hook_impl(self, msg0, NULL, 0u);
+}
+#endif
 #endif
 
 static void real_appfw_post_mouse_press(void *ws, uint8_t id, uint8_t btn, const uint64_t *tm)
@@ -1377,6 +1416,30 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
 
 static pthread_mutex_t g_real_sd_sync_mu = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint32_t g_real_sd_sync_async_inflight = 0u;
+static volatile int g_real_pf2_lut_scanned = 0;
+
+static void g5_real_try_scan_pf2_luts_once(const char *stage)
+{
+    if (g4astra_is_safe_mode() ||
+        __atomic_load_n(&g_real_pf2_lut_scanned, __ATOMIC_ACQUIRE) != 0 ||
+        !g4media_is_drive_mounted_in_g4((uint8_t)'A')) {
+        return;
+    }
+    if (g4liro_pack_get_grp_cnt() > 1) {
+        __atomic_store_n(&g_real_pf2_lut_scanned, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    int n_grp = g4liro_scan_pf2_packs();
+    if (n_grp >= 1) {
+        __atomic_store_n(&g_real_pf2_lut_scanned, 1, __ATOMIC_RELEASE);
+        if (n_grp > 1 && g_astra_menu_app_base != 0u) {
+            (void)g4menu_cokee_sync_donor_maps(g_astra_menu_app_base, 1);
+            g4menu_cokee_notify_dirty(0x0455u);
+            g4menu_cokee_notify_dirty(0x058bu);
+        }
+        logf_("REAL_PF2_LUT[%s]: scanned %d groups via PrFILE2 A:/", stage ? stage : "?", n_grp);
+    }
+}
 
 #define G4ASTRA_SD_PF2_STAGE_DIR "/tmp/astra_sd_pf2"
 
@@ -1547,7 +1610,19 @@ static void g5_real_try_sync_sd_once(const char *stage)
         if (g4liro_load_sd_overrides(sync_root) > 0) {
             (void)g4liro_resync_if_active("sd_override");
         }
-        if (!g4astra_is_safe_mode() && g4liro_scan_sd_packs(sync_root) > 1 && g_astra_menu_app_base != 0u) {
+    }
+    if (!g4astra_is_safe_mode()) {
+        int n_grp = 0;
+        if (g4media_is_drive_mounted_in_g4((uint8_t)'A')) {
+            n_grp = g4liro_scan_pf2_packs();
+            if (n_grp >= 1) {
+                __atomic_store_n(&g_real_pf2_lut_scanned, 1, __ATOMIC_RELEASE);
+            }
+        }
+        if (n_grp <= 1 && !using_pf2_stage) {
+            n_grp = g4liro_scan_sd_packs(sync_root);
+        }
+        if (n_grp > 1 && g_astra_menu_app_base != 0u) {
             (void)g4menu_cokee_sync_donor_maps(g_astra_menu_app_base, 1);
             g4menu_cokee_notify_dirty(0x0455u);
             g4menu_cokee_notify_dirty(0x058bu);
@@ -1690,6 +1765,7 @@ static void *real_heartbeat_thread(void *unused)
         g4usb_try_install_ptp_model_spoof_hooks();
         g4usb_try_install_ble_adv_spoof_hook();
         g5_real_try_sync_sd_once("REAL_HB");
+        g5_real_try_scan_pf2_luts_once("REAL_HB");
         if (__atomic_load_n(&g_remote_regist_hooked_cnt, __ATOMIC_ACQUIRE) == 0u) {
             (void)g5_try_hook_remote_regist_board_info(NULL, "REAL_HB");
         }
