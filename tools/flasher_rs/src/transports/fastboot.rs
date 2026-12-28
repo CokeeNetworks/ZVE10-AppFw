@@ -70,6 +70,18 @@ pub fn list_serial_ports() -> Vec<SerialPortEntry> {
     };
     ports
         .into_iter()
+        .filter(|p| {
+            // macOS 下优先只展示 /dev/cu.* 呼叫端设备，避免 /dev/tty.* 打开时因等待 DCD 阻塞
+            #[cfg(target_os = "macos")]
+            {
+                !p.port_name.starts_with("/dev/tty.")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = p;
+                true
+            }
+        })
         .map(|p| {
             let (desc, vid, pid) = match p.port_type {
                 serialport::SerialPortType::UsbPort(info) => {

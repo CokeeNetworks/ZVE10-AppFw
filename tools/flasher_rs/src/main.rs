@@ -80,6 +80,18 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 }
             }
         }
+        "--env-check" => {
+            let sink = ProgressSink::new(
+                Arc::new(Mutex::new(JobSnapshot::default())),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let report = crate::builder::run_build_env_self_check(&work_root, &sink);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+            Some(if report.can_build_firmware { 0 } else { 1 })
+        }
         "--build-test" => {
             let Some(source) = args.get(1) else {
                 eprintln!("用法: astra-flasher --build-test <source> [--base <base.bin>]");

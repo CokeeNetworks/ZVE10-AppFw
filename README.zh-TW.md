@@ -29,10 +29,10 @@
 > 4. **刷機前置備份**：執行任何實機寫入操作前，務必完整備份原廠 `nflasha15.bin`（`/usr`）與 `nflasha5.bin`（`WBI1`），並嚴格遵守 `0x2C000` 磁區保護規程。
 
 > [!TIP]
-> **Astra Flasher 桌面刷機與本機一鍵編譯工具（推薦）**
-> - **Windows 單檔原生桌面版**（[tools/flasher_rs/](tools/flasher_rs/README.md) · [GitHub Releases 下載](https://github.com/CokeeNetworks/ZVE10-AppFw/releases)）：純 Rust 零相依 `.exe`（免 Python、零專有韌體），預設離線安全啟動並內建免責與使用指南；支援 **Wi-Fi 自動掃描相機 IP**、有線 Fastboot（內建 Pico 注入）、USB 開機模式部署 Agent；支援 **本機電腦一鍵拉取 GitHub 原始碼（或選本地目錄 / `.zip` / `.so`）編譯韌體**（內建純 Rust `ext2` 引擎免 WSL 直接產出 300 MiB 映像並自動體檢）；支援原廠備份、獨立修復 WBI1 與**清除 WBI1 前 512 位元組**（3 項雙重確認 + 回讀校驗）；支援**一鍵匯出軟體與相機日誌並打包 `.zip`**。
+> **Astra Flasher 跨平台桌面刷機與本機一鍵編譯工具（推薦）**
+> - **Windows / macOS / Linux 原生桌面版**（[tools/flasher_rs/](tools/flasher_rs/README.md) · [GitHub Releases 下載](https://github.com/CokeeNetworks/ZVE10-AppFw/releases)）：純 Rust 零相依原生程式（Windows 單檔 `.exe` / macOS Universal `.app` / Linux x64 `.tar.gz`，免 Python、零專有韌體），預設離線安全啟動並內建免責與使用指南；支援 **三平台 Wi-Fi 自動掃描相機 IP**、有線 Fastboot（內建 Pico 注入）、USB 開機模式部署 Agent；支援 **一鍵環境編譯自檢（實測 ARMv7 交叉編譯）** 與 **本機電腦一鍵拉取 GitHub 原始碼（或選本地目錄 / `.zip` / `.so`）編譯韌體**（內建純 Rust `ext2` 引擎免 WSL 直接產出 300 MiB 映像並自動體檢）；支援原廠備份、獨立修復 WBI1 與**清除 WBI1 前 512 位元組**（3 項雙重確認 + 回讀校驗）；支援**一鍵匯出軟體與相機日誌並打包 `.zip`**。
 > - **跨平台本機網頁版**（[使用手冊](docs/astra-flasher-guide.md)）：於儲存庫根目錄執行 `python -IB tools/flasher/app.py`（Python 3.10+）。
-> - **統一分支約定**：刷機軟體與韌體原始碼統一於 `dev` / `main` 分支維護，推送 `flasher-v*` 標籤即可由 GitHub Actions 自動編譯發布測試版與正式版 `.exe`。
+> - **統一分支約定**：刷機軟體與韌體原始碼統一於 `dev` / `main` 分支維護，推送 `flasher-v*` 標籤即可由 GitHub Actions 自動編譯發布 Windows / macOS / Linux 測試版與正式版。
 
 ---
 

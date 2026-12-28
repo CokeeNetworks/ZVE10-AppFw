@@ -29,10 +29,10 @@
 > 4. **書き込み前の必須バックアップ**：実機への書き込み操作前には必ず純正 `nflasha15.bin`（`/usr`）および `nflasha5.bin`（`WBI1`）の完全バックアップを取得し、`0x2C000` セクタ保護ルールを厳守してください。
 
 > [!TIP]
-> **Astra Flasher デスクトップ書き込み＆ローカル一括ビルドツール（推奨）**
-> - **Windows 単一ファイル版デスクトップアプリ**（[tools/flasher_rs/](tools/flasher_rs/README.md) · [GitHub Releases](https://github.com/CokeeNetworks/ZVE10-AppFw/releases)）：Python 不要・純正ファーム非同梱の純 Rust `.exe`。オフライン安全モードで起動し、免責同意・使用ガイド内蔵。**Wi-Fi カメラ IP 自動検出**・有線 Fastboot（Pico UART 注入内蔵）・USB 通常起動エージェント配備に対応。**ローカル PC のみで GitHub URL（またはローカルフォルダ / `.zip` / `.so`）からファームをワンクリックビルド**（WSL 不要の純 Rust `ext2` 注入エンジンで 300 MiB イメージ生成＆自動検証）。純正バックアップ、WBI1 個別修復、**WBI1 先頭 512 バイト消去**（3 項目二重確認＋リードバック検証）、**アプリ＆カメラログの一括 `.zip` エクスポート**を搭載。
+> **Astra Flasher クロスプラットフォーム書き込み＆ローカル一括ビルドツール（推奨）**
+> - **Windows / macOS / Linux ネイティブ版**（[tools/flasher_rs/](tools/flasher_rs/README.md) · [GitHub Releases](https://github.com/CokeeNetworks/ZVE10-AppFw/releases)）：Python 不要・純正ファーム非同梱の純 Rust ビルド（Windows `.exe` / macOS Universal `.app` / Linux x64 `.tar.gz`）。オフライン安全モード起動、免責同意・使用ガイド内蔵。**3 OS 対応 Wi-Fi カメラ IP 自動検出**・有線 Fastboot（Pico UART 注入内蔵）・USB 通常起動エージェント配備、**ビルド環境セルフチェック（`--env-check`、ARMv7 クロスコンパイル実測）**、**ローカル PC のみで GitHub URL（またはローカルフォルダ / `.zip` / `.so`）からファームをワンクリックビルド**（WSL 不要の純 Rust `ext2` 注入エンジン）、純正バックアップ、WBI1 個別修復・**先頭 512 バイト消去**（3 項目二重確認＋リードバック検証）、**アプリ＆カメラログ一括 `.zip` エクスポート**を搭載。
 > - **クロスプラットフォーム Web UI 版**（[ガイド（中国語）](docs/astra-flasher-guide.md)）：リポジトリルートで `python -IB tools/flasher/app.py`（Python 3.10+）を実行。
-> - **ブランチ統一**：書き込みアプリとファームウェアは `dev` / `main` ブランチで一元管理され、`flasher-v*` タグのプッシュで GitHub Actions が Windows 版 `.exe` を自動公開します。
+> - **ブランチ統一**：書き込みアプリとファームウェアは `dev` / `main` ブランチで一元管理され、`flasher-v*` タグのプッシュで GitHub Actions が Windows / macOS / Linux 版を一括公開します。
 
 ---
 

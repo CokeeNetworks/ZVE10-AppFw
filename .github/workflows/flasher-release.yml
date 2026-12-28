@@ -1,4 +1,4 @@
-name: Astra Flasher Windows Release
+name: Astra Flasher Multi-OS Release
 
 on:
   push:
@@ -15,7 +15,7 @@ on:
           - dev
           - release
       tag_name:
-        description: "Release Tag 名称（例如 flasher-v1.0.0-dev.1，留空仅构建上传 Artifact）"
+        description: "Release Tag 名称（例如 flasher-v1.0.0-dev.3，留空仅构建上传 Artifact）"
         required: false
         default: ""
         type: string
@@ -24,14 +24,67 @@ permissions:
   contents: write
 
 jobs:
+  meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.resolve.outputs.channel }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      channel_cap: ${{ steps.resolve.outputs.channel_cap }}
+      cargo_flags: ${{ steps.resolve.outputs.cargo_flags }}
+      title_suffix: ${{ steps.resolve.outputs.title_suffix }}
+    steps:
+      - name: Resolve channel and tag
+        id: resolve
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${{ github.ref_name }}"
+            if [[ "$TAG" =~ -(dev|alpha|beta|rc) ]]; then
+              CHANNEL="dev"
+              PRERELEASE="true"
+            else
+              CHANNEL="release"
+              PRERELEASE="false"
+            fi
+          else
+            CHANNEL="${{ inputs.channel }}"
+            TAG="$(echo "${{ inputs.tag_name }}" | xargs)"
+            if [ "$CHANNEL" = "dev" ]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          fi
+
+          if [ "$CHANNEL" = "release" ]; then
+            CHANNEL_CAP="Release"
+            CARGO_FLAGS="--no-default-features --features release-channel"
+            TITLE_SUFFIX="正式版 / Release"
+          else
+            CHANNEL_CAP="Dev"
+            CARGO_FLAGS=""
+            TITLE_SUFFIX="测试版 / Pre-release"
+          fi
+
+          {
+            echo "channel=$CHANNEL"
+            echo "tag=$TAG"
+            echo "prerelease=$PRERELEASE"
+            echo "channel_cap=$CHANNEL_CAP"
+            echo "cargo_flags=$CARGO_FLAGS"
+            echo "title_suffix=$TITLE_SUFFIX"
+          } >> "$GITHUB_OUTPUT"
+
   build-windows:
-    name: Build & Publish Windows EXE
+    name: Build Windows x64 (.exe)
+    needs: meta
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install Rust stable (MSVC)
+      - name: Install Rust stable (Windows MSVC)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -41,128 +94,253 @@ jobs:
         with:
           workspaces: tools/flasher_rs
 
-      - name: Resolve release channel & tag
-        id: meta
-        shell: pwsh
-        run: |
-          if ("${{ github.event_name }}" -eq "push") {
-            $tag = "${{ github.ref_name }}"
-            if ($tag -match '-(dev|alpha|beta|rc)') {
-              $channel = "dev"
-              $prerelease = "true"
-            } else {
-              $channel = "release"
-              $prerelease = "false"
-            }
-          } else {
-            $channel = "${{ inputs.channel }}"
-            $tag = "${{ inputs.tag_name }}".Trim()
-            $prerelease = if ($channel -eq "dev") { "true" } else { "false" }
-          }
-
-          if ($channel -eq "release") {
-            $exeName = "AstraFlasher-Release.exe"
-            $cargoFlags = "--no-default-features --features release-channel"
-            $titleSuffix = "正式版 / Release"
-          } else {
-            $exeName = "AstraFlasher-Dev.exe"
-            $cargoFlags = ""
-            $titleSuffix = "测试版 / Pre-release"
-          }
-
-          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "cargo_flags=$cargoFlags" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "title_suffix=$titleSuffix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
       - name: Run Rust unit tests
         working-directory: tools/flasher_rs
         shell: pwsh
         run: cargo test -- --nocapture
 
-      - name: Build Windows single-file EXE (native MSVC + embedded ICO & version info)
+      - name: Build Windows single-file EXE (native MSVC + icon & PE info)
         working-directory: tools/flasher_rs
         shell: pwsh
         run: |
-          $flags = "${{ steps.meta.outputs.cargo_flags }}".Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)
+          $flags = "${{ needs.meta.outputs.cargo_flags }}".Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)
           cargo build --release --target x86_64-pc-windows-msvc @flags
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $dest = Join-Path "dist" "${{ steps.meta.outputs.exe_name }}"
-          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/astra-flasher.exe" $dest
-
-      - name: Smoke test & generate SHA256SUMS.txt
-        working-directory: tools/flasher_rs/dist
-        shell: pwsh
-        run: |
-          $exe = ".\${{ steps.meta.outputs.exe_name }}"
-          & $exe --version | Write-Output
+          $exeName = "AstraFlasher-${{ needs.meta.outputs.channel_cap }}.exe"
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/astra-flasher.exe" "dist/$exeName"
+          & "dist/$exeName" --version | Write-Output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe --self-check | Write-Output
+          & "dist/$exeName" --self-check | Write-Output
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  ${{ steps.meta.outputs.exe_name }}" | Set-Content -Encoding ascii -NoNewline "SHA256SUMS.txt"
-          "`n" | Add-Content -Encoding ascii -NoNewline "SHA256SUMS.txt"
-          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Output "Built ${{ steps.meta.outputs.exe_name }} SHA-256: $hash"
-        id: verify
-
-      - name: Generate Release Notes
-        working-directory: tools/flasher_rs/dist
-        shell: pwsh
-        run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $suffix = "${{ steps.meta.outputs.title_suffix }}"
-          $sha = "${{ steps.verify.outputs.sha256 }}"
-          $exe = "${{ steps.meta.outputs.exe_name }}"
-          $bt = '```'
-          @(
-            "## ZV-E10 Astra Flasher $tag ($suffix)"
-            ""
-            "由 GitHub Actions (windows-latest 原生 MSVC) 从本仓库公开源码自动构建的单文件 Windows x64 桌面刷机工具（egui / eframe，零 Python / 零 WebView2 / 零外部 DLL，内置应用图标与版本信息）。"
-            ""
-            "> **零专有固件声明 & 安全须知**"
-            "> 1. 本软件不包含、不下载、不分发任何索尼专有固件或闭源组件；用户须提供自行编译的 nflasha15 镜像。"
-            "> 2. 常规刷写硬锁仅限 nflasha15（/usr，精确 314,572,800 B），禁止误写 nflasha5 (0x2C000 WBI1)、nflasha3、nflasha7 与 /setting/BACKUP.BIN。"
-            "> 3. 未签名构建提示：双击时如触发 Windows SmartScreen 提示，请先核对下方 SHA-256 后点击「更多信息 → 仍要运行」。"
-            ""
-            "### 核心特性"
-            "- **启动免责与详细指南**：每次启动先完整展示免责说明、安全红线、开源地址与操作指南。"
-            "- **先连相机再刷写向导**：连接相机 → 选择镜像 → 预演核对 → 执行刷写（离线模式可跳过连接，先体检与预演镜像）。"
-            "- **Wi-Fi 自动发现相机 IP**：硬件模式下自动并发扫描本机多网卡、ARP 邻居与相机热点 192.168.122.1（TCP 7777），发现后自动填入 IP。"
-            "- **纯本机一键编译固件**：支持直填 GitHub 地址或选本地目录 / 源码 .zip / 已编译 .so，内置纯 Rust ext2 注入引擎（免 WSL）秒级生成通过 e2fsck 校验的 300 MiB 镜像，自动比对三方版本并一键载入刷写。"
-            "- **全原生三通道与 WBI1 维护**：有线 Fastboot (18D1:4EE0 + Pico 注入)、Wi-Fi (7777)、USB 开机模式；支持原厂防覆盖备份、独立修复 WBI1 及**清除 WBI1 前 512 字节**（3 项双重确认 + 写后回读校验）。"
-            "- **一键导出软件与相机日志 .zip**：自动归档软件全会话日志、诊断快照、指定相机日志目录及手选日志（可选导出前同步拉取相机日志），生成带 manifest.json 校验清单的排错压缩包。"
-            ""
-            "### English Summary"
-            "Automatically built by GitHub Actions from open-source Rust code (tools/flasher_rs). Standalone Windows x64 GUI utility for auditing, diffing, dry-running, and flashing user-built Sony ZV-E10 nflasha15 (/usr) images. Zero Sony proprietary firmware bundled. Offline by default until switched to Hardware Mode."
-            ""
-            "### Checksum (SHA-256)"
-            "${bt}text"
-            "$sha  $exe"
-            "$bt"
-          ) -join "`n" | Set-Content -Encoding utf8 "RELEASE_NOTES.md"
-
-      - name: Upload workflow artifact
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: astra-flasher-${{ steps.meta.outputs.channel }}-windows-x64
+          name: dist-windows
+          path: tools/flasher_rs/dist/AstraFlasher-${{ needs.meta.outputs.channel_cap }}.exe
+
+  build-macos:
+    name: Build macOS Universal (.app.zip)
+    needs: meta
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/flasher_rs
+
+      - name: Run Rust unit tests (macOS)
+        working-directory: tools/flasher_rs
+        run: cargo test -- --nocapture
+
+      - name: Build Universal macOS binary & .app bundle
+        working-directory: tools/flasher_rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLAGS="${{ needs.meta.outputs.cargo_flags }}"
+          cargo build --release --target aarch64-apple-darwin $FLAGS
+          cargo build --release --target x86_64-apple-darwin $FLAGS
+
+          mkdir -p dist
+          APP_DIR="dist/Astra Flasher.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/astra-flasher \
+            target/x86_64-apple-darwin/release/astra-flasher \
+            -output "$APP_DIR/Contents/MacOS/astra-flasher"
+          chmod +x "$APP_DIR/Contents/MacOS/astra-flasher"
+
+          cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Astra Flasher</string>
+            <key>CFBundleDisplayName</key>
+            <string>ZV-E10 Astra Flasher</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.cokeenetworks.astra-flasher</string>
+            <key>CFBundleVersion</key>
+            <string>1.0.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>1.0.0</string>
+            <key>CFBundleExecutable</key>
+            <string>astra-flasher</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc 签名确保 Apple Silicon macOS 可正常运行
+          codesign --force --deep --sign - "$APP_DIR"
+
+          "$APP_DIR/Contents/MacOS/astra-flasher" --version
+          "$APP_DIR/Contents/MacOS/astra-flasher" --self-check
+
+          ZIP_NAME="AstraFlasher-${{ needs.meta.outputs.channel_cap }}-macOS-universal.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "dist/$ZIP_NAME"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: tools/flasher_rs/dist/AstraFlasher-${{ needs.meta.outputs.channel_cap }}-macOS-universal.zip
+
+  build-linux:
+    name: Build Linux x64 (.tar.gz)
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux GUI & GTK dialog dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
+
+      - name: Install Rust stable (Linux x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/flasher_rs
+
+      - name: Run Rust unit tests (Linux)
+        working-directory: tools/flasher_rs
+        run: cargo test -- --nocapture
+
+      - name: Build Linux x64 binary & package tarball
+        working-directory: tools/flasher_rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          FLAGS="${{ needs.meta.outputs.cargo_flags }}"
+          cargo build --release --target x86_64-unknown-linux-gnu $FLAGS
+
+          PKG_DIR="dist/astra-flasher-linux-x86_64"
+          mkdir -p "$PKG_DIR"
+          cp target/x86_64-unknown-linux-gnu/release/astra-flasher "$PKG_DIR/astra-flasher"
+          chmod +x "$PKG_DIR/astra-flasher"
+
+          "$PKG_DIR/astra-flasher" --version
+          "$PKG_DIR/astra-flasher" --self-check
+
+          cat > "$PKG_DIR/astra-flasher.desktop" << 'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=ZV-E10 Astra Flasher
+          Comment=Sony ZV-E10 Astra Firmware Builder & 3-Channel Flasher
+          Exec=astra-flasher
+          Terminal=false
+          Categories=Utility;Development;
+          EOF
+
+          cat > "$PKG_DIR/99-sony-zve10.rules" << 'EOF'
+          # Copy to /etc/udev/rules.d/99-sony-zve10.rules and run:
+          #   sudo udevadm control --reload-rules && sudo udevadm trigger
+          SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="4ee0", MODE="0666", GROUP="plugdev"
+          SUBSYSTEM=="usb", ATTR{idVendor}=="054c", MODE="0666", GROUP="plugdev"
+          SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", MODE="0666", GROUP="dialout"
+          EOF
+
+          TAR_NAME="AstraFlasher-${{ needs.meta.outputs.channel_cap }}-linux-x86_64.tar.gz"
+          tar -czf "dist/$TAR_NAME" -C dist astra-flasher-linux-x86_64
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: tools/flasher_rs/dist/AstraFlasher-${{ needs.meta.outputs.channel_cap }}-linux-x86_64.tar.gz
+
+  publish-release:
+    name: Bundle SHA256SUMS & Publish Release
+    needs: [meta, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform builds
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt & Release Notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release_assets
+          sha256sum AstraFlasher-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          TAG="${{ needs.meta.outputs.tag }}"
+          SUFFIX="${{ needs.meta.outputs.title_suffix }}"
+          CH="${{ needs.meta.outputs.channel_cap }}"
+          SUMS="$(cat SHA256SUMS.txt)"
+
+          cat > RELEASE_NOTES.md << EOF
+          ## ZV-E10 Astra Flasher ${TAG:-$CH} (${SUFFIX})
+
+          由 GitHub Actions 从本仓库公开源码全平台原生编译发布，覆盖 **Windows x64 / macOS Universal (Apple Silicon + Intel) / Linux x64**，零 Python、零外部 DLL、零索尼专有固件。
+
+          > **零专有固件声明 & 安全须知**
+          > 1. 本软件不包含、不下载、不分发任何索尼专有固件或闭源组件；用户须提供自行编译或本机提取的 \`nflasha15\` 镜像。
+          > 2. 常规刷写硬锁仅限 \`nflasha15\`（\`/usr\`，精确 314,572,800 B），禁止误写 \`nflasha5\` (\`0x2C000\` WBI1)、\`nflasha3\`、\`nflasha7\` 与 \`/setting/BACKUP.BIN\`。
+          > 3. 未签名构建首次打开提示：
+          >    - **Windows**：核对下方 SHA-256 后，SmartScreen 点击「更多信息 → 仍要运行」。
+          >    - **macOS**：解压后若提示未验证开发者，可执行 \`xattr -cr "Astra Flasher.app"\` 后打开。
+          >    - **Linux**：压缩包内附 \`99-sony-zve10.rules\`，复制至 \`/etc/udev/rules.d/\` 并重载 udev 即可免 \`sudo\` 访问 USB/Fastboot/Pico。
+
+          ### 核心特性
+          - **全平台原生支持**：Windows x64 单文件 \`.exe\`、macOS Universal（M 系列 + Intel）\`.app\`、Linux x64（X11/Wayland）。
+          - **一键环境编译自检（\`--env-check\`）**：实测 \`git\`、\`uv\`、工作区隔离缓存与 \`uv + ziglang + pyelftools\` ARMv7 交叉编译烟雾测试，自动给出当前系统的缺失项安装指引。
+          - **纯本机一键编译固件**：支持直填 GitHub 地址或选本地目录 / 源码 \`.zip\` / 已编译 \`.so\`，内置纯 Rust \`ext2\` 注入引擎（全平台免 WSL）秒级生成通过 \`e2fsck -fn\` 校验的 300 MiB 镜像并自动体检。
+          - **先连相机再刷写 + Wi-Fi 全自动扫相机 IP**：Windows / macOS / Linux 三平台均原生支持多网卡 + ARP 并发扫描相机热点与局域网 IP（TCP 7777）。
+          - **全原生三通道与 WBI1 维护**：有线 Fastboot（含 Pico 注入）、Wi-Fi (7777)、USB 开机模式；支持原厂防覆盖备份、独立修复 WBI1 与**清除 WBI1 前 512 字节**（3 项双重确认 + 写后回读校验）。
+          - **一键导出软件与相机日志 \`.zip\`**：归档全会话软件日志、诊断快照、相机日志目录及手选日志，并带 \`manifest.json\` 校验清单。
+
+          ### Checksums (SHA-256)
+          \`\`\`text
+          ${SUMS}
+          \`\`\`
+          EOF
+
+      - name: Upload unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: astra-flasher-${{ needs.meta.outputs.channel }}-all-platforms
           path: |
-            tools/flasher_rs/dist/${{ steps.meta.outputs.exe_name }}
-            tools/flasher_rs/dist/SHA256SUMS.txt
+            release_assets/AstraFlasher-*
+            release_assets/SHA256SUMS.txt
+            release_assets/RELEASE_NOTES.md
 
       - name: Publish GitHub Release
-        if: steps.meta.outputs.tag != ''
+        if: needs.meta.outputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: "ZV-E10 Astra Flasher ${{ steps.meta.outputs.tag }} (${{ steps.meta.outputs.title_suffix }})"
-          body_path: tools/flasher_rs/dist/RELEASE_NOTES.md
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: "ZV-E10 Astra Flasher ${{ needs.meta.outputs.tag }} (${{ needs.meta.outputs.title_suffix }})"
+          body_path: release_assets/RELEASE_NOTES.md
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
           files: |
-            tools/flasher_rs/dist/${{ steps.meta.outputs.exe_name }}
-            tools/flasher_rs/dist/SHA256SUMS.txt
+            release_assets/AstraFlasher-*
+            release_assets/SHA256SUMS.txt

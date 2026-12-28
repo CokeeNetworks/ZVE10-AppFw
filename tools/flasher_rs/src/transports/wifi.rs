@@ -256,7 +256,24 @@ fn local_ipv4_prefix_candidates() -> Vec<Ipv4Addr> {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("ifconfig").output() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("inet ") {
+                    if let Some(ip_str) = rest.split_whitespace().next() {
+                        if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+                            push_unique(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         if let Ok(output) = std::process::Command::new("ip")
             .args(["-4", "-o", "addr", "show"])
@@ -323,13 +340,48 @@ fn arp_neighbor_ips() -> Vec<String> {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("arp").arg("-an").output() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                if line.contains("(incomplete)") {
+                    continue;
+                }
+                if let (Some(l), Some(r)) = (line.find('('), line.find(')')) {
+                    if r > l + 1 {
+                        if let Ok(ip) = line[l + 1..r].parse::<Ipv4Addr>() {
+                            push_unique(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         if let Ok(text) = fs::read_to_string("/proc/net/arp") {
             for line in text.lines().skip(1) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 4 && parts[3] != "00:00:00:00:00:00" {
                     if let Ok(ip) = parts[0].parse::<Ipv4Addr>() {
+                        push_unique(ip);
+                    }
+                }
+            }
+        }
+        if let Ok(output) = std::process::Command::new("ip")
+            .args(["-4", "neigh", "show"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                if line.contains("FAILED") || line.contains("INCOMPLETE") {
+                    continue;
+                }
+                if let Some(ip_str) = line.split_whitespace().next() {
+                    if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
                         push_unique(ip);
                     }
                 }

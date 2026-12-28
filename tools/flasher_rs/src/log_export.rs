@@ -491,7 +491,7 @@ pub fn export_logs_zip(
     })
 }
 
-/// 在系统文件管理器中定位并选中已导出的 `.zip` 文件。
+/// 在系统文件管理器中定位并选中已导出的 `.zip` 文件（支持 Windows / macOS Finder / Linux）。
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "windows")]
     {
@@ -499,7 +499,14 @@ pub fn reveal_in_file_manager(path: &Path) {
             .arg(format!("/select,{}", path.display()))
             .spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .args(["-R"])
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         if let Some(dir) = path.parent() {
             let _ = std::process::Command::new("xdg-open").arg(dir).spawn();

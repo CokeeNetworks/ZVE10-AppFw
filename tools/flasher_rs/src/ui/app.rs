@@ -1,9 +1,9 @@
 //! ZV-E10 Astra Flasher — 轻盈极简居中桌面界面 + Wi-Fi 全自动相机 IP 发现。
 
 use crate::builder::{
-    build_firmware, classify_build_source, detect_tool_env, inspect_source, pull_source, BuildMode,
-    BuildOutcome, BuildParams, BuildSource, InjectBackend, RepoStatus, ToolEnvStatus,
-    DEFAULT_REPO_URL,
+    build_firmware, classify_build_source, detect_tool_env, inspect_source, pull_source,
+    run_build_env_self_check, BuildEnvSelfCheck, BuildMode, BuildOutcome, BuildParams, BuildSource,
+    CheckLevel, InjectBackend, RepoStatus, ToolEnvStatus, DEFAULT_REPO_URL,
 };
 use crate::image_audit::{
     audit_image, compute_diff_preview, default_cache_dir, detect_work_root, inspect_local_backups,
@@ -70,6 +70,7 @@ enum BgMessage {
     ProbeDone(DeviceProbeResult),
     WifiScanDone(Vec<WifiCandidate>),
     ToolEnvDone(ToolEnvStatus),
+    EnvSelfCheckReady(BuildEnvSelfCheck),
     RepoInspectDone(Result<RepoStatus, String>),
     BuildOutcomeReady(BuildOutcome),
     LogExportReady(LogExportResult),
@@ -144,6 +145,7 @@ pub struct AstraFlasherApp {
     build_base_image: String,
     tool_env: Option<ToolEnvStatus>,
     tool_env_loading: bool,
+    env_self_check: Option<BuildEnvSelfCheck>,
     repo_status: Option<RepoStatus>,
     repo_checking: bool,
     repo_error: Option<String>,
@@ -249,6 +251,7 @@ impl AstraFlasherApp {
             build_base_image: default_build_base,
             tool_env: None,
             tool_env_loading: false,
+            env_self_check: None,
             repo_status: None,
             repo_checking: false,
             repo_error: None,
@@ -352,6 +355,18 @@ impl AstraFlasherApp {
                 BgMessage::ToolEnvDone(env) => {
                     self.tool_env_loading = false;
                     self.tool_env = Some(env);
+                }
+                BgMessage::EnvSelfCheckReady(report) => {
+                    if report.can_build_firmware {
+                        self.toast_error = None;
+                        self.toast_info = Some(format!(
+                            "环境编译自检全部通过（{:.1} 秒），本机可直接一键编译固件",
+                            report.elapsed_ms as f64 / 1000.0
+                        ));
+                    } else {
+                        self.toast_error = Some("环境编译自检发现缺失项，请查看下方修复指引".into());
+                    }
+                    self.env_self_check = Some(report);
                 }
                 BgMessage::RepoInspectDone(res) => {
                     self.repo_checking = false;
@@ -497,6 +512,39 @@ impl AstraFlasherApp {
             let res = inspect_source(&src, &root, &branch, fetch_remote);
             let _ = tx.send(BgMessage::RepoInspectDone(res));
         });
+    }
+
+    fn start_env_self_check_job(&mut self) {
+        let root = self.work_root.clone();
+        let tx = self.bg_tx.clone();
+        match self.runner.start("env_check", "local", true, move |sink| {
+            let report = run_build_env_self_check(&root, &sink);
+            let summary: Vec<String> = report
+                .items
+                .iter()
+                .map(|it| {
+                    let tag = match it.level {
+                        CheckLevel::Pass => "PASS",
+                        CheckLevel::Warn => "WARN",
+                        CheckLevel::Fail => "FAIL",
+                    };
+                    format!("[{tag}] {}: {}", it.name, it.detail)
+                })
+                .collect();
+            let ok = report.can_build_firmware;
+            let _ = tx.send(BgMessage::EnvSelfCheckReady(report));
+            if ok {
+                Ok(summary)
+            } else {
+                Err("环境编译自检存在未通过项，请按「编译固件」页提示安装对应依赖".into())
+            }
+        }) {
+            Ok(()) => {
+                self.toast_error = None;
+                self.toast_info = Some("正在执行环境编译自检（含 ARMv7 交叉编译烟雾测试）...".into());
+            }
+            Err(e) => self.toast_error = Some(e),
+        }
     }
 
     fn start_pull_only_job(&mut self) {
@@ -1837,7 +1885,8 @@ impl AstraFlasherApp {
     fn draw_build_page(&mut self, ui: &mut Ui, p: &Palette) {
         let running = self.runner.is_running();
         let snap = self.runner.snapshot();
-        let is_build_job = snap.kind == "build_fw" || snap.kind == "git_pull";
+        let is_build_job =
+            snap.kind == "build_fw" || snap.kind == "git_pull" || snap.kind == "env_check";
         let classified = classify_build_source(&self.build_repo_dir);
         let is_git_source = matches!(
             classified,
@@ -2238,10 +2287,15 @@ impl AstraFlasherApp {
                         InjectBackend::BuiltinRust,
                         "内置原生引擎（免 WSL · 推荐）",
                     );
+                    let debugfs_lbl = if cfg!(target_os = "windows") {
+                        "本地 WSL (debugfs)"
+                    } else {
+                        "本地 debugfs (e2fsprogs)"
+                    };
                     ui.selectable_value(
                         &mut self.build_inject_backend,
                         InjectBackend::LocalWsl,
-                        "本地 WSL (debugfs)",
+                        debugfs_lbl,
                     );
                 });
 
@@ -2265,8 +2319,59 @@ impl AstraFlasherApp {
             }
 
             ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!running, ghost_btn("运行环境编译自检（实测 ARM 交叉编译）", p))
+                    .clicked()
+                {
+                    self.start_env_self_check_job();
+                }
+                if let Some(rep) = &self.env_self_check {
+                    let (col, lbl) = if rep.can_build_firmware {
+                        (
+                            p.success,
+                            format!(
+                                "自检通过 · {} ({:.1}s)",
+                                rep.platform,
+                                rep.elapsed_ms as f64 / 1000.0
+                            ),
+                        )
+                    } else {
+                        (p.danger, format!("存在缺失项 · {}", rep.platform))
+                    };
+                    status_dot(ui, col, &lbl, col);
+                }
+            });
+
+            if let Some(rep) = self.env_self_check.clone() {
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(p.surface_muted)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for item in &rep.items {
+                            let col = match item.level {
+                                CheckLevel::Pass => p.success,
+                                CheckLevel::Warn => p.warn,
+                                CheckLevel::Fail => p.danger,
+                            };
+                            kv_row(ui, &item.name, &item.detail, col, false, p);
+                            if let Some(hint) = &item.fix_hint {
+                                ui.label(
+                                    RichText::new(format!("   建议：{hint}"))
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                );
+                            }
+                        }
+                    });
+            }
+
+            ui.add_space(8.0);
             egui::CollapsingHeader::new(
-                RichText::new("本机编译环境检测（git / uv / 可选 WSL）")
+                RichText::new("基础工具快速状态（git / uv / 可选 debugfs）")
                     .size(12.0)
                     .color(p.text_sub),
             )

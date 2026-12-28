@@ -1,13 +1,20 @@
-# ZV-E10 Astra Flasher（Rust 原生桌面刷机工具）
+# ZV-E10 Astra Flasher（Rust 原生跨平台桌面刷机工具）
 
-纯 Rust 原生 GUI（`egui / eframe`）+ 全原生三通道刷写与本机固件编译引擎，编译为**单个独立 Windows x64 `.exe`**（约 4.5 MB，零 Python、零 WebView2、零外部 DLL 依赖，不含任何索尼专有固件）。
+纯 Rust 原生 GUI（`egui / eframe`）+ 全原生三通道刷写与本机固件编译引擎，全面支持 **Windows x64 / macOS Universal (Apple Silicon + Intel) / Linux x64**（零 Python、零 WebView2、零外部 DLL 依赖，不含任何索尼专有固件）。
 
-> 源码与固件现统一维护在同一仓库的 `dev` / `main` 分支中，通过推送 `flasher-v*` 标签由 GitHub Actions 自动编译发布 Windows 单文件测试版与正式版：
+> 源码与固件统一维护在同一仓库的 `dev` / `main` 分支中，通过推送 `flasher-v*` 标签由 GitHub Actions 自动编译发布三平台安装包：
 > <https://github.com/CokeeNetworks/ZVE10-AppFw/releases>
+
+## 平台安装与权限说明
+
+- **Windows x64**：下载单文件 `AstraFlasher-*.exe` 直接双击运行（Fastboot/USB 需用 Zadig 绑定 WinUSB 驱动）。
+- **macOS (Apple Silicon & Intel)**：下载 `AstraFlasher-*-macOS-universal.zip` 解压得到 `Astra Flasher.app`；未签名构建首次打开如遇 Gatekeeper 拦截，在终端运行 `xattr -cr "Astra Flasher.app"` 后双击启动。
+- **Linux x64 (X11 / Wayland)**：下载 `AstraFlasher-*-linux-x86_64.tar.gz` 解压运行 `./astra-flasher`；包内附 `99-sony-zve10.rules`，复制到 `/etc/udev/rules.d/` 并执行 `sudo udevadm control --reload-rules && sudo udevadm trigger` 即可免 `sudo` 访问 USB/Fastboot/Pico。
 
 ## 核心特性
 
 - **启动必读免责与使用说明**：每次启动先展示完整的免责声明、安全红线、开源仓库地址与详细使用指南，需勾选确认后才进入主界面。
+- **一键环境编译自检（`--env-check`）**：在「编译固件」页可一键实测本机 `git`、`uv`、工作区隔离缓存可写性、`uv + ziglang + pyelftools` ARMv7 Thumb-2 交叉编译烟雾测试、内置纯 Rust `ext2` 引擎与可选 `debugfs`，并按当前系统（Windows / macOS / Linux）给出缺失项安装命令。
 - **极简居中 4 步向导**：轻盈浅色默认主题 + 顶栏一键深色切换，按「① 连接相机 → ② 选择镜像 → ③ 预演核对 → ④ 执行刷写」推进，默认以**离线安全模式**启动（禁止任何 USB/串口/局域网访问）；支持原生文件选择器与拖放 `.bin` / `.zip`。
 - **全原生三通道**：
   - **有线 Fastboot (`18D1:4EE0`)**：基于 `nusb` (WinUSB)，内嵌开源 `stage1.bin` / `stage2-flash.bin`、1 MiB `libsparse`、断点续传、跳过前回读校验、写后全分区 SHA-256 校验、FAT 日志提取、原厂 `/usr` 恢复、高风险独立 **修复 WBI1** 与 **清除 WBI1 前 512 字节**（均强制 3 项双重确认 + 写后 512 字节回读核验）；内置 Pico (`zve10_uart_od 15`) 串口注入。
@@ -46,6 +53,7 @@ cargo build --release --target x86_64-pc-windows-msvc --no-default-features --fe
 ```powershell
 .\AstraFlasher-Dev.exe --version
 .\AstraFlasher-Dev.exe --self-check
+.\AstraFlasher-Dev.exe --env-check
 .\AstraFlasher-Dev.exe --audit <path\to\nflasha15.bin|release.zip>
 .\AstraFlasher-Dev.exe --diff <new.bin> <base.bin> [chunk_kb]
 .\AstraFlasher-Dev.exe --dry-run <new.bin> --base <base.bin> --transport fastboot

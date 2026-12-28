@@ -15,10 +15,12 @@ use crate::models::{
 };
 use crate::safety::EXPECTED_A15_SIZE;
 use crate::transports::ProgressSink;
+use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 pub const DEFAULT_REPO_URL: &str = "https://github.com/CokeeNetworks/ZVE10-AppFw";
 
@@ -144,6 +146,29 @@ pub struct ToolEnvStatus {
     pub uv_ver: String,
     pub wsl_ok: bool,
     pub wsl_note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum CheckLevel {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvCheckItem {
+    pub name: String,
+    pub level: CheckLevel,
+    pub detail: String,
+    pub fix_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildEnvSelfCheck {
+    pub platform: String,
+    pub can_build_firmware: bool,
+    pub elapsed_ms: u64,
+    pub items: Vec<EnvCheckItem>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -353,16 +378,18 @@ pub fn detect_tool_env() -> ToolEnvStatus {
         let has_tools = new_hidden_cmd("sh")
             .args([
                 "-c",
-                r#"export PATH="$PATH:/usr/sbin:/sbin"; command -v debugfs >/dev/null && command -v e2fsck >/dev/null"#,
+                r#"export PATH="$PATH:/usr/sbin:/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin"; command -v debugfs >/dev/null && command -v e2fsck >/dev/null"#,
             ])
             .status()
             .is_ok_and(|s| s.success());
         (
             has_tools,
             if has_tools {
-                "本机 Linux e2fsprogs 就绪".into()
+                "本机 e2fsprogs (debugfs + e2fsck) 就绪".into()
+            } else if cfg!(target_os = "macos") {
+                "未安装 e2fsprogs（内置纯 Rust 引擎无需此项；如需可选装 brew install e2fsprogs）".into()
             } else {
-                "缺少 debugfs / e2fsck".into()
+                "未安装 e2fsprogs（内置纯 Rust 引擎无需此项；如需可选装 sudo apt install e2fsprogs）".into()
             },
         )
     };
@@ -374,6 +401,246 @@ pub fn detect_tool_env() -> ToolEnvStatus {
         uv_ver: uv.unwrap_or_else(|| "未检测到 uv（编译 .so 需要）".into()),
         wsl_ok,
         wsl_note,
+    }
+}
+
+pub fn current_platform_label() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn platform_install_hint(tool: &str) -> String {
+    match (std::env::consts::OS, tool) {
+        ("windows", "git") => "Windows 安装：winget install Git.Git 或前往 https://git-scm.com".into(),
+        ("macos", "git") => "macOS 安装：xcode-select --install 或 brew install git".into(),
+        (_, "git") => "Linux 安装：sudo apt install git（或对应发行版包管理器）".into(),
+        ("windows", "uv") => "Windows 安装：winget install astral-sh.uv 或 powershell -c \"irm https://astral.sh/uv/install.ps1 | iex\"".into(),
+        ("macos", "uv") => "macOS 安装：brew install uv 或 curl -LsSf https://astral.sh/uv/install.sh | sh".into(),
+        (_, "uv") => "Linux 安装：curl -LsSf https://astral.sh/uv/install.sh | sh".into(),
+        ("windows", "e2fs") => "可选（内置纯 Rust 引擎已免 WSL）；仅从零组装模式需 WSL + e2fsprogs".into(),
+        ("macos", "e2fs") => "可选（内置纯 Rust 引擎已免装）；如需 debugfs 可运行 brew install e2fsprogs".into(),
+        (_, "e2fs") => "可选（内置纯 Rust 引擎已免装）；如需 debugfs 可运行 sudo apt install e2fsprogs".into(),
+        _ => String::new(),
+    }
+}
+
+/// 一键环境编译自检（跨平台 Windows / macOS / Linux）：
+/// 真实核验 git、uv、工作区隔离缓存可写性、`uv + ziglang + pyelftools` ARMv7 Thumb-2 交叉编译烟雾测试、
+/// 软件内置纯 Rust ext2 引擎以及可选本地 debugfs/e2fsck。
+pub fn run_build_env_self_check(work_root: &Path, sink: &ProgressSink) -> BuildEnvSelfCheck {
+    let started = Instant::now();
+    let platform = current_platform_label();
+    let mut items = Vec::new();
+    let mut critical_ok = true;
+
+    sink.set_percent("env_check", "正在检测本机平台与 git / uv 工具链...", 15.0);
+    items.push(EnvCheckItem {
+        name: "运行平台".into(),
+        level: CheckLevel::Pass,
+        detail: format!("{platform}（原生跨平台支持 Windows / macOS / Linux）"),
+        fix_hint: None,
+    });
+
+    let env = detect_tool_env();
+    items.push(EnvCheckItem {
+        name: "Git 源码工具".into(),
+        level: if env.git_ok { CheckLevel::Pass } else { CheckLevel::Warn },
+        detail: env.git_ver.clone(),
+        fix_hint: if env.git_ok {
+            None
+        } else {
+            Some(format!("拉取 GitHub 源码需要 git；{}（使用本地 .zip / .so 可免 git）", platform_install_hint("git")))
+        },
+    });
+
+    if !env.uv_ok {
+        critical_ok = false;
+    }
+    items.push(EnvCheckItem {
+        name: "uv Python/Zig 调度器".into(),
+        level: if env.uv_ok { CheckLevel::Pass } else { CheckLevel::Fail },
+        detail: env.uv_ver.clone(),
+        fix_hint: if env.uv_ok {
+            None
+        } else {
+            Some(platform_install_hint("uv"))
+        },
+    });
+
+    // 3. 工作区隔离缓存可写性检查
+    sink.set_percent("env_check", "正在检查工作区隔离缓存目录读写权限...", 35.0);
+    let cache_root = work_root.join("build_out").join(".build_cache");
+    let probe_dir = cache_root.join("self_check");
+    let cache_ok = (|| -> Result<String, String> {
+        fs::create_dir_all(&probe_dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+        let probe_file = probe_dir.join(".write_probe");
+        fs::write(&probe_file, b"ok").map_err(|e| format!("写入缓存探测文件失败: {e}"))?;
+        let _ = fs::remove_file(&probe_file);
+        Ok(format!("可读写：{}", cache_root.display()))
+    })();
+    match cache_ok {
+        Ok(msg) => items.push(EnvCheckItem {
+            name: "隔离编译缓存目录".into(),
+            level: CheckLevel::Pass,
+            detail: msg,
+            fix_hint: None,
+        }),
+        Err(e) => {
+            critical_ok = false;
+            items.push(EnvCheckItem {
+                name: "隔离编译缓存目录".into(),
+                level: CheckLevel::Fail,
+                detail: e,
+                fix_hint: Some("请将软件放到有读写权限的普通目录（避免只读磁盘或受保护系统目录）".into()),
+            });
+        }
+    }
+
+    // 4. 真实 ARMv7 Thumb-2 交叉编译烟雾自检（同时预热 ziglang + pyelftools 缓存）
+    if env.uv_ok && critical_ok {
+        sink.set_percent(
+            "env_check",
+            "正在实测 uv + ziglang + pyelftools 交叉编译 ARMv7 ELF（首次可能下载约 90 MB 工具链）...",
+            55.0,
+        );
+        sink.log("[*] 启动 ARMv7 Thumb-2 交叉编译真机烟雾测试...");
+        let probe_c = probe_dir.join("probe.c");
+        let probe_so = probe_dir.join("probe.so");
+        let _ = fs::write(
+            &probe_c,
+            "__attribute__((visibility(\"default\"))) int astra_env_probe(void) { return 42; }\n",
+        );
+
+        let py_script = r#"
+import subprocess, sys
+from pathlib import Path
+from elftools.elf.elffile import ELFFile
+
+src, out = Path(sys.argv[1]), Path(sys.argv[2])
+cmd = [
+    sys.executable, "-m", "ziglang", "cc",
+    "-target", "arm-linux-gnueabi.2.4",
+    "-mcpu=cortex_a9", "-mthumb", "-shared", "-fPIC", "-O2", "-s",
+    "-fvisibility=hidden", "-o", str(out), str(src),
+]
+subprocess.run(cmd, check=True)
+with out.open("rb") as fp:
+    elf = ELFFile(fp)
+    mach = elf.header["e_machine"]
+    dyn = elf.get_section_by_name(".dynsym")
+    exports = [s.name for s in dyn.iter_symbols() if s.name and s["st_shndx"] != "SHN_UNDEF" and s["st_info"]["bind"] == "STB_GLOBAL"]
+assert mach == "EM_ARM", f"unexpected arch: {mach}"
+assert "astra_env_probe" in exports, f"missing export: {exports}"
+print(f"ARM_CROSS_OK size={out.stat().st_size} arch={mach} exports={exports}")
+"#;
+
+        let mut cmd = new_hidden_cmd("uv");
+        apply_isolated_build_caches(&mut cmd, work_root);
+        cmd.args([
+            "run",
+            "--with",
+            "ziglang",
+            "--with",
+            "pyelftools",
+            "python",
+            "-c",
+            py_script,
+        ])
+        .arg(&probe_c)
+        .arg(&probe_so);
+
+        let t0 = Instant::now();
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let secs = t0.elapsed().as_secs_f64();
+                sink.log(format!("[+] {stdout} ({secs:.1}s)"));
+                items.push(EnvCheckItem {
+                    name: "ARMv7 交叉编译烟雾测试".into(),
+                    level: CheckLevel::Pass,
+                    detail: format!("通过（{secs:.1}s · {stdout}）"),
+                    fix_hint: None,
+                });
+            }
+            Ok(out) => {
+                critical_ok = false;
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let tail: String = stderr
+                    .lines()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                sink.log(format!("[!] ARM 交叉编译烟雾测试失败: {tail}"));
+                items.push(EnvCheckItem {
+                    name: "ARMv7 交叉编译烟雾测试".into(),
+                    level: CheckLevel::Fail,
+                    detail: format!("失败 (exit={:?}): {tail}", out.status.code()),
+                    fix_hint: Some("首次运行需联网下载 ziglang 与 pyelftools；请检查网络或代理后重试".into()),
+                });
+            }
+            Err(e) => {
+                critical_ok = false;
+                items.push(EnvCheckItem {
+                    name: "ARMv7 交叉编译烟雾测试".into(),
+                    level: CheckLevel::Fail,
+                    detail: format!("无法启动 uv: {e}"),
+                    fix_hint: Some(platform_install_hint("uv")),
+                });
+            }
+        }
+        let _ = fs::remove_file(&probe_c);
+        let _ = fs::remove_file(&probe_so);
+    } else {
+        items.push(EnvCheckItem {
+            name: "ARMv7 交叉编译烟雾测试".into(),
+            level: CheckLevel::Fail,
+            detail: "已跳过（前置 uv 或缓存目录检查未通过）".into(),
+            fix_hint: Some(platform_install_hint("uv")),
+        });
+    }
+
+    // 5. 内置纯 Rust ext2 注入引擎（全平台原生免 WSL）
+    items.push(EnvCheckItem {
+        name: "内置纯 Rust ext2 注入引擎".into(),
+        level: CheckLevel::Pass,
+        detail: "就绪（Windows / macOS / Linux 全平台免 WSL 直接替换 300 MiB 镜像内 .so）".into(),
+        fix_hint: None,
+    });
+
+    // 6. 可选本地 debugfs / e2fsck
+    items.push(EnvCheckItem {
+        name: if cfg!(target_os = "windows") {
+            "本地 WSL (debugfs / e2fsck，可选)".into()
+        } else {
+            "本地 e2fsprogs (debugfs / e2fsck，可选)".into()
+        },
+        level: if env.wsl_ok { CheckLevel::Pass } else { CheckLevel::Warn },
+        detail: env.wsl_note,
+        fix_hint: if env.wsl_ok {
+            None
+        } else {
+            Some(platform_install_hint("e2fs"))
+        },
+    });
+
+    sink.set_percent(
+        "done",
+        if critical_ok {
+            "环境编译自检全部通过，本机可直接一键编译固件"
+        } else {
+            "环境编译自检发现缺失项，请按提示安装后重试"
+        },
+        100.0,
+    );
+
+    BuildEnvSelfCheck {
+        platform,
+        can_build_firmware: critical_ok,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        items,
     }
 }
 
@@ -1206,7 +1473,7 @@ echo "WSL_INJECT_OK"
     } else {
         format!(
             r#"set -e
-export PATH="$PATH:/usr/sbin:/sbin"
+export PATH="$PATH:/usr/sbin:/sbin:/opt/homebrew/opt/e2fsprogs/sbin:/usr/local/opt/e2fsprogs/sbin"
 SO='{so_rel}'
 IMG='{out_rel}'
 TMP_SO="/tmp/astra_boot_$$.so"
