@@ -124,7 +124,8 @@ jobs:
   build-macos:
     name: Build macOS Universal (.app.zip)
     needs: meta
-    runs-on: macos-latest
+    runs-on: macos-15-intel
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -276,6 +277,7 @@ jobs:
   publish-release:
     name: Bundle SHA256SUMS & Publish Release
     needs: [meta, build-windows, build-macos, build-linux]
+    if: always() && needs.build-windows.result == 'success' && needs.build-linux.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform builds
