@@ -219,3 +219,15 @@ ZV-1M2 appFw 的闪光相关 PID（从 PID 名称表解析）：
    - 测试切换 `无镜头释放快门` / `防闪烁拍摄` 确认可进入且写日志出现 `G5_MENU_RWL_WR` / `G5_MENU_AF_WR`；
    - 测试切换 `LIRO Creative Look`（关->四代 PP/开->硬件 LIRO）与 `Hi+ Burst (11fps)`，确认日志出现 `G4_MENU_COKEE_WR` 且重启后配置仍保持生效；
    - 拔掉 SD 卡（安全模式）确认可正常安全启动。
+
+## 12. Tab[0] Cokee 12 项原生融合现状（含全屏触控 `0x0073` 与触摸校准 `0x01d4`）
+
+在 `g4host_bridge_menu.h`（`G4MENU_COKEE_DONOR_COUNT = 9`）中，`Tab[0]` Cokee 单页已扩展至 **12 项**原生融合（保留单页 `g0` 结构避免冗余 My Menu 默认页），覆盖 9 个零冲突供体与 3 个原生/克隆项：
+
+1. **Tab[0] 12 项页面布局**：
+   - **第 1 页（7 项）**：`0x0164` ISO AUTO 最小快门 → `0x0116` LIRO 创意外观 → `0x0069` SD 滤镜包（donor 4） → `0x0201` 滤镜风格（donor 5） → `0x004a` YAP 胶片颗粒（donor 0） → `0x0123` Hi+ 11fps → `0x0073` 全屏触控（donor 7）
+   - **第 2 页（5 项）**：`0x01d4` 触摸校准（donor 8） → `0x0072` UI 60Hz 与触控（donor 6） → `0x0083` 屏幕实时校色（donor 1） → `0x00e4` 屏幕色温微调（donor 2） → `0x0084` 一键恢复默认（donor 3）
+2. **新增触控供体明细**：
+   - **donor 6 (`0x0072`, `fp=0x038e2b58`, `cid=0x01c0..0x01c1`, `sid=0x045e`)**：`UI 60Hz 与触控`（持久化 `ui60_touch_opt`，重启生效）。
+   - **donor 7 (`0x0073`, `fp=0x038f7b9c`, `cid=0x01c2..0x01c3`, `sid=0x045f`)**：`全屏触控`（实时切换 `touch_fullscreen`，联动 `SetResourceTpMode(0/1)` 与底层 `touch_rect_tbl` 死区表）。
+   - **donor 8 (`0x01d4`, `fp=0x0389f404`, `cid=0x07af..0x07b0`, `sid=0x0566`)**：`触摸校准`（子项 `0x02ff0300`=`取消`、`0x02ff0301`=`开始校准`，说明 `0x02ff0028`=`横屏点齐四角，顺序不限`；主标题 `0x02ff0018` 通过 `g4menu_cokee_ops.get_tp_cal_title` 动态返回 `待校准 / 请补点 / 1/4 / 2/4 / 缺左上 / 缺右上 / 缺左下 / 缺右下 / 已校准 / 临时 / 未完成`，结果原子保存至 `/setting/astra/dg2tp.bin`，未校准默认严格为 `(0,0,0,0)` 恒等映射，「一键恢复默认」同步清除）。
