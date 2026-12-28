@@ -28,6 +28,8 @@
 >    - **自定义 User LUT / 流式样式**：除内置 SD 卡 `ZPLOOK01`/`ZVLOOK01` 槽位覆写外，完整训练/生成链路可配合 [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) 或 [hgong0505-cpu/zve-10](https://github.com/hgong0505-cpu/zve-10) 的 `.zplook` 研究参考。
 > 4. **刷机前置备份**：执行任何真机写操作前，必须完整备份原厂 `nflasha15.bin`（`/usr`）与 `nflasha5.bin`（`WBI1`），并严格遵守 `0x2C000` 扇区保护规程。
 
+**[Astra 快速刷机工具使用手册](docs/astra-flasher-guide.md)**：在仓库根目录运行 `python -IB tools/flasher/app.py`（Python 3.10+）。默认离线，可体检本地 BIN / ZIP、比较差量并预演，不会连接相机。
+
 ---
 
 ## 真机实拍展示（拍照 / 录像 UI & 触控交互演示）
@@ -142,6 +144,7 @@ ZVE10-AppFw/
 │   ├── diag/                 # 真机 boot.log 自动诊断与离线 ARM/Thumb-2 探针（re_probe.py）
 │   ├── qemu/                 # QEMU (-M zve10) initramfs 打包、软光栅与 Web 触控控制台
 │   ├── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保护差量刷写与救砖工具
+│   ├── flasher/              # Astra 快速刷机工具：本机网页、镜像体检、预演、备份与恢复
 │   └── cam_agent/            # 相机端 LD_PRELOAD agent（TCP 7777 命令通道）：源码/预编译/客户端/文档
 ├── tests/                    # Python 回归、配置键冒烟检查与构建/刷写单测套件
 ├── manifests/                # prod_image_manifest.json、rename_plan.json 等确定性清单

@@ -19,6 +19,7 @@ firmware/*
 # Build outputs & intermediate artifacts
 build_out/*
 !build_out/.gitkeep
+release_builds/
 
 # Proprietary binaries, archives, images & logs
 *.bin

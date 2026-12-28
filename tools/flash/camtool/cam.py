@@ -332,10 +332,11 @@ def cmd_parts(probe=False):
         print(f'{dev:12s} {len(d):>12d} {len(d)/1048576:>8.1f}  {d[:8].hex()}')
 
 
-def cmd_backup(devs, all_=False):
-    os.makedirs(BACKUP_DIR, exist_ok=True)
+def cmd_backup(devs, all_=False, *, output_dir=None):
+    directory = BACKUP_DIR if output_dir is None else output_dir
+    os.makedirs(directory, exist_ok=True)
     targets = list(PARTS) if all_ else (devs or ['nflasha4', 'nflasha6', 'nflasha7', 'nflasha15'])
-    print(f'备份 {len(targets)} 个分区 -> {BACKUP_DIR}')
+    print(f'备份 {len(targets)} 个分区 -> {directory}')
     for dev in targets:
         if dev not in PARTS:
             print(f'  ? {dev} 不在已知分区表，跳过')
@@ -345,7 +346,7 @@ def cmd_backup(devs, all_=False):
         if resp != 1 or not d:
             print(f'  X {dev}: resp={resp}')
             continue
-        out = os.path.join(BACKUP_DIR, f'{dev}.bin')
+        out = os.path.join(directory, f'{dev}.bin')
         open(out, 'wb').write(d)
         print(f'  OK {dev:12s} {len(d):>11d}B {human(len(d)):>9s} '
               f'{time.time()-t0:5.1f}s  md5={md5(d)}')

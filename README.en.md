@@ -28,6 +28,8 @@
 >    - **Custom User LUTs**: Can be generated as `.zplook` packages or paired with external LUT training/generation workflows via [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware).
 > 4. **Mandatory Pre-Flash Backup**: Always dump full factory backups of `nflasha15.bin` (`/usr`) and `nflasha5.bin` (`WBI1`) before any write operation, and obey the `0x2C000` lockout rules.
 
+**[Astra Flasher guide (Chinese)](docs/astra-flasher-guide.md)**: Run `python -IB tools/flasher/app.py` from the repository root with Python 3.10+. The local UI starts offline for BIN/ZIP audits, comparisons and dry runs without connecting to a camera.
+
 ---
 
 ## Real-Hardware Showcase (Still / Movie UI & Touch Demo)
@@ -136,7 +138,8 @@ ZVE10-AppFw/
 │   ├── build/                # Input preparation, same-hash ELF renaming, patches, `cn_wIcon.ttf` synthesis, theme overlay & ext2 verify
 │   ├── diag/                 # Boot log analyzer (`analyze_boot_log.py`) & ARM/Thumb-2 offline RE probe (`re_probe.py`)
 │   ├── qemu/                 # QEMU (-M zve10) initramfs builder, soft-rasterizer, and Web touch console
-│   └── flash/                # camtool (Jiritsu/MSC), toolkit_fastboot, WBI1-safe differential flasher & recovery
+│   ├── flash/                # camtool (Jiritsu/MSC), toolkit_fastboot, WBI1-safe differential flasher & recovery
+│   └── flasher/              # Astra Flasher: local UI for image checks, dry runs, backup and recovery
 ├── tests/                    # Python regression, config smoke & build/flash unit tests
 ├── manifests/                # Deterministic build manifests (prod_image_manifest.json, rename_plan.json, etc.)
 ├── docs/                     # Architecture diagrams, engineering axioms, extraction, QEMU & flashing guides
