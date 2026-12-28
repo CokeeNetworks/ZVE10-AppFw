@@ -45,11 +45,37 @@ typedef struct {
     char     names[G4LIRO_PACK_MAX_LOOKS][40];
 } g4liro_pack_group_t;
 
+typedef struct {
+    int (*is_mounted)(uint8_t drv);
+    int (*find_first)(const char *pattern, uint32_t attr, void *dstat);
+    int (*find_next)(void *dstat);
+    int (*f_open)(const char *path, uint32_t *out_fd, uint32_t mode);
+    int (*f_read)(uint32_t fd, void *buf, uint32_t len);
+    int (*f_close)(uint32_t fd);
+} g4liro_pf2_ops_t;
+
 static g4liro_pack_group_t g_g4liro_pack_grps[G4LIRO_PACK_MAX_GROUPS];
 static volatile uint32_t   g_g4liro_pack_grp_cnt   = 0u;
 static volatile uint32_t   g_g4liro_pack_cur_grp   = 0u;
 static volatile uint32_t   g_g4liro_pack_cur_look  = 0u;
 static char                g_g4liro_slot_display_names[G4LIRO_PRESET_COUNT][40];
+static g4liro_pf2_ops_t    g_g4liro_pf2_ops        = {0};
+
+static inline void g4liro_set_pf2_ops(const g4liro_pf2_ops_t *ops)
+{
+    if (ops) {
+        g_g4liro_pf2_ops = *ops;
+    } else {
+        memset(&g_g4liro_pf2_ops, 0, sizeof(g_g4liro_pf2_ops));
+    }
+}
+
+static inline int g4liro_path_is_pf2(const char *path)
+{
+    return (path != NULL &&
+            (path[0] == 'A' || path[0] == 'a') &&
+            path[1] == ':' && path[2] == '/');
+}
 
 static inline int g4liro_pack_has_ext_ci(const char *name)
 {
@@ -62,7 +88,9 @@ static inline int g4liro_pack_has_ext_ci(const char *name)
     }
     return (g4liro_str_eq_ci(dot, ".zplook") ||
             g4liro_str_eq_ci(dot, ".zvlook") ||
-            g4liro_str_eq_ci(dot, ".bin"));
+            g4liro_str_eq_ci(dot, ".bin") ||
+            g4liro_str_eq_ci(dot, ".zpl") ||
+            g4liro_str_eq_ci(dot, ".zvl"));
 }
 
 static inline void g4liro_pack_copy_label(char dst[40], const char *src, size_t max_src)
@@ -300,6 +328,57 @@ static inline int g4liro_decode_zvlook_entry(
     return 0;
 }
 
+static inline int g4liro_pf2_read_exact(uint32_t pfd, void *dst, size_t len)
+{
+    uint8_t *out = (uint8_t *)dst;
+    size_t done = 0u;
+    while (done < len) {
+        uint32_t chunk = (uint32_t)(len - done);
+        if (chunk > 4096u) chunk = 4096u;
+        int n = g_g4liro_pf2_ops.f_read(pfd, out + done, chunk);
+        if (n <= 0) {
+            return -EIO;
+        }
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static inline int g4liro_pf2_skip_exact(uint32_t pfd, size_t skip_bytes)
+{
+    uint8_t scratch[512];
+    size_t left = skip_bytes;
+    while (left > 0u) {
+        uint32_t chunk = (left > sizeof(scratch)) ? (uint32_t)sizeof(scratch) : (uint32_t)left;
+        int n = g_g4liro_pf2_ops.f_read(pfd, scratch, chunk);
+        if (n <= 0) {
+            return -EIO;
+        }
+        left -= (size_t)n;
+    }
+    return 0;
+}
+
+static inline int g4liro_pf2_read_at(const char *path, size_t off, void *dst, size_t len)
+{
+    if (!g_g4liro_pf2_ops.f_open || !g_g4liro_pf2_ops.f_read || !g_g4liro_pf2_ops.f_close) {
+        return -ENOSYS;
+    }
+    uint32_t pfd = 0u;
+    if (g_g4liro_pf2_ops.f_open(path, &pfd, 0x1u) != 0) {
+        return -ENOENT;
+    }
+    int rc = 0;
+    if (off > 0u) {
+        rc = g4liro_pf2_skip_exact(pfd, off);
+    }
+    if (rc == 0 && len > 0u) {
+        rc = g4liro_pf2_read_exact(pfd, dst, len);
+    }
+    (void)g_g4liro_pf2_ops.f_close(pfd);
+    return rc;
+}
+
 static inline int g4liro_pack_read_entry_locked(
     const g4liro_pack_group_t *g, uint32_t local_idx,
     g4liro_preset_t *dst, char out_ident[32], char out_name[64])
@@ -321,41 +400,49 @@ static inline int g4liro_pack_read_entry_locked(
     if (g->stride == 0u || g->stride > G4LIRO_PACK_MAX_ENTRY_BYTES) {
         return -EINVAL;
     }
-    int sd_tok = 0;
-#ifdef G4HOST_ASTRA_CONFIG_H
-    if (strncmp(g->path, G4ASTRA_SD_MNT_DIR "/", sizeof(G4ASTRA_SD_MNT_DIR)) == 0 ||
-        strncmp(g->path, "/mnt/sd/", 8u) == 0) {
-        sd_tok = g4astra_sd_mount_ro_acquire("liro_pack");
-    }
-#endif
-    int fd = open(g->path, O_RDONLY);
-    if (fd < 0) {
-        int err = -errno;
-#ifdef G4HOST_ASTRA_CONFIG_H
-        g4astra_sd_mount_ro_release(sd_tok, "liro_pack");
-#else
-        (void)sd_tok;
-#endif
-        return err;
-    }
     uint8_t ebuf[G4LIRO_PACK_MAX_ENTRY_BYTES];
-    off_t off = (off_t)(g->hdr_size + (g->entry_base + local_idx) * g->stride);
-    size_t done = 0u;
-    while (done < (size_t)g->stride) {
-        ssize_t n = pread(fd, ebuf + done, (size_t)g->stride - done, off + (off_t)done);
-        if (n <= 0) {
-            close(fd);
+    size_t off_sz = (size_t)(g->hdr_size + (g->entry_base + local_idx) * g->stride);
+    if (g4liro_path_is_pf2(g->path)) {
+        int prc = g4liro_pf2_read_at(g->path, off_sz, ebuf, (size_t)g->stride);
+        if (prc != 0) {
+            return prc;
+        }
+    } else {
+        int sd_tok = 0;
+#ifdef G4HOST_ASTRA_CONFIG_H
+        if (strncmp(g->path, G4ASTRA_SD_MNT_DIR "/", sizeof(G4ASTRA_SD_MNT_DIR)) == 0 ||
+            strncmp(g->path, "/mnt/sd/", 8u) == 0) {
+            sd_tok = g4astra_sd_mount_ro_acquire("liro_pack");
+        }
+#endif
+        int fd = open(g->path, O_RDONLY);
+        if (fd < 0) {
+            int err = -errno;
 #ifdef G4HOST_ASTRA_CONFIG_H
             g4astra_sd_mount_ro_release(sd_tok, "liro_pack");
+#else
+            (void)sd_tok;
 #endif
-            return -EIO;
+            return err;
         }
-        done += (size_t)n;
-    }
-    close(fd);
+        off_t off = (off_t)off_sz;
+        size_t done = 0u;
+        while (done < (size_t)g->stride) {
+            ssize_t n = pread(fd, ebuf + done, (size_t)g->stride - done, off + (off_t)done);
+            if (n <= 0) {
+                close(fd);
 #ifdef G4HOST_ASTRA_CONFIG_H
-    g4astra_sd_mount_ro_release(sd_tok, "liro_pack");
+                g4astra_sd_mount_ro_release(sd_tok, "liro_pack");
 #endif
+                return -EIO;
+            }
+            done += (size_t)n;
+        }
+        close(fd);
+#ifdef G4HOST_ASTRA_CONFIG_H
+        g4astra_sd_mount_ro_release(sd_tok, "liro_pack");
+#endif
+    }
 
     if (g->fmt == G4LIRO_PACK_FMT_ZPLOOK) {
         return g4liro_decode_zplook_entry(ebuf, g->ver, g->stride, dst, out_ident, out_name);
@@ -471,6 +558,245 @@ static inline int g4liro_pack_basename_seen_locked(const char seen[][64], uint32
     return 0;
 }
 
+static inline int g4liro_pack_add_pf2_file_locked(const char *pf2_path, const char *base_name)
+{
+    uint32_t gcnt = __atomic_load_n(&g_g4liro_pack_grp_cnt, __ATOMIC_ACQUIRE);
+    if (gcnt >= G4LIRO_PACK_MAX_GROUPS) {
+        return 0;
+    }
+    if (!g_g4liro_pf2_ops.f_open || !g_g4liro_pf2_ops.f_read || !g_g4liro_pf2_ops.f_close) {
+        return 0;
+    }
+    uint32_t pfd = 0u;
+    if (g_g4liro_pf2_ops.f_open(pf2_path, &pfd, 0x1u) != 0) {
+        return 0;
+    }
+    uint8_t hdr[24];
+    int hn = g_g4liro_pf2_ops.f_read(pfd, hdr, sizeof(hdr));
+    if (hn < 20) {
+        (void)g_g4liro_pf2_ops.f_close(pfd);
+        return 0;
+    }
+
+    uint8_t  fmt = 0u;
+    uint32_t ver = 0u, count = 0u, stride = 0u, hdr_sz = 0u;
+    if (memcmp(hdr, "ZPLOOK01", 8) == 0 && hn == 24) {
+        ver    = g4liro_rd32(hdr + 8u);
+        count  = g4liro_rd32(hdr + 12u);
+        stride = g4liro_rd32(hdr + 16u);
+        hdr_sz = G4LIRO_ZPLOOK_HDR_SIZE;
+        if ((ver == 1u && (stride == G4LIRO_ZPLOOK_ENTRY_V1 || stride == G4LIRO_ZPLOOK_ENTRY_V1_CRC)) ||
+            (ver == 2u && stride == G4LIRO_ZPLOOK_ENTRY_V2)) {
+            fmt = G4LIRO_PACK_FMT_ZPLOOK;
+        }
+    } else if (memcmp(hdr, "ZVLOOK01", 8) == 0) {
+        ver    = g4liro_rd32(hdr + 8u);
+        count  = g4liro_rd32(hdr + 12u);
+        stride = g4liro_rd32(hdr + 16u);
+        hdr_sz = G4LIRO_ZVLOOK_HDR_SIZE;
+        if ((ver == 1u && stride == G4LIRO_ZVLOOK_ENTRY_V1) ||
+            (ver == 2u && stride == G4LIRO_ZVLOOK_ENTRY_V2)) {
+            fmt = G4LIRO_PACK_FMT_ZVLOOK;
+        }
+    }
+    uint64_t expected_sz = (uint64_t)hdr_sz + (uint64_t)count * (uint64_t)stride + 4u;
+    if (fmt == 0u || count == 0u || stride < 96u || expected_sz > G4LIRO_PACK_MAX_FILE_BYTES) {
+        (void)g_g4liro_pf2_ops.f_close(pfd);
+        return 0;
+    }
+
+    /* 顺序单遍读取：若 hdr_sz==20 而初次读入 24B，先将多读出的 4B 拼入第 0 条 meta */
+    uint32_t max_store = (G4LIRO_PACK_MAX_GROUPS - gcnt) * G4LIRO_PACK_MAX_LOOKS;
+    uint32_t total_pages = (count + G4LIRO_PACK_MAX_LOOKS - 1u) / G4LIRO_PACK_MAX_LOOKS;
+    uint32_t base_gcnt = gcnt;
+    uint32_t pages_to_add = total_pages;
+    if (pages_to_add > (G4LIRO_PACK_MAX_GROUPS - base_gcnt)) {
+        pages_to_add = G4LIRO_PACK_MAX_GROUPS - base_gcnt;
+    }
+    for (uint32_t p = 0u; p < pages_to_add; p++) {
+        uint32_t base_idx = p * G4LIRO_PACK_MAX_LOOKS;
+        uint32_t page_cnt = count - base_idx;
+        if (page_cnt > G4LIRO_PACK_MAX_LOOKS) page_cnt = G4LIRO_PACK_MAX_LOOKS;
+        g4liro_pack_group_t *g = &g_g4liro_pack_grps[base_gcnt + p];
+        memset(g, 0, sizeof(*g));
+        g->fmt = fmt;
+        g->ver = ver;
+        g->stride = stride;
+        g->hdr_size = hdr_sz;
+        g->entry_base = base_idx;
+        g->look_cnt = page_cnt;
+        (void)snprintf(g->path, sizeof(g->path), "%s", pf2_path);
+        g4liro_pack_make_title(base_name, p + 1u, total_pages, g->title);
+    }
+
+    uint32_t carry = (uint32_t)hn - hdr_sz; /* 0 (ZPLOOK) 或 4 (ZVLOOK) */
+    int io_ok = 1;
+    for (uint32_t idx = 0u; idx < count; idx++) {
+        uint8_t meta[96];
+        size_t have = 0u;
+        if (idx == 0u && carry > 0u) {
+            memcpy(meta, hdr + hdr_sz, carry);
+            have = carry;
+        }
+        if (g4liro_pf2_read_exact(pfd, meta + have, sizeof(meta) - have) != 0) {
+            io_ok = 0;
+            break;
+        }
+        if (idx < max_store) {
+            uint32_t p = idx / G4LIRO_PACK_MAX_LOOKS;
+            uint32_t k = idx % G4LIRO_PACK_MAX_LOOKS;
+            g4liro_pack_group_t *g = &g_g4liro_pack_grps[base_gcnt + p];
+            const char *ident = (const char *)meta;
+            const char *name  = (const char *)(meta + 32u);
+            if (name[0] != '\0') {
+                g4liro_pack_copy_label(g->names[k], name, 63u);
+            } else if (ident[0] != '\0') {
+                g4liro_pack_copy_label(g->names[k], ident, 31u);
+            } else {
+                (void)snprintf(g->names[k], sizeof(g->names[k]), "Look %u", (unsigned)(idx + 1u));
+            }
+        }
+        if (g4liro_pf2_skip_exact(pfd, (size_t)(stride - 96u)) != 0) {
+            io_ok = 0;
+            break;
+        }
+    }
+    if (io_ok) {
+        uint8_t tail[5];
+        if (g4liro_pf2_read_exact(pfd, tail, 4u) != 0) {
+            io_ok = 0;
+        } else {
+            /* 严格核对文件精确结束（不允许尾部多余字节） */
+            int extra = g_g4liro_pf2_ops.f_read(pfd, tail + 4u, 1u);
+            if (extra > 0) {
+                io_ok = 0;
+            }
+        }
+    }
+    (void)g_g4liro_pf2_ops.f_close(pfd);
+    if (!io_ok) {
+        return 0;
+    }
+    __atomic_store_n(&g_g4liro_pack_grp_cnt, base_gcnt + pages_to_add, __ATOMIC_RELEASE);
+    logf_("DG7_PACK groups=%u looks=%u fmt=%u ver=%u path=%s",
+          (unsigned)pages_to_add, (unsigned)count, (unsigned)fmt, (unsigned)ver, pf2_path);
+    return (int)pages_to_add;
+}
+
+static const char *const k_g4liro_scan_dirs[12] = {
+    "ASTRA/luts", "ASTRA/looks", "ZVC",
+    "ZVP", "PRIVATE/SONY/PRO/LUT", "ASTRA",
+    "LUT", "LUTS", "LOOKS", "ZVP/LUT", "ZVP/LUTS", ""
+};
+
+/* DG7-LUT: 通过四代 PrFILE2 (A:/) 直接枚举 12 个标准目录并加载滤镜包，兼容 exFAT SDXC 与零挂载竞争 */
+static inline int g4liro_scan_pf2_packs(void)
+{
+    if (!g_g4liro_pf2_ops.is_mounted || !g_g4liro_pf2_ops.find_first ||
+        !g_g4liro_pf2_ops.find_next || !g_g4liro_pf2_ops.f_open ||
+        !g_g4liro_pf2_ops.f_read || !g_g4liro_pf2_ops.f_close) {
+        return -ENOSYS;
+    }
+    if (!g_g4liro_pf2_ops.is_mounted((uint8_t)'A')) {
+        return -EAGAIN;
+    }
+    pthread_mutex_lock(&g_g4liro_ctx.mu);
+    __atomic_store_n(&g_g4liro_pack_grp_cnt, 0u, __ATOMIC_RELEASE);
+    g4liro_packs_init_builtin_locked();
+
+    char seen[G4LIRO_PACK_MAX_DIR_FILES][64];
+    uint32_t seen_cnt = 0u;
+    int sd_added = 0;
+    uint8_t dstat[0x828];
+
+    for (uint32_t di = 0u; di < 12u; di++) {
+        const char *dir_rel = k_g4liro_scan_dirs[di];
+        char pat[128];
+        if (dir_rel[0] != '\0') {
+            (void)snprintf(pat, sizeof(pat), "A:/%s/*.*", dir_rel);
+        } else {
+            (void)snprintf(pat, sizeof(pat), "A:/*.*");
+        }
+        memset(dstat, 0, sizeof(dstat));
+        int frc = g_g4liro_pf2_ops.find_first(pat, 0x80u, dstat);
+        if (frc != 0 && dir_rel[0] != '\0') {
+            (void)snprintf(pat, sizeof(pat), "A:/%s/*.ZPL*", dir_rel);
+            memset(dstat, 0, sizeof(dstat));
+            frc = g_g4liro_pf2_ops.find_first(pat, 0x80u, dstat);
+        }
+        if (frc != 0) {
+            continue;
+        }
+
+        char fnames[G4LIRO_PACK_MAX_DIR_FILES][64];
+        uint32_t fcnt = 0u;
+        for (uint32_t guard = 0u; guard < 512u && fcnt < G4LIRO_PACK_MAX_DIR_FILES; guard++) {
+            const char *nm = NULL;
+            memcpy(&nm, dstat, sizeof(nm));
+            uint8_t attr = dstat[0x26u];
+            if (nm != NULL && nm[0] != '\0' && (attr & 0x18u) == 0u &&
+                g4liro_pack_has_ext_ci(nm) &&
+                !g4liro_pack_basename_seen_locked(seen, seen_cnt, nm)) {
+                (void)snprintf(fnames[fcnt], sizeof(fnames[fcnt]), "%s", nm);
+                fcnt++;
+            }
+            if (g_g4liro_pf2_ops.find_next(dstat) != 0) {
+                break;
+            }
+        }
+
+        for (uint32_t i = 1u; i < fcnt; i++) {
+            char tmp[64];
+            memcpy(tmp, fnames[i], sizeof(tmp));
+            int j = (int)i - 1;
+            while (j >= 0 && strcmp(fnames[j], tmp) > 0) {
+                memcpy(fnames[j + 1], fnames[j], sizeof(tmp));
+                j--;
+            }
+            memcpy(fnames[j + 1], tmp, sizeof(tmp));
+        }
+
+        uint32_t dir_groups = 0u;
+        for (uint32_t i = 0u; i < fcnt; i++) {
+            char fpath[256];
+            int nw = (dir_rel[0] != '\0')
+                ? snprintf(fpath, sizeof(fpath), "A:/%s/%s", dir_rel, fnames[i])
+                : snprintf(fpath, sizeof(fpath), "A:/%s", fnames[i]);
+            if (nw >= (int)sizeof(fpath)) {
+                continue;
+            }
+            int added = g4liro_pack_add_pf2_file_locked(fpath, fnames[i]);
+            if (added > 0) {
+                sd_added += added;
+                dir_groups += (uint32_t)added;
+                if (seen_cnt < G4LIRO_PACK_MAX_DIR_FILES) {
+                    (void)snprintf(seen[seen_cnt], sizeof(seen[seen_cnt]), "%s", fnames[i]);
+                    seen_cnt++;
+                }
+            }
+            if (__atomic_load_n(&g_g4liro_pack_grp_cnt, __ATOMIC_ACQUIRE) >= G4LIRO_PACK_MAX_GROUPS) {
+                break;
+            }
+        }
+        if (dir_groups > 0u) {
+            logf_("DG7_SCAN dir=%s groups=%u", dir_rel[0] ? dir_rel : "/", (unsigned)dir_groups);
+        }
+        if (__atomic_load_n(&g_g4liro_pack_grp_cnt, __ATOMIC_ACQUIRE) >= G4LIRO_PACK_MAX_GROUPS) {
+            break;
+        }
+    }
+
+    uint32_t gcnt = __atomic_load_n(&g_g4liro_pack_grp_cnt, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_g4liro_pack_cur_grp, __ATOMIC_ACQUIRE) >= gcnt) {
+        __atomic_store_n(&g_g4liro_pack_cur_grp, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4liro_pack_cur_look, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4liro_custom_active, 0, __ATOMIC_RELEASE);
+    }
+    logf_("G4LIRO_PACKS: PF2 scanned %u groups (sd=%d) from A:/", gcnt, sd_added);
+    pthread_mutex_unlock(&g_g4liro_ctx.mu);
+    return (int)gcnt;
+}
+
 static inline int g4liro_scan_sd_packs(const char *sd_root)
 {
     if (!sd_root || !*sd_root) {
@@ -480,14 +806,16 @@ static inline int g4liro_scan_sd_packs(const char *sd_root)
     __atomic_store_n(&g_g4liro_pack_grp_cnt, 0u, __ATOMIC_RELEASE);
     g4liro_packs_init_builtin_locked();
 
-    static const char *const k_dirs[3] = { "ASTRA/luts", "ASTRA/looks", "ZVC" };
     char seen[G4LIRO_PACK_MAX_DIR_FILES][64];
     uint32_t seen_cnt = 0u;
     int sd_added = 0;
 
-    for (uint32_t di = 0u; di < 3u; di++) {
+    for (uint32_t di = 0u; di < 12u; di++) {
         char dpath[256];
-        if (snprintf(dpath, sizeof(dpath), "%s/%s", sd_root, k_dirs[di]) >= (int)sizeof(dpath)) {
+        int nw = (k_g4liro_scan_dirs[di][0] != '\0')
+            ? snprintf(dpath, sizeof(dpath), "%s/%s", sd_root, k_g4liro_scan_dirs[di])
+            : snprintf(dpath, sizeof(dpath), "%s", sd_root);
+        if (nw >= (int)sizeof(dpath)) {
             continue;
         }
         DIR *dir = opendir(dpath);

@@ -682,6 +682,84 @@ static inline int g5_sanitize_pid_4122_refocus_inplace(uint8_t *buf, uint32_t sz
     return changed;
 }
 
+/* DG6_REC_VOL: 录像开始/结束提示音 (ADF 0x0058003f subsys=0x2004 cmd=0x0204, 12B, slot=5/6)
+ * 当原生下发 raw_vol==0 且未静音/未落盘用户静音音量 (BKID 0x02cf12c4) 时，回退音量至 3。 */
+static inline int g5_audio_rec_vol_should_fallback(
+    const uint8_t *req, uint32_t req_len,
+    uint32_t audio_sig, uint32_t silent_mode, int vol_key_persisted,
+    uint8_t *out_slot, uint8_t *out_raw_vol)
+{
+    if (out_slot) *out_slot = 0u;
+    if (out_raw_vol) *out_raw_vol = 0u;
+    if (req == NULL || req_len < 12u) {
+        return 0;
+    }
+    if (g5_ipc_u16le(&req[0]) != 0x2004u || g5_ipc_u16le(&req[2]) != 0x0204u) {
+        return 0;
+    }
+    if (req[4] != 0x0cu || req[5] != 0x00u) {
+        return 0;
+    }
+    uint8_t slot = req[9];
+    if (slot != 5u && slot != 6u) {
+        return 0;
+    }
+    uint8_t raw_vol = req[8];
+    if (out_slot) *out_slot = slot;
+    if (out_raw_vol) *out_raw_vol = raw_vol;
+    if (raw_vol != 0u) {
+        return 0;
+    }
+    if (audio_sig > 1u || silent_mode > 1u || vol_key_persisted != 0) {
+        return 0;
+    }
+    return 1;
+}
+
+/* DG6_REC_PLAY: 解析原生录像提示音播放请求 (subsys=0x2004 cmd=0x0203, 16B, slot=5/6) */
+static inline int g5_audio_rec_play_parse(
+    const uint8_t *req, uint32_t req_len, uint8_t *out_slot, uint8_t *out_op)
+{
+    if (out_slot) *out_slot = 0u;
+    if (out_op) *out_op = 0u;
+    if (req == NULL || req_len < 16u) {
+        return 0;
+    }
+    if (g5_ipc_u16le(&req[0]) != 0x2004u || g5_ipc_u16le(&req[2]) != 0x0203u) {
+        return 0;
+    }
+    if (req[4] != 0x10u || req[5] != 0x00u) {
+        return 0;
+    }
+    uint8_t slot = req[10];
+    if (slot != 5u && slot != 6u) {
+        return 0;
+    }
+    if (out_slot) *out_slot = slot;
+    if (out_op) *out_op = req[8];
+    return 1;
+}
+
+/* DG6_REC: 录像开始(slot=5)/结束(slot=6) 提示音兜底门控判定 (返回 1 允许补发, 0 跳过) */
+static inline int g5_audio_rec_beep_gate(
+    uint32_t app_mode, uint32_t audio_sig, uint32_t silent_mode, uint32_t volume,
+    int vol_key_persisted, int sig_key_persisted, uint8_t sig_key_val)
+{
+    if ((app_mode & ~1u) != 2u) {
+        return 0;
+    }
+    if (audio_sig > 1u || silent_mode != 1u || volume > 5u) {
+        return 0;
+    }
+    if (volume == 5u && vol_key_persisted != 0) {
+        return 0;
+    }
+    if (sig_key_persisted != 0 && (sig_key_val == 0u || sig_key_val > 4u)) {
+        return 0;
+    }
+    return 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

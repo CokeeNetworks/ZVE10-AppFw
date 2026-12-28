@@ -416,6 +416,10 @@ static g4media_dev_cache_entry_t         g4media_dev_cache[G4MEDIA_DEV_CACHE_CAP
 static pthread_mutex_t                   g4media_cache_lock               = PTHREAD_MUTEX_INITIALIZER;
 typedef void (*g4media_unmount_cb_t)(uint8_t drv_letter);
 static g4media_unmount_cb_t              g4media_on_unmount_cb            = NULL;
+typedef void (*g4media_pre_mount_mmca_cb_t)(const char *why);
+static g4media_pre_mount_mmca_cb_t       g4media_pre_mount_mmca_cb        = NULL;
+typedef void (*g4media_movie_rec_evt_cb_t)(uint32_t evt_id, uint32_t err_code);
+static g4media_movie_rec_evt_cb_t        g4media_movie_rec_evt_cb         = NULL;
 static volatile int                      g4media_enter_rec_synth_on_err   = 0;
 static volatile int                      g4media_allow_in_camera_format   = 1;
 
@@ -2286,7 +2290,15 @@ static int g4media_wrap_mpr_set_issue_event(uint32_t evt_id, const void *param, 
     } else if (g4media_cfys_take_log_slot(0)) {
         logf_("G4_MEDIA_MPR: SetIssueEvent(evt=0x%x, param=%p, size=0x%x)", evt_id, param, size);
     }
-    return g4media_orig_mpr_set_issue_event ? g4media_orig_mpr_set_issue_event(evt_id, param, size) : -1;
+    int rc = g4media_orig_mpr_set_issue_event ? g4media_orig_mpr_set_issue_event(evt_id, param, size) : -1;
+    if (rc == 0 && (evt_id == 0x1006u || evt_id == 0x1007u) &&
+        param != NULL && (((uintptr_t)param & 3u) == 0u) &&
+        size == ((evt_id == 0x1006u) ? 0x30u : 0x20u) &&
+        g4media_rd32((const uint8_t *)param) == evt_id &&
+        g4media_movie_rec_evt_cb != NULL) {
+        g4media_movie_rec_evt_cb(evt_id, g4media_rd32((const uint8_t *)param + 8u));
+    }
+    return rc;
 }
 
 /* g4media_video_bitrate_kbps .. g4media_sanitize_movie_remain_in 已拆分至 g4host_bridge_avbbc.h (A5) */

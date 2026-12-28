@@ -1323,6 +1323,11 @@ static int               g_af_beep_req_pend       = 0;
 static int               g_af_beep_req_act        = 0;
 static uint32_t          g_af_beep_req_vol        = 3u;
 static int               g_af_beep_req_reinit     = 0;
+static uint32_t          g_rec_beep_req_slot      = 0u;
+static uint32_t          g_rec_beep_req_age       = 0u;
+
+static volatile uint32_t g_g5_rec_beep_active     = 0u;
+static volatile uint64_t g_g5_rec_beep_pending    = 0ULL; /* (arm_ms << 1) | state(1=Start/slot5, 0=Stop/slot6) */
 
 static void *g5_af_beep_worker_thread(void *unused)
 {
@@ -1331,49 +1336,153 @@ static void *g5_af_beep_worker_thread(void *unused)
     __atomic_store_n(&g_af_beep_worker_tid_ok, 1u, __ATOMIC_RELEASE);
     for (;;) {
         pthread_mutex_lock(&g_af_beep_mu);
-        while (!g_af_beep_req_pend) {
+        while (!g_af_beep_req_pend && g_rec_beep_req_slot == 0u) {
             pthread_cond_wait(&g_af_beep_cv, &g_af_beep_mu);
         }
+        int do_af           = g_af_beep_req_pend;
         int act             = g_af_beep_req_act;
         uint32_t volume     = g_af_beep_req_vol;
         int wake_vol_reinit = g_af_beep_req_reinit;
+        uint32_t rec_slot   = g_rec_beep_req_slot;
+        uint32_t rec_age    = g_rec_beep_req_age;
         g_af_beep_req_pend   = 0;
         g_af_beep_req_act    = 0;
         g_af_beep_req_reinit = 0;
+        g_rec_beep_req_slot  = 0u;
+        g_rec_beep_req_age   = 0u;
         pthread_mutex_unlock(&g_af_beep_mu);
 
         uintptr_t base = g_appfw_base;
         if (!base) {
             continue;
         }
-        __atomic_store_n(&g_g5_af_beep_synth_active, 1u, __ATOMIC_RELEASE);
-        uint32_t out_rc = 0u, vol_rc = 0u, route_rc = 0u;
+        if (do_af) {
+            __atomic_store_n(&g_g5_af_beep_synth_active, 1u, __ATOMIC_RELEASE);
+            uint32_t out_rc = 0u, vol_rc = 0u, route_rc = 0u;
 #if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
-        typedef void (*g5_audio_ipc_fn_t)(const uint32_t *in_p, uint32_t *out_p);
-        if (act == 2 || wake_vol_reinit) {
-            uint32_t target_vol = (act == 2 || volume >= 5u) ? 3u : volume;
-            uint32_t vol_in[2] = { 4u, target_vol };
-            ((g5_audio_ipc_fn_t)(base + 0x02b28735u))(vol_in, &vol_rc);
-        }
-        if ((act == 2 || wake_vol_reinit) && !g4isp_is_adf_0103_circuit_open()) {
-            uint32_t route_in[4] = { 0u, 3u, 0u, 0u };
-            ((g5_audio_ipc_fn_t)(base + 0x02b27f99u))(route_in, &route_rc);
-        }
-        {
-            uint32_t play_in[4] = { 4u, 1u, 0u, 0u };
-            ((g5_audio_ipc_fn_t)(base + 0x02b2ca59u))(play_in, &out_rc);
-        }
+            typedef void (*g5_audio_ipc_fn_t)(const uint32_t *in_p, uint32_t *out_p);
+            if (act == 2 || wake_vol_reinit) {
+                uint32_t target_vol = (act == 2 || volume >= 5u) ? 3u : volume;
+                uint32_t vol_in[2] = { 4u, target_vol };
+                ((g5_audio_ipc_fn_t)(base + 0x02b28735u))(vol_in, &vol_rc);
+            }
+            if ((act == 2 || wake_vol_reinit) && !g4isp_is_adf_0103_circuit_open()) {
+                uint32_t route_in[4] = { 0u, 3u, 0u, 0u };
+                ((g5_audio_ipc_fn_t)(base + 0x02b27f99u))(route_in, &route_rc);
+            }
+            {
+                uint32_t play_in[4] = { 4u, 1u, 0u, 0u };
+                ((g5_audio_ipc_fn_t)(base + 0x02b2ca59u))(play_in, &out_rc);
+            }
 #endif
-        __atomic_store_n(&g_g5_af_beep_synth_active, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_g5_af_beep_synth_active, 0u, __ATOMIC_RELEASE);
 
-        static volatile uint32_t s_af_play_log_cnt = 0u;
-        uint32_t pc = __sync_add_and_fetch(&s_af_play_log_cnt, 1u);
-        if (pc <= 16u) {
-            logf_("G5_AF_BEEP_PLAY #%u: slot=4 act=%d vol=%u init_rc=%x route_rc=%x rc=0x%x (async)",
-                  pc, act, volume, vol_rc, route_rc, out_rc);
+            static volatile uint32_t s_af_play_log_cnt = 0u;
+            uint32_t pc = __sync_add_and_fetch(&s_af_play_log_cnt, 1u);
+            if (pc <= 16u) {
+                logf_("G5_AF_BEEP_PLAY #%u: slot=4 act=%d vol=%u init_rc=%x route_rc=%x rc=0x%x (async)",
+                      pc, act, volume, vol_rc, route_rc, out_rc);
+            }
+        }
+        if (rec_slot == 5u || rec_slot == 6u) {
+            uint32_t async_rc = 0xffffffffu;
+#if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
+            typedef void (*g5_audio_ipc_fn_t)(const uint32_t *in_p, uint32_t *out_p);
+            if (*(const volatile uint32_t *)(base + 0x02b2ca58u) == 0xb08cb5b0u) {
+                uint32_t play_in[4] = { rec_slot, 1u, 0u, 0u };
+                ((g5_audio_ipc_fn_t)(base + 0x02b2ca59u))(play_in, &async_rc);
+            }
+#endif
+            logf_("DG6_REC cue=%u async_rc=%x age=%u", rec_slot, async_rc, rec_age);
         }
     }
     return NULL;
+}
+
+static void g5_enqueue_rec_beep_async(uint32_t slot, uint32_t age_ms)
+{
+    pthread_mutex_lock(&g_af_beep_mu);
+    if (!g_af_beep_worker_started) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 64u * 1024u);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t tid;
+        if (pthread_create(&tid, &attr, g5_af_beep_worker_thread, NULL) == 0) {
+            g_af_beep_worker_started = 1;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    g_rec_beep_req_slot = slot;
+    g_rec_beep_req_age  = age_ms;
+    pthread_cond_signal(&g_af_beep_cv);
+    pthread_mutex_unlock(&g_af_beep_mu);
+}
+
+static void g5_rec_beep_on_mpr_event(uint32_t evt_id, uint32_t err_code)
+{
+    if (err_code != 0u || g4astra_is_safe_mode()) {
+        __atomic_store_n(&g_g5_rec_beep_active, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g5_rec_beep_pending, 0ULL, __ATOMIC_RELEASE);
+        return;
+    }
+    uint32_t new_state = (evt_id == 0x1006u) ? 1u : 0u;
+    uint32_t prev = __atomic_exchange_n(&g_g5_rec_beep_active, new_state, __ATOMIC_ACQ_REL);
+    if (prev == new_state) {
+        return;
+    }
+    uint64_t now_ms = g5_msec_now();
+    if (now_ms == 0ULL) now_ms = 1ULL;
+    uint64_t token = (now_ms << 1u) | (uint64_t)new_state;
+    __atomic_store_n(&g_g5_rec_beep_pending, token, __ATOMIC_RELEASE);
+}
+
+static __attribute__((unused)) void g5_rec_beep_poll_tick(uint64_t now_ms)
+{
+    uint64_t tok = __atomic_load_n(&g_g5_rec_beep_pending, __ATOMIC_ACQUIRE);
+    if (tok == 0ULL) {
+        return;
+    }
+    uint64_t arm_ms = tok >> 1u;
+    if (now_ms < arm_ms) {
+        return;
+    }
+    uint64_t age = now_ms - arm_ms;
+    if (age < 55ULL) {
+        return;
+    }
+    if (!__atomic_compare_exchange_n(&g_g5_rec_beep_pending, &tok, 0ULL, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        return;
+    }
+    uint32_t state = (uint32_t)(tok & 1ULL);
+    uint32_t slot  = 6u - state; /* 1(RecStart)->slot 5, 0(RecStop)->slot 6 */
+    uintptr_t base = g_appfw_base;
+    if (age > 650ULL || g4astra_is_safe_mode() || base == 0u ||
+        __atomic_load_n(&g_g5_rec_beep_active, __ATOMIC_ACQUIRE) != state) {
+        logf_("DG6_REC skip slot=%u gate=0 age=%u", slot, (unsigned)age);
+        return;
+    }
+    uint64_t nat_ms = g4isp_get_rec_native_play_ms(slot);
+    if (nat_ms != 0ULL && now_ms >= nat_ms && (now_ms - nat_ms) < 1250ULL) {
+        logf_("DG6_REC skip slot=%u gate=-2 age=%u", slot, (unsigned)age);
+        return;
+    }
+    uint32_t app_mode    = *(const volatile uint32_t *)(base + 0x0742cc60u);
+    uint32_t audio_sig   = *(const volatile uint32_t *)(base + 0x074359ccu);
+    uint32_t silent_mode = *(const volatile uint32_t *)(base + 0x07437a70u);
+    uint32_t volume      = *(const volatile uint32_t *)(base + 0x07437a94u);
+    int vol_persisted = g4backup_has_persisted_key_trylock(0x02cf12c4u);
+    uint8_t sig_val = 0u;
+    int sig_persisted = 0;
+    (void)g4backup_read_effective_bkid_u8(0x02cf1013u, &sig_val, &sig_persisted, 0u);
+    int gate = g5_audio_rec_beep_gate(app_mode, audio_sig, silent_mode, volume,
+                                      vol_persisted, sig_persisted, sig_val);
+    if (gate <= 0) {
+        logf_("DG6_REC skip slot=%u gate=%d age=%u", slot, gate, (unsigned)age);
+        return;
+    }
+    g5_enqueue_rec_beep_async(slot, (uint32_t)age);
 }
 
 static void g5_enqueue_af_beep_async(int act, uint32_t volume, int wake_vol_reinit)
@@ -1683,6 +1792,55 @@ static void g5_cokee_set_touch_fs(int en)
 #endif
     (void)g4astra_cfg_persist_key_to_internal("touch_fullscreen", en);
     logf_("G5_TOUCH_FS_CFG: touch_fullscreen=%d (live)", en);
+}
+
+static const char *g5_cokee_get_tp_cal_title(void)
+{
+    return g4input_tp_cal_get_title(g5_msec_now());
+}
+
+static int g5_cokee_get_tp_cal_armed(void)
+{
+    return g4input_tp_cal_is_armed();
+}
+
+static void g5_cokee_set_tp_cal_action(int start)
+{
+    if (start) {
+        g4input_tp_cal_arm(g5_msec_now());
+    } else {
+        g4input_tp_cal_cancel();
+    }
+}
+
+static int g5_liro_pf2_is_mounted(uint8_t drv)
+{
+    return g4media_is_drive_mounted_in_g4(drv);
+}
+static int g5_liro_pf2_find_first(const char *pattern, uint32_t attr, void *dstat)
+{
+    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
+    return (api && api->available && api->find_first) ? api->find_first(pattern, attr, dstat) : -1;
+}
+static int g5_liro_pf2_find_next(void *dstat)
+{
+    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
+    return (api && api->available && api->find_next) ? api->find_next(dstat) : -1;
+}
+static int g5_liro_pf2_open(const char *path, uint32_t *out_fd, uint32_t mode)
+{
+    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
+    return (api && api->available && api->f_open) ? api->f_open(path, out_fd, mode) : -1;
+}
+static int g5_liro_pf2_read(uint32_t fd, void *buf, uint32_t len)
+{
+    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
+    return (api && api->available && api->f_read) ? api->f_read(fd, buf, len) : -1;
+}
+static int g5_liro_pf2_close(uint32_t fd)
+{
+    const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
+    return (api && api->available && api->f_close) ? api->f_close(fd) : -1;
 }
 
 static void g5_inject_shutter_triplet(uint8_t w05, uint8_t w99, uint8_t we3)
@@ -3833,6 +3991,8 @@ static void *astra_thread(void *unused)
         /* DAG 2: 存储挂载与拍摄联锁层 (根除 No SD Card，获取 DCF 句柄，解锁 allowRecord: 1) */
         uintptr_t mpr_base = get_module_base_maps("libmpr.so");
         g4media_on_unmount_cb = g4astra_on_sd_unmounted_cb;
+        g4media_pre_mount_mmca_cb = g4usb_msc_release_mmca;
+        g4media_movie_rec_evt_cb = g5_rec_beep_on_mpr_event;
         g4media_set_enter_rec_synth_on_err(g4astra_cfg_get_enter_rec_synth_on_err());
         g4media_set_allow_in_camera_format(g4astra_cfg_get_allow_in_camera_format());
         g4media_set_appfw_dmm_remap_enabled(!g4astra_is_safe_mode());
@@ -3861,7 +4021,16 @@ static void *astra_thread(void *unused)
             }
         }
         g_astra_menu_app_base = app_base;
-        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL, g4extras_get_yap_grain, g4extras_set_yap_grain, g4extras_get_lcd_cal_preset, g4extras_set_lcd_cal_preset, g4extras_get_lcd_cal_temp_idx, g4extras_set_lcd_cal_temp_idx, g4extras_reset_defaults, g4extras_get_lut_grp_cnt, g4extras_get_lut_grp, g4extras_set_lut_grp, g4extras_get_lut_grp_name, g4extras_get_lut_look_cnt, g4extras_get_lut_look, g4extras_set_lut_look, g4extras_get_lut_look_name, g4astra_cfg_get_ui60_touch_opt, g5_cokee_set_ui60, g4astra_cfg_get_touch_fullscreen, g5_cokee_set_touch_fs }; g4menu_set_cokee_ops(&cops); }
+        { const g4menu_cokee_ops_t cops = { g4astra_cfg_get_creative_look_liro, g5_cokee_set_liro, g4astra_cfg_get_cont_hi_plus, g5_cokee_set_hiplus, NULL, g4extras_get_yap_grain, g4extras_set_yap_grain, g4extras_get_lcd_cal_preset, g4extras_set_lcd_cal_preset, g4extras_get_lcd_cal_temp_idx, g4extras_set_lcd_cal_temp_idx, g4extras_reset_defaults, g4extras_get_lut_grp_cnt, g4extras_get_lut_grp, g4extras_set_lut_grp, g4extras_get_lut_grp_name, g4extras_get_lut_look_cnt, g4extras_get_lut_look, g4extras_set_lut_look, g4extras_get_lut_look_name, g4astra_cfg_get_ui60_touch_opt, g5_cokee_set_ui60, g4astra_cfg_get_touch_fullscreen, g5_cokee_set_touch_fs, g5_cokee_get_tp_cal_title, g5_cokee_get_tp_cal_armed, g5_cokee_set_tp_cal_action }; g4menu_set_cokee_ops(&cops); }
+        {
+            const g4liro_pf2_ops_t pf2_ops = {
+                g5_liro_pf2_is_mounted, g5_liro_pf2_find_first, g5_liro_pf2_find_next,
+                g5_liro_pf2_open, g5_liro_pf2_read, g5_liro_pf2_close
+            };
+            g4liro_set_pf2_ops(&pf2_ops);
+        }
+        g4isp_set_vol_key_persisted_cb(g4backup_has_persisted_key_trylock);
+        g4usb_set_mmca_safe_mode(g4astra_is_safe_mode());
         if (!g4astra_is_safe_mode()) {
             g4menu_install_hooks(app_base, v30_ob5_base);
         } else {

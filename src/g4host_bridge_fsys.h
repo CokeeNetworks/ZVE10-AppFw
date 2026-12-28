@@ -27,6 +27,10 @@ static void g4media_hook_fsys_mount(g4media_fsys_mount_in_t *in, g4media_fsys_mo
     const char *dev_name = (in && g4media_is_plausible_cstr(in->dev_name)) ? in->dev_name : "";
     uint8_t rw_flag = in ? in->rw_flag : 0u;
 
+    if (strncmp(dev_name, "/dev/mmca", 9u) == 0 && g4media_pre_mount_mmca_cb != NULL) {
+        g4media_pre_mount_mmca_cb("fsys_mount");
+    }
+
     if (g4media_orig_fsys_mount) {
         g4media_orig_fsys_mount(in, out);
     } else if (out) {
@@ -534,6 +538,10 @@ static int g4media_c_fsys_get_free_space(uint8_t drv_letter, void *out_g5)
 
 static int g4media_c_fsys_mount(const char *dev_name, uint32_t mode, uint8_t *out_drv, void *opt)
 {
+    if (g4media_is_plausible_cstr(dev_name) && strncmp(dev_name, "/dev/mmca", 9u) == 0 &&
+        g4media_pre_mount_mmca_cb != NULL) {
+        g4media_pre_mount_mmca_cb("c_fsys_mount");
+    }
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
     int rc = (int)0x80010002u;
     if (api->fsys_mount4) {
