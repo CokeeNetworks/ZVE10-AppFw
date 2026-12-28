@@ -12,6 +12,7 @@ mod builder;
 mod ext2;
 mod image_audit;
 mod job_runner;
+mod log_export;
 mod models;
 mod payloads;
 mod safety;

@@ -10,6 +10,10 @@ use crate::image_audit::{
     scan_local_images,
 };
 use crate::job_runner::JobRunner;
+use crate::log_export::{
+    export_logs_zip, reveal_in_file_manager, CameraPullSource, LogExportParams, LogExportResult,
+    LogOutputTarget,
+};
 use crate::models::{
     format_duration, human_size, AppMode, AstraBuildStamp, BackupOverview, DeviceProbeResult,
     DiffPreviewResult, FlashMode, ImageAuditResult, JobState, LocalImageEntry, SerialPortEntry,
@@ -68,6 +72,7 @@ enum BgMessage {
     ToolEnvDone(ToolEnvStatus),
     RepoInspectDone(Result<RepoStatus, String>),
     BuildOutcomeReady(BuildOutcome),
+    LogExportReady(LogExportResult),
     SystemRefreshed {
         usb: UsbPresence,
         serials: Vec<SerialPortEntry>,
@@ -148,6 +153,15 @@ pub struct AstraFlasherApp {
     repo_error: Option<String>,
     last_build_outcome: Option<BuildOutcome>,
 
+    // 日志一键导出与打包
+    log_export_dir: String,
+    log_include_app: bool,
+    log_include_camera_dir: bool,
+    log_camera_dir: String,
+    log_selected_files: Vec<PathBuf>,
+    log_pull_mode: u8, // 0=不拉取, 1=Wi-Fi, 2=Fastboot
+    last_log_export: Option<LogExportResult>,
+
     // 弹窗 & 轻提示
     startup_gate_open: bool,
     startup_agreed: bool,
@@ -174,6 +188,16 @@ impl AstraFlasherApp {
         let default_a15 = backup_overview.nflasha15.path.to_string_lossy().to_string();
         let default_a5 = backup_overview.nflasha5.path.to_string_lossy().to_string();
         let default_repo_dir = DEFAULT_REPO_URL.to_string();
+        let default_log_camera_dir = work_root
+            .join("build_out")
+            .join("flasher_logs")
+            .to_string_lossy()
+            .to_string();
+        let default_log_export_dir = work_root
+            .join("build_out")
+            .join("exported_logs")
+            .to_string_lossy()
+            .to_string();
         let default_build_base = local_images
             .iter()
             .find(|e| !e.is_zip && e.size_bytes == EXPECTED_A15_SIZE)
@@ -237,6 +261,13 @@ impl AstraFlasherApp {
             repo_checking: false,
             repo_error: None,
             last_build_outcome: None,
+            log_export_dir: default_log_export_dir,
+            log_include_app: true,
+            log_include_camera_dir: true,
+            log_camera_dir: default_log_camera_dir,
+            log_selected_files: Vec::new(),
+            log_pull_mode: 0,
+            last_log_export: None,
             startup_gate_open: true,
             startup_agreed: false,
             help_modal_open: false,
@@ -263,6 +294,12 @@ impl AstraFlasherApp {
                 BgMessage::AuditDone(seq, res) => {
                     if seq == self.audit_seq {
                         self.audit_loading = false;
+                        self.runner.append_app_log(format!(
+                            "镜像体检完成: {} ready={} sha256={}",
+                            res.path.display(),
+                            res.ready_to_flash,
+                            &res.sha256[..12.min(res.sha256.len())]
+                        ));
                         self.audit_result = Some(res);
                     }
                 }
@@ -281,6 +318,10 @@ impl AstraFlasherApp {
                 }
                 BgMessage::ProbeDone(res) => {
                     self.probe_loading = false;
+                    self.runner.append_app_log(format!(
+                        "设备探测 ({}): connected={} identity={} addr={}",
+                        res.transport, res.connected, res.identity, res.address
+                    ));
                     self.probe_result = Some(res);
                 }
                 BgMessage::WifiScanDone(cands) => {
@@ -350,7 +391,90 @@ impl AstraFlasherApp {
                     }
                     self.last_build_outcome = Some(outcome);
                 }
+                BgMessage::LogExportReady(res) => {
+                    self.toast_error = None;
+                    self.toast_info = Some(format!(
+                        "日志已打包导出：{}（共 {} 个文件）",
+                        res.zip_path.display(),
+                        res.total_files
+                    ));
+                    self.last_log_export = Some(res);
+                }
             }
+        }
+    }
+
+    fn build_diagnostics_json(&self) -> String {
+        let diag = serde_json::json!({
+            "app_version": APP_VERSION,
+            "build_channel": BUILD_CHANNEL,
+            "app_mode": self.app_mode,
+            "work_root": self.work_root,
+            "transport": self.transport,
+            "flash_mode": self.flash_mode,
+            "wifi_ip": self.wifi_ip,
+            "wifi_port": self.wifi_port,
+            "selected_image_path": self.selected_image_path,
+            "base_image_path": self.base_image_path,
+            "audit_result": self.audit_result,
+            "probe_result": self.probe_result,
+            "backup_overview": self.backup_overview,
+            "usb_presence": self.usb_presence,
+            "serial_ports": self.serial_ports,
+            "wifi_candidates": self.wifi_candidates,
+        });
+        serde_json::to_string_pretty(&diag).unwrap_or_else(|_| "{}".into())
+    }
+
+    fn start_export_logs_job(&mut self, output_target: LogOutputTarget) {
+        let camera_pull = if self.app_mode == AppMode::Hardware {
+            match self.log_pull_mode {
+                1 => CameraPullSource::Wifi {
+                    ip: self.wifi_ip.clone(),
+                    port: self.wifi_port,
+                },
+                2 => CameraPullSource::Fastboot,
+                _ => CameraPullSource::None,
+            }
+        } else {
+            CameraPullSource::None
+        };
+
+        let params = LogExportParams {
+            work_root: self.work_root.clone(),
+            output_target,
+            include_app_logs: self.log_include_app,
+            app_session_log: self.runner.export_session_log(),
+            current_job_snapshot: self.runner.snapshot(),
+            diagnostics_json: self.build_diagnostics_json(),
+            include_camera_dir: self.log_include_camera_dir,
+            camera_log_dir: PathBuf::from(self.log_camera_dir.trim()),
+            selected_files: self.log_selected_files.clone(),
+            camera_pull,
+        };
+        let tx = self.bg_tx.clone();
+        match self.runner.start("export_logs", "local", true, move |sink| {
+            let res = export_logs_zip(&params, &sink)?;
+            let mut summary = vec![
+                format!("压缩包路径: {}", res.zip_path.display()),
+                format!(
+                    "文件数量: 共 {} 个（软件 {} / 相机 {} / 手选 {}）",
+                    res.total_files, res.app_files, res.camera_files, res.selected_files
+                ),
+                format!("压缩包大小: {}", human_size(res.zip_size)),
+                format!("SHA-256: {}", res.zip_sha256),
+            ];
+            if let Some(note) = &res.camera_pull_note {
+                summary.push(format!("相机实时拉取: {note}"));
+            }
+            let _ = tx.send(BgMessage::LogExportReady(res));
+            Ok(summary)
+        }) {
+            Ok(()) => {
+                self.toast_error = None;
+                self.toast_info = Some("正在汇总并打包软件与相机日志...".into());
+            }
+            Err(e) => self.toast_error = Some(e),
         }
     }
 
@@ -2665,22 +2789,30 @@ impl AstraFlasherApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("运行日志与相机日志提取").size(16.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(ghost_btn("复制日志", p)).clicked() {
-                        ui.ctx().copy_text(snap.logs.join("\n"));
-                        self.toast_info = Some("已复制日志到剪贴板".into());
+                    if ui.add(ghost_btn("复制全部日志", p)).clicked() {
+                        ui.ctx().copy_text(self.runner.export_session_log());
+                        self.toast_info = Some("已复制完整软件会话日志到剪贴板".into());
                     }
                     if ui.add_enabled(hw && !running, ghost_btn("Wi-Fi 拉取日志", p)).clicked() {
                         let root = self.work_root.clone();
                         let ip = self.wifi_ip.clone();
                         let port = self.wifi_port;
-                        let out = root.join("build_out").join("flasher_logs");
+                        let out = if self.log_camera_dir.trim().is_empty() {
+                            root.join("build_out").join("flasher_logs")
+                        } else {
+                            PathBuf::from(self.log_camera_dir.trim())
+                        };
                         let _ = self.runner.start("extract_logs", "wifi", false, move |sink| {
                             WifiFlashTransport::new(root).pull_boot_logs(&ip, port, &out, &sink)
                         });
                     }
                     if ui.add_enabled(hw && !running, ghost_btn("Fastboot 提取 FAT 日志", p)).clicked() {
                         let root = self.work_root.clone();
-                        let out = root.join("build_out").join("flasher_logs");
+                        let out = if self.log_camera_dir.trim().is_empty() {
+                            root.join("build_out").join("flasher_logs")
+                        } else {
+                            PathBuf::from(self.log_camera_dir.trim())
+                        };
                         let _ = self.runner.start("extract_logs", "fastboot", false, move |sink| {
                             FastbootTransport::new(root).extract_fat_logs(&out, &sink)
                         });
@@ -2695,9 +2827,10 @@ impl AstraFlasherApp {
                 .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ScrollArea::vertical()
+                        .id_salt("live_logs_scroll")
                         .auto_shrink([false; 2])
                         .stick_to_bottom(true)
-                        .max_height(420.0)
+                        .max_height(260.0)
                         .show(ui, |ui| {
                             if snap.logs.is_empty() {
                                 ui.label(RichText::new("暂无输出。运行预演或硬件操作后将实时显示。").color(p.text_muted));
@@ -2708,6 +2841,211 @@ impl AstraFlasherApp {
                             }
                         });
                 });
+
+            ui.add_space(18.0);
+            subtle_divider(ui, p);
+            ui.add_space(14.0);
+
+            // 一键导出并打包软件 + 相机日志
+            ui.label(RichText::new("一键导出并打包压缩包（软件 + 相机日志）").size(16.0).strong());
+            ui.label(
+                RichText::new("支持打包软件全会话日志、指定目录中的相机日志以及手动勾选的额外日志文件，一键生成带清单校验的 .zip 压缩包。")
+                    .size(12.0)
+                    .color(p.text_sub),
+            );
+            ui.add_space(12.0);
+
+            ui.checkbox(
+                &mut self.log_include_app,
+                "包含软件全会话运行日志与脱敏诊断快照（app_session.log + current_job.log + diagnostics.json）",
+            );
+            ui.add_space(6.0);
+
+            ui.checkbox(
+                &mut self.log_include_camera_dir,
+                "包含指定目录中的相机 / 本地日志（自动递归子目录，跳过 .zip 防套娃）",
+            );
+            if self.log_include_camera_dir {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("日志目录").size(12.5).color(p.text_sub));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.log_camera_dir)
+                            .hint_text("选择包含相机日志或任意需要打包日志的目录...")
+                            .desired_width((ui.available_width() - 105.0).max(180.0)),
+                    );
+                    if ui.add_enabled(!running, ghost_btn("选择目录", p)).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.log_camera_dir = dir.to_string_lossy().to_string();
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "额外手选日志文件（已选 {} 个）",
+                        self.log_selected_files.len()
+                    ))
+                    .size(12.5)
+                    .color(p.text_sub),
+                );
+                if ui.add_enabled(!running, ghost_btn("选择日志文件...", p)).clicked() {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .add_filter("日志与文本文件", &["log", "txt", "json", "csv", "out", "bin"])
+                        .pick_files()
+                    {
+                        for f in files {
+                            if !self.log_selected_files.contains(&f) {
+                                self.log_selected_files.push(f);
+                            }
+                        }
+                    }
+                }
+                if !self.log_selected_files.is_empty()
+                    && ui.add_enabled(!running, ghost_btn("清空手选", p)).clicked()
+                {
+                    self.log_selected_files.clear();
+                }
+            });
+            if !self.log_selected_files.is_empty() {
+                ui.add_space(4.0);
+                let mut remove_idx: Option<usize> = None;
+                for (idx, path) in self.log_selected_files.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file");
+                        ui.label(
+                            RichText::new(format!("· {name}  ({})", path.display()))
+                                .size(11.5)
+                                .color(p.text_muted)
+                                .monospace(),
+                        );
+                        if ui
+                            .add(egui::Button::new(RichText::new("移除").size(11.0).color(p.danger)).frame(false))
+                            .clicked()
+                        {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                }
+                if let Some(i) = remove_idx {
+                    self.log_selected_files.remove(i);
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("导出前同步拉取相机日志").size(12.5).color(p.text_sub));
+                ui.selectable_value(&mut self.log_pull_mode, 0, "不拉取（仅打包本地）");
+                ui.add_enabled_ui(hw, |ui| {
+                    ui.selectable_value(&mut self.log_pull_mode, 1, "同步 Wi-Fi 拉取");
+                    ui.selectable_value(&mut self.log_pull_mode, 2, "同步 Fastboot 提取");
+                });
+                if !hw {
+                    ui.label(RichText::new("（硬件模式下可实时拉取）").size(11.0).color(p.text_muted));
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("导出目录").size(12.5).color(p.text_sub));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.log_export_dir)
+                        .hint_text("指定导出压缩包的保存目录...")
+                        .desired_width((ui.available_width() - 105.0).max(180.0)),
+                );
+                if ui.add_enabled(!running, ghost_btn("选择目录", p)).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.log_export_dir = dir.to_string_lossy().to_string();
+                    }
+                }
+            });
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!running, primary_btn("一键导出并打包 .zip", p)).clicked() {
+                    let target_dir = if self.log_export_dir.trim().is_empty() {
+                        self.work_root.join("build_out").join("exported_logs")
+                    } else {
+                        PathBuf::from(self.log_export_dir.trim())
+                    };
+                    self.start_export_logs_job(LogOutputTarget::Directory(target_dir));
+                }
+                if ui.add_enabled(!running, ghost_btn("另存为 .zip ...", p)).clicked() {
+                    let default_name = format!(
+                        "AstraLogs_{}.zip",
+                        chrono::Local::now().format("%Y%m%d_%H%M%S")
+                    );
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_file_name(&default_name)
+                        .add_filter("ZIP 压缩包", &["zip"])
+                        .save_file()
+                    {
+                        self.start_export_logs_job(LogOutputTarget::ZipFile(file));
+                    }
+                }
+                if running && snap.kind == "export_logs" {
+                    ui.spinner();
+                    ui.label(RichText::new(&snap.message).size(12.0).color(p.text_sub));
+                }
+            });
+
+            if let Some(res) = self.last_log_export.clone() {
+                ui.add_space(14.0);
+                subtle_divider(ui, p);
+                ui.add_space(10.0);
+                status_dot(
+                    ui,
+                    p.success,
+                    &format!(
+                        "导出完成 · 共 {} 个文件（软件 {} / 相机 {} / 手选 {}）",
+                        res.total_files, res.app_files, res.camera_files, res.selected_files
+                    ),
+                    p.success,
+                );
+                ui.add_space(6.0);
+                kv_row(
+                    ui,
+                    "压缩包路径",
+                    &res.zip_path.to_string_lossy(),
+                    p.text,
+                    true,
+                    p,
+                );
+                kv_row(
+                    ui,
+                    "大小与 SHA-256",
+                    &format!(
+                        "{} · {}…",
+                        human_size(res.zip_size),
+                        &res.zip_sha256[..16.min(res.zip_sha256.len())]
+                    ),
+                    p.text_sub,
+                    true,
+                    p,
+                );
+                if let Some(note) = &res.camera_pull_note {
+                    kv_row(ui, "相机实时拉取", note, p.text_sub, false, p);
+                }
+                for skip in &res.skipped_notes {
+                    ui.label(RichText::new(format!("提示：{skip}")).size(11.5).color(p.text_muted));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(ghost_btn("打开所在目录", p)).clicked() {
+                        reveal_in_file_manager(&res.zip_path);
+                    }
+                    if ui.add(ghost_btn("复制压缩包路径", p)).clicked() {
+                        ui.ctx().copy_text(res.zip_path.to_string_lossy().to_string());
+                        self.toast_info = Some("已复制日志压缩包路径".into());
+                    }
+                });
+            }
         });
     }
 
@@ -3043,8 +3381,8 @@ impl AstraFlasherApp {
                             "• 切换顶部「编译固件」页，项目来源默认直接填入 GitHub 仓库地址（https://github.com/CokeeNetworks/ZVE10-AppFw），也可点「选择目录」选用本地仓库，或点「选择文件」选用本地源码压缩包 (.zip) / 已编译 .so 文件。\n• 点击「检查远端更新」可对比本地源码、远端提交、相机当前运行的 Astra 版本与刷机软件新版本。\n• 支持 3 种编译模式：① 增量注入底包 .bin（推荐，支持本地 WSL 或远端 Linux SSH 执行 debugfs + e2fsck 注入校验）；② 仅编译 appFwBoot_real.so（纯本机 uv，无需 WSL）；③ 从零完整组装（build_prod_image.py）。\n• 编译完成后软件会自动执行 300 MiB 离线体检与 .so 摘要核对，核对无误后点击「选用此固件包去刷写」或「以上一版镜像为基准差量刷写」即可直接进入刷机流程。",
                         ),
                         (
-                            "五、异常中断、校验失败与救砖须知",
-                            "• 中止或校验失败不会自动撤销已写入的数据。\n• 一旦刷写中途失败或中止，请切勿立刻拔电池、拔线或强行重启！保持供电，先检查日志与分区状态，再决定继续断点续传，或使用 Pico Fastboot 进入「备份与救砖」执行「恢复原厂 /usr」。\n• 「独立修复 WBI1」与「清除 WBI1 前 512 字节」均为仅限 Fastboot 的高风险独立操作，须完成 3 项双重确认；前者写回原厂 512 字节引导头，后者将 nflasha5 偏移 0x0 的 512 字节清零以禁用旧暖启动快照、强制冷启动，写后均立即回读核验。",
+                            "五、异常中断、校验失败与日志打包排查",
+                            "• 中止或校验失败不会自动撤销已写入的数据。\n• 一旦刷写中途失败或中止，请切勿立刻拔电池、拔线或强行重启！保持供电，先检查日志与分区状态，再决定继续断点续传，或使用 Pico Fastboot 进入「备份与救砖」执行「恢复原厂 /usr」。\n• 「独立修复 WBI1」与「清除 WBI1 前 512 字节」均为仅限 Fastboot 的高风险独立操作，须完成 3 项双重确认；前者写回原厂 512 字节引导头，后者将 nflasha5 偏移 0x0 的 512 字节清零以禁用旧暖启动快照、强制冷启动，写后均立即回读核验。\n• 遇到问题可在顶部「日志」页勾选软件日志、指定相机日志目录及额外手选文件（硬件模式下还可选同步拉取相机最新日志），点击「一键导出并打包 .zip」或「另存为 .zip」生成带 manifest.json 校验清单的完整排错压缩包。",
                         ),
                     ] {
                         ui.label(RichText::new(title).size(13.5).strong().color(p.text));
