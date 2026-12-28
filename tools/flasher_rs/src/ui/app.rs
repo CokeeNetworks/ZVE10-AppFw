@@ -36,6 +36,12 @@ enum NavPage {
     Logs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuideTab {
+    Disclaimer,
+    Manual,
+}
+
 #[derive(Debug, Clone)]
 enum PendingModal {
     EnableHardware,
@@ -114,6 +120,10 @@ pub struct AstraFlasherApp {
     deploy_enable_preload: bool,
 
     // 弹窗 & 轻提示
+    startup_gate_open: bool,
+    startup_agreed: bool,
+    help_modal_open: bool,
+    guide_tab: GuideTab,
     modal: Option<PendingModal>,
     ack: SafetyAck,
     toast_error: Option<String>,
@@ -176,6 +186,10 @@ impl AstraFlasherApp {
             factory_a15_path: default_a15,
             factory_a5_path: default_a5,
             deploy_enable_preload: false,
+            startup_gate_open: true,
+            startup_agreed: false,
+            help_modal_open: false,
+            guide_tab: GuideTab::Disclaimer,
             modal: None,
             ack: SafetyAck::default(),
             toast_error: None,
@@ -509,6 +523,11 @@ impl AstraFlasherApp {
                         ThemeMode::Light => ThemeMode::Dark,
                         ThemeMode::Dark => ThemeMode::Light,
                     };
+                }
+
+                if ui.add(ghost_btn("使用说明", p)).clicked() {
+                    self.guide_tab = GuideTab::Manual;
+                    self.help_modal_open = true;
                 }
 
                 // 轻盈的 离线 / 硬件 分段胶囊
@@ -1879,14 +1898,212 @@ impl AstraFlasherApp {
                 }
             });
     }
+
+    fn draw_guide_body(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            if nav_tab(
+                ui,
+                "免责声明与安全红线",
+                self.guide_tab == GuideTab::Disclaimer,
+                p,
+            ) {
+                self.guide_tab = GuideTab::Disclaimer;
+            }
+            ui.add_space(12.0);
+            if nav_tab(ui, "详细使用说明", self.guide_tab == GuideTab::Manual, p) {
+                self.guide_tab = GuideTab::Manual;
+            }
+        });
+        subtle_divider(ui, p);
+        ui.add_space(12.0);
+
+        ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .max_height(350.0)
+            .show(ui, |ui| match self.guide_tab {
+                GuideTab::Disclaimer => {
+                    soft_notice(
+                        ui,
+                        "请仔细阅读以下免责说明。继续使用本软件即表示你充分理解硬件刷写风险并自愿承担全部后果。",
+                        p.warn,
+                        p.warn_tint,
+                    );
+                    ui.add_space(12.0);
+
+                    for (title, body) in [
+                        (
+                            "1. 零专有固件声明（GPLv3 开源工具）",
+                            "本软件为开源刷写与离线体检工具，不包含、不下载、不分发任何索尼（Sony）专有固件、分区镜像或闭源库。所有待刷写的 nflasha15 镜像均须由用户自行合法编译或从本人相机备份取得。",
+                        ),
+                        (
+                            "2. 刷机风险与免责条款",
+                            "向相机闪存分区写入数据属于底层硬件高风险操作。因电池电量不足、USB/Wi-Fi 连接中断、驱动异常、镜像不兼容或误操作造成的设备故障、数据丢失、保修失效或无法开机（变砖），均由使用者自行承担全部责任，软件作者与开源贡献者不承担任何直接或间接损失赔偿。",
+                        ),
+                        (
+                            "3. 软件内置的不可绕过安全红线",
+                            "• 每次启动默认处于「离线安全模式」，不会主动探测 USB/串口或扫描局域网。\n• 常规刷写硬锁仅允许写入 nflasha15（/usr，严格 314,572,800 B，起始 LBA 0x16C000）。\n• 绝对禁止常规路径触碰 nflasha5（0x2C000 WBI1 引导头）、nflasha3（内核）、nflasha7（rootfs）与 /setting/BACKUP.BIN。\n• 差量/续传前自动回读校验跳过区间；写后默认开启回读校验。",
+                        ),
+                        (
+                            "4. 刷前强制准备事项",
+                            "执行任何真实写盘前，请务必：① 已完整备份本台相机的原厂 nflasha15.bin（300 MiB）与 nflasha5.bin（60 MiB）；② 保持电池电量 > 50% 且避免电脑休眠；③ 了解并常备 Pico Fastboot 救砖环境以应对意外情况。",
+                        ),
+                    ] {
+                        ui.label(RichText::new(title).size(13.5).strong().color(p.text));
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(body).size(12.5).color(p.text_sub));
+                        ui.add_space(10.0);
+                    }
+                }
+                GuideTab::Manual => {
+                    for (title, body) in [
+                        (
+                            "一、标准 4 步刷机流程",
+                            "① 连接相机：在顶部或首屏切换至「硬件模式」，选择有线 Fastboot 或 Wi-Fi 无线（支持自动扫描局域网发现相机 IP），点击「连接并探测」确认相机在线。若只想离线检查镜像，可直接跳过连接。\n② 选择镜像：点击虚线区或将 .bin / 发布 .zip 拖入窗口，等待离线体检通过（自动校验 300 MiB 尺寸、SHA256SUMS、ext2 超级块及 5 项内部 ELF）。日常迭代推荐选择「差量写入」并指定旧版基准镜像。\n③ 预演核对：点击「运行零写入预演」，核对变更分片数、写入量、参考耗时与原厂备份状态。\n④ 执行刷写：点击「开始正式刷入 nflasha15」，完成二次安全确认，等待写入及回读校验 100% 通过后重启相机。",
+                        ),
+                        (
+                            "二、免 Pico 起步：首次部署 Wi-Fi 无线刷机",
+                            "1. 相机菜单将 USB 连接模式设为「大容量存储」，用普通 USB 数据线连接正常开机的相机（Windows 需用 Zadig 为 054C:0D95 / 0336 绑定 WinUSB 驱动）。\n2. 进入顶部「备份与救砖」页，先点「USB 开机模式备份」保存原厂 nflasha15 + nflasha5。\n3. 点击「USB 推送 Wi-Fi Agent」（如需开机自启可勾选写入 /etc/ld.so.preload，软件会先回读校验 SHA-256 并自动保留 /usr/tool/libefence.so）。\n4. 重启相机并连入同一局域网后，回到「刷写 → Wi-Fi 无线」，软件将自动扫描多网卡与 ARP 邻居并填入相机 IP，后续无需数据线即可极速差量刷写。",
+                        ),
+                        (
+                            "三、有线 Fastboot 与 Pico 串口注入",
+                            "1. 若使用 Pico（已刷入 zve10_uart_od 15 固件），可在「备份与救砖」选择对应 COM 口点击「启动注入」，退出时会自动释放 UART。\n2. 设备进入 Fastboot（18D1:4EE0，绑定 WinUSB 驱动）后，软件会自动校验 stage1 指纹并切换至内置 stage2-flash 长会话（带看门狗保活），通过 1 MiB libsparse 分片写入并全分区回读校验 SHA-256。",
+                        ),
+                        (
+                            "四、异常中断、校验失败与救砖须知",
+                            "• 中止或校验失败不会自动撤销已写入的数据。\n• 一旦刷写中途失败或中止，请切勿立刻拔电池、拔线或强行重启！保持供电，先检查日志与分区状态，再决定继续断点续传，或使用 Pico Fastboot 进入「备份与救砖」执行「恢复原厂 /usr」。\n• 「独立修复 WBI1」仅在确认 0x2C000 引导头损坏且持有本机原厂 nflasha5.bin 时使用，只写回 512 字节头并立即回读核验。",
+                        ),
+                    ] {
+                        ui.label(RichText::new(title).size(13.5).strong().color(p.text));
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(body).size(12.5).color(p.text_sub));
+                        ui.add_space(10.0);
+                    }
+                }
+            });
+    }
+
+    fn draw_startup_gate(&mut self, ctx: &egui::Context, p: &Palette) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(24, 28)))
+            .show(ctx, |ui| {
+                let content_w = ui.available_width().min(720.0);
+                let side_pad = ((ui.available_width() - content_w) * 0.5).max(0.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(side_pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(content_w);
+                        surface_card(p).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                draw_minimal_logo(ui, p);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(
+                                        RichText::new("ZV-E10 Astra Flasher")
+                                            .size(18.0)
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "v{APP_VERSION} · {BUILD_CHANNEL_LABEL} · 启动前必读免责声明与使用说明"
+                                        ))
+                                        .size(11.5)
+                                        .color(p.text_muted),
+                                    );
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let theme_text = match self.theme {
+                                        ThemeMode::Light => "深色",
+                                        ThemeMode::Dark => "浅色",
+                                    };
+                                    if ui.add(ghost_btn(theme_text, p)).clicked() {
+                                        self.theme = match self.theme {
+                                            ThemeMode::Light => ThemeMode::Dark,
+                                            ThemeMode::Dark => ThemeMode::Light,
+                                        };
+                                    }
+                                });
+                            });
+
+                            ui.add_space(14.0);
+                            self.draw_guide_body(ui, p);
+
+                            ui.add_space(12.0);
+                            subtle_divider(ui, p);
+                            ui.add_space(12.0);
+
+                            ui.checkbox(
+                                &mut self.startup_agreed,
+                                "我已完整阅读上述免责说明与详细使用指南，知悉刷机风险并自愿承担全部后果",
+                            );
+                            ui.add_space(12.0);
+
+                            ui.horizontal(|ui| {
+                                if ui.add(ghost_btn("不同意并退出", p)).clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                if self.guide_tab == GuideTab::Disclaimer
+                                    && ui.add(ghost_btn("查看详细使用说明", p)).clicked()
+                                {
+                                    self.guide_tab = GuideTab::Manual;
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            self.startup_agreed,
+                                            primary_btn("同意并进入软件", p),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.startup_gate_open = false;
+                                    }
+                                });
+                            });
+                        });
+                    });
+                });
+            });
+    }
+
+    fn draw_help_modal(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.help_modal_open {
+            return;
+        }
+        let mut open = self.help_modal_open;
+        egui::Window::new("使用说明与免责声明")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .min_width(640.0)
+            .max_width(680.0)
+            .show(ctx, |ui| {
+                self.draw_guide_body(ui, p);
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(primary_btn("我知道了", p)).clicked() {
+                        self.help_modal_open = false;
+                    }
+                });
+            });
+        if !open {
+            self.help_modal_open = false;
+        }
+    }
 }
 
 impl eframe::App for AstraFlasherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_bg();
+        let p = apply_theme(ctx, self.theme);
+
+        if self.startup_gate_open {
+            self.draw_startup_gate(ctx, &p);
+            return;
+        }
+
         self.tick_auto_wifi_scan();
         self.handle_dropped_files(ctx);
-        let p = apply_theme(ctx, self.theme);
 
         if self.runner.is_running()
             || self.audit_loading
@@ -1948,5 +2165,6 @@ impl eframe::App for AstraFlasherApp {
             });
 
         self.draw_modal(ctx, &p);
+        self.draw_help_modal(ctx, &p);
     }
 }
