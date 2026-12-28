@@ -56,20 +56,20 @@
 | **手动镜头无镜头释放快门** | ✅ 真机已验证 | `CamUserIf` 消息 `0x4074` 原地协议重写 + `0x4085 = 1` 解锁无镜头快门释放 |
 | **曝光 / ISO / VDF / DISP 联锁与直方图** | ✅ 真机已验证 | VDF 透传无超时，曝光三要素、半按快门、`DISP_MODE_OPTION` 掩码及 DISP 实时直方图（`0x02cf0cb0`）正常联锁 |
 | **连拍 `Hi` 崩溃修复与 `Hi+` (11fps)** | ✅ 真机已验证 | 拦截 `PID 0x401b` 将五代堆栈专用 `cap_mode=0x21` 改写为四代 `0x01` 消除 2 张后硬复位；`cont_hi_plus=1` 可选将菜单 `Hi` 升级为 ZV-E10 `Hi+`（11fps） |
-| **静态照片回放预览与 SDF 绿边/VDF 修复** | ✅ 真机已验证 | `6000×4000` 正常打开；已合入 `CondVar::wait_timed` 120ms 与 VDF 端口自愈、回放 SDF `0x0056000f`（`mid=1..5`）防绿边、`ReceiveASync(Ex)` 350ms 封顶、AVBBC `signalLock::wait` 2.5s 封顶、视频回放变速 `DecChangeSpeed`（`0x20->4B`）、`mcmn_log_record_string` 越界读防护与 `PCM_OPEN_GUARD_DROP` |
+| **静态照片回放预览、滑动防花屏与 516 张崩溃修复** | ✅ 真机已验证 | `6000×4000` 正常打开；修复 `~516` 张照片 `Fsys_Lock 0x10001` 崩溃与 `0x100f` 合成 ABI（`e9ba345`）；修复左右滑动切图花屏（`appFw:dmm_alloc_core` `0x64d -> 0x389(4)+0x50b3f(1)` 双池重映射 + `dmm_get_unit_size` 指针签名修复，`73c3f78`）；合入 `CondVar::wait_timed` 120ms 与 VDF 端口自愈、回放 SDF `0x0056000f` 防绿边、`ReceiveASync(Ex)` 350ms 封顶、AVBBC `signalLock::wait` 2.5s 封顶、`DecChangeSpeed`（`0x20->4B`）、`mcmn_log_record_string` 越界防护与 `PCM_OPEN_GUARD_DROP` |
 | **五代 `0x02cf` 隔离设置持久化** | ✅ 真机已验证 | `/setting/astra/g5_backup.kv` 实现 `GBK5` + CRC32 + 500ms 异步合并防抖落盘（**绝不触碰原厂 `BACKUP.BIN`**） |
-| **SD 卡热配置（`astra.ini`）与自动导日志** | ✅ 真机已验证 | 支持 **37 项**运行配置同步至 `/ASTRA/astra.ini`（EFCS、静音电子快门 `silent_shutter`、`cont_hi_plus`、`creative_look_liro`、`yap_grain`、`anti_flicker`、`lens_comp_auto`、`ui60_touch_opt`、`wifi_5ghz_unlock`、`bt_debug`、`wake_orient_fix`、`lcd_cal_*` 等）并自动导出 `/log/astra/*` 至 `/ASTRA/logs/` |
+| **SD 卡热配置（`astra.ini`）与自动导日志** | ✅ 真机已验证 | 支持 **38 项**运行配置同步至 `/ASTRA/astra.ini`（EFCS、静音电子快门 `silent_shutter`、`cont_hi_plus`、`creative_look_liro`、`yap_grain`、`anti_flicker`、`lens_comp_auto`、`ui60_touch_opt`、`touch_fullscreen`、`wifi_5ghz_unlock`、`bt_debug`、`wake_orient_fix`、`lcd_cal_*` 等）并自动导出 `/log/astra/*` 至 `/ASTRA/logs/` |
 | **SD 卡防砖逃生门禁（safe gate）** | ✅ 真机已验证 | `/ASTRA/cfg/risky_on` 门控高风险特性；拔卡默认安全模式，并支持 `/ASTRA/cfg/ASTRA_SAFE`（极简安全模式）与 `ASTRA_RESET`（复位 `fail_v2`） |
-| **BIONZ X LIRO 硬件色彩引擎 + 多滤镜包 + `FL2`/`FL3` + YAP 颗粒** | ✅ 真机已验证 | `/dev/mem` 直驱 `PA 0x04720000`/`0x04724000`（12 槽全含 `FL2`/`FL3`）、SD 卡多滤镜包流式切换（[g4host_bridge_isp_liro_packs.h](src/g4host_bridge_isp_liro_packs.h)，支持 Dino `ZVLOOK01` v1/v2 与 Nolan `ZPLOOK01` v1/v2 自动分页、10+2 槽位映射与单款直选覆写）、128 帧探活自愈、黑白矩阵同步与 YAP `PA 0x044AAAA6` 五档硬件颗粒；同步支持四代 PP 实时回退 |
-| **硬件按键 / 翻转屏 / 双编码器与五表菜单解灰** | ✅ 真机已验证 | 物理电源拨片 `OFF` 关机已验证；顶部 Still/Movie/S&Q 与 W/T 变焦、180° 自拍 OSD XOR、双拨轮 `dial_config=3` 对齐（顶转盘 `WHEEL2` / 机背拨轮 `WHEEL3` + 同轴防抖 + `out_evt[5]` ±1 步进归一化，**修复相册波轮同向翻页 bug** 并新增 `Shoot_controller::execute_dial_function` `0x0112a438` 只读探针 `G5_SHOOT_DIAL_FN`）与我的转盘（`0x02ddaf7c`/`0x02deb890`）、ISO 32000 与 ISO/ISO 范围限制机型掩码解灰（`0x0161`/`0x0162`）、`ISO AUTO` 最小快门 `0x0164`、1" 以上慢门 UI、外接热靴闪光灯 4 项基础菜单（`flash_mode`/`flash_comp`/`wireless_flash`/`red_eye`，需机械快门）、`NTSC/PAL` 制式选择器（`0x02cf0004`）、防闪烁（`anti_flicker`）、镜头自动补偿（`lens_comp_auto`）、106 项硬件菜单五表同步与 `is_inhibited`（`1->0`）解灰（隐藏重复旧快门项 `0x010c`，拦截像素映射防死机项 `0x03b6`/`0x03b7`） |
-| **UI 60Hz 锁相环与单击直达触控** | ⚠️ 基本通过 / 触摸死区待修 | `GOT[osal_rcv_msg_tmo]` 60Hz PLL 与静态菜单防假死钳位、`9900/9901us` 帧门限、`WidgetSystem+0x4b0` 帧步进置 0、触控门控旁路与 `WidgetSystem` 单击直达（`ui60_touch_opt=1`）；**已知问题：仍存在屏幕触摸死区待修复** |
+| **BIONZ X LIRO 硬件色彩引擎 + PrFILE2 12 目录多滤镜包 + `FL2`/`FL3` + YAP 颗粒** | ✅ 真机已验证 | `/dev/mem` 直驱 `PA 0x04720000`/`0x04724000`（12 槽全含 `FL2`/`FL3`）、SD 卡多滤镜包流式切换（[g4host_bridge_isp_liro_packs.h](src/g4host_bridge_isp_liro_packs.h)，支持 **PrFILE2 `A:/` 12 目录直扫与流式读取**，兼容 ≥64GB exFAT 卡无 `/mnt/sd` 场景，支持 `.zplook`/`.zvlook`/`.bin`/`.zpl`/`.zvl` 与 `*.ZPL*` 8.3 回退、自动分页与 10+2 槽位映射）、128 帧探活自愈、黑白矩阵同步与 YAP `PA 0x044AAAA6` 五档硬件颗粒；同步支持四代 PP 实时回退 |
+| **硬件按键 / 翻转屏 / 双编码器与五表菜单解灰** | ✅ 真机已验证 | 物理电源拨片 `OFF` 关机已验证；顶部 Still/Movie/S&Q 与 W/T 变焦、180° 自拍 OSD XOR、双拨轮 `dial_config=3` 对齐（顶转盘 `WHEEL2` / 机背拨轮 `WHEEL3` + 同轴防抖 + `out_evt[5]` ±1 步进归一化，**修复相册波轮同向翻页 bug** 并新增 `Shoot_controller::execute_dial_function` `0x0112a438` 拍照 P/A/S/M 映射）与我的转盘（`0x02ddaf7c`/`0x02deb890`）、ISO 32000 与 ISO/ISO 范围限制机型掩码解灰（`0x0161`/`0x0162`）、`ISO AUTO` 最小快门 `0x0164`、1" 以上慢门 UI、外接热靴闪光灯 4 项基础菜单（`flash_mode`/`flash_comp`/`wireless_flash`/`red_eye`，需机械快门）、`NTSC/PAL` 制式选择器（`0x02cf0004`）、防闪烁（`anti_flicker`）、镜头自动补偿（`lens_comp_auto`）、106 项硬件菜单五表同步与 `is_inhibited`（`1->0`）解灰（隐藏重复旧快门项 `0x010c`，拦截像素映射防死机项 `0x03b6`/`0x03b7`） |
+| **UI 60Hz 锁相环、全屏触控、四点触摸校准与 HDMI 触摸对焦** | ✅ 已修复待复测 | `GOT[osal_rcv_msg_tmo]` 60Hz PLL、`WidgetSystem+0x4b0=0` 单击直达（`ui60_touch_opt=1`）；通过 `SetResourceTpMode(0)` + 底层 `touch_rect_tbl` 实时联锁解除硬件边缘触控死区（`touch_fullscreen=1`，`1d3f132`）；新增 Cokee 第 12 项「触摸校准」（45 秒乱序四角采点、中心 `[64..191]` 零漂移边缘线性拉伸、原子落盘 `/setting/astra/dg2tp.bin`，默认恒等映射不叠加过拉伸）；修复 HDMI 触摸对焦冗余 `PID 0x408b` 与 `PID 0x4122` `13B->12B` 缩容 |
 | **Creators' App 伪装 & 5GHz Wi-Fi / BLE 桥接** | ✅ 真机已验证 | 2.4GHz 手动 AP 二开与 Wi-Fi Direct 已验证；原生四代 `Backup_write/read` 直通与 `wifi_5ghz_unlock=0` 零挂钩回退、`libWlanAdjust` NVRAM 挂钩、USB PTP `ZV-1M2` 与 BLE `U0` 伪装（保留原生 `PairingEnabled (0x40)` + ScanRsp `ZV-1M2` 伪装）、`BLE ct=0x10006` 旁路、停用 `libInfraBluetooth` `0x1d7a0` NOOP、常驻 GATT SE 追踪（`G4BLE_SE_EVT/RSP`）与 `bt_debug`、**五代 BLE GATT 服务特征注入（`8000CC00`: `CC0A`/`CC0B`/`CC0D`/`CC09`+CCCD/`CCA2`/`CCA7`/`CCAB`；`8000EE00`: `EE03`+CCCD/`EE04`，经 `BSA_BleSeCreateService`/`AddChar`/`StartService` 挂钩）**、`GOConnectionManager` `bool` 语义修复与三级原厂 MAC 兜底、5GHz NVRAM 虚拟读覆写、缺失 ODL（含 `0x02d9`）虚拟化、`0x02bb6244` 5s 异步等待封顶防死锁、NetService `0x013e8402`（含 Gen5 独有 `cmd=0x25` `set_ap_dns_type` 旁路与 `0x013e0002` 截断 KV 保护）及 BLE `0x01a00581`（完整保留 Creators' App 模式 4 链路） |
-| **休眠 S1/S2 唤醒防盲拍 & 麦克风防卡顿** | ✅ 真机已验证 | 息屏 S1/S2 防盲拍守卫与 20B 唤醒包、麦克风指向性 `0x028d0f48` NOOP 去卡顿；**已回退 `0x13000001` 屏幕旋转重写与 `start_orientation_roll_notify` 钩子，恢复原厂透传以避免重复旋转** |
+| **休眠 S1/S2 唤醒防盲拍 & 麦克风防卡顿** | ✅ 真机已验证 | 息屏 S1/S2 防盲拍守卫与 20B 唤醒包、调暗态半按 S1 直通与 S1 松开对账、麦克风指向性 `0x028d0f48` NOOP 去卡顿；冷启动翻转屏霍尔基线校准与原厂重力透传防重复旋转 |
 | **机背 LCD 校色 / 34 国语言解锁 / 真实电量 %** | ✅ 真机已验证 | InfoLITHIUM 真实电量 % 已验证（无有效上报时自动安全回退原厂电量条，避免假 `0%`）；VPH 机背 LCD 实时校色（`lcd_cal_preset`/`lcd_cal_temp`，零 `libm`）、无刷写 34 国语言解锁（`+0x02bc31bc` + `build_cn_font_wicon.py`） |
-| **全系统提示音 / 快门音 & 主题叠加工具** | ✅ 真机已验证 | `GOT[fopen]` 映射 `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`（含 `20fps_KaSha.bin` 回退）；`apply_theme_overlay.py` 支持无损叠加与 `--revert` 回退 |
-| **机内格式化 & USB UVC / HDMI / IEM 弹窗** | ✅ 真机已验证 | 桥接 `Fsys_FormatV2`（A 盘安全护栏）、USB MSC `wait_conflict` 完成态判定（`future_state+4` 跳过已结束 `seq 0x22` 冲突，消除 3s 空等超时）、USB UVC/UAC 推流、Micro-HDMI 同步与 Clean HDMI（`hdmi_clean_output`）、抑制 IEM 弹窗（`hide_iem_nag`） |
+| **全系统提示音 / 录像起止提示音 / 快门音 & 主题叠加工具** | ✅ 真机已验证 | `GOT[fopen]` 映射 `/usr/share/avsystemsound/*.bin` → `Dslr_Emnt_*.bin`（含 `20fps_KaSha.bin` 回退）；新增 **录像开始/结束提示音补全**（ADF `0x0204` `slot=5/6` 零音量回退 `3` + `mpr::SetIssueEvent(0x1006/0x1007)` 独立异步音频线程兜底播音）；`apply_theme_overlay.py` 支持无损叠加与 `--revert` 回退 |
+| **机内格式化 & USB MSC 驱动接管 / UVC / HDMI / IEM 弹窗** | ✅ 真机已验证 | 桥接 `Fsys_FormatV2`（A 盘安全护栏）、USB MSC `wait_conflict` 完成态判定与 **`/dev/mmca` `BLKGETSIZE64` 容量预检 + `libInfraMediaCommon.so` `mcmn_drv_open`/`close` 自动接管与退盘释放**、USB UVC/UAC 推流、Micro-HDMI 同步与 Clean HDMI（`hdmi_clean_output`）、抑制 IEM 弹窗（`hide_iem_nag`） |
 | **视频录制与成片合片 / ShotMark** | ✅ 真机已验证 | 隔离五代 `0x02f9` Backup、适配四代 `0x18 B` `AudioInfo` + WP TOCTOU 快照隔离（含空环边界，消除 `err=0xb`）、PrFILE2 `Fsys_Combine` 合片；修正 `Fsys_Lock(fd)` 放行 ShotMark |
-| **Cokee 自定义页 & 快门三元组联动** | ✅ 真机已验证 | `My Menu` 第 1 页 `Tab[0]` 标题覆写 `Cokee` 并原生融合 **9 项**（`ISO AUTO` 最小快门 `0x0164`、`LIRO` 创意外观 `0x0116`、`SD 滤镜包` `0x0069`、`滤镜风格` `0x0201`、`Hi+` `0x0123`、`YAP` 胶片颗粒、屏幕实时校色、屏幕色温微调、一键恢复默认）；已修正 `0x4099` EFCS 极性与 `0x4074` 误锁死静音电子快门问题及 `0x4074[0x0d4]` 防竞态 |
+| **Cokee 自定义页（12 项）& 快门三元组联动** | ✅ 真机已验证 | `My Menu` 第 1 页 `Tab[0]` 标题覆写 `Cokee` 并原生融合 **12 项**（第 1 页 7 项：`ISO AUTO` 最小快门 `0x0164`、`LIRO` 创意外观 `0x0116`、`SD 滤镜包` `0x0069`、`滤镜风格` `0x0201`、`YAP` 胶片颗粒、`Hi+` `0x0123`、`全屏触控` `0x0073`；第 2 页 5 项：`触摸校准` `0x01d4`、`UI 60Hz 与触控` `0x0072`、屏幕实时校色、屏幕色温微调、一键恢复默认）；已修正 `0x4099` EFCS 极性与 `0x4074[0x0d4]` 防竞态 |
 | **首次无 KV 五代开机向导 (OOBE)** | ✅ 真机已验证 | `oobe_on_fresh_kv=1`（默认）：启动时无 `/setting/astra/g5_backup.kv` 则放行五代 OOBE 并置位 UI 就绪防回退；已有 KV 或设为 `0` 按原逻辑跳过 |
 | **WBI 热启动镜像写入** | ⏸️ 排期延后 | 阶段性延后至核心录像闭环之后再统一联调 `nflasha5` `WBI1` 暖启动写入 |
 | **自定义皮肤 / 无锁快门音 / FTP** | 🔭 长期演进目标 | 推进 UI 皮肤定制、无锁双槽快门音（`adf=12/13`）及 FTP 无线工作流 |
@@ -117,20 +117,20 @@ flowchart TB
 | [src/appFwBoot_g4host.c](src/appFwBoot_g4host.c) | 核心引导垫片：创建 **16 MB 专属栈线程**、安装 GOT/IPC 钩子并协调各桥接子模块与目标适配层 |
 | [src/g4host_target_qemu.h](src/g4host_target_qemu.h) / [src/g4host_target_real.h](src/g4host_target_real.h) | 平台适配拆分：QEMU 软光栅 / UART 注入后端 与 真机 `g4_handoff_real_device` 显存/看门狗/WBI/日志采集后端 |
 | [src/g4host_core_hook.h](src/g4host_core_hook.h) | 单页 W^X 跳板池、Thumb-2 指令边界与 PC 相对预检校验器、`dl_iterate_phdr` 模块基址缓存 |
-| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` **37 项**热配置解析、`creative_look_liro`/`yap_grain`/`anti_flicker`/`lens_comp_auto`/`ui60_touch_opt`/`wifi_5ghz_unlock`/`bt_debug`/`wake_orient_fix` 等开关、SD 卡 `ASTRA_SAFE`/`ASTRA_RESET` 与自动导日志 |
-| [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` 跨代消息改写器：`0x4074`（含 `0x4099` 极性/`0x0d4` 竞态锁/三元组）、`0x4049`、`0x401b`/`0x400e`/`0x412e`、`0x1006`、`0x2040`、`0x204e` |
-| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) / [src/g4host_bridge_isp_liro.h](src/g4host_bridge_isp_liro.h) / [src/g4host_bridge_isp_liro_packs.h](src/g4host_bridge_isp_liro_packs.h) | 色彩模式映射、Creative Look → `0x4066` PP 合成、**BIONZ X 4 管线 LIRO** 硬件色彩引擎（12 槽、`ZPLOOK01/ZVLOOK01`、128 帧探活自愈与 YAP 五档硬件颗粒），以及 SD 多滤镜包流式切换（10+2 槽位映射与自动分页） |
+| [src/g4host_astra_config.h](src/g4host_astra_config.h) | `/ASTRA/astra.ini` **38 项**热配置解析、`creative_look_liro`/`yap_grain`/`anti_flicker`/`lens_comp_auto`/`ui60_touch_opt`/`touch_fullscreen`/`wifi_5ghz_unlock`/`bt_debug`/`wake_orient_fix` 等开关、SD 卡 `ASTRA_SAFE`/`ASTRA_RESET` 与自动导日志 |
+| [src/g4host_bridge_ipc.h](src/g4host_bridge_ipc.h) | `CamUserIf` / `ADF` 跨代消息改写与门控：`0x4074`（含 `0x4099` 极性/`0x0d4` 竞态锁/三元组）、`0x4049`、`0x401b`/`0x400e`/`0x412e`、`0x408b`/`0x4122` HDMI 对焦对齐、`0x1006`/`0x2040`/`0x204e`、AF 与录像起止提示音门控 |
+| [src/g4host_bridge_isp.h](src/g4host_bridge_isp.h) / [src/g4host_bridge_isp_liro.h](src/g4host_bridge_isp_liro.h) / [src/g4host_bridge_isp_liro_packs.h](src/g4host_bridge_isp_liro_packs.h) | 色彩模式映射、ADF 录像提示音零音量回退与播音追踪、Creative Look → `0x4066` PP 合成、**BIONZ X 4 管线 LIRO** 硬件色彩引擎（12 槽、`ZPLOOK01/ZVLOOK01`、128 帧探活自愈与 YAP 五档硬件颗粒），以及 **PrFILE2 `A:/` 12 目录直扫**与多滤镜包流式切换 |
 | [src/g4host_bridge_optics.h](src/g4host_bridge_optics.h) | VDF、E 卡口物理快门/镜头卡口解锁（PRM `0x0bd`/`0x235`）、双编码器/我的转盘矩阵、ISO 32000 与 `libMWF.so` 影子继承桥接 |
-| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) / [src/g4host_bridge_ui60.h](src/g4host_bridge_ui60.h) | Vlog 物理按键与 W/T 变焦、ZV-E10 双拨轮 `WHEEL2`/`WHEEL3` 对齐（`dial_config=3` + 同轴防抖与步进归一化）、180° 自拍 OSD XOR、`osal_msg_size` 池适配，以及 **UI 60Hz PLL**、静态菜单防假死与单击直达触控 |
-| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Tab[0]` `Cokee` 9 项原生融合（`ISO AUTO` 最小快门 `0x0164`、LIRO `0x0116`、SD 滤镜包 `0x0069`、滤镜风格 `0x0201`、Hi+ `0x0123`、YAP 颗粒、屏幕校色/色温、一键恢复默认）、`FL2`/`FL3` 与 1" 以上慢门 UI、ISO/ISO 范围掩码解灰（`0x0161`/`0x0162`）、106 项五表硬件菜单解锁、`is_inhibited`（`1->0`）解灰、隐藏重复 `0x010c` 与像素映射防死机保护（`0x03b6`/`0x03b7`） |
-| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | 媒体管理核心调度、`AudioInfo` 步长/WP 快照与 ShotMark 钩子；拆分 [fsys](src/g4host_bridge_fsys.h)（`Fsys_FormatV2`/`Fsys_Combine`/`Fsys_Lock`、`mcmn` 防越界）、[dmm](src/g4host_bridge_dmm.h)、[avbbc](src/g4host_bridge_avbbc.h) |
+| [src/g4host_bridge_input.h](src/g4host_bridge_input.h) / [src/g4host_bridge_ui60.h](src/g4host_bridge_ui60.h) | Vlog 物理按键与 W/T 变焦、ZV-E10 双拨轮 `WHEEL2`/`WHEEL3` 对齐与拍照 P/A/S/M 映射、180° 自拍 OSD XOR、`SetResourceTpMode(0)` 全屏触控 + **四点触摸边缘线性校准（`DG7-TP`）**，以及 **UI 60Hz PLL**、静态菜单防假死与单击直达触控 |
+| [src/g4host_bridge_menu.h](src/g4host_bridge_menu.h) | `Tab[0]` `Cokee` **12 项**原生融合（最小快门 `0x0164`、LIRO `0x0116`、SD 滤镜包 `0x0069`、滤镜风格 `0x0201`、YAP 颗粒、Hi+ `0x0123`、全屏触控 `0x0073`、触摸校准 `0x01d4`、UI 60Hz `0x0072`、屏幕校色/色温、一键恢复默认）、`FL2`/`FL3` 与 1" 以上慢门 UI、ISO/ISO 范围掩码解灰、106 项五表硬件菜单解锁与像素映射防死机保护 |
+| [src/g4host_bridge_media.h](src/g4host_bridge_media.h) | 媒体管理核心调度、`AudioInfo` 步长/WP 快照、`0x1006/0x1007` 录像事件回调与 ShotMark 钩子；拆分 [fsys](src/g4host_bridge_fsys.h)（`Fsys_FormatV2`/`Fsys_Combine`/`Fsys_Lock`、`mcmn` 防越界、挂载前释放 MSC 驱动）、[dmm](src/g4host_bridge_dmm.h)（含 `0x64d -> 0x389(4)+0x50b3f(1)` 回放滑动防花屏双池）、[avbbc](src/g4host_bridge_avbbc.h) |
 | [src/g4host_bridge_backup.h](src/g4host_bridge_backup.h) | 五代 `0x02cf`/`0x02f9` 隔离 KV（`GBK5` + CRC32 + 500ms 防抖、OOBE 启动态判定、Cokee 4B 虚拟默认值与 NVRAM 读覆写扩展接口） |
-| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC（`wait_conflict` `future_state+4` 完成态过滤）/ PTP（`ZV-1M2` Creators' App 伪装）/ UVC 推流、BLE `U0` 广播伪装（保留原生 `PairingEnabled`、ScanRsp `ZV-1M2` 伪装）、`bt_debug`、GATT SE（`G4BLE_SE_EVT/RSP`）追踪与五代 `8000CC00`/`8000EE00` 特征注入、按键缓存与 Micro-HDMI 同步 |
+| [src/g4host_bridge_usb.h](src/g4host_bridge_usb.h) | USB MSC（`wait_conflict` 完成态过滤 + **`/dev/mmca` `BLKGETSIZE64` 容量预检与 `mcmn_drv_open`/`close` 接管**）/ PTP（`ZV-1M2` Creators' App 伪装）/ UVC 推流、BLE `U0` 广播伪装、`bt_debug`、GATT SE 追踪与五代 `8000CC00`/`8000EE00` 特征注入、冷启动霍尔基线与 Micro-HDMI 同步 |
 | [src/g4host_bridge_net.h](src/g4host_bridge_net.h) / [src/g4host_bridge_wireless.h](src/g4host_bridge_wireless.h) | `GOConnectionManager` `bool` MAC+BSSID 与三级原厂兜底、5GHz NVRAM 读覆写、缺失五代 ODL（含 `0x02d9`）虚拟化、`0x02bb6244` 5s 异步等待封顶、NetService `0x013e8402`（含 `cmd=0x25` 旁路与 `0x013e0002` 截断 AP KV 保护）与 BLE `0x01a00581` 桥接 |
 | [src/g4host_bridge_pwrsave.h](src/g4host_bridge_pwrsave.h) | `CondVar::wait_timed` & VDF 端口自愈、回放 SDF 绿边修复、休眠 S1/S2 防盲拍、重力 `0x13000001` 原厂透传回退（防重复旋转）与麦克风指向性 NOOP |
 | [src/g4host_bridge_extras.h](src/g4host_bridge_extras.h) | 扩展能力聚合模块：机背 LCD VPH 校色（[lcd_cal](src/g4host_bridge_lcd_cal.h)）、无刷写 34 国语言解锁（[lang](src/g4host_bridge_lang.h)）与 InfoLITHIUM 真实电量 %（[batt](src/g4host_bridge_batt.h)） |
 | [src/libObjShim.S](src/libObjShim.S) | 提供五代依赖的最小 ELF 符号兼容桩（仅导出必要入口） |
-| [src/test_bridge_media.c](src/test_bridge_media.c) | 无专有依赖的宿主机 C 单元测试套件（**70 项**用例，全面覆盖 IPC、LIRO/YAP、多滤镜包、菜单解灰、5GHz 无线、BLE/GATT `8000CC00`/`8000EE00`、USB `wait_entry_active`、双拨轮对齐、休眠防盲拍、校色/语言/电量与 OOBE 等逻辑） |
+| [src/test_bridge_media.c](src/test_bridge_media.c) | 无专有依赖的宿主机 C 单元测试套件（**82 项**用例，全面覆盖 IPC、LIRO/YAP、PrFILE2 `A:/` 12 目录多滤镜包、回放双池 DMM、全屏触控与四点触摸校准、USB MSC `/dev/mmca` 驱动接管、录像提示音、菜单解灰、5GHz 无线、BLE/GATT、双拨轮、休眠防盲拍、校色/语言/电量与 OOBE 等逻辑） |
 
 ---
 
@@ -204,9 +204,9 @@ dev（正在开发 · 日常提交/AI 集成） ─(单测+门禁通过)─▶ t
 
 | 分支名 | 定位 | AI 何时选用 |
 | :--- | :--- | :--- |
-| **`main`** | **已通过本地真机测试 · 三分支已同步**（含 LIRO + 多滤镜包 + Cokee 9 项、双拨轮、Wi-Fi/BLE GATT、USB MSC 修复、物理关机、真实电量 % 与 **70 项**单测；已知仅剩**屏幕触摸死区**待修复） | **构建稳定版默认首选**：用户未指明要测实验特性时一律基于 `main` 构建与交付 |
-| **`testing`** | **已同步至最新 `dev` / `main`**（与 `main`/`dev` 代码树一致；本地真机基本通过，仅剩**屏幕触摸死区**待修复） | 当用户要求编译最新待测包或排查待修复项（如触摸死区）时使用 |
-| **`dev`** | **正在开发 · 日常活跃集成分支**（已合入并同步至 `testing`/`main`；后续新功能与**屏幕触摸死区**修复在此推进） | 进行代码研发、接收/整理新补丁与跑单测时在 `dev` 工作，收敛过测后再合入 `testing`/`main` |
+| **`main`** | **已通过真机验证的稳定基线** | **构建稳定版默认首选**：用户未指明要测实验特性时一律基于 `main` 构建与交付 |
+| **`testing`** | **待真机验收发测分支** | 当用户要求编译最新待测包时使用 |
+| **`dev`** | **活跃开发主分支**（已含回放滑动防花屏、`SetResourceTpMode(0)` 全屏触控、Cokee **12 项**含四点触摸校准、USB MSC `/dev/mmca` 驱动接管、录像起止提示音、PrFILE2 `A:/` 12 目录 LUT 扫描与 **82 项** C 单测） | 进行代码研发、接收/整理新补丁与跑单测时在 `dev` 工作，验收通过后再合入 `testing`/`main` |
 
 #### B. 输入固件基线版本与变体选择
 | 资产 | 期望基线与精确判据 | 选型规则与异常处理 |
@@ -248,7 +248,7 @@ uv run --with ziglang --with pyelftools python tools/build/build_appfwboot.py --
 # 2) 运行 Python 冒烟/诊断/构建单测 (Windows/Linux/WSL 通用)
 uv run --with pytest pytest tests -q
 
-# 3) 编译并运行 70 项宿主机 C 单测 (Linux / WSL2 下直接编译并执行；Windows 下亦可用 zig cc 交叉校验 0 警告)
+# 3) 编译并运行 82 项宿主机 C 单测 (Linux / WSL2 下直接编译并执行；Windows 下亦可用 zig cc 交叉校验 0 警告)
 wsl -e bash -c "cd \"$(wsl wslpath -a '$PWD')\" && gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media"
 ```
 > **Stage 1 门禁**：`build_appfwboot.py` 退出码 `0` 且输出 `GLIBC_2.4`、零 `PT_TLS`、零 `__tls_get_addr`；`pytest` 与 `test_bridge_media` 全部 PASS。**未通过则 STOP**。
@@ -336,7 +336,7 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 
 | 你要选什么 | 推荐选择 | 什么时候选别的 |
 | :--- | :--- | :--- |
-| **Git 分支** | **`main`**（三分支已同步，本地真机基本通过，仅剩**屏幕触摸死区**待修） | 验证后续补丁切 **`testing`**；日常写代码研发切 **`dev`** |
+| **Git 分支** | **`main`**（已实测稳定基线）或 **`dev`**（最新开发版，含全屏触控/四点校准/回放滑动防花屏/USB MSC 驱动接管/录像提示音/PrFILE2 exFAT LUT 扫盘） | 验证待发测候选切 **`testing`**；日常写代码研发切 **`dev`** |
 | **相机本体固件** | **ZV-E10 官方 Ver 2.03**（需确保 `nflasha15.bin` 来自 2.03 基线） | 相机低于 2.03 请先官方升级到 2.03，再备份 `nflasha15` 与 `nflasha5` |
 | **五代移植源固件** | **ZV-1M2 官方固件解包目录** | 当前仓库偏移/签名均针对 ZV-1M2，不要直接替换成 ZV-E10M2 / A7M4 |
 | **`libIMDB` 版本 (`Patch` 脚本)** | `--variant dump`（真机导出 `37,044 B` 版） | 只有手头拿的是官方 `Update_ZVE10V203.dmg` 解出的 `37,204 B` 版时才换 `--variant fw` |
@@ -371,7 +371,7 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 3. **运行测试验证（强烈推荐每次改动后执行）**：
    ```powershell
    uv run --with pytest pytest tests -q
-   # 在 Linux / WSL2 中编译并运行全部 70 项 C 单元测试：
+   # 在 Linux / WSL2 中编译并运行全部 82 项 C 单元测试：
    wsl -e bash -c "cd \"$(wsl wslpath -a '$PWD')\" && gcc -std=gnu99 -Wall -Wextra -Werror -O2 -I src src/test_bridge_media.c -o /tmp/test_bridge_media -pthread && /tmp/test_bridge_media"
    ```
 4. **（可选）QEMU (`-M zve10`) 本地仿真**：
@@ -427,11 +427,11 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 1. **插卡开机自动生成文件**：插 SD 卡开机后，相机自动同步生成 `/ASTRA/astra.ini` 并将 `/log/astra/*`（含 `version.txt`、`boot.log`）导出到 `/ASTRA/logs/`。
 2. **首次开机向导 (OOBE) 与 Cokee 页面**：
    - 若相机内尚未创建 `/setting/astra/g5_backup.kv`（全新设置），默认 `oobe_on_fresh_kv=1` 会展示五代开机向导；若不想进向导或遇到向导卡屏，只需在电脑上打开 SD 卡 `/ASTRA/astra.ini` 改为 **`oobe_on_fresh_kv=0`** 再开机即可直接进入主界面。
-   - 打开 `MENU -> 我的菜单`，第 1 页标题会显示为 **`Cokee`**（原生融合 9 项：`ISO AUTO` 最小快门、`LIRO` 创意外观、SD 滤镜包、滤镜风格、`Hi+` 连拍、`YAP` 胶片颗粒、屏幕实时校色、屏幕色温微调、一键恢复默认），支持在机内自由调整与覆盖保存。
-3. **常用热配置键速查**（完整 37 项说明见 [src/g4host_astra_config.h](src/g4host_astra_config.h) 与 [OPERATIONS_RUNBOOK.md](OPERATIONS_RUNBOOK.md)）：
+   - 打开 `MENU -> 我的菜单`，第 1 页标题会显示为 **`Cokee`**（原生融合 **12 项**：第 1 页含 `ISO AUTO` 最小快门、`LIRO` 创意外观、SD 滤镜包、滤镜风格、`YAP` 胶片颗粒、`Hi+` 连拍、`全屏触控`；第 2 页含 `触摸校准`、`UI 60Hz 与触控`、屏幕实时校色、屏幕色温微调、一键恢复默认），支持在机内自由调整与覆盖保存。
+3. **常用热配置键速查**（完整 38 项说明见 [src/g4host_astra_config.h](src/g4host_astra_config.h) 与 [OPERATIONS_RUNBOOK.md](OPERATIONS_RUNBOOK.md)）：
    - `efcs=1` / `silent_shutter=0/1` / `cont_hi_plus=0/1`：电子前帘快门、全局静音快门、8fps `Hi` 升级 11fps `Hi+`。
    - `creative_look_liro=1` / `yap_grain=0..5` / `creative_look_pp=1`：BIONZ X 4 管线 LIRO 硬件色彩引擎、五档 YAP 硬件颗粒与 PP 回退。
-   - `ui60_touch_opt=1` / `wake_orient_fix=1` / `wifi_5ghz_unlock=1`：60Hz PLL+单击直达触控、S1/S2 唤醒防盲拍（屏幕旋转已回退原厂透传）、5GHz Wi-Fi 频段与无线桥接。
+   - `ui60_touch_opt=1` / `touch_fullscreen=1` / `wake_orient_fix=1` / `wifi_5ghz_unlock=1`：60Hz PLL+单击直达触控、硬件全屏无死区触控（配合机内「触摸校准」可精细微调四角边界）、S1/S2 唤醒防盲拍、5GHz Wi-Fi 频段与无线桥接。
    - `usb_spoof_zv1m2=1` / `ble_spoof_u0=1` / `bt_debug=0/1`：Creators' App USB/BLE 伪装与蓝牙调试日志开关。
    - `battery_pct=1` / `lcd_cal_preset=0..5` / `lcd_cal_temp=-30..30`：真实电量百分比与机背 LCD 硬件校色。
    - `oobe_on_fresh_kv=1/0`：首次无 `g5_backup.kv` 时是否显示五代开机向导；另有 SD 卡 `/ASTRA/cfg/ASTRA_SAFE`（安全模式）与 `ASTRA_RESET`（复位 `fail_v2`）逃生开关。

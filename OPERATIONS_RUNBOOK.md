@@ -78,11 +78,11 @@ ZVE10-AppFw\
 │   ├── appFwBoot_g4host.c            # 核心协调器与 16 MB 专属栈加载器
 │   ├── g4host_target_qemu.h / _real.h# QEMU 与真机平台适配层
 │   ├── g4host_core_hook.h            # 单页 W^X 跳板池、Thumb-2 校验器与 dl_iterate_phdr 缓存
-│   ├── g4host_astra_config.h         # 26 项 /ASTRA/astra.ini 热配置解析与 SD 同步/导日志
-│   ├── g4host_bridge_ipc.h           # 0x4074 / 0x4049 / 0x401b / 0x400e / 0x1006 / 0x2040 / 0x204e 改写器
-│   ├── g4host_bridge_{isp,optics,input,menu,media,fsys,dmm,avbbc,backup,usb}.h
+│   ├── g4host_astra_config.h         # 38 项 /ASTRA/astra.ini 热配置解析与 SD 同步/导日志
+│   ├── g4host_bridge_ipc.h           # 0x4074 / 0x4049 / 0x401b / 0x408b / 0x4122 / 0x1006 / 0x2040 / 0x204e 与提示音门控
+│   ├── g4host_bridge_{isp,isp_liro,isp_liro_packs,optics,input,ui60,menu,media,fsys,dmm,avbbc,backup,usb,net,wireless,pwrsave,extras}.h
 │   ├── libObjShim.S                  # 五代新增符号空桩 (93 函数 + 2 数据符号)
-│   └── test_bridge_media.c           # 51 项宿主机 C 单元测试套件
+│   └── test_bridge_media.c           # 82 项宿主机 C 单元测试套件
 ├── tools\
 │   ├── build\                        # prepare_inputs, elf_samehash_rename, build_appfwboot, build_prod_image, verify_prod_image, apply_theme_overlay
 │   ├── diag\                         # analyze_boot_log.py 真机日志诊断脚本
@@ -101,14 +101,17 @@ ZVE10-AppFw\
 
 ## 5. SD 卡热配置 (`/ASTRA/astra.ini`) 与自动日志导出
 
-相机插入 SD 卡并开机后，会自动在卡内创建/同步 `/ASTRA/astra.ini`（同步至机身 `/setting/astra/astra.ini`）并导出 `/log/astra/*` 至 `/ASTRA/logs/`。常用开关（完整 26 项见 `src/g4host_astra_config.h`）：
+相机插入 SD 卡并开机后，会自动在卡内创建/同步 `/ASTRA/astra.ini`（同步至机身 `/setting/astra/astra.ini`）并导出 `/log/astra/*` 至 `/ASTRA/logs/`。常用开关（完整 38 项见 `src/g4host_astra_config.h`）：
 
 | 配置键 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `efcs` | `1` | `1`=开启电子前帘快门 (`PID 0x4099=1`)，`0`=关闭（机械双响） |
+| `efcs` | `1` | `1`=开启电子前帘快门 (`PID 0x4099=0`)，`0`=关闭（机械双响） |
 | `silent_shutter` | `0` | `1`=强制全电子静音快门（电子后帘，`PID 0x40e3=1`）；也可创建 `/log/astra/silent` |
 | `cont_hi_plus` | `0` | `0`=菜单连拍 `Hi` 对应 ZV-E10 原生 `Hi` (8fps)；`1`=升级为 ZV-E10 `Hi+` (11fps，需修正 `0x401b` 并改写 `cont_speed=3`) |
-| `creative_look_pp` | `1` | `1`=将五代 Creative Look (`FL`/`VV2`/`IN`/`SH`) 合成至四代硬件 Picture Profile (`0x4066` 54B) |
+| `creative_look_liro` | `1` | `1`=启用 BIONZ X 4 管线 LIRO 硬件色彩引擎（支持 12 槽 + PrFILE2 `A:/` 12 目录多滤镜包）；`0`=回退 PP |
+| `creative_look_pp` | `1` | `1`=在 LIRO 关闭时将五代 Creative Look (`FL`/`VV2`/`IN`/`SH`) 合成至四代硬件 Picture Profile (`0x4066` 54B) |
+| `ui60_touch_opt` | `1` | `1`=启用 60Hz UI 锁相环与单击直达触控（重启生效） |
+| `touch_fullscreen` | `1` | `1`=通过 `SetResourceTpMode(0)` 与底层 `touch_rect_tbl` 实时解除屏幕边缘触控死区（配合 Cokee「触摸校准」可做四角微调） |
 | `anti_flicker` | `0` | `1`=强制防闪烁开启 (`PID 0x4116=1`) |
 | `disp_histogram` | `1` | `1`=默认开启 DISP 实时直方图 (`BKID 0x02cf0cb0=0`) |
 | `unlock_emount` | `1` | `1`=白名单解锁 E 卡口快门类型 (`PRM 0x0bd`) 与镜头卡口 (`PRM 0x235`) |
