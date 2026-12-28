@@ -1,72 +1,93 @@
 # 更新日志与版本说明（CHANGELOG）
 
-本文档记录 **ZVE10-AppFw** 固件源码与 **Astra Flasher** 跨平台桌面刷机工具的各版本变更说明，以及 **`dev`（开发分支）** 与 **`main`（稳定主干）** 后续版本的更新维护规范。
+本文档记录 **ZVE10-AppFw** 固件源码与 **Astra Flasher** 跨平台桌面刷机工具在 **`dev`（开发分支）**、**`testing`（测试验证分支）** 与 **`main`（稳定主干）** 各分支的完整版本变更说明与发版规范。
 
-> 跳转导航：[`dev` 分支未来更新规范](#dev-分支未来更新说明规范) · [`main` 分支稳定版策略](#main-分支稳定版与合入说明) · [固件版本记录](#固件版本更新记录dev) · [Astra Flasher 刷机软件版本记录](#astra-flasher-刷机软件版本记录) · [`main` 稳定基线历史](#main-分支当前稳定基线记录)
-
----
-
-## `dev` 分支未来更新说明规范
-
-`dev` 是**固件源码与 Astra Flasher 刷机软件统一的活跃研发分支**（已合并移除旧的独立 `flasher/dev` 与 `flasher/release` 分支）。后续 `dev` 分支的每次迭代均遵循以下约定：
-
-1. **适用范围**：所有新固件特性、真机回归修复、跨平台刷机工具功能更新，以及三平台（Windows / macOS / Linux）CI 改进均先提交到 `dev`。
-2. **更新说明维护要求**：
-   - 每次关键固件改动或发版前，均须在本文档顶部「固件版本更新记录」或「Astra Flasher 版本记录」中追加对应条目，写明 **短 Commit SHA / 版本标签、日期、变更摘要、真机验证状态与潜在风险/回退说明**；
-   - 提交信息遵循 Conventional Commits（如 `feat(...)` / `fix(...)` / `docs(...)` / `ci(...)`），便于 Astra Flasher 在「编译固件」页自动抓取并直达对应提交详情。
-3. **测试版发包方式**：
-   - 在 `dev` 分支推送带预发布后缀的标签（如 `flasher-v1.0.0-dev.3`、`flasher-v1.1.0-beta.1`），GitHub Actions 将自动构建并发布 **Windows x64 (`.exe`) + macOS Universal (`.app.zip`) + Linux x64 (`.tar.gz`)** 预发布测试包与统一 `SHA256SUMS.txt`。
-4. **风险提示**：`dev` 分支包含最新实验性修复，刷入真机前请先通过 Astra Flasher 的「镜像体检」与「零写入预演」，并确保持有本机原厂 `nflasha15.bin` + `nflasha5.bin` 备份。
+> 跳转导航：[各分支统一更新说明规范](#各分支统一更新说明规范) · [固件版本记录（`dev`）](#固件版本更新记录dev) · [Astra Flasher 刷机软件版本记录](#astra-flasher-刷机软件版本记录) · [测试分支记录（`testing`）](#testing-分支更新记录) · [稳定主干记录（`main`）](#main-分支稳定基线记录)
 
 ---
 
-## `main` 分支稳定版与合入说明
+## 各分支统一更新说明规范
 
-`main` 是**面向稳定复现与正式发布的主干分支**，定位如下：
+自 `2026-12-29` 起，本仓库所有活跃分支（`dev` / `testing` / `main`）的每次 GitHub 更新均须同步发布更新说明，确保用户无论在 GitHub 网页、Releases 还是 Astra Flasher 刷机软件内都能直达每个分支的完整变更记录：
 
-1. **合入准入门槛（`dev → main`）**：
-   - 固件侧：宿主 C 单元测试（`test_bridge_media.c`）与 Python 回归测试全部通过，且核心拍照/录像/回放/无线/触控已在 ZV-E10 真机完成实测验收；
-   - 刷机软件侧：Rust 单元测试全部通过，本机端到端编译 + `e2fsck -fn` 校验通过，且 Windows / macOS / Linux 三平台 CI 全绿；
-   - 文档侧：4 语言 README（简中 / EN / 繁中 / 日本語）与本 `CHANGELOG.md` 同步更新。
-2. **未来 `main` 分支更新说明规范**：
-   - 每次 `dev → main` 合并后，将已验收的周期改动汇总归档到「`main` 分支稳定版记录」并注明对应合并 Commit SHA 与版本号；
-   - 推送正式标签（如 `flasher-v1.0.0`，不含 `-dev`/`-beta` 后缀）后，GitHub Actions 自动发布三平台 **Release 正式版**（非 Pre-release）。
+1. **分支内同步维护 `CHANGELOG.md`**：
+   - 每次在 `dev`、`testing` 或 `main` 推送固件或工具更新时，须在对应分支的 `CHANGELOG.md` 顶部追加条目，写明 **分支名、短 Commit SHA、日期、核心修复/特性、测试验收状态与风险/回退说明**；
+   - 提交信息遵循 Conventional Commits（`feat(...)` / `fix(...)` / `docs(...)` / `ci(...)`），便于 Astra Flasher 在「编译固件」页自动抓取并直达提交详情。
+2. **同步发布 GitHub Release 更新说明（零索尼专有固件）**：
+   - **固件里程碑更新说明**：推送 `fw-<branch>-<sha>`（如 `fw-dev-8832054`、`fw-main-a56e7ff`、`fw-testing-2a2920a`）并创建对应的 GitHub Release（`dev`/`testing` 标记为 `Pre-release`），仅发布纯文字更新说明与源码/自测摘要，**严禁上传任何索尼专有固件镜像**；
+   - **Astra Flasher 软件发版**：推送 `flasher-v*` 标签（预发布带 `-dev.N` / `-beta.N`，正式版不带后缀），由 GitHub Actions 自动构建并发布 **Windows x64 (`.exe`) + macOS Universal (`.app.zip`) + Linux x64 (`.tar.gz`)** 与 `SHA256SUMS.txt`。
+3. **`dev → main` 合入准入门槛**：
+   - 固件侧：宿主 Linux C 单元测试（`test_bridge_media.c`、`test_warmboot_bridge.c`）与 Python 回归测试（`pytest tests/`）全通过，ARMv7 三目标交叉编译零告警，且核心拍照/录像/回放/无线/触控已在 ZV-E10 真机验收；
+   - 刷机软件侧：Rust 单元测试、本机端到端编译 + `e2fsck -fn` 与三平台 CI 全绿；
+   - 文档侧：本 `CHANGELOG.md` 与对应分支 GitHub Release 同步更新。
+4. **安全提示**：`dev` 与 `testing` 分支包含最新实验性修复，刷入真机前请先通过 Astra Flasher 执行「镜像体检」与「零写入预演」，并确保持有本机原厂 `nflasha15.bin` + `nflasha5.bin` 备份。
 
 ---
 
 ## 固件版本更新记录（`dev`）
 
-### `[dev-latest]` `6d9e43f`（2026-12-28）— 11 项真机回归修复 & Creators' App BLE GATT 匹配
-- **重点修复**：集中修复 11 项真机实测回归问题，对齐 Creators' App BLE GATT UUID 匹配逻辑（涉及 `appFwBoot_g4host.c`、`bridge_input/ipc/isp/optics/pwrsave/ui60/usb` 与 `target_real.h`）。
-- **验证状态**：宿主机 C 单测与真机编译镜像（`e2fsck -fn` 零错误）通过，待真机综合复测后合入 `main`。
-- **查看提交**：[6d9e43f](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/6d9e43f)
+### `[dev-latest]` `8832054`（2026-12-29）— 7 项真机实测回归修复（HDMI 出画、视频亮度与跟踪取消、翻转屏/合盖策略、触控校准、UI 60Hz 与 Creators' App）
+- **HDMI 全视频模式（4K & HD）无画面修复**：移除四代 `libInfraHdmi` QFHD 不支持的 `0x1f`（AUTO）帧率，自动清洗残留 `0x1f` 回合法默认帧率，并在 4K 24p 视频模式下开启 `+0x1c` 电视 24Hz 连接位以原生输出四代合法 `0x0b`（24p），恢复 4K 与 HD 全规格外接监视器正常出画。
+- **视频模式屏幕亮度锁定解除**：拦截 `sequence_set_monitor_brightness`（`+0x02ad0a12` / `+0x02ad6774`）与 `set_lcd_brightness_ipc`（`+0x02b256ec`），同步清零 `+0x104`（手动亮度中止位）、`+0x10c`（视频热功耗降亮与 UPM `PWM=37` 锁定位）及 `+0x110`（4K/HFR 上限位）。
+- **翻转屏方向同步与合盖仅息屏不关机**：修正 16 字节 `GetPhyKeyStatus` 读取结构与 `get_input_status` 误覆盖合法 `0` 低电平的问题，对齐 ZV-E10 真机双霍尔真值表（`0x7103` 正反、`0x7102` 贴机背，排除 `0x7100` 机顶模式键）并在 `+3.8s` 探针首拍、主循环与 WBI 唤醒点同步物理电平，消除 `rm_present` 二次 180° 翻转；修补 `appFw+0x01cff80c` 使屏幕朝内合盖仅关闭 LCD/背光并屏蔽触控，绝不触发自动关机，根除合盖开机导致暖启动退化为冷启动的问题。
+- **触控四角校准增强**：点击「开始校准」自动退出菜单返回拍摄实时取景屏防菜单遮挡；放宽角点有效区（约 `22%`，`<56` / `>=200`）与漂移容差（`24`），并记录拒绝原因日志；每采满 1 角响 1 声对焦提示音，采满 4 角保存生效响 2 声。
+- **UI 60Hz 双向热切换**：将 6 处触控去节流与 `80ms` 页签动画补丁改为双向幂等热切换，在 `g4ui60_set_enabled_live()` 中与 `9900us` Tick 及 `ws+0x4b0` 同步切换。
+- **视频模式「取消跟踪」按钮**：在视频触摸跟踪（`PID 0x4122`）启停及目标丢失时向 `0x00020002` 合成注入 9 字节 `NID 0x20b5` 驱动 OSD 显示取消按钮，并挂钩 `0x01c89b90` 在点击取消时下发 `PID 0x4122 (0xffff, 0xffff)` + `PID 0x4009 (0)` 立即终止跟踪。
+- **Creators' App 官方软件连接修复**：将 `libInfraRemote.so` `MrpwAppBoardManager::RegistBoardInfo` 在模块加载首拍修补为走通原厂 `RegistStubBoard` 默认桩表初始化（并在 `StartRemocon` 前自动兜底校验非空），解决相机显示已连接而 `StartRemocon` 报 `100102e` 卡住手机端的问题；修正 BLE `event=18` 的 `need_rsp`（`+0x26d`）偏移消除 30 秒超时断连，并将 `0xEE04`/`0xEE03` 配对特征双向桥接至原生 `DIPairingService`（`0xEE01`）。
+- **验证状态**：ARMv7 三目标生产构建 0 warnings / 0 errors；Linux C 单测（`test_bridge_media` 84/84、`test_warmboot_bridge` 10/10）与 `pytest`（150 passed）全绿；实机镜像通过 `image_audit` 与 `e2fsck -fn` 零错误校验。
+- **查看提交**：[8832054](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/8832054) · **Release 说明**：[fw-dev-8832054](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-dev-8832054)
 
-### `beefa2c` / `d2456c8`（2026-12-27）— USB MSC 驱动接管、录像提示音、PrFILE2 12 目录与四点触摸校准
+### `6d9e43f`（2026-12-28）— 11 项真机回归修复 & Creators' App BLE GATT 匹配
+- **重点修复**：集中修复 11 项真机实测回归问题，包括 4K/HFR 亮度限幅钩子、视频模式 ISO 100 下限放开（含 60p）、HDMI 16:9 AF 坐标 Y 轴压缩、VDF `0x0117` 预屏蔽、UI 60Hz PLL 短超时保护与触摸 `button_down_mask` 卡死自愈、WBI 关屏保护及 Creators' App BLE `8000CC00`/`8000EE00` UUID 匹配。
+- **查看提交**：[6d9e43f](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/6d9e43f) · **Release 说明**：[fw-dev-6d9e43f](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-dev-6d9e43f)
+
+### `beefa2c` / `d2456c8`（2026-12-28）— USB MSC 驱动接管、录像提示音、PrFILE2 12 目录与四点触摸校准
 - **USB MSC**：新增 `/dev/mmca` `BLKGETSIZE64` 容量预检与 `libInfraMediaCommon.so` `mcmn_drv_open`/`close` 自动接管与退盘释放。
 - **录像音频**：补全录像开始/结束提示音（ADF `0x0204` `slot=5/6` 零音量回退 `3` + `mpr::SetIssueEvent(0x1006/0x1007)` 异步音频线程兜底播音）。
 - **LIRO 多滤镜包**：支持 PrFILE2 `A:/` 12 目录直扫与流式读取，完整兼容 ≥64GB exFAT SDXC 卡无 `/mnt/sd` 场景。
 - **Cokee 第 12 项**：新增「触摸校准」（45 秒乱序四角采点、中心 `[64..191]` 零漂移边缘线性拉伸、原子落盘 `/setting/astra/dg2tp.bin`）。
-- **查看提交**：[beefa2c](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/beefa2c) · [f1d4938](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/f1d4938)
+- **查看提交**：[beefa2c](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/beefa2c) · [f1d4938](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/f1d4938) · **Release 说明**：[fw-dev-beefa2c](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-dev-beefa2c)
 
 ### `73c3f78`（2026-12-27）— 相册滑动切图花屏修复
 - 修复左右滑动切图花屏：`appFw:dmm_alloc_core` `0x64d -> 0x389(4)+0x50b3f(1)` 双池重映射，并修正 `dmm_get_unit_size` 指针签名 ABI。
-- **查看提交**：[73c3f78](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/73c3f78)
+- **查看提交**：[73c3f78](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/73c3f78) · **Release 说明**：[fw-dev-73c3f78](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-dev-73c3f78)
 
-### `1d3f132` / `d7f3f56`（2026-12-26）— 全屏触控死区解除 & HDMI 触摸对焦对齐
+### `1d3f132` / `d7f3f56`（2026-12-26 ~ 2026-12-27）— 全屏触控死区解除 & HDMI 触摸对焦对齐
 - 通过 `SetResourceTpMode(0)` + 底层 `touch_rect_tbl` 实时联锁解除硬件边缘触控死区（`touch_fullscreen=1`）。
 - 修复 HDMI 触摸对焦冗余 `PID 0x408b` 与 `PID 0x4122` `13B -> 12B` 缩容。
-- **查看提交**：[1d3f132](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/1d3f132) · [d7f3f56](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/d7f3f56)
+- **查看提交**：[1d3f132](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/1d3f132) · [d7f3f56](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/d7f3f56) · **Release 说明**：[fw-dev-1d3f132](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-dev-1d3f132)
+
+### `e9ba345` / `dcf0b15`（2026-12-26）— 516 张相册崩溃修复、Cokee 供体槽扩展与自定义键备份漂移修复
+- 修复相册约 516 张照片触发的 `Fsys_Lock 0x10001` 崩溃与 `0x100f` 合成 ABI 对齐问题。
+- 为 Cokee 菜单补齐「全屏触控」与「UI 60Hz」独立供体槽，并修复自定义键/Fn 备份漂移、ND Fn 槽位与回放卡顿。
+- **查看提交**：[e9ba345](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/e9ba345) · [dcf0b15](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/dcf0b15) · **Release 说明**：[fw-dev-e9ba345](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-dev-e9ba345)
+
+### `eeae61e` / `4371d5d` / `8a2d773` / `6e693a4`（2026-12-24 ~ 2026-12-25）— WBI 多轮暖启动固化与 STR 挂起/唤醒防黑屏
+- 驱动五代原生多阶段 `OFF_BY_BIS` 自动 WBI1 固化并绕过唤醒时的 `im.elf fsck` 分叉阻塞；完成多轮 `STR('mem')` 挂起/唤醒防 VDF 黑屏与蓝牙 `BSA_MgtClose` 归一化修复。
+- 退役四代竞争线程 `I-InputMain`，兼容生产版 `libOb5.so` 混淆符号 `...MsecTimdf`，过滤冷启动 1ms 伪 `MEDIA_OUT` 事件并修复唤醒后关机卡死与音频 `0x0103` 超时动态熔断。
+- **查看提交**：[eeae61e](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/eeae61e) · [4371d5d](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/4371d5d) · [8a2d773](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/8a2d773) · [6e693a4](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/6e693a4) · **Release 说明**：[fw-dev-eeae61e](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-dev-eeae61e)
+
+### `e745186` / `29382c8` / `2f999f3` / `24c181b` / `d80ca07`（2026-12-23 ~ 2026-12-24）— ISO 排他钳位解除、高 ISO 透传与 SD/备份加固
+- 在 `exclusion_model_accessor::set_active_val` 解除 ZV-1M2 对 ZV-E10 原生 ISO 区间的排他钳位，并修正高 ISO `0x4032`/`0x4074` 下发。
+- 加固 `/mnt/sd` 只读挂载归属与用后释放逻辑，完善 WBI 唤醒、S1/AF 提示音、EFCS/ND、`mpr` 空指针护栏与 Backup 损坏自愈。
+- **查看提交**：[e745186](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/e745186) · [24c181b](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/24c181b) · [d80ca07](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/d80ca07)
+
+### `b762165` / `1c8db5b` / `5302955` / `5640a93` / `3102f77` / `f90c557`（2026-12-20 ~ 2026-12-23）— UI 60Hz 开关、原生 AF 提示音、ISO 50–51200 与拍照双拨轮映射
+- 新增 Cokee UI 60Hz 菜单开关与边缘死区绕过，移除重复 MyMenu 页；将音频 `0x0202` 清洗置于真实 ADF 路径并对齐 H20 `0x1006` RawInfo 布局。
+- 移植原生 AF 合焦提示音兜底、ZV-E10 原生 ISO 50–51200/100 区间、ND 描述项隐藏、视频拨轮 `gsm=1` 门控与 P/A/S/M 拍照页未分配 `0x49c -> 0x452/0x453` 双拨轮映射。
+- **查看提交**：[b762165](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/b762165) · [5640a93](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/5640a93) · [f90c557](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/f90c557)
 
 ---
 
 ## Astra Flasher 刷机软件版本记录
 
-### `flasher-v1.0.0-dev.3`（`11e9450` ~ `3077713` · 2026-12-28）
-- **三平台原生支持**：新增 **macOS Universal（Apple Silicon + Intel `.app.zip`）** 与 **Linux x64（`.tar.gz` 附 `.desktop` 与 `99-sony-zve10.rules`）** 完整适配与 GitHub Actions 三平台并行构建。
+### `flasher-v1.0.0-dev.3`（`11e9450` ~ `bd93b50` · 2026-12-28）
+- **三平台原生支持**：新增 **macOS Universal（Apple Silicon + Intel `.app.zip`）** 与 **Linux x64（`.tar.gz` 附 `.desktop` 与 `99-sony-zve10.rules`）** 完整适配与 GitHub Actions 三平台并行构建（`bd93b50` 切换至 `macos-15-intel` 防止 macOS 队列拥堵阻塞发版）。
 - **一键环境编译自检（`--env-check`）**：在「编译固件」页与 CLI 中新增环境编译自检，实测 `git`、`uv`、工作区隔离缓存读写、`uv + ziglang + pyelftools` ARMv7 交叉编译烟雾测试与内置纯 Rust `ext2` 引擎，并按当前系统给出缺失项安装命令。
 - **GitHub 版本直观展示与更新说明直达**：内联展示目标分支最近 6 条固件/软件更新摘要，提供一键跳转对应 commit、分支更新日志、本 `CHANGELOG.md` 与「相机/本地 → 远端」两版差异对比页。
 - **向导第 1 步直达 Pico 注入 & 全分区备份**：在「连接相机 → 有线 Fastboot」直接内置 Pico `stage1` 注入面板；新增 Fastboot / Wi-Fi / USB **全分区备份**（GUI + CLI `--backup-all` 与 `--pico-inject`）。
 - **界面排版与浏览器打开修复**：修复超长提交标题撑宽卡片与文字重叠问题；修复 Windows 下直接拉起 `explorer.exe` 触发 `0xc0000142` 的问题，改为原生 `ShellExecuteW` 打开并同步支持右键复制网址。
+- **Release**：[flasher-v1.0.0-dev.3](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/flasher-v1.0.0-dev.3)
 
 ### `flasher-v1.0.0-dev.2`（`a358985` · 2026-12-28）
 - **分支统一**：将刷机软件与固件合并至同一 `dev` 分支维护，清理冗余的 `flasher/dev` 与 `flasher/release` 分支。
@@ -83,9 +104,26 @@
 
 ---
 
-## `main` 分支当前稳定基线记录
+## `testing` 分支更新记录
 
-### `a56e7ff`（当前 `main` 稳定基线）
-- 合并并稳定包含：`dev @ 9af8041` + `testing @ 1ec764c` + `2a2920a`（`ZVLOOK01` 格式致谢）。
-- **已验证稳定特性**：ZV-E10 双拨轮 `WHEEL2`/`WHEEL3` 对齐与相册波轮同向翻页修复（`fb98923` / `9487525`）、5GHz Wi-Fi 原生四代 `Backup_write/read` 直通与 NVRAM 挂钩（`1ec764c` / `07349d1`）、BLE `PairingEnabled` / `ScanRsp` / GATT SE 追踪与 `8000CC00`/`8000EE00` 注入（`d1b3808` / `9af8041`）、LIRO 多滤镜包切换、休眠 S1/S2 防盲拍与重力原厂透传。
-- **与 `dev` 的差异**：`dev` 相对 `main` 新增了全屏触控死区修复（`1d3f132`）、相册滑屏双池 DMM 修复（`73c3f78`）、USB MSC `/dev/mmca` / 录像提示音 / PrFILE2 12 目录 / 四点触摸校准（`beefa2c`）、11 项真机回归修复（`6d9e43f`）以及 Astra Flasher 跨平台桌面工具（`tools/flasher_rs/`）；待真机综合复测完毕后将统一合并至 `main` 并发布稳定版。
+`testing` 分支用于专项功能真机验证与向 `main` 晋级前的回归冻结：
+
+### `2a2920a`（`testing` 基线）— `ZVLOOK01` 滤镜包致谢、双拨轮、5GHz 与 BLE GATT 专项验证基线
+- **文档与致谢**：补充 `dino2048/ZV-E10-Mods` `ZVLOOK01` 滤镜包格式致谢（`2a2920a`），同步 4 语言 README 实机测试结论（`5f50ea0`、`01b02e6`、`8f2e55a`）。
+- **输入与拨轮**：ZV-E10 双拨轮对齐 `WHEEL2`/`WHEEL3`（`dial_config=3`，含同轴防抖与步进修复，`9487525`），修复相册波轮二次派发同向翻页 bug（`fb98923`）。
+- **无线与蓝牙**：5GHz Wi-Fi 原生四代 `Backup_write/read` 直通、`libWlanAdjust` NVRAM 挂钩与 `GOConnectionManager` 追踪（`1ec764c`、`07349d1`）；保留 `PairingEnabled`、伪装 `ScanRsp`、新增 GATT SE 追踪与 `8000CC00`/`8000EE00` 注入（`d1b3808`、`9af8041`）。
+- **休眠与滤镜**：回退冲突的方向重写并跳过已完成 `wait_conflict` 项（`9af8041`）；支持多滤镜包切换（`d1b3808`）。
+- **查看提交**：[2a2920a](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/2a2920a) · [9af8041](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/9af8041) · [1ec764c](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/1ec764c) · **Release 说明**：[fw-testing-2a2920a](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-testing-2a2920a)
+
+---
+
+## `main` 分支稳定基线记录
+
+### `a56e7ff` / `6335472`（当前 `main` 稳定基线）
+- **合并内容**：稳定汇入 `dev @ 9af8041` + `testing @ 1ec764c` + `2a2920a`（`ZVLOOK01` 格式致谢）及结构化 `CHANGELOG.md`（`6335472`）。
+- **历史合并节点**：
+  - `a56e7ff`：合并 `2a2920a`（`ZVLOOK01` 致谢）与文档完善。
+  - `8b6a354`：同步全部已通过真机实测的更新（双拨轮 `WHEEL2`/`WHEEL3` 与相册翻页修复、5GHz 原生直通、BLE GATT 基础注入、LIRO 多滤镜包切换与休眠防盲拍）。
+  - `193cc9d`：合并 `dev 9af8041` 与 `testing 1ec764c` 核心固件修复并同步 4 语言 README。
+- **与 `dev` 的差异**：`dev` 相对 `main` 已新增全屏触控死区修复（`1d3f132`）、相册滑屏双池 DMM 修复（`73c3f78`）、USB MSC `/dev/mmca` / 录像提示音 / PrFILE2 12 目录 / 四点触摸校准（`beefa2c`）、11 项回归修复（`6d9e43f`）、最新 7 项真机回归修复（`8832054`）以及 Astra Flasher 跨平台桌面工具（`tools/flasher_rs/`）；待真机综合复测完毕后将统一合入 `main` 并发布正式稳定版。
+- **查看提交**：[a56e7ff](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/a56e7ff) · [6335472](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/6335472) · **Release 说明**：[fw-main-a56e7ff](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-main-a56e7ff)
