@@ -152,16 +152,20 @@ pub fn draw_light_stepper(
     clicked
 }
 
-/// 极简左右对齐的清单行（替代沉重指标卡）。
+/// 极简左右对齐的清单行（自动截断超长值并悬停展示全文，绝不与左侧标题重叠或撑破卡片宽度）。
 pub fn kv_row(ui: &mut Ui, key: &str, value: &str, value_color: Color32, mono: bool, p: &Palette) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(key).size(12.5).color(p.text_sub));
+        ui.add_space(12.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut rt = RichText::new(value).size(12.5).color(value_color);
             if mono {
                 rt = rt.monospace();
             }
-            ui.label(rt);
+            let resp = ui.add(egui::Label::new(rt).truncate());
+            if value.chars().count() > 28 {
+                resp.on_hover_text(value);
+            }
         });
     });
 }

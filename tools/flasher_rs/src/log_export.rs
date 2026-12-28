@@ -491,12 +491,17 @@ pub fn export_logs_zip(
     })
 }
 
-/// 在系统文件管理器中定位并选中已导出的 `.zip` 文件（支持 Windows / macOS Finder / Linux）。
+/// 在系统文件管理器中打开已导出 `.zip` 所在目录（Windows 经 `cmd /C start` 避免直接 CreateProcess explorer.exe 触发 0xc0000142）。
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let target = path.parent().unwrap_or(path);
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(target)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     #[cfg(target_os = "macos")]

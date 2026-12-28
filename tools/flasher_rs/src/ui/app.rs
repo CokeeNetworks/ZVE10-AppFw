@@ -946,9 +946,9 @@ impl AstraFlasherApp {
         });
     }
 
-    /// 安全的非阻塞外链按钮：
-    /// - 左键在后台线程通过系统桌面 Shell 打开浏览器（Windows 使用 `explorer.exe`，避免直接继承权限阻塞 UI）
-    /// - 右键直接复制链接到剪贴板（若用户现有 Edge 以管理员权限运行导致 Edge 弹窗，右键即可零摩擦粘贴访问）
+    /// 安全外链按钮：
+    /// - 左键通过 egui 原生 ShellExecuteW / open / xdg-open 打开浏览器（绝不触发 explorer.exe 0xc0000142）
+    /// - 右键直接复制链接到剪贴板（若用户现有 Edge 以管理员权限运行导致提权弹窗，右键复制即可零摩擦粘贴访问）
     fn external_link(&mut self, ui: &mut Ui, label: &str, url: &str, color: Color32, size: f32) {
         let btn = egui::Button::new(RichText::new(label).size(size).color(color).underline())
             .frame(false);
@@ -956,10 +956,11 @@ impl AstraFlasherApp {
             .add(btn)
             .on_hover_text(format!("{url}\n左键在浏览器打开 · 右键复制网址"));
         if resp.clicked() {
-            open_url_nonblocking(url);
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            ui.ctx().copy_text(url.to_string());
             self.toast_error = None;
             self.toast_info = Some(format!(
-                "已在浏览器打开 {url}（若浏览器因管理员权限弹窗，右键该链接可直接复制网址）"
+                "已调用默认浏览器打开并同步复制网址：{url}"
             ));
         } else if resp.secondary_clicked() {
             ui.ctx().copy_text(url.to_string());
@@ -1040,10 +1041,15 @@ impl AstraFlasherApp {
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(format!("最近固件与软件更新说明（{branch} 分支 · 点击可跳 GitHub 对应提交，右键复制网址）"))
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "最近固件与软件更新说明（{branch} 分支 · 左键跳 GitHub，右键复制网址）"
+                            ))
                             .size(11.5)
                             .color(p.text_muted),
+                        )
+                        .wrap(),
                     );
                     ui.add_space(4.0);
                     for c in st.recent_commits.iter().take(6) {
@@ -1058,7 +1064,13 @@ impl AstraFlasherApp {
                                         .color(p.text_muted),
                                 );
                             }
-                            ui.label(RichText::new(&c.subject).size(11.5).color(p.text_sub));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&c.subject).size(11.5).color(p.text_sub),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&c.subject);
                         });
                     }
                 });
@@ -2392,19 +2404,17 @@ impl AstraFlasherApp {
                     self.draw_github_changelog_box(ui, &st, p);
                 } else if st.remote_url.is_some() {
                     if let Some(rsha) = &st.remote_sha {
-                        let subj = st
-                            .remote_subject
-                            .as_deref()
-                            .map(|s| format!(" · {s}"))
-                            .unwrap_or_default();
                         kv_row(
                             ui,
                             "GitHub 最新固件版本",
-                            &format!("{} @ {}{subj}", st.branch, rsha),
+                            &format!("{} @ {}", st.branch, rsha),
                             p.accent,
                             true,
                             p,
                         );
+                        if let Some(subj) = &st.remote_subject {
+                            kv_row(ui, "最新更新说明", subj, p.text_sub, false, p);
+                        }
                     } else {
                         soft_notice(
                             ui,
@@ -2692,7 +2702,13 @@ impl AstraFlasherApp {
                     ui.add_space(6.0);
                     let start = snap.logs.len().saturating_sub(6);
                     for line in &snap.logs[start..] {
-                        ui.label(RichText::new(line).monospace().size(11.5).color(p.text_muted));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(line).monospace().size(11.5).color(p.text_muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(line);
                     }
                 }
             }
@@ -3225,12 +3241,17 @@ impl AstraFlasherApp {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("file");
-                        ui.label(
-                            RichText::new(format!("· {name}  ({})", path.display()))
-                                .size(11.5)
-                                .color(p.text_muted)
-                                .monospace(),
-                        );
+                        let full = format!("· {name}  ({})", path.display());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&full)
+                                    .size(11.5)
+                                    .color(p.text_muted)
+                                    .monospace(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(path.display().to_string());
                         if ui
                             .add(egui::Button::new(RichText::new("移除").size(11.0).color(p.danger)).frame(false))
                             .clicked()
@@ -3883,6 +3904,7 @@ impl eframe::App for AstraFlasherApp {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(content_w);
+                            ui.set_max_width(content_w);
 
                             if let Some(err) = self.toast_error.clone() {
                                 soft_notice(ui, &err, p.danger, p.danger_tint);
@@ -3905,27 +3927,6 @@ impl eframe::App for AstraFlasherApp {
         self.draw_modal(ctx, &p);
         self.draw_help_modal(ctx, &p);
     }
-}
-
-fn open_url_nonblocking(url: &str) {
-    let target = url.to_string();
-    std::thread::spawn(move || {
-        #[cfg(target_os = "windows")]
-        {
-            // 通过桌面 Shell (explorer.exe) 异步拉起，避免阻塞刷机软件主线程
-            let _ = std::process::Command::new("explorer.exe")
-                .arg(&target)
-                .spawn();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = std::process::Command::new("open").arg(&target).spawn();
-        }
-        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        {
-            let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
-        }
-    });
 }
 
 fn compare_stamps(
