@@ -54,6 +54,7 @@ static void *make_thumb_trampoline_8(uintptr_t va, void *hook_fn, const char *na
 /* VDF 视觉处理子系统与停靠下行队列 */
 #define G4ISP_QUEUE_VDF_DN              0x0059000eu  /* 四代 grm_dn_vdf_if 队列 */
 #define G4ISP_SUBSYS_VDF                0x2001u      /* VDF 子系统标识 */
+#define G4ISP_CMD_VDF_SET_HDMI_EX       0x0117u      /* 五代独有 VDF 0x2001/0x0117 (四代无实现，4K HDMI 初始化超时 2.5s) */
 #define G4ISP_CMD_VDF_GET_DEVICE_INFO   0x0121u      /* 五代独有命令 (四代 midConvTableToVdf 不存在) */
 #define G4ISP_CMD_VDF_SET_HISTOGRAM     0x0204u      /* VDF_SRVC_SET_HISTOGRAM (直方图控制) */
 #define G4ISP_CMD_VDF_SET               0x0211u      /* VDF 画质/矩阵设置命令 */
@@ -1524,6 +1525,7 @@ static inline void init_bridge_isp(uintptr_t app_base, uintptr_t libobj_base) {
     g_g4isp_ctx.app_base = app_base;
     g_g4isp_ctx.libobj_base = libobj_base;
     (void)g4isp_vdf_bl_add(G4ISP_CMD_VDF_GET_DEVICE_INFO); /* 预置五代独有命令 0x0121 */
+    (void)g4isp_vdf_bl_add(G4ISP_CMD_VDF_SET_HDMI_EX);     /* 预置五代独有命令 0x0117，避免 4K HDMI 卡顿 2.5s */
 
     logf_("G4ISP: 开始初始化 ISP 色彩与白平衡管线跨代桥接层 (app_base=0x%lx, libobj_base=0x%lx)...",
           (unsigned long)app_base, (unsigned long)libobj_base);

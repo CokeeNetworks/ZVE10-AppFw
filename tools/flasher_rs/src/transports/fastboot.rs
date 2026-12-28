@@ -1,0 +1,1499 @@
+//! 有线 Fastboot (`18D1:4EE0`)、Pico UART 注入 (`zve10_uart_od 15`) 与 FAT12/16 日志提取。
+//!
+//! 100% 纯 Rust 实现：
+//! - USB 通信使用 `nusb`（Windows 原生 WinUSB，无需外部 `libusb-1.0.dll`）
+//! - 串口注入使用 `serialport`（Windows 原生 Win32 COM API）
+//! - 内嵌 `stage1.bin` / `stage2-flash.bin` 并严格校验运行态 ABI 指纹
+
+use crate::ext2::parse_ext2_superblock;
+use crate::image_audit::{
+    changed_chunk_indices, default_cache_dir, estimate_write_seconds, merge_chunk_ranges,
+    require_image, SPARSE_SLICE_BYTES,
+};
+use crate::models::{
+    format_duration, human_size, BlockState, DeviceProbeResult, PartitionInfo, SerialPortEntry,
+    WbiStatus,
+};
+use crate::payloads::{
+    sha256_hex, verify_embedded_payloads, STAGE1_BIN, STAGE1_IMMUTABLE_SIZE, STAGE2_FLASH_BIN,
+    STAGE2_IDENTITY,
+};
+use crate::safety::{
+    assert_partition_writable, assert_valid_image_size, is_factory_a15_sha256,
+    SafetyViolationError, EXPECTED_A15_SIZE, FLASH_PARTITION, FORBIDDEN_SECTOR_WBI,
+    PARTITION_A15_START_LBA, SECTOR_SIZE, SPARSE_BLK, WBI_HEADER_SIZE, WBI_PARTITION,
+};
+use crate::transports::{
+    atomic_write_json, load_resume_offsets, read_slice_at, resolve_backup_target_dir,
+    verify_skipped_ranges, ProgressCheckpoint, ProgressSink,
+};
+use nusb::transfer::RequestBuffer;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const FASTBOOT_VID: u16 = 0x18D1;
+pub const FASTBOOT_PID: u16 = 0x4EE0;
+pub const STAGE1_LOAD_ADDR: u32 = 0xFE02_0000;
+pub const STAGE2_LOAD_ADDR: u32 = 0xFE30_0000;
+
+pub const SPARSE_MAGIC: u32 = 0xED26_FF3A;
+pub const SPARSE_HDR_SIZE: u16 = 28;
+pub const SPARSE_CHUNK_HDR_SIZE: u16 = 12;
+pub const CHUNK_RAW: u16 = 0xCAC1;
+pub const CHUNK_SKIP: u16 = 0xCAC3;
+pub const DL_MAX: usize = 0x10_0000;
+pub const FETCH_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+// Pico 串口协议常量（zve10_uart_od 15）
+pub const PICO_VID: u16 = 0x2E8A;
+const PICO_DEFAULT_VERSION: &str = "zve10_uart_od 15";
+const PICO_PROTOCOL_VERSION: u32 = 0x8CB1_02DC;
+const PICO_ENTRY_ADDR: u32 = 0xFE02_0001;
+const PICO_RECORD_CHUNK: usize = 4084;
+const PICO_CMD_VERSION: u8 = 1;
+const PICO_CMD_RESET: u8 = 2;
+const PICO_CMD_DRIVE: u8 = 3;
+const PICO_CMD_RECORD: u8 = 4;
+const PICO_CMD_STATUS: u8 = 9;
+
+// ---------------------------------------------------------------------------
+// 硬件枚举（仅硬件模式调用）
+// ---------------------------------------------------------------------------
+
+pub fn list_serial_ports() -> Vec<SerialPortEntry> {
+    let Ok(ports) = serialport::available_ports() else {
+        return Vec::new();
+    };
+    ports
+        .into_iter()
+        .map(|p| {
+            let (desc, vid, pid) = match p.port_type {
+                serialport::SerialPortType::UsbPort(info) => {
+                    let prod = info.product.unwrap_or_default();
+                    let mfg = info.manufacturer.unwrap_or_default();
+                    let label = format!("{mfg} {prod}").trim().to_string();
+                    (label, Some(info.vid), Some(info.pid))
+                }
+                serialport::SerialPortType::BluetoothPort => ("Bluetooth".into(), None, None),
+                serialport::SerialPortType::PciPort => ("PCI".into(), None, None),
+                serialport::SerialPortType::Unknown => (String::new(), None, None),
+            };
+            let is_pico = vid == Some(PICO_VID) || desc.to_ascii_lowercase().contains("pico");
+            SerialPortEntry {
+                port: p.port_name,
+                description: desc,
+                vid,
+                pid,
+                is_pico_candidate: is_pico,
+            }
+        })
+        .collect()
+}
+
+pub fn probe_fastboot_usb_present() -> (bool, String) {
+    let Ok(devs) = nusb::list_devices() else {
+        return (false, "无法枚举 USB 设备".into());
+    };
+    for dev in devs {
+        let vid = dev.vendor_id();
+        let pid = dev.product_id();
+        let prod = dev.product_string().unwrap_or_default();
+        let is_fb = (vid == FASTBOOT_VID && pid == FASTBOOT_PID)
+            || (matches!(vid, 0x0FCE | 0x18D1 | 0x0483)
+                && prod.to_ascii_lowercase().contains("fastboot"));
+        if is_fb {
+            return (
+                true,
+                format!("{vid:04X}:{pid:04X} {}", if prod.is_empty() { "Fastboot" } else { prod }),
+            );
+        }
+    }
+    (false, "未连接".into())
+}
+
+// ---------------------------------------------------------------------------
+// Android libsparse 1 MiB 分片构造器
+// ---------------------------------------------------------------------------
+
+pub fn build_sparse_slice(
+    total_partition_bytes: u64,
+    byte_offset: u64,
+    data: &[u8],
+) -> Result<Vec<u8>, String> {
+    if total_partition_bytes == 0 || total_partition_bytes % SPARSE_BLK != 0 {
+        return Err(format!("分区大小必须为 4 KiB 倍数: {total_partition_bytes}"));
+    }
+    if byte_offset % SPARSE_BLK != 0 {
+        return Err(format!("写入偏移必须为 4 KiB 倍数: 0x{byte_offset:x}"));
+    }
+    if data.is_empty() || (data.len() as u64) % SPARSE_BLK != 0 {
+        return Err(format!("写入数据必须非空且为 4 KiB 倍数: {}", data.len()));
+    }
+    if byte_offset + (data.len() as u64) > total_partition_bytes {
+        return Err("sparse 分片写入越界".into());
+    }
+
+    let total_blks = (total_partition_bytes / SPARSE_BLK) as u32;
+    let skip_blks = (byte_offset / SPARSE_BLK) as u32;
+    let raw_blks = (data.len() as u64 / SPARSE_BLK) as u32;
+    let total_chunks: u32 = if skip_blks > 0 { 2 } else { 1 };
+
+    let mut blob = Vec::with_capacity(
+        SPARSE_HDR_SIZE as usize + (total_chunks as usize) * (SPARSE_CHUNK_HDR_SIZE as usize) + data.len(),
+    );
+    blob.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
+    blob.extend_from_slice(&1u16.to_le_bytes());
+    blob.extend_from_slice(&0u16.to_le_bytes());
+    blob.extend_from_slice(&SPARSE_HDR_SIZE.to_le_bytes());
+    blob.extend_from_slice(&SPARSE_CHUNK_HDR_SIZE.to_le_bytes());
+    blob.extend_from_slice(&(SPARSE_BLK as u32).to_le_bytes());
+    blob.extend_from_slice(&total_blks.to_le_bytes());
+    blob.extend_from_slice(&total_chunks.to_le_bytes());
+    blob.extend_from_slice(&0u32.to_le_bytes());
+
+    if skip_blks > 0 {
+        blob.extend_from_slice(&CHUNK_SKIP.to_le_bytes());
+        blob.extend_from_slice(&0u16.to_le_bytes());
+        blob.extend_from_slice(&skip_blks.to_le_bytes());
+        blob.extend_from_slice(&(SPARSE_CHUNK_HDR_SIZE as u32).to_le_bytes());
+    }
+    blob.extend_from_slice(&CHUNK_RAW.to_le_bytes());
+    blob.extend_from_slice(&0u16.to_le_bytes());
+    blob.extend_from_slice(&raw_blks.to_le_bytes());
+    blob.extend_from_slice(&(SPARSE_CHUNK_HDR_SIZE as u32 + data.len() as u32).to_le_bytes());
+    blob.extend_from_slice(data);
+
+    if blob.len() > DL_MAX {
+        return Err(format!("Sparse 分片超出 1 MiB 缓冲上限: {} > {DL_MAX}", blob.len()));
+    }
+    Ok(blob)
+}
+
+pub fn split_ranges_for_slices(ranges: &[(u64, u64)], max_slice: u64) -> Vec<(u64, u64)> {
+    let mut slices = Vec::new();
+    for &(start, len) in ranges {
+        let mut pos = 0u64;
+        while pos < len {
+            let take = max_slice.min(len - pos);
+            slices.push((start + pos, take));
+            pos += take;
+        }
+    }
+    slices
+}
+
+// ---------------------------------------------------------------------------
+// Fastboot 客户端抽象 + 纯 Rust nusb 实现
+// ---------------------------------------------------------------------------
+
+pub trait FastbootLink {
+    fn identity(&self) -> String;
+    fn getvar(&mut self, name: &str) -> Result<String, String>;
+    fn get_partitions(&mut self) -> Result<BTreeMap<String, PartitionInfo>, String>;
+    fn download_and_flash(&mut self, partition: &str, blob: &[u8]) -> Result<(), String>;
+    fn fetch_exact(&mut self, partition: &str, offset: u64, size: usize) -> Result<Vec<u8>, String>;
+    fn reboot(&mut self) -> Result<(), String>;
+}
+
+pub struct NusbFastbootClient {
+    interface: nusb::Interface,
+    ep_out: u8,
+    ep_in: u8,
+    identity: String,
+    max_download_size: usize,
+}
+
+impl NusbFastbootClient {
+    pub fn connect(timeout: Duration, allow_writer: bool) -> Result<Self, String> {
+        verify_embedded_payloads()?;
+        let deadline = Instant::now() + timeout;
+        let dev_info = loop {
+            let found = nusb::list_devices()
+                .map_err(|e| format!("USB 枚举失败: {e}"))?
+                .find(|d| d.vendor_id() == FASTBOOT_VID && d.product_id() == FASTBOOT_PID);
+            if let Some(info) = found {
+                break info;
+            }
+            if Instant::now() >= deadline {
+                return Err("等待 Fastboot 设备 (18D1:4EE0) 超时，请确认已注入 stage1 且已绑定 WinUSB 驱动".into());
+            }
+            std::thread::sleep(Duration::from_millis(350));
+        };
+
+        let device = dev_info
+            .open()
+            .map_err(|e| format!("打开 Fastboot USB 设备失败（请用 Zadig 绑定 WinUSB 驱动）: {e}"))?;
+        let interface = device
+            .claim_interface(0)
+            .map_err(|e| format!("占用 Fastboot 接口 0 失败: {e}"))?;
+
+        let mut client = Self {
+            interface,
+            ep_out: 0x01,
+            ep_in: 0x81,
+            identity: STAGE2_IDENTITY.into(),
+            max_download_size: DL_MAX,
+        };
+
+        // 检查是否已运行 stage2-flash 长会话，否则执行 stage1 ABI 指纹校验并 handoff
+        let (tag, body, _) = client.command("getvar:version-bootloader")?;
+        if tag == *b"OKAY" && body == STAGE2_IDENTITY.as_bytes() {
+            client.verify_running_stage2(allow_writer)?;
+        } else {
+            client.handoff_stage2(allow_writer)?;
+        }
+
+        if let Ok(raw) = client.getvar("max-download-size") {
+            if let Ok(val) = usize::from_str_radix(raw.trim().trim_start_matches("0x"), 16) {
+                if val >= 65536 {
+                    client.max_download_size = val;
+                }
+            }
+        }
+        Ok(client)
+    }
+
+    fn bulk_out(&self, data: &[u8]) -> Result<(), String> {
+        let comp = futures_lite_block_on(self.interface.bulk_out(self.ep_out, data.to_vec()));
+        comp.status.map_err(|e| format!("Fastboot USB 写入失败: {e}"))?;
+        if comp.data.actual_length() != data.len() {
+            return Err(format!(
+                "Fastboot USB 写入不完整: {} != {}",
+                comp.data.actual_length(),
+                data.len()
+            ));
+        }
+        Ok(())
+    }
+
+    fn bulk_in(&self, max_len: usize) -> Result<Vec<u8>, String> {
+        let comp = futures_lite_block_on(
+            self.interface
+                .bulk_in(self.ep_in, RequestBuffer::new(max_len)),
+        );
+        comp.status.map_err(|e| format!("Fastboot USB 读取失败: {e}"))?;
+        Ok(comp.data)
+    }
+
+    fn read_reply(&self) -> Result<([u8; 4], Vec<u8>, Vec<String>), String> {
+        let mut infos = Vec::new();
+        for _ in 0..2048 {
+            let raw = self.bulk_in(64)?;
+            if raw.len() < 4 {
+                return Err("Fastboot 响应帧过短".into());
+            }
+            let tag = [raw[0], raw[1], raw[2], raw[3]];
+            let body = raw[4..].to_vec();
+            if &tag == b"INFO" {
+                infos.push(String::from_utf8_lossy(&body).to_string());
+                continue;
+            }
+            if matches!(&tag, b"OKAY" | b"FAIL" | b"DATA") {
+                return Ok((tag, body, infos));
+            }
+            return Err(format!("未知 Fastboot 响应标签: {:?}", String::from_utf8_lossy(&tag)));
+        }
+        Err("Fastboot INFO 响应数量超限".into())
+    }
+
+    fn command(&self, cmd: &str) -> Result<([u8; 4], Vec<u8>, Vec<String>), String> {
+        self.bulk_out(cmd.as_bytes())?;
+        self.read_reply()
+    }
+
+    fn require(&self, cmd: &str) -> Result<(Vec<u8>, Vec<String>), String> {
+        let (tag, body, infos) = self.command(cmd)?;
+        if &tag != b"OKAY" {
+            return Err(format!(
+                "{cmd} 失败: {} {}",
+                String::from_utf8_lossy(&tag),
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        Ok((body, infos))
+    }
+
+    fn download(&self, blob: &[u8]) -> Result<(), String> {
+        if blob.is_empty() || blob.len() > self.max_download_size {
+            return Err(format!(
+                "download 长度非法: {}（上限 {}）",
+                blob.len(),
+                self.max_download_size
+            ));
+        }
+        let hex_len = format!("{:08x}", blob.len());
+        let (tag, body, _) = self.command(&format!("download:{hex_len}"))?;
+        if &tag != b"DATA" || body != hex_len.as_bytes() {
+            return Err(format!(
+                "download 被拒: {} {}",
+                String::from_utf8_lossy(&tag),
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        for chunk in blob.chunks(32 * 1024) {
+            self.bulk_out(chunk)?;
+        }
+        let (tag, body, _) = self.read_reply()?;
+        if &tag != b"OKAY" {
+            return Err(format!(
+                "download 结束阶段失败: {} {}",
+                String::from_utf8_lossy(&tag),
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_running_stage2(&self, allow_writer: bool) -> Result<(), String> {
+        let (ver, _) = self.require("getvar:version-bootloader")?;
+        if ver != STAGE2_IDENTITY.as_bytes() {
+            return Err(format!(
+                "stage2 标识不匹配: 期望 {STAGE2_IDENTITY}，实际 {}",
+                String::from_utf8_lossy(&ver)
+            ));
+        }
+        let (ro, _) = self.require("getvar:read-only")?;
+        let expect_ro = if allow_writer { b"no".as_slice() } else { b"yes".as_slice() };
+        if ro != expect_ro {
+            return Err(format!(
+                "stage2 写能力标识不匹配: {}",
+                String::from_utf8_lossy(&ro)
+            ));
+        }
+        Ok(())
+    }
+
+    fn handoff_stage2(&self, allow_writer: bool) -> Result<(), String> {
+        let (ver, _) = self.require("getvar:version")?;
+        if ver != b"0.4" {
+            return Err(format!(
+                "stage1 协议版本异常: {}（期望 0.4，请使用最新 stage1.bin 重新注入）",
+                String::from_utf8_lossy(&ver)
+            ));
+        }
+        // oem peek 逐字核对运行中的 stage1 不可变代码段
+        let expected = &STAGE1_BIN[..STAGE1_IMMUTABLE_SIZE];
+        let mut actual = Vec::with_capacity(expected.len());
+        let mut offset = 0usize;
+        while offset < expected.len() {
+            let count = 4096.min(expected.len() - offset);
+            let addr = STAGE1_LOAD_ADDR + offset as u32;
+            let (_, infos) = self.require(&format!("oem peek:{addr:08x}:{count:08x}"))?;
+            let mut cur_addr = addr;
+            for line in infos {
+                let mut parts = line.splitn(2, ':');
+                let Some(a_str) = parts.next() else {
+                    return Err(format!("oem peek 输出异常: {line:?}"));
+                };
+                let Some(words_str) = parts.next() else {
+                    return Err(format!("oem peek 输出异常: {line:?}"));
+                };
+                let line_addr = u32::from_str_radix(a_str.trim(), 16)
+                    .map_err(|_| format!("oem peek 地址非法: {line:?}"))?;
+                if line_addr != cur_addr {
+                    return Err(format!("oem peek 地址错位: 0x{line_addr:08x} != 0x{cur_addr:08x}"));
+                }
+                for w in words_str.split_whitespace() {
+                    let word = u32::from_str_radix(w, 16)
+                        .map_err(|_| format!("oem peek 字节非法: {w:?}"))?;
+                    actual.extend_from_slice(&word.to_le_bytes());
+                    cur_addr = cur_addr.wrapping_add(4);
+                }
+            }
+            if cur_addr != addr + count as u32 {
+                return Err("stage1 运行态回读不完整".into());
+            }
+            offset += count;
+        }
+        if actual != expected {
+            return Err("相机运行中的 stage1 与固定 ABI 不匹配（可能是旧版 fastboot_zve10.bin），请重新用内置 stage1 注入".into());
+        }
+
+        self.download(STAGE2_FLASH_BIN)?;
+        self.require(&format!("oem load:{STAGE2_LOAD_ADDR:08x}"))?;
+        self.bulk_out(format!("oem call:{:08x}", STAGE2_LOAD_ADDR | 1).as_bytes())?;
+        self.verify_running_stage2(allow_writer)?;
+        Ok(())
+    }
+}
+
+impl FastbootLink for NusbFastbootClient {
+    fn identity(&self) -> String {
+        self.identity.clone()
+    }
+
+    fn getvar(&mut self, name: &str) -> Result<String, String> {
+        let (body, _) = self.require(&format!("getvar:{name}"))?;
+        Ok(String::from_utf8_lossy(&body).to_string())
+    }
+
+    fn get_partitions(&mut self) -> Result<BTreeMap<String, PartitionInfo>, String> {
+        let (_, infos) = self.require("oem partition")?;
+        let mut map = BTreeMap::new();
+        for line in infos {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            if toks.len() < 3 {
+                continue;
+            }
+            let name = toks[0].to_string();
+            let mut start = None;
+            let mut size = None;
+            let mut dev = None;
+            for tok in &toks[1..] {
+                if let Some(v) = tok.strip_prefix("start=") {
+                    start = u64::from_str_radix(v, 16).ok();
+                } else if let Some(v) = tok.strip_prefix("size=") {
+                    size = u64::from_str_radix(v, 16).ok();
+                } else if let Some(v) = tok.strip_prefix("dev=") {
+                    dev = u32::from_str_radix(v, 16).ok();
+                }
+            }
+            if let Some(sz) = size {
+                map.insert(
+                    name,
+                    PartitionInfo {
+                        start_bytes: start,
+                        start_lba: start.map(|s| s / SECTOR_SIZE),
+                        size_bytes: sz,
+                        dev,
+                    },
+                );
+            }
+        }
+        Ok(map)
+    }
+
+    fn download_and_flash(&mut self, partition: &str, blob: &[u8]) -> Result<(), String> {
+        self.download(blob)?;
+        self.require(&format!("flash:{partition}"))?;
+        Ok(())
+    }
+
+    fn fetch_exact(&mut self, partition: &str, offset: u64, size: usize) -> Result<Vec<u8>, String> {
+        let cmd = format!("fetch:{partition}:0x{offset:08x}:0x{size:08x}");
+        let (tag, body, _) = self.command(&cmd)?;
+        if &tag != b"DATA" {
+            return Err(format!(
+                "fetch {partition} 被拒: {} {}",
+                String::from_utf8_lossy(&tag),
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        let announced = usize::from_str_radix(String::from_utf8_lossy(&body).trim(), 16)
+            .map_err(|_| format!("fetch 长度解析失败: {:?}", String::from_utf8_lossy(&body)))?;
+        if announced != size {
+            return Err(format!("fetch 长度不符: {announced} != {size}"));
+        }
+        let mut out = Vec::with_capacity(size);
+        while out.len() < size {
+            let want = (32 * 1024).min(size - out.len());
+            let chunk = self.bulk_in(want)?;
+            if chunk.is_empty() {
+                return Err(format!("fetch {partition} 提前结束: {}/{size}", out.len()));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        let (tag, body, _) = self.read_reply()?;
+        if &tag != b"OKAY" {
+            return Err(format!(
+                "fetch {partition} 收尾失败: {} {}",
+                String::from_utf8_lossy(&tag),
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        Ok(out)
+    }
+
+    fn reboot(&mut self) -> Result<(), String> {
+        let _ = self.command("reboot");
+        Ok(())
+    }
+}
+
+/// 极简同步阻塞单 Future 执行器（用于 `nusb` 同步 USB 调用，无需引入整个 tokio 运行时）。
+pub(crate) fn futures_lite_block_on<F: std::future::Future>(fut: F) -> F::Output {
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
+
+    struct ThreadWaker(Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(std::sync::Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(fut);
+    loop {
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pico UART 注入（zve10_uart_od 15）
+// ---------------------------------------------------------------------------
+
+fn pico_record(rtype: u16, value: u32, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(10 + payload.len() + 4);
+    let len = (10 + payload.len()) as u32;
+    body.extend_from_slice(&len.to_le_bytes());
+    body.extend_from_slice(&rtype.to_le_bytes());
+    body.extend_from_slice(&value.to_le_bytes());
+    body.extend_from_slice(payload);
+    let crc = crc32fast::hash(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    body
+}
+
+pub fn build_pico_records(payload: &[u8]) -> Vec<Vec<u8>> {
+    let mut records = vec![pico_record(0x0000, PICO_PROTOCOL_VERSION, &[])];
+    for (idx, chunk) in payload.chunks(PICO_RECORD_CHUNK).enumerate() {
+        let addr = STAGE1_LOAD_ADDR + (idx * PICO_RECORD_CHUNK) as u32;
+        records.push(pico_record(0x0001, addr, chunk));
+    }
+    records.push(pico_record(0xFFFF, PICO_ENTRY_ADDR, &[]));
+    records.push(pico_record(0x0000, PICO_PROTOCOL_VERSION, &[]));
+    records
+}
+
+fn pico_exchange(port: &mut dyn serialport::SerialPort, cmd: u8, data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() > 4096 {
+        return Err(format!("Pico 数据包过大: {} B", data.len()));
+    }
+    let mut pkt = Vec::with_capacity(3 + data.len());
+    pkt.push(cmd);
+    pkt.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(data);
+    port.write_all(&pkt)
+        .map_err(|e| format!("Pico 串口写入失败: {e}"))?;
+    port.flush()
+        .map_err(|e| format!("Pico 串口 flush 失败: {e}"))?;
+
+    let mut hdr = [0u8; 3];
+    port.read_exact(&mut hdr)
+        .map_err(|e| format!("Pico 串口响应头超时: {e}"))?;
+    let status = hdr[0];
+    let size = u16::from_le_bytes([hdr[1], hdr[2]]) as usize;
+    let mut payload = vec![0u8; size];
+    if size > 0 {
+        port.read_exact(&mut payload)
+            .map_err(|e| format!("Pico 串口数据体超时: {e}"))?;
+    }
+    if status == 0x82 {
+        return Err(format!(
+            "Pico 返回错误: {}",
+            String::from_utf8_lossy(&payload)
+        ));
+    }
+    if status != 0x81 {
+        return Err(format!("Pico 响应状态异常: 0x{status:02X}"));
+    }
+    Ok(payload)
+}
+
+fn pico_is_idle(raw: &[u8]) -> bool {
+    raw.len() == 7 && raw[0] == 0 && raw[1] == 5 && raw[3] == 0 && raw[4] == 0 && raw[5] == 0 && raw[6] == 0
+}
+
+pub fn run_pico_inject(
+    port_name: &str,
+    duration_sec: u32,
+    no_reset: bool,
+    sink: &ProgressSink,
+) -> Result<Vec<String>, String> {
+    verify_embedded_payloads()?;
+    let port_trim = port_name.trim();
+    if port_trim.is_empty() {
+        return Err("必须指定 Pico 串口（例如 COM7）".into());
+    }
+    let duration = duration_sec.clamp(5, 120) as f64;
+    let records = build_pico_records(STAGE1_BIN);
+    sink.log(format!(
+        "[Pico] 打开串口 {port_trim}，内置 stage1.bin ({} B，{} 条记录/轮)，注入窗口 {duration:.0}s",
+        STAGE1_BIN.len(),
+        records.len()
+    ));
+
+    let mut port = serialport::new(port_trim, 115_200)
+        .timeout(Duration::from_secs(2))
+        .open()
+        .map_err(|e| format!("打开 Pico 串口 {port_trim} 失败: {e}"))?;
+
+    let fw = pico_exchange(&mut *port, PICO_CMD_VERSION, &[])?;
+    let fw_str = String::from_utf8_lossy(&fw).trim().to_string();
+    if fw_str != PICO_DEFAULT_VERSION {
+        return Err(format!(
+            "Pico 固件不匹配：期望 {PICO_DEFAULT_VERSION:?}，实际 {fw_str:?}"
+        ));
+    }
+    let st = pico_exchange(&mut *port, PICO_CMD_STATUS, &[])?;
+    if !pico_is_idle(&st) {
+        return Err(format!(
+            "Pico 未处于空闲态（{st:?}），请断开相机 UART 后重新插拔 Pico"
+        ));
+    }
+
+    let mut passes = 0usize;
+    let mut records_sent = 0usize;
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs_f64(duration);
+
+    let run_res: Result<(), String> = (|| {
+        pico_exchange(&mut *port, PICO_CMD_DRIVE, &[1])?;
+        sink.log("[Pico] 已接管 UART（drive on）");
+        if !no_reset {
+            pico_exchange(&mut *port, PICO_CMD_RESET, &[])?;
+            sink.log("[Pico] 已发送 GP27 复位脉冲");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+
+        while Instant::now() < deadline {
+            for rec in &records {
+                if sink.is_cancelled() {
+                    return Err("CANCELLED: Pico 注入已取消（已释放回空闲态）".into());
+                }
+                pico_exchange(&mut *port, PICO_CMD_RECORD, rec)?;
+                records_sent += 1;
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            passes += 1;
+            let elapsed = started.elapsed().as_secs_f64();
+            let pct = ((elapsed / duration) * 100.0).min(99.5) as f32;
+            sink.set_percent(
+                "pico",
+                format!("注入中：{records_sent} 条记录 / {passes} 轮"),
+                pct,
+            );
+        }
+        Ok(())
+    })();
+
+    // 无论成功、失败还是取消，必须释放 Pico drive off
+    let release_ok = pico_exchange(&mut *port, PICO_CMD_DRIVE, &[0]).is_ok();
+    let after_idle = pico_exchange(&mut *port, PICO_CMD_STATUS, &[])
+        .map(|s| pico_is_idle(&s))
+        .unwrap_or(false);
+    sink.log(format!(
+        "[Pico] 已释放 UART (drive_off={release_ok}, idle={after_idle})"
+    ));
+
+    run_res?;
+    Ok(vec![
+        format!("Pico 串口: {port_trim} ({fw_str})"),
+        format!("发送统计: {records_sent} 条记录 / {passes} 轮"),
+        format!("退出释放状态: drive_off={release_ok}, idle={after_idle}"),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// FastbootTransport 业务层（支持真实硬件与单元测试 Mock）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct FastbootFlashParams {
+    pub image_path: PathBuf,
+    pub diff_from: Option<PathBuf>,
+    pub chunk_kb: u32,
+    pub verify: bool,
+    pub dry_run: bool,
+    pub reset_progress: bool,
+    pub expected_sha256: String,
+}
+
+pub struct FastbootTransport {
+    pub work_root: PathBuf,
+}
+
+impl FastbootTransport {
+    pub fn new(work_root: PathBuf) -> Self {
+        Self { work_root }
+    }
+
+    fn cache_dir(&self) -> PathBuf {
+        default_cache_dir(&self.work_root)
+    }
+
+    fn progress_path(&self, image_sha: &str) -> PathBuf {
+        self.cache_dir().join("progress").join(format!(
+            "fastboot_{FLASH_PARTITION}_{}.json",
+            &image_sha[..16.min(image_sha.len())]
+        ))
+    }
+
+    pub fn probe_with_client(&self, client: &mut dyn FastbootLink) -> DeviceProbeResult {
+        let mut res = DeviceProbeResult {
+            transport: "fastboot".into(),
+            connected: true,
+            identity: client.identity(),
+            address: "usb:18D1:4EE0".into(),
+            ..Default::default()
+        };
+
+        match client.get_partitions() {
+            Ok(parts) => {
+                if let Some(a15) = parts.get(FLASH_PARTITION) {
+                    if a15.size_bytes == EXPECTED_A15_SIZE {
+                        res.notes.push("nflasha15 尺寸正常（314,572,800 B）".into());
+                    } else {
+                        res.notes.push(format!("nflasha15 尺寸异常: {} B", a15.size_bytes));
+                    }
+                    if a15.start_lba == Some(PARTITION_A15_START_LBA) {
+                        res.notes
+                            .push(format!("nflasha15 起始 LBA 正确（0x{PARTITION_A15_START_LBA:X}）"));
+                    } else {
+                        res.notes
+                            .push(format!("nflasha15 起始 LBA 异常: {:?}", a15.start_lba));
+                    }
+                } else {
+                    res.notes.push("分区表中缺少 nflasha15".into());
+                }
+                res.partitions = parts;
+            }
+            Err(e) => res.notes.push(format!("读取分区表失败: {e}")),
+        }
+
+        if let Ok(head) = client.fetch_exact(FLASH_PARTITION, 0, 4096) {
+            let sb = parse_ext2_superblock(&head);
+            if sb.valid_ext2 {
+                res.notes.push(format!(
+                    "ext2 超级块有效：{} 块 × {} B",
+                    sb.blocks_count, sb.block_size
+                ));
+            } else {
+                res.notes
+                    .push(format!("ext2 超级块无效（magic=0x{:04X}）", sb.magic));
+            }
+            res.superblock = Some(sb);
+        }
+
+        if let Ok(wbi_head) = client.fetch_exact(WBI_PARTITION, 0, WBI_HEADER_SIZE) {
+            let magic = String::from_utf8_lossy(&wbi_head[..4.min(wbi_head.len())]).to_string();
+            let nonzero = wbi_head.iter().filter(|&&b| b != 0).count();
+            let present = wbi_head.len() == WBI_HEADER_SIZE && magic == "WBI1";
+            let head_hex: String = wbi_head.iter().take(32).map(|b| format!("{b:02x}")).collect();
+            let factory_a5 = self.work_root.join("firmware").join("backup").join("nflasha5.bin");
+            let matches_factory = File::open(factory_a5).ok().and_then(|mut f| {
+                let mut buf = [0u8; WBI_HEADER_SIZE];
+                f.read_exact(&mut buf).ok().map(|()| buf[..] == wbi_head[..])
+            });
+            res.notes.push(if present {
+                format!("WBI1 存在（magic={magic:?}，非零 {nonzero}/512 B）")
+            } else {
+                format!("未识别到有效 WBI1 头（非零 {nonzero}/512 B）")
+            });
+            res.wbi = Some(WbiStatus {
+                present,
+                magic_ascii: magic,
+                head_hex,
+                nonzero_bytes: nonzero,
+                matches_factory,
+            });
+        }
+
+        res.notes
+            .push("Fastboot 通道无法读取 /setting/astra/fail_v2（如需查看请使用 Wi-Fi 或 USB Jiritsu）".into());
+        res
+    }
+
+    pub fn probe(&self) -> DeviceProbeResult {
+        match NusbFastbootClient::connect(Duration::from_secs(12), true) {
+            Ok(mut c) => self.probe_with_client(&mut c),
+            Err(e) => DeviceProbeResult {
+                transport: "fastboot".into(),
+                connected: false,
+                address: "usb:18D1:4EE0".into(),
+                error: Some(e),
+                notes: vec!["请确认相机处于 Fastboot 模式，且已通过 Zadig 安装 WinUSB 驱动".into()],
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn flash_with_client(
+        &self,
+        params: &FastbootFlashParams,
+        mut client: Option<&mut dyn FastbootLink>,
+        sink: &ProgressSink,
+    ) -> Result<Vec<String>, String> {
+        let chunk_bytes = (params.chunk_kb as u64) * 1024;
+        if chunk_bytes == 0 || chunk_bytes % SPARSE_BLK != 0 {
+            return Err(format!("chunk_kb 非法: {} KiB", params.chunk_kb));
+        }
+
+        sink.check_cancel()?;
+        sink.update_phase("prepare", "正在复核镜像体检与 SHA-256...");
+        let audit = require_image(&params.image_path, &self.cache_dir(), &params.expected_sha256)
+            .map_err(|e| e.to_string())?;
+        let bin_path = audit.resolved_bin_path;
+        let size = audit.size_bytes;
+        assert_valid_image_size(size, chunk_bytes).map_err(|e| e.to_string())?;
+
+        let (ranges, mode_label) = if let Some(base_path) = &params.diff_from {
+            let base_audit = require_image(base_path, &self.cache_dir(), "")
+                .map_err(|e| format!("差量基准镜像校验失败: {e}"))?;
+            let idxs = changed_chunk_indices(
+                &bin_path,
+                &base_audit.resolved_bin_path,
+                chunk_bytes as usize,
+            )
+            .map_err(|e| format!("差量计算失败: {e}"))?;
+            let merged = merge_chunk_ranges(&idxs);
+            let rs: Vec<(u64, u64)> = merged
+                .into_iter()
+                .map(|(s, e)| {
+                    let start = (s as u64) * chunk_bytes;
+                    let end = ((e as u64 + 1) * chunk_bytes).min(size);
+                    (start, end - start)
+                })
+                .collect();
+            (rs, "差量 (diff)")
+        } else {
+            (vec![(0u64, size)], "全量 (full)")
+        };
+
+        let slices = split_ranges_for_slices(&ranges, SPARSE_SLICE_BYTES);
+        let plan_json = serde_json::to_string(&slices).unwrap_or_default();
+        let plan_id = sha256_hex(plan_json.as_bytes());
+        let total_units = slices.len();
+        let total_bytes_all: u64 = slices.iter().map(|&(_, l)| l).sum();
+
+        let progress_path = self.progress_path(&audit.sha256);
+        let mut completed: BTreeSet<u64> = if params.reset_progress {
+            BTreeSet::new()
+        } else {
+            load_resume_offsets(
+                &progress_path,
+                "fastboot_sparse",
+                FLASH_PARTITION,
+                &audit.sha256,
+                size,
+                Some(&plan_id),
+                None,
+            )
+        };
+        let planned_offs: BTreeSet<u64> = slices.iter().map(|&(o, _)| o).collect();
+        completed.retain(|o| planned_offs.contains(o));
+
+        let pending: Vec<(u64, u64)> = slices
+            .iter()
+            .copied()
+            .filter(|(o, _)| !completed.contains(o))
+            .collect();
+        let pending_bytes: u64 = pending.iter().map(|&(_, l)| l).sum();
+        let est_sec = estimate_write_seconds("fastboot", pending_bytes, pending.len());
+
+        if params.dry_run {
+            let vis: Vec<BlockState> = slices
+                .iter()
+                .map(|(o, _)| {
+                    if completed.contains(o) {
+                        BlockState::Skip
+                    } else {
+                        BlockState::Pending
+                    }
+                })
+                .collect();
+            sink.update_progress(
+                "dry_run",
+                "Fastboot 离线预演完成（零写入、未改动断点）",
+                total_units - pending.len(),
+                total_units.max(1),
+                0,
+                pending_bytes,
+                0.0,
+                est_sec,
+                Some(vis),
+            );
+            sink.log(format!(
+                "[预演] Fastboot {mode_label}：总分片 {total_units}，待写 {} 分片（{}），预计耗时 {}",
+                pending.len(),
+                human_size(pending_bytes),
+                format_duration(est_sec)
+            ));
+            return Ok(vec![
+                format!("模式: Fastboot {mode_label} 离线预演（零写入）"),
+                format!("目标镜像 SHA-256: {}", audit.sha256),
+                format!(
+                    "Sparse 1 MiB 分片: 总计 {total_units} 片，待写 {} 片，可续传跳过 {} 片",
+                    pending.len(),
+                    total_units - pending.len()
+                ),
+                format!(
+                    "预计写入量: {}（总变更 {}），参考耗时: {}",
+                    human_size(pending_bytes),
+                    human_size(total_bytes_all),
+                    format_duration(est_sec)
+                ),
+            ]);
+        }
+
+        if slices.is_empty() {
+            return Err(SafetyViolationError("目标镜像与基准镜像完全一致，无需刷写".into()).to_string());
+        }
+        sink.check_cancel()?;
+
+        let mut owned_client;
+        let link: &mut dyn FastbootLink = match client.take() {
+            Some(c) => c,
+            None => {
+                owned_client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+                &mut owned_client
+            }
+        };
+
+        let parts = link
+            .get_partitions()
+            .map_err(|e| SafetyViolationError(format!("无法读取分区表，拒绝写入: {e}")).to_string())?;
+        let a15 = parts
+            .get(FLASH_PARTITION)
+            .ok_or_else(|| SafetyViolationError("设备分区表中缺少 nflasha15，拒绝写入".into()).to_string())?;
+        if a15.start_bytes != Some(PARTITION_A15_START_LBA * SECTOR_SIZE) {
+            return Err(SafetyViolationError("无法确认 nflasha15 起始 LBA 为 0x16C000，拒绝写入".into()).to_string());
+        }
+        assert_partition_writable(FLASH_PARTITION, a15.start_lba, false).map_err(|e| e.to_string())?;
+        if a15.size_bytes != size {
+            return Err(SafetyViolationError("nflasha15 分区尺寸与镜像不一致，拒绝写入".into()).to_string());
+        }
+
+        verify_skipped_ranges(
+            &bin_path,
+            size,
+            &pending,
+            |pos, n| link.fetch_exact(FLASH_PARTITION, pos, n),
+            sink,
+        )?;
+
+        let mut states: Vec<BlockState> = slices
+            .iter()
+            .map(|(o, _)| {
+                if completed.contains(o) {
+                    if params.verify {
+                        BlockState::Verified
+                    } else {
+                        BlockState::Written
+                    }
+                } else {
+                    BlockState::Pending
+                }
+            })
+            .collect();
+
+        sink.log(format!(
+            "[*] 开始 Fastboot {mode_label} 刷写 → {FLASH_PARTITION}，{} 个分片（待写 {} / {}）",
+            total_units,
+            pending.len(),
+            human_size(pending_bytes)
+        ));
+
+        let started = Instant::now();
+        let mut written_bytes = 0u64;
+        let mut done_units = total_units - pending.len();
+
+        for (idx, &(offset, len)) in slices.iter().enumerate() {
+            if completed.contains(&offset) {
+                continue;
+            }
+            sink.check_cancel()?;
+            states[idx] = BlockState::Active;
+            let raw = read_slice_at(&bin_path, offset, len as usize)
+                .map_err(|e| format!("读取分片 @ 0x{offset:08X} 失败: {e}"))?;
+            let sparse = build_sparse_slice(size, offset, &raw)?;
+            link.download_and_flash(FLASH_PARTITION, &sparse)?;
+
+            written_bytes += len;
+            done_units += 1;
+            states[idx] = BlockState::Written;
+            completed.insert(offset);
+
+            let cp = ProgressCheckpoint {
+                engine: "fastboot_sparse".into(),
+                partition: FLASH_PARTITION.into(),
+                image: params.image_path.to_string_lossy().to_string(),
+                image_sha256: audit.sha256.clone(),
+                size_bytes: size,
+                plan_id: plan_id.clone(),
+                device: String::new(),
+                chunk_bytes: 0,
+                completed_offsets: completed.iter().copied().collect(),
+                updated_at: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            };
+            let _ = atomic_write_json(&progress_path, &cp);
+
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let speed = (written_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+            let eta = if speed > 0.0 {
+                (pending_bytes.saturating_sub(written_bytes) as f64 / (1024.0 * 1024.0)) / speed
+            } else {
+                0.0
+            };
+            sink.update_progress(
+                "flash",
+                format!(
+                    "写入分片 {done_units}/{total_units} · {} / {}（{:.2} MB/s）",
+                    human_size(written_bytes),
+                    human_size(pending_bytes),
+                    speed
+                ),
+                done_units,
+                total_units,
+                written_bytes,
+                pending_bytes,
+                speed,
+                eta,
+                Some(states.clone()),
+            );
+        }
+
+        let mut verified_sha = None;
+        if params.verify {
+            sink.log("[*] 开始全分区写后回读校验（fetch SHA-256）...");
+            let mut hasher = Sha256::new();
+            let mut pos = 0u64;
+            while pos < size {
+                if pos > 0 {
+                    sink.check_cancel()?;
+                }
+                let want = (FETCH_BATCH_BYTES as u64).min(size - pos) as usize;
+                let data = link.fetch_exact(FLASH_PARTITION, pos, want)?;
+                hasher.update(&data);
+                pos += data.len() as u64;
+                sink.update_progress(
+                    "verify",
+                    format!("全分区回读校验 {} / {}", human_size(pos), human_size(size)),
+                    pos as usize,
+                    size as usize,
+                    pos,
+                    size,
+                    0.0,
+                    0.0,
+                    None,
+                );
+            }
+            let digest = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            if digest != audit.sha256 {
+                let _ = fs::remove_file(&progress_path);
+                return Err(format!(
+                    "写后回读校验失败：远端 SHA-256 {digest} != 镜像 {}！已清除断点，请勿断电，重新执行全量刷写或原厂恢复",
+                    audit.sha256
+                ));
+            }
+            verified_sha = Some(digest);
+            let _ = fs::remove_file(&progress_path);
+            let all_ok = vec![BlockState::Verified; states.len()];
+            sink.update_progress("verify", "全分区回读校验通过", total_units, total_units, size, size, 0.0, 0.0, Some(all_ok));
+            sink.log("[+] 写后全分区 SHA-256 校验通过！");
+        } else {
+            sink.log("[!] 已按用户设置跳过写后校验");
+        }
+
+        let elapsed = started.elapsed().as_secs_f64();
+        let avg_speed = if elapsed > 0.0 {
+            (written_bytes as f64 / (1024.0 * 1024.0)) / elapsed
+        } else {
+            0.0
+        };
+        Ok(vec![
+            format!("通道: 有线 Fastboot · {mode_label}"),
+            format!("目标分区: {FLASH_PARTITION} ({})", human_size(size)),
+            format!("镜像 SHA-256: {}", audit.sha256),
+            format!(
+                "写入分片: {}/{}（{}），平均速度 {:.2} MB/s，总耗时 {}",
+                pending.len(),
+                total_units,
+                human_size(written_bytes),
+                avg_speed,
+                format_duration(elapsed)
+            ),
+            if let Some(v) = verified_sha {
+                format!("全分区回读校验: 通过 ({v})")
+            } else {
+                "写后回读校验: 已手动关闭（未校验）".into()
+            },
+        ])
+    }
+
+    pub fn backup_partitions(
+        &self,
+        output_base: &Path,
+        include_wbi: bool,
+        sink: &ProgressSink,
+    ) -> Result<Vec<String>, String> {
+        let target_dir = resolve_backup_target_dir(output_base)
+            .map_err(|e| format!("创建备份目录失败: {e}"))?;
+        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        let parts = client.get_partitions()?;
+
+        let mut want_parts = vec![FLASH_PARTITION];
+        if include_wbi {
+            want_parts.push(WBI_PARTITION);
+        }
+
+        let mut summary = vec![format!("备份保存位置: {}", target_dir.display())];
+        let mut meta = serde_json::Map::new();
+
+        for name in want_parts {
+            sink.check_cancel()?;
+            let info = parts
+                .get(name)
+                .ok_or_else(|| format!("设备分区表缺少 {name}"))?;
+            let total = info.size_bytes;
+            let out_path = target_dir.join(format!("{name}.bin"));
+            let tmp_path = target_dir.join(format!("{name}.bin.part"));
+            let mut file = File::create(&tmp_path).map_err(|e| format!("创建备份文件失败: {e}"))?;
+            let mut hasher = Sha256::new();
+            let mut pos = 0u64;
+            sink.log(format!("[*] Fastboot 备份 {name} ({}) ...", human_size(total)));
+            while pos < total {
+                sink.check_cancel()?;
+                let want = (FETCH_BATCH_BYTES as u64).min(total - pos) as usize;
+                let data = client.fetch_exact(name, pos, want)?;
+                file.write_all(&data).map_err(|e| format!("写入备份失败: {e}"))?;
+                hasher.update(&data);
+                pos += data.len() as u64;
+                sink.update_progress(
+                    "backup",
+                    format!("备份 {name}: {} / {}", human_size(pos), human_size(total)),
+                    pos as usize,
+                    total as usize,
+                    pos,
+                    total,
+                    0.0,
+                    0.0,
+                    None,
+                );
+            }
+            file.flush().map_err(|e| format!("刷新备份失败: {e}"))?;
+            drop(file);
+            if out_path.exists() {
+                let _ = fs::remove_file(&out_path);
+            }
+            fs::rename(&tmp_path, &out_path).map_err(|e| format!("保存备份失败: {e}"))?;
+            let digest = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            sink.log(format!("[+] {name} 备份完成: sha256={digest}"));
+            summary.push(format!("{name}.bin ({}) SHA-256: {digest}", human_size(total)));
+            meta.insert(
+                name.into(),
+                serde_json::json!({
+                    "file": format!("{name}.bin"),
+                    "size_bytes": total,
+                    "sha256": digest,
+                }),
+            );
+        }
+
+        let _ = atomic_write_json(
+            &target_dir.join("backup_metadata.json"),
+            &serde_json::json!({
+                "transport": "fastboot",
+                "partitions": meta,
+            }),
+        );
+        Ok(summary)
+    }
+
+    /// 原厂 `/usr` 恢复：强制核对已知原厂 SHA-256 + 强制全量写入 + 强制全分区回读校验 + 完成后尝试重启。
+    pub fn restore_factory(
+        &self,
+        factory_image: &Path,
+        sink: &ProgressSink,
+    ) -> Result<Vec<String>, String> {
+        let audit = require_image(factory_image, &self.cache_dir(), "").map_err(|e| e.to_string())?;
+        if !is_factory_a15_sha256(&audit.sha256) {
+            return Err(SafetyViolationError(format!(
+                "原厂恢复仅接受已知原厂 SHA-256 的 nflasha15 镜像，当前摘要 {} 不在白名单内",
+                audit.sha256
+            ))
+            .to_string());
+        }
+        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        let params = FastbootFlashParams {
+            image_path: factory_image.to_path_buf(),
+            diff_from: None,
+            chunk_kb: 256,
+            verify: true,
+            dry_run: false,
+            reset_progress: true,
+            expected_sha256: audit.sha256,
+        };
+        let mut summary = self.flash_with_client(&params, Some(&mut client), sink)?;
+        let _ = client.reboot();
+        summary.push("已通过原厂恢复全分区校验并发送重启指令".into());
+        Ok(summary)
+    }
+
+    /// 独立高风险 WBI1 引导头恢复：仅写回 512 字节 `WBI1` 头到 `nflasha5` 并立即回读校验。
+    pub fn restore_wbi(&self, factory_a5: &Path, sink: &ProgressSink) -> Result<Vec<String>, String> {
+        if !factory_a5.is_file() {
+            return Err(format!("原厂 nflasha5 备份文件不存在: {}", factory_a5.display()));
+        }
+        let mut head = vec![0u8; WBI_HEADER_SIZE];
+        File::open(factory_a5)
+            .and_then(|mut f| f.read_exact(&mut head))
+            .map_err(|e| format!("读取 nflasha5 头部失败: {e}"))?;
+        if &head[..4] != b"WBI1" {
+            return Err(SafetyViolationError("所选文件前 4 字节不是 WBI1，拒绝写入 nflasha5".into()).to_string());
+        }
+        assert_partition_writable(WBI_PARTITION, Some(FORBIDDEN_SECTOR_WBI), true)
+            .map_err(|e| e.to_string())?;
+
+        sink.check_cancel()?;
+        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        sink.update_phase("restore_wbi", "正在写回 nflasha5 512 字节 WBI1 引导头...");
+        client.download_and_flash(WBI_PARTITION, &head)?;
+
+        sink.update_phase("verify", "正在回读校验 nflasha5 WBI1 引导头...");
+        let readback = client.fetch_exact(WBI_PARTITION, 0, WBI_HEADER_SIZE)?;
+        if readback != head {
+            return Err("WBI1 写后回读校验不一致！请勿断电并检查连接后重试".into());
+        }
+        let sha = sha256_hex(&head);
+        let _ = client.reboot();
+        sink.log(format!("[+] WBI1 512 B 恢复并回读校验通过 (sha256={sha})"));
+        Ok(vec![
+            format!("源文件: {}", factory_a5.display()),
+            format!("WBI1 512 B SHA-256: {sha}"),
+            "写后回读校验: 512 字节完全一致，已发送重启指令".into(),
+        ])
+    }
+
+    /// 独立高风险 WBI1 前 512 字节清零（禁用旧暖启动快照、强制下次走冷启动）：
+    /// 仅限 Fastboot，需用户完成 3 项双重确认；写后立即回读验证 512 字节全为 0x00。
+    pub fn clear_wbi_header(&self, sink: &ProgressSink) -> Result<Vec<String>, String> {
+        assert_partition_writable(WBI_PARTITION, Some(FORBIDDEN_SECTOR_WBI), true)
+            .map_err(|e| e.to_string())?;
+        sink.check_cancel()?;
+
+        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        let before = client.fetch_exact(WBI_PARTITION, 0, WBI_HEADER_SIZE)?;
+        let before_magic = String::from_utf8_lossy(&before[..4.min(before.len())]).to_string();
+        let before_nonzero = before.iter().filter(|&&b| b != 0).count();
+        sink.log(format!(
+            "[*] 清除前 nflasha5 前 512 B: magic={before_magic:?}, 非零 {before_nonzero}/512 B"
+        ));
+
+        sink.check_cancel()?;
+        let zeros = vec![0u8; WBI_HEADER_SIZE];
+        sink.update_phase("clear_wbi", "正在将 nflasha5 前 512 字节清零（清除 WBI1 暖启动头）...");
+        client.download_and_flash(WBI_PARTITION, &zeros)?;
+
+        sink.update_phase("verify", "正在回读校验 nflasha5 前 512 字节是否全部清零...");
+        let readback = client.fetch_exact(WBI_PARTITION, 0, WBI_HEADER_SIZE)?;
+        if readback.len() != WBI_HEADER_SIZE || readback.iter().any(|&b| b != 0) {
+            return Err("清除 WBI1 后回读校验失败（前 512 字节未全为零），请勿断电并核实连接".into());
+        }
+        sink.log("[+] nflasha5 前 512 字节已全部清零并通过回读校验");
+        Ok(vec![
+            format!("清除前状态: magic={before_magic:?}，非零 {before_nonzero}/512 B"),
+            "写入操作: 已向 nflasha5 偏移 0x0 写入 512 字节 0x00".into(),
+            "写后回读校验: 512 字节全部为 0x00（下次开机将走冷启动，可用「独立修复 WBI1」随时恢复）".into(),
+        ])
+    }
+
+    /// Fastboot 只读 FAT12/16 日志提取（`nflasha11`/`nflasha2`/`nflasha10`）。
+    pub fn extract_fat_logs(&self, output_dir: &Path, sink: &ProgressSink) -> Result<Vec<String>, String> {
+        fs::create_dir_all(output_dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
+        let mut client = NusbFastbootClient::connect(Duration::from_secs(20), true)?;
+        let mut extracted = Vec::new();
+        for (part, label) in [("nflasha11", "log"), ("nflasha2", "setting"), ("nflasha10", "tmp")] {
+            sink.check_cancel()?;
+            sink.update_phase("extract_logs", format!("正在读取 {part} (/{label}) FAT 目录..."));
+            match extract_fat_partition_logs(&mut client, part, label, output_dir, sink) {
+                Ok(mut files) => extracted.append(&mut files),
+                Err(e) => sink.log(format!("[!] 跳过 {part}: {e}")),
+            }
+        }
+        if extracted.is_empty() {
+            extracted.push("未提取到日志文件（卷可能为空或非 FAT12/16）".into());
+        }
+        Ok(extracted)
+    }
+}
+
+fn extract_fat_partition_logs(
+    client: &mut dyn FastbootLink,
+    partition: &str,
+    label: &str,
+    output_dir: &Path,
+    sink: &ProgressSink,
+) -> Result<Vec<String>, String> {
+    let boot = client.fetch_exact(partition, 0, 512)?;
+    if boot.len() < 512 {
+        return Err("引导扇区不完整".into());
+    }
+    let bps = u16::from_le_bytes([boot[11], boot[12]]) as u64;
+    let bps = if matches!(bps, 512 | 1024 | 2048 | 4096) { bps } else { 512 };
+    let spc = (boot[13].max(1)) as u64;
+    let reserved = u16::from_le_bytes([boot[14], boot[15]]).max(1) as u64;
+    let nfats = boot[16].max(1) as u64;
+    let root_entries = u16::from_le_bytes([boot[17], boot[18]]) as u64;
+    let total16 = u16::from_le_bytes([boot[19], boot[20]]) as u64;
+    let fat16 = u16::from_le_bytes([boot[22], boot[23]]) as u64;
+    let total32 = u32::from_le_bytes([boot[32], boot[33], boot[34], boot[35]]) as u64;
+    let fat32 = u32::from_le_bytes([boot[36], boot[37], boot[38], boot[39]]) as u64;
+
+    let total_sectors = if total16 != 0 { total16 } else { total32 };
+    let spf = if fat16 != 0 { fat16 } else { fat32 };
+    if spf == 0 {
+        return Err("非可识别 FAT 卷".into());
+    }
+    let cluster_bytes = bps * spc;
+    let root_dir_sectors = (root_entries * 32).div_ceil(bps);
+    let fat_offset = reserved * bps;
+    let root_offset = (reserved + nfats * spf) * bps;
+    let data_offset = root_offset + root_dir_sectors * bps;
+    let fat_bytes = (spf * bps).min(8 * 1024 * 1024) as usize;
+    let data_sectors = total_sectors.saturating_sub(reserved + nfats * spf + root_dir_sectors);
+    let is_fat12 = (data_sectors / spc) < 4085;
+
+    let fat = client.fetch_exact(partition, fat_offset, fat_bytes)?;
+    let root_size = (root_dir_sectors * bps) as usize;
+    if root_size == 0 {
+        return Ok(Vec::new());
+    }
+    let root_data = client.fetch_exact(partition, root_offset, root_size)?;
+    let mut results = Vec::new();
+    let mut lfns: Vec<(u8, Vec<u8>)> = Vec::new();
+
+    for entry in root_data.chunks_exact(32) {
+        if entry[0] == 0x00 {
+            break;
+        }
+        if entry[0] == 0xE5 {
+            lfns.clear();
+            continue;
+        }
+        let attr = entry[11];
+        if attr == 0x0F {
+            let mut seg = Vec::with_capacity(26);
+            seg.extend_from_slice(&entry[1..11]);
+            seg.extend_from_slice(&entry[14..26]);
+            seg.extend_from_slice(&entry[28..32]);
+            lfns.push((entry[0] & 0x1F, seg));
+            continue;
+        }
+        let is_dir = (attr & 0x10) != 0;
+        let short_name = String::from_utf8_lossy(&entry[0..8]).trim().to_string();
+        let short_ext = String::from_utf8_lossy(&entry[8..11]).trim().to_string();
+        let short = if short_ext.is_empty() {
+            short_name
+        } else {
+            format!("{short_name}.{short_ext}")
+        };
+        let name = if !lfns.is_empty() {
+            lfns.sort_by_key(|(ord, _)| *ord);
+            let u16s: Vec<u16> = lfns
+                .iter()
+                .flat_map(|(_, seg)| seg.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])))
+                .take_while(|&w| w != 0 && w != 0xFFFF)
+                .collect();
+            lfns.clear();
+            String::from_utf16_lossy(&u16s)
+        } else {
+            short
+        };
+        if is_dir || name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let is_log = lower.ends_with(".log")
+            || lower.ends_with(".txt")
+            || lower.starts_with("boot")
+            || lower.starts_with("astra")
+            || lower.starts_with("dmesg");
+        if !is_log {
+            continue;
+        }
+        let file_size = u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]) as usize;
+        if file_size == 0 || file_size > 16 * 1024 * 1024 {
+            continue;
+        }
+        let mut cluster = ((u16::from_le_bytes([entry[20], entry[21]]) as u32) << 16)
+            | (u16::from_le_bytes([entry[26], entry[27]]) as u32);
+        let mut blob = Vec::with_capacity(file_size);
+        let mut visited = BTreeSet::new();
+        while cluster >= 2 && cluster < 0xFFF0 && blob.len() < file_size && visited.insert(cluster) {
+            let off = data_offset + (cluster as u64 - 2) * cluster_bytes;
+            let take = (cluster_bytes as usize).min(file_size - blob.len());
+            if let Ok(chunk) = client.fetch_exact(partition, off, take) {
+                blob.extend_from_slice(&chunk);
+            } else {
+                break;
+            }
+            let next = if is_fat12 {
+                let idx = (cluster + (cluster >> 1)) as usize;
+                if idx + 1 >= fat.len() {
+                    break;
+                }
+                let raw = (fat[idx] as u16) | ((fat[idx + 1] as u16) << 8);
+                let val = if (cluster & 1) != 0 { raw >> 4 } else { raw & 0x0FFF };
+                if val >= 0x0FF8 { 0xFFFF } else { val as u32 }
+            } else {
+                let idx = (cluster * 2) as usize;
+                if idx + 1 >= fat.len() {
+                    break;
+                }
+                let val = u16::from_le_bytes([fat[idx], fat[idx + 1]]);
+                if val >= 0xFFF8 { 0xFFFF } else { val as u32 }
+            };
+            cluster = next;
+        }
+        let dest = output_dir.join(format!("{label}_{name}"));
+        if fs::write(&dest, &blob).is_ok() {
+            sink.log(format!("[+] 提取 {partition}/{name} -> {} ({} B)", dest.display(), blob.len()));
+            results.push(format!("{label}_{name} ({} B)", blob.len()));
+        }
+    }
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_slice_encodes_skip_and_raw_chunks() {
+        let data = vec![0x5Au8; 8192];
+        let blob = build_sparse_slice(EXPECTED_A15_SIZE, 4096, &data).unwrap();
+        assert_eq!(u32::from_le_bytes(blob[0..4].try_into().unwrap()), SPARSE_MAGIC);
+        // 28B header + 12B SKIP + 12B RAW + 8192B payload
+        assert_eq!(blob.len(), 28 + 12 + 12 + 8192);
+        assert_eq!(u16::from_le_bytes(blob[28..30].try_into().unwrap()), CHUNK_SKIP);
+        assert_eq!(u16::from_le_bytes(blob[40..42].try_into().unwrap()), CHUNK_RAW);
+    }
+
+    #[test]
+    fn pico_records_cover_stage1_payload() {
+        let recs = build_pico_records(STAGE1_BIN);
+        assert!(recs.len() >= 4);
+        // 首尾均为版本帧，且 CRC32 合法
+        for r in &recs {
+            let split = r.len() - 4;
+            let expected = crc32fast::hash(&r[..split]);
+            let actual = u32::from_le_bytes(r[split..].try_into().unwrap());
+            assert_eq!(expected, actual);
+        }
+    }
+}

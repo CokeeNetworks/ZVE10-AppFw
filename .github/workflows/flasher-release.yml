@@ -1,0 +1,168 @@
+name: Astra Flasher Windows Release
+
+on:
+  push:
+    tags:
+      - "flasher-v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "构建通道 (dev=测试版 / release=正式版)"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - release
+      tag_name:
+        description: "Release Tag 名称（例如 flasher-v1.0.0-dev.1，留空仅构建上传 Artifact）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build & Publish Windows EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/flasher_rs
+
+      - name: Resolve release channel & tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $tag = "${{ github.ref_name }}"
+            if ($tag -match '-(dev|alpha|beta|rc)') {
+              $channel = "dev"
+              $prerelease = "true"
+            } else {
+              $channel = "release"
+              $prerelease = "false"
+            }
+          } else {
+            $channel = "${{ inputs.channel }}"
+            $tag = "${{ inputs.tag_name }}".Trim()
+            $prerelease = if ($channel -eq "dev") { "true" } else { "false" }
+          }
+
+          if ($channel -eq "release") {
+            $exeName = "AstraFlasher-Release.exe"
+            $cargoFlags = "--no-default-features --features release-channel"
+            $titleSuffix = "正式版 / Release"
+          } else {
+            $exeName = "AstraFlasher-Dev.exe"
+            $cargoFlags = ""
+            $titleSuffix = "测试版 / Pre-release"
+          }
+
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "exe_name=$exeName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "cargo_flags=$cargoFlags" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "title_suffix=$titleSuffix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Run Rust unit tests
+        working-directory: tools/flasher_rs
+        shell: pwsh
+        run: cargo test -- --nocapture
+
+      - name: Build Windows single-file EXE (native MSVC + embedded ICO & version info)
+        working-directory: tools/flasher_rs
+        shell: pwsh
+        run: |
+          $flags = "${{ steps.meta.outputs.cargo_flags }}".Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)
+          cargo build --release --target x86_64-pc-windows-msvc @flags
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $dest = Join-Path "dist" "${{ steps.meta.outputs.exe_name }}"
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/astra-flasher.exe" $dest
+
+      - name: Smoke test & generate SHA256SUMS.txt
+        working-directory: tools/flasher_rs/dist
+        shell: pwsh
+        run: |
+          $exe = ".\${{ steps.meta.outputs.exe_name }}"
+          & $exe --version | Write-Output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe --self-check | Write-Output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ steps.meta.outputs.exe_name }}" | Set-Content -Encoding ascii -NoNewline "SHA256SUMS.txt"
+          "`n" | Add-Content -Encoding ascii -NoNewline "SHA256SUMS.txt"
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "Built ${{ steps.meta.outputs.exe_name }} SHA-256: $hash"
+        id: verify
+
+      - name: Generate Release Notes
+        working-directory: tools/flasher_rs/dist
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $suffix = "${{ steps.meta.outputs.title_suffix }}"
+          $sha = "${{ steps.verify.outputs.sha256 }}"
+          $exe = "${{ steps.meta.outputs.exe_name }}"
+          $bt = '```'
+          @(
+            "## ZV-E10 Astra Flasher $tag ($suffix)"
+            ""
+            "由 GitHub Actions (windows-latest 原生 MSVC) 从本仓库公开源码自动构建的单文件 Windows x64 桌面刷机工具（egui / eframe，零 Python / 零 WebView2 / 零外部 DLL，内置应用图标与版本信息）。"
+            ""
+            "> **零专有固件声明 & 安全须知**"
+            "> 1. 本软件不包含、不下载、不分发任何索尼专有固件或闭源组件；用户须提供自行编译的 nflasha15 镜像。"
+            "> 2. 常规刷写硬锁仅限 nflasha15（/usr，精确 314,572,800 B），禁止误写 nflasha5 (0x2C000 WBI1)、nflasha3、nflasha7 与 /setting/BACKUP.BIN。"
+            "> 3. 未签名构建提示：双击时如触发 Windows SmartScreen 提示，请先核对下方 SHA-256 后点击「更多信息 → 仍要运行」。"
+            ""
+            "### 核心特性"
+            "- **启动免责与详细指南**：每次启动先完整展示免责说明、安全红线、开源地址与操作指南。"
+            "- **先连相机再刷写向导**：连接相机 → 选择镜像 → 预演核对 → 执行刷写（离线模式可跳过连接，先体检与预演镜像）。"
+            "- **Wi-Fi 自动发现相机 IP**：硬件模式下自动并发扫描本机多网卡、ARP 邻居与相机热点 192.168.122.1（TCP 7777），发现后自动填入 IP。"
+            "- **纯本机一键编译固件**：支持直填 GitHub 地址或选本地目录 / 源码 .zip / 已编译 .so，内置纯 Rust ext2 注入引擎（免 WSL）秒级生成通过 e2fsck 校验的 300 MiB 镜像，自动比对三方版本并一键载入刷写。"
+            "- **全原生三通道与 WBI1 维护**：有线 Fastboot (18D1:4EE0 + Pico 注入)、Wi-Fi (7777)、USB 开机模式；支持原厂防覆盖备份、独立修复 WBI1 及**清除 WBI1 前 512 字节**（3 项双重确认 + 写后回读校验）。"
+            "- **一键导出软件与相机日志 .zip**：自动归档软件全会话日志、诊断快照、指定相机日志目录及手选日志（可选导出前同步拉取相机日志），生成带 manifest.json 校验清单的排错压缩包。"
+            ""
+            "### English Summary"
+            "Automatically built by GitHub Actions from open-source Rust code (tools/flasher_rs). Standalone Windows x64 GUI utility for auditing, diffing, dry-running, and flashing user-built Sony ZV-E10 nflasha15 (/usr) images. Zero Sony proprietary firmware bundled. Offline by default until switched to Hardware Mode."
+            ""
+            "### Checksum (SHA-256)"
+            "${bt}text"
+            "$sha  $exe"
+            "$bt"
+          ) -join "`n" | Set-Content -Encoding utf8 "RELEASE_NOTES.md"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: astra-flasher-${{ steps.meta.outputs.channel }}-windows-x64
+          path: |
+            tools/flasher_rs/dist/${{ steps.meta.outputs.exe_name }}
+            tools/flasher_rs/dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "ZV-E10 Astra Flasher ${{ steps.meta.outputs.tag }} (${{ steps.meta.outputs.title_suffix }})"
+          body_path: tools/flasher_rs/dist/RELEASE_NOTES.md
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          files: |
+            tools/flasher_rs/dist/${{ steps.meta.outputs.exe_name }}
+            tools/flasher_rs/dist/SHA256SUMS.txt

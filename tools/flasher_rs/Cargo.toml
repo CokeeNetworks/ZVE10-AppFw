@@ -1,0 +1,35 @@
+[package]
+name = "astra-flasher"
+version = "1.0.0"
+edition = "2021"
+description = "ZV-E10 Astra Flasher — 纯 Rust 原生桌面镜像体检、预演与三通道刷写工具"
+license = "GPL-3.0-only"
+
+[features]
+default = ["dev-channel"]
+dev-channel = []
+release-channel = []
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.31"
+rfd = "0.15"
+nusb = "0.1"
+serialport = { version = "4.6", default-features = false }
+sha2 = "0.10"
+crc32fast = "1.4"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+thiserror = "2.0"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

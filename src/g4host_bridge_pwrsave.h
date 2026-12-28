@@ -1526,6 +1526,7 @@ typedef struct {
     uint32_t    ui_ok;
     uint32_t    frames;
     uint32_t    mpr_inflight_op;
+    int         panel_closed;
 } g4pwr_bis_solidify_gate_t;
 
 static inline int g4pwr_eval_bis_solidify_gate(const g4pwr_bis_solidify_gate_t *g)
@@ -1540,6 +1541,7 @@ static inline int g4pwr_eval_bis_solidify_gate(const g4pwr_bis_solidify_gate_t *
     if (g->in_main_cnt > 1) return -8;
     if (g->ui_ok == 0u || g->frames < 100u) return -9;
     if (g->mpr_inflight_op != 0u) return -10;
+    if (g->panel_closed) return -11;
     return 0;
 }
 

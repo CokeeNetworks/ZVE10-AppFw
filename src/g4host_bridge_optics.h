@@ -124,7 +124,9 @@ static inline void patch_thumb_jump(void *target, void *replacement, const char 
 #define G4OPTICS_APPFW_APP_MODE_OFF               0x0742cc60u /* 2=拍照, 3=视频 */
 #define G4OPTICS_APPFW_SHOOT_FAMILY_OFF           0x0743bf88u /* 0=拍照, 1=视频 */
 #define G4OPTICS_APPFW_MOVIE_FORMAT_OFF           0x074346d8u /* 录像文件格式 (7=XAVC S 4K QFHD) */
-#define G4OPTICS_APPFW_QFHD_LCD_CAP_OFF           0x0744096cu /* 4K QFHD LCD 上限对 (<=2 -> 4) */
+#define G4OPTICS_APPFW_QFHD_LCD_CAP_OFF           0x0744096cu /* 4K QFHD LCD 上限对 (<=4 -> 5 NOLIMIT) */
+#define G4OPTICS_APPFW_SET_LCD_BRIGHTNESS_IPC_OFF 0x02b256ecu /* set_lcd_brightness_ipc (VDF 0x2001/0x0102) */
+#define G4OPTICS_QFHD_LCD_NOLIMIT                 5u          /* PANEL_BRIGHTNESS_UPPER_LIMIT_FOR_QFHD_NOLIMIT */
 
 #define G4OPTICS_APPFW_MYDIAL_TBL_OFF             0x02ddaf7cu /* 我的转盘分配矩阵表 */
 #define G4OPTICS_APPFW_KEYDIAL_TBL_OFF            0x02deb890u /* 自定键/拨轮分配矩阵表 */
@@ -490,7 +492,8 @@ static uint32_t g4optics_saved_limit_mask;
 static uint32_t g4optics_saved_floor_mask;
 
 /* 0x29 is ISO 409600. Explicit limits above 51200 do not constrain this sensor.
- * For lower limits (0x02cf0b63/67/6b), values <= ISO 50 (2) do not constrain. */
+ * For lower limits (0x02cf0b63/67/6b), values <= ISO 125 (6, donor ZV-1M2 default floor)
+ * do not represent an explicit user floor above ZV-E10 native ISO 100/50. */
 static inline void g4optics_record_limit(uint32_t id, uint8_t value)
 {
     uint32_t max_bit = id == 0x02cf0b61u ? 1u : id == 0x02cf0b65u ? 2u :
@@ -505,7 +508,7 @@ static inline void g4optics_record_limit(uint32_t id, uint8_t value)
     uint32_t min_bit = id == 0x02cf0b63u ? 1u : id == 0x02cf0b67u ? 2u :
                        id == 0x02cf0b6bu ? 4u : 0u;
     if (!min_bit) return;
-    if (value <= G4OPTICS_ISO_ENUM_50)
+    if (value <= G4OPTICS_ISO_ENUM_125)
         __atomic_fetch_and(&g4optics_saved_floor_mask, ~min_bit, __ATOMIC_RELEASE);
     else
         __atomic_fetch_or(&g4optics_saved_floor_mask, min_bit, __ATOMIC_RELEASE);
@@ -631,6 +634,7 @@ static uint32_t *g4optics_hook_normal_iso_range_max(void)
 }
 
 static inline int g4optics_iso_bounds_are_promoted(const uint32_t *iso_block, uint32_t family);
+static inline int g4optics_sync_iso_bounds_block(uint32_t *iso_block, uint32_t family);
 static uint32_t g4optics_still_limit_shadow = G4OPTICS_ISO_ENUM_51200;
 
 static inline uint32_t *g4optics_resolve_iso_limit_max_slot(uint32_t *real_slot, uintptr_t caller_va)
@@ -690,6 +694,7 @@ static uint32_t g4optics_iso_limit_min_shadow = G4OPTICS_ISO_ENUM_100;
 static volatile uint32_t g4optics_iso_limit_min_log_cnt = 0u;
 
 static inline int g4optics_iso_bounds_are_promoted(const uint32_t *iso_block, uint32_t family);
+static inline int g4optics_sync_iso_bounds_block(uint32_t *iso_block, uint32_t family);
 
 static inline uint32_t *g4optics_resolve_iso_limit_min_slot(uint32_t *real_slot, uintptr_t caller_va)
 {
@@ -719,8 +724,14 @@ static inline uint32_t *g4optics_resolve_iso_limit_min_slot(uint32_t *real_slot,
     uint32_t fam = app_mode - 2u;
     uint32_t shoot_fam = *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_SHOOT_FAMILY_OFF);
     uint32_t pp = *(const volatile uint32_t *)(app_base + G4OPTICS_APPFW_PP_MODE_OFF);
-    if (fam > 1u || fam != shoot_fam || pp != 0u ||
-        !g4optics_iso_bounds_are_promoted((const uint32_t *)(app_base + G4OPTICS_APPFW_STILL_ISO_MAX_BSS_OFF), fam)) {
+    if (fam > 1u || fam != shoot_fam || pp != 0u) {
+        return real_slot;
+    }
+    uint32_t *iso_block = (uint32_t *)(app_base + G4OPTICS_APPFW_STILL_ISO_MAX_BSS_OFF);
+    if (!g4optics_iso_bounds_are_promoted(iso_block, fam)) {
+        (void)g4optics_sync_iso_bounds_block(iso_block, fam);
+    }
+    if (!g4optics_iso_bounds_are_promoted(iso_block, fam)) {
         return real_slot;
     }
     uint32_t mode = *(const volatile uint32_t *)(app_base + 0x0743c498u);
@@ -787,7 +798,16 @@ static inline int g4optics_sync_iso_bounds_block(uint32_t *iso_block, uint32_t f
         iso_block[14] = iso_block[15] = G4OPTICS_ISO_ENUM_100;
         return 1;
     }
-    if (!g4optics_iso_bounds_are_promoted(iso_block, 1u - family)) {
+    /* 视频切换/帧率切换后五代常仅将 normalMin(14..15) 或 extMin(56..57) 刷回 125 (6)，
+     * 而上限已处于 32000 (0x1e) / 51200 (0x20)，此时须一并归正为 ZV-E10 原生区间。 */
+    int partial_movie_floor_drift =
+        (family == 1u &&
+         (iso_block[14] == G4OPTICS_ISO_ENUM_125 || iso_block[56] == G4OPTICS_ISO_ENUM_125) &&
+         iso_block[14] == iso_block[15] && iso_block[56] == iso_block[57] &&
+         (iso_block[0] == G4OPTICS_ISO_ENUM_12800 || iso_block[0] == G4OPTICS_ISO_ENUM_32000) &&
+         (iso_block[70] == G4OPTICS_ISO_ENUM_12800 || iso_block[70] == G4OPTICS_ISO_ENUM_32000 ||
+          iso_block[70] == G4OPTICS_ISO_ENUM_51200)) ? 1 : 0;
+    if (!partial_movie_floor_drift && !g4optics_iso_bounds_are_promoted(iso_block, 1u - family)) {
         if ((iso_block[0] != G4OPTICS_ISO_ENUM_12800 && iso_block[0] != G4OPTICS_ISO_ENUM_32000) ||
             (iso_block[70] != G4OPTICS_ISO_ENUM_12800 && iso_block[70] != G4OPTICS_ISO_ENUM_32000) ||
             iso_block[1] != G4OPTICS_ISO_ENUM_12800 || iso_block[71] != G4OPTICS_ISO_ENUM_12800 ||
@@ -953,20 +973,72 @@ static inline int g4optics_clear_iso_inhibit_array(
     return g4optics_clear_iso_inhibit_array_ex(inh, lim_max, lim_min, family, limits, 0);
 }
 
-/* 解除 4K (XAVC S QFHD, format=7) 录像下的 ZV-1M2 LCD 显示上限 (<=2 -> 4) */
+/* 解除 4K (QFHD) 与 HFR/S&Q 录像下的 ZV-1M2 LCD 显示上限 (<=4 -> 5 NOLIMIT) */
 static inline int g4optics_apply_qfhd_lcd_cap(
     uint32_t *qfhd_cap_pair, uint32_t app_mode, uint32_t family, uint32_t movie_format)
 {
-    if (qfhd_cap_pair == NULL || app_mode != 3u || family != 1u || movie_format != 7u) {
+    (void)movie_format;
+    if (qfhd_cap_pair == NULL || app_mode != 3u || family != 1u) {
         return 0;
     }
     uint32_t v0 = qfhd_cap_pair[0];
-    if (v0 <= 2u && qfhd_cap_pair[1] == v0) {
-        qfhd_cap_pair[0] = 4u;
-        qfhd_cap_pair[1] = 4u;
+    if (v0 < G4OPTICS_QFHD_LCD_NOLIMIT && qfhd_cap_pair[1] == v0) {
+        qfhd_cap_pair[0] = G4OPTICS_QFHD_LCD_NOLIMIT;
+        qfhd_cap_pair[1] = G4OPTICS_QFHD_LCD_NOLIMIT;
         return 1;
     }
     return 0;
+}
+
+/* 拦截 appFw:0x02b256ec (set_lcd_brightness_ipc, VDF 0x2001/0x0102):
+ * 输入结构体 24B 中 req[0x10] (uint8_t) 为 4K/HFR 屏幕降亮限幅开关，置 0 即可恢复正常原厂亮度分支。 */
+typedef void (*g4optics_set_lcd_brightness_ipc_fn_t)(const void *in_req, void *out_err);
+static g4optics_set_lcd_brightness_ipc_fn_t g4optics_orig_set_lcd_brightness_ipc = NULL;
+static volatile uint32_t g4optics_lcd_bright_unclamp_cnt = 0u;
+
+static inline int g4optics_sanitize_lcd_brightness_req(
+    const uint8_t in_req[24], uint8_t out_req[24], int unlock_emount)
+{
+    if (!in_req || !out_req) {
+        return 0;
+    }
+    memcpy(out_req, in_req, 24u);
+    if (!unlock_emount) {
+        return 0;
+    }
+    if (out_req[0x10u] != 0u) {
+        out_req[0x10u] = 0u;
+        return 1;
+    }
+    return 0;
+}
+
+static void g4optics_hook_set_lcd_brightness_ipc(const void *in_req, void *out_err)
+{
+    if (!g4optics_orig_set_lcd_brightness_ipc) {
+        return;
+    }
+    if (!in_req) {
+        g4optics_orig_set_lcd_brightness_ipc(in_req, out_err);
+        return;
+    }
+    uint8_t adj[24];
+    int unlock = __atomic_load_n(&g4optics_unlock_emount_enabled, __ATOMIC_ACQUIRE);
+    int changed = g4optics_sanitize_lcd_brightness_req((const uint8_t *)in_req, adj, unlock);
+    if (changed) {
+        uint32_t c = __sync_add_and_fetch(&g4optics_lcd_bright_unclamp_cnt, 1u);
+        if (c <= 16u || (c % 50u) == 0u) {
+            uint32_t mode = 0u, man = 0u, lim = 0u;
+            memcpy(&mode, adj + 0u, 4u);
+            memcpy(&man,  adj + 4u, 4u);
+            memcpy(&lim,  adj + 0x14u, 4u);
+            g4optics_log("G4OPTICS_4K_BRIGHT #%u: cleared QFHD/HFR cap flag (mode=%u man=%u orig_lim=%u -> native)",
+                         c, mode, man, lim);
+        }
+        g4optics_orig_set_lcd_brightness_ipc(adj, out_err);
+        return;
+    }
+    g4optics_orig_set_lcd_brightness_ipc(in_req, out_err);
 }
 
 static inline void g4optics_sync_iso_and_qfhd_runtime(uintptr_t app_base, int log_diag)
@@ -993,7 +1065,8 @@ static inline void g4optics_sync_iso_and_qfhd_runtime(uintptr_t app_base, int lo
         static volatile uint32_t s_qfhd_log_cnt = 0u;
         uint32_t c = __sync_add_and_fetch(&s_qfhd_log_cnt, 1u);
         if (c <= 16u) {
-            g4optics_log("G4OPTICS_QFHD_LCD: cap %u -> 4 (format=%u #%u)", prev_qfhd, fmt, c);
+            g4optics_log("G4OPTICS_QFHD_LCD: cap %u -> %u (format=%u #%u)",
+                         prev_qfhd, G4OPTICS_QFHD_LCD_NOLIMIT, fmt, c);
         }
     }
     if (pp != 0u) {
@@ -1429,6 +1502,21 @@ static inline void g4optics_install_emount_unlock_hooks(uintptr_t app_base)
         g4optics_log("[G4OPTICS_WARN] excl_model_accessor::set_active1 (+0x%x) 槽位不匹配 (got=0x%lx exp=0x%lx)，跳过",
                      G4OPTICS_APPFW_EXCL_VTABLE_SET_ACT1_OFF,
                      (unsigned long)*p_excl_vt1, (unsigned long)exp_act1);
+    }
+
+    static const uint8_t exp_lcd_bright[8] = {
+        0x2du, 0xe9u, 0xf0u, 0x43u, 0x89u, 0xb0u, 0x05u, 0x46u
+    };
+    uintptr_t lcd_bright_va = app_base + G4OPTICS_APPFW_SET_LCD_BRIGHTNESS_IPC_OFF;
+    if (g4optics_orig_set_lcd_brightness_ipc == NULL &&
+        memcmp((const void *)lcd_bright_va, exp_lcd_bright, sizeof(exp_lcd_bright)) == 0) {
+        g4optics_orig_set_lcd_brightness_ipc = (g4optics_set_lcd_brightness_ipc_fn_t)make_thumb_trampoline_8(
+            lcd_bright_va, (void *)g4optics_hook_set_lcd_brightness_ipc, "appFw:set_lcd_brightness_ipc");
+        g4optics_log("[G4OPTICS] 4K/HFR 原厂屏幕亮度恢复跳板就绪 (orig=%p)",
+                     (void *)g4optics_orig_set_lcd_brightness_ipc);
+    } else if (g4optics_orig_set_lcd_brightness_ipc == NULL) {
+        g4optics_log("[G4OPTICS_WARN] set_lcd_brightness_ipc (+0x%x) 序言不匹配，跳过 4K 亮度恢复跳板",
+                     G4OPTICS_APPFW_SET_LCD_BRIGHTNESS_IPC_OFF);
     }
 }
 

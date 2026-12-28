@@ -28,6 +28,12 @@
 >    - **自定义 User LUT / 流式样式**：除内置 SD 卡 `ZPLOOK01`/`ZVLOOK01` 槽位覆写外，完整训练/生成链路可配合 [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) 或 [hgong0505-cpu/zve-10](https://github.com/hgong0505-cpu/zve-10) 的 `.zplook` 研究参考。
 > 4. **刷机前置备份**：执行任何真机写操作前，必须完整备份原厂 `nflasha15.bin`（`/usr`）与 `nflasha5.bin`（`WBI1`），并严格遵守 `0x2C000` 扇区保护规程。
 
+> [!TIP]
+> **Astra Flasher 桌面刷机与本机一键编译工具（推荐）**
+> - **Windows 单文件原生桌面版**（[tools/flasher_rs/](tools/flasher_rs/README.md) · [GitHub Releases 下载](https://github.com/CokeeNetworks/ZVE10-AppFw/releases)）：纯 Rust 零依赖 `.exe`（免 Python、零专有固件），默认离线安全启动并内置免责与使用指南；支持 **Wi-Fi 多网卡/ARP 全自动发现相机 IP**、有线 Fastboot（含 Pico 注入）、USB 开机模式部署 Agent；支持 **纯本机一键拉取 GitHub 源码（或选本地目录 / `.zip` / `.so`）编译固件**（内置纯 Rust `ext2` 引擎免 WSL 直接生成 300 MiB 镜像并自动离线体检）；支持原厂防覆盖备份、独立修复 WBI1 与**清除 WBI1 前 512 字节**（3 项双重确认 + 写后回读校验）；支持**一键导出软件与相机日志并打包 `.zip`**。
+> - **跨平台本机网页版**（[使用手册](docs/astra-flasher-guide.md)）：在仓库根目录运行 `python -IB tools/flasher/app.py`（Python 3.10+）。
+> - **统一分支约定**：刷机软件与固件源码统一在 `dev`（开发）/ `main`（稳定）分支维护，推送 `flasher-v*` 标签由 GitHub Actions 自动构建发布测试版与正式版 `.exe`。
+
 ---
 
 ## 真机实拍展示（拍照 / 录像 UI & 触控交互演示）
@@ -141,7 +147,9 @@ ZVE10-AppFw/
 │   ├── build/                # 输入准备、等长同 Hash 符号重命名、补丁、主题叠加、cn_wIcon 字体合成与 300 MB ext2 打包校验
 │   ├── diag/                 # 真机 boot.log 自动诊断与离线 ARM/Thumb-2 探针（re_probe.py）
 │   ├── qemu/                 # QEMU (-M zve10) initramfs 打包、软光栅与 Web 触控控制台
-│   ├── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保护差量刷写与救砖工具
+│   ├── flash/                # camtool (Jiritsu/MSC), toolkit_fastboot, WBI1 保护差量刷写与救砖工具
+│   ├── flasher_rs/           # Astra Flasher 原生桌面版（Rust 单文件 EXE：三通道刷写、免 WSL 本机一键编译、WBI1 维护与日志打包）
+│   ├── flasher/              # Astra 快速刷机工具（Python 跨平台本机网页版）
 │   └── cam_agent/            # 相机端 LD_PRELOAD agent（TCP 7777 命令通道）：源码/预编译/客户端/文档
 ├── tests/                    # Python 回归、配置键冒烟检查与构建/刷写单测套件
 ├── manifests/                # prod_image_manifest.json、rename_plan.json 等确定性清单
