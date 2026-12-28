@@ -1216,6 +1216,38 @@ static void g4pwr_mic_dir_noop(void *self)
     }
 }
 
+/* 合盖仅息屏不关机策略 (appFw+0x01cff80c, keycode 0x02f6 扣合屏电源决策):
+ * 原厂 ZV-1M2 在屏幕扣合朝内 (r4==1) 时若开启自动关机策略会置 r5=1 触发 0x01db7234 自动关机，
+ * 不仅导致扣合开机在启动中途撞上 upm.ko 关机使 WBI 暖启动退化为冷启动，也违背 ZV-E10 物理二段拨片电源逻辑。
+ * 将 0x01cff80c..0x01cff813 替换为 `movs r4, #0; nop; nop; b #0x1cff820` (0x1cff820 处为 `movs r5, #0`)，
+ * 使合盖朝内严格仅关闭 LCD 显示与背光 (r4=0)，绝不触发整机自动关机 (r5=0)；开盖后原厂自动恢复 r4=1 亮屏。 */
+#define G4PWR_APPFW_OFF_LID_CLOSE_POLICY 0x01cff80cu
+
+static inline int g4pwr_patch_lid_close_no_shutdown(uintptr_t app_base)
+{
+    if (app_base < 0x10000u) {
+        return 0;
+    }
+    static const uint8_t exp_b[8] = { 0x6fu, 0xf0u, 0x00u, 0x43u, 0x9du, 0x42u, 0x05u, 0xd0u };
+    static const uint8_t pat_b[8] = { 0x00u, 0x24u, 0x00u, 0xbfu, 0x00u, 0xbfu, 0x05u, 0xe0u };
+    uintptr_t va = app_base + G4PWR_APPFW_OFF_LID_CLOSE_POLICY;
+    if (memcmp((const void *)va, pat_b, sizeof(pat_b)) == 0) {
+        return 1;
+    }
+    if (memcmp((const void *)va, exp_b, sizeof(exp_b)) != 0) {
+        return 0;
+    }
+    uintptr_t page = va & ~(uintptr_t)4095u;
+    size_t len = ((va + sizeof(pat_b)) > (page + 4096u)) ? 8192u : 4096u;
+    if (mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return 0;
+    }
+    memcpy((void *)va, pat_b, sizeof(pat_b));
+    __builtin___clear_cache((char *)va, (char *)(va + sizeof(pat_b)));
+    (void)mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+    return 1;
+}
+
 static inline void g4pwr_install_appfw_pwrsave_hooks(uintptr_t app_base, uintptr_t ob5_base)
 {
     g4pwr_ensure_osal_syms();
@@ -1228,6 +1260,13 @@ static inline void g4pwr_install_appfw_pwrsave_hooks(uintptr_t app_base, uintptr
     static const uint8_t sig_ge8[8]  = { 0x2du, 0xe9u, 0xf0u, 0x47u, 0x8eu, 0xb0u, 0x04u, 0xafu };
 
     if (app_base != 0u) {
+        if (g4pwr_patch_lid_close_no_shutdown(app_base)) {
+            logf_("G4PWR_LID_POLICY: appFw+0x%x 合盖仅息屏不关机策略已启用",
+                  (unsigned)G4PWR_APPFW_OFF_LID_CLOSE_POLICY);
+        } else {
+            logf_("G4PWR_LID_POLICY_WARN: appFw+0x%x 签名不匹配，跳过合盖策略补丁",
+                  (unsigned)G4PWR_APPFW_OFF_LID_CLOSE_POLICY);
+        }
         g4pwr_orig_pwrsave   = (g4pwr_g5_pwrsave_cb_fn_t)g4pwr_install_tramp8_checked(
             app_base, G4PWR_APPFW_OFF_CB_PWRSAVE, sig_ps8, (void *)g4pwr_hook_g5_cb_pwrsave, "appFw:callback_power_save");
         /* 0x02b1e450 (infra_wrapper_upm / upm_power_save_reload) 由 g4host_bridge_usb.h:g4usb_hook_UpmSet 统一承接并清零 *err_out */

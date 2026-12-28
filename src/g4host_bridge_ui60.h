@@ -377,20 +377,81 @@ static inline int g4ui60_patch_tick_mode(uintptr_t app_base, int enable_60hz)
     return 1;
 }
 
+static inline int g4ui60_patch_bytes_bi(
+    uintptr_t va, const uint8_t *fac_b, const uint8_t *opt_b, size_t n, int enable_opt, const char *tag)
+{
+    const uint8_t *want_b = enable_opt ? opt_b : fac_b;
+    const uint8_t *other_b = enable_opt ? fac_b : opt_b;
+    if (memcmp((const void *)va, want_b, n) == 0) {
+        return 1;
+    }
+    if (memcmp((const void *)va, other_b, n) != 0) {
+        logf_("G4UI60_PATCH WARN: %s @ 0x%lx sig mismatch", tag, (unsigned long)va);
+        return 0;
+    }
+    uintptr_t page = va & ~(uintptr_t)4095u;
+    size_t len = ((va + n) > (page + 4096u)) ? 8192u : 4096u;
+    if (mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return 0;
+    }
+    memcpy((void *)va, want_b, n);
+    __builtin___clear_cache((char *)va, (char *)(va + n));
+    (void)mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+    return (memcmp((const void *)va, want_b, n) == 0) ? 1 : 0;
+}
+
+/* 双向应用/恢复 UI 60Hz 的 6 处触控去节流与 80ms 页签动画补丁，支持开机禁用后在菜单实时开启即完整生效 */
+static inline int g4ui60_patch_touch_and_mtab_mode(uintptr_t app_base, int enable_60hz)
+{
+    static const uint8_t pre_enq1[4] = { 0xf9u, 0xf7u, 0x1eu, 0xfdu };
+    static const uint8_t pre_enq2[4] = { 0xf9u, 0xf7u, 0xdeu, 0xfcu };
+    static const uint8_t pre_sup[4]  = { 0x35u, 0xd1u, 0x00u, 0x28u };
+    static const uint8_t exp_enq1[2] = { 0x1cu, 0xb1u }, pat_nop2[2] = { 0x00u, 0xbfu };
+    static const uint8_t exp_enq2[2] = { 0x44u, 0xb9u };
+    static const uint8_t exp_sup8[8] = { 0x33u, 0xd1u, 0x40u, 0x46u, 0xffu, 0xf7u, 0x56u, 0xfau };
+    static const uint8_t pat_sup8[8] = { 0x00u, 0xbfu, 0x00u, 0x20u, 0x00u, 0xbfu, 0x00u, 0xbfu };
+    static const uint8_t exp_mtab[4] = { 0x4fu, 0xf4u, 0x96u, 0x72u };
+    static const uint8_t pat_mtab[4] = { 0x4fu, 0xf0u, 0x50u, 0x02u };
+    static const uint8_t sig_crn[8]  = { 0xb9u, 0xf1u, 0x02u, 0x0fu, 0x00u, 0xf0u, 0xbeu, 0x80u };
+    static const uint8_t pat_crn[8]  = { 0x2au, 0xe0u, 0x00u, 0xbfu, 0x00u, 0xbfu, 0x00u, 0xbfu };
+
+    if (!app_base) {
+        return 0;
+    }
+    int en = enable_60hz ? 1 : 0;
+    int cnt = 0;
+    if (memcmp((const void *)(app_base + 0x0054ebdau), pre_enq1, 4u) == 0) {
+        cnt += g4ui60_patch_bytes_bi(app_base + 0x0054ebdeu, exp_enq1, pat_nop2, 2u, en, "tp_enq1_pass");
+    }
+    if (memcmp((const void *)(app_base + 0x0054ec5au), pre_enq2, 4u) == 0) {
+        cnt += g4ui60_patch_bytes_bi(app_base + 0x0054ec5eu, exp_enq2, pat_nop2, 2u, en, "tp_enq2_pass");
+    }
+    if (memcmp((const void *)(app_base + 0x0054f848u), pre_sup, 4u) == 0) {
+        cnt += g4ui60_patch_bytes_bi(app_base + 0x0054f84cu, exp_sup8, pat_sup8, 8u, en, "tp_26c_unsuppress");
+    }
+    cnt += g4ui60_patch_bytes_bi(app_base + 0x00780b38u, exp_mtab, pat_mtab, 4u, en, "mtab_80ms_a");
+    cnt += g4ui60_patch_bytes_bi(app_base + 0x00780d5eu, exp_mtab, pat_mtab, 4u, en, "mtab_80ms_b");
+    cnt += g4ui60_patch_bytes_bi(app_base + G4UI60_TOUCH_CORNER_OFF, sig_crn, pat_crn, 8u, en, "touch_corner_bypass");
+    return cnt;
+}
+
 static inline int g4ui60_patch_tick_9900(uintptr_t app_base)
 {
     return g4ui60_patch_tick_mode(app_base, 1);
 }
 
-/* Cokee 菜单实时热切换 UI 60Hz（无需重启即可生效） */
+/* Cokee 菜单实时热切换 UI 60Hz（同步切换 9900us tick、6 处触控/页签动画补丁与 ws frame_step，无需重启即完整生效） */
 static inline int g4ui60_set_enabled_live(int enabled, void *ws)
 {
     int en = enabled ? 1 : 0;
     __atomic_store_n(&g4ui60_enabled, en, __ATOMIC_RELEASE);
     int ok_tick = 0;
+    int sub_cnt = 0;
     if (g4ui60_app_base != 0u) {
         ok_tick = g4ui60_patch_tick_mode(g4ui60_app_base, en);
+        sub_cnt = g4ui60_patch_touch_and_mtab_mode(g4ui60_app_base, en);
         __atomic_store_n(&g4ui60_tick_ok, en ? ok_tick : 0, __ATOMIC_RELEASE);
+        logf_("G4UI60_LIVE: en=%d tick=%d sub=%d/6 ws=%p", en, ok_tick, sub_cnt, ws);
     }
     if (ws != NULL) {
         (void)g4ui60_apply_ws_frame_step(ws, en);
@@ -426,40 +487,10 @@ static inline void g4ui60_install(uintptr_t app_base, int enabled)
 
     int ok_tick = g4ui60_patch_tick_9900(app_base);
     __atomic_store_n(&g4ui60_tick_ok, ok_tick, __ATOMIC_RELEASE);
+    int sub_cnt = g4ui60_patch_touch_and_mtab_mode(app_base, 1);
 
-    static const uint8_t ctx_enq1[8] = { 0xf9u, 0xf7u, 0x1eu, 0xfdu, 0x1cu, 0xb1u, 0x48u, 0x46u };
-    static const uint8_t ctx_enq2[8] = { 0xf9u, 0xf7u, 0xdeu, 0xfcu, 0x44u, 0xb9u, 0x28u, 0x46u };
-    static const uint8_t ctx_sup[12] = { 0x35u, 0xd1u, 0x00u, 0x28u, 0x33u, 0xd1u, 0x40u, 0x46u, 0xffu, 0xf7u, 0x56u, 0xfau };
-    static const uint8_t exp_enq1[2] = { 0x1cu, 0xb1u }, pat_nop2[2] = { 0x00u, 0xbfu };
-    static const uint8_t exp_enq2[2] = { 0x44u, 0xb9u };
-    static const uint8_t exp_sup8[8] = { 0x33u, 0xd1u, 0x40u, 0x46u, 0xffu, 0xf7u, 0x56u, 0xfau };
-    static const uint8_t pat_sup8[8] = { 0x00u, 0xbfu, 0x00u, 0x20u, 0x00u, 0xbfu, 0x00u, 0xbfu };
-    static const uint8_t exp_mtab[4] = { 0x4fu, 0xf4u, 0x96u, 0x72u };
-    static const uint8_t pat_mtab[4] = { 0x4fu, 0xf0u, 0x50u, 0x02u };
-    static const uint8_t sig_crn[8] = { 0xb9u, 0xf1u, 0x02u, 0x0fu, 0x00u, 0xf0u, 0xbeu, 0x80u };
-    static const uint8_t pat_crn[8] = { 0x2au, 0xe0u, 0x00u, 0xbfu, 0x00u, 0xbfu, 0x00u, 0xbfu };
-
-    int ok_e1 = 0, ok_e2 = 0, ok_sup = 0, ok_t1 = 0, ok_t2 = 0;
-    int ok_crn = 0;
-    if (memcmp((const void *)(app_base + 0x0054ebdau), ctx_enq1, 8u) == 0) {
-        ok_e1 = g4ui60_patch_bytes(app_base + 0x0054ebdeu, exp_enq1, pat_nop2, 2u, "tp_enq1_pass");
-    }
-    if (memcmp((const void *)(app_base + 0x0054ec5au), ctx_enq2, 8u) == 0) {
-        ok_e2 = g4ui60_patch_bytes(app_base + 0x0054ec5eu, exp_enq2, pat_nop2, 2u, "tp_enq2_pass");
-    }
-    if (memcmp((const void *)(app_base + 0x0054f848u), ctx_sup, 12u) == 0) {
-        ok_sup = g4ui60_patch_bytes(app_base + 0x0054f84cu, exp_sup8, pat_sup8, 8u, "tp_26c_unsuppress");
-    }
-    ok_t1 = g4ui60_patch_bytes(app_base + 0x00780b38u, exp_mtab, pat_mtab, 4u, "mtab_80ms_a");
-    ok_t2 = g4ui60_patch_bytes(app_base + 0x00780d5eu, exp_mtab, pat_mtab, 4u, "mtab_80ms_b");
-
-    if (memcmp((const void *)(app_base + G4UI60_TOUCH_CORNER_OFF), sig_crn, 8u) == 0) {
-        ok_crn = g4ui60_patch_bytes(app_base + G4UI60_TOUCH_CORNER_OFF, sig_crn, pat_crn, 8u,
-                                    "touch_corner_bypass");
-    }
-
-    logf_("G4UI60_INIT: tick_9900=%d enq=(%d,%d) sup26c=%d mtab=(%d,%d) corner=%d tdown=%d",
-          ok_tick, ok_e1, ok_e2, ok_sup, ok_t1, ok_t2, ok_crn, ok_tdown);
+    logf_("G4UI60_INIT: tick_9900=%d sub=%d/6 tdown=%d",
+          ok_tick, sub_cnt, ok_tdown);
 }
 
 typedef void *(*g4ui60_sym_lookup_fn_t)(void *ctx, const char *sym);

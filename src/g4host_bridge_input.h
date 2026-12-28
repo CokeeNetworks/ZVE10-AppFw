@@ -723,10 +723,10 @@ static inline uint32_t g4input_remap_shoot_dial_item(
  *   - 45 秒顺序无关四角采点，支持自拍翻转姿态映射，采满四角自动计算并原子落盘。
  * ========================================================================= */
 #define G4INPUT_TP_CAL_MAGIC        0x32504744u /* "DGP2" */
-#define G4INPUT_TP_CAL_MAX_INSET    39u         /* 0x27 */
+#define G4INPUT_TP_CAL_MAX_INSET    56u         /* 0x38 (~22% 角点感应区: <56 / >=200) */
 #define G4INPUT_TP_CAL_ARM_MS       45000ULL
 #define G4INPUT_TP_CAL_TAP_MAX_MS   1908ULL     /* 0x774 */
-#define G4INPUT_TP_CAL_DRIFT_MAX    10u
+#define G4INPUT_TP_CAL_DRIFT_MAX    24u         /* 放宽手指按压滚动漂移容差 */
 
 #define G4INPUT_TPCAL_IDLE_UNSET    0
 #define G4INPUT_TPCAL_SAVED         1
@@ -791,7 +791,7 @@ static inline int g4input_tp_cal_valid_packed(uint32_t packed)
 static inline uint32_t g4input_tp_cal_combine_pair(uint32_t a, uint32_t b)
 {
     uint32_t diff = (a >= b) ? (a - b) : (b - a);
-    if (diff > 18u) {
+    if (diff > 22u) {
         return 0xffu;
     }
     if (diff <= 14u) {
@@ -950,12 +950,14 @@ static inline const char *g4input_tp_cal_get_title(uint64_t now_ms)
     return "触摸校准·待校准";
 }
 
-/* 在 libOb5 I-TpRecv 原始 16B 包 (pkt[0]=0x01000000, pkt[1]=(rx<<16)|ry, pkt[2]=state, pkt[3]=slot) 上执行采点与边缘拉伸 */
-static inline int g4input_tp_cal_process_pkt(
+/* 在 libOb5 I-TpRecv 原始 16B 包 (pkt[0]=0x01000000, pkt[1]=(rx<<16)|ry, pkt[2]=state, pkt[3]=slot) 上执行采点与边缘拉伸
+ * out_cal_event: 0=无校准事件, 1=捕获单角点(1..3/4), 2=四角采满并完成校准(4/4), -1=校准态点击被拒绝 */
+static inline int g4input_tp_cal_process_pkt_ex(
     uint32_t *pkt, uint8_t dir0, uint8_t dir1,
-    int safe_mode, uint64_t now_ms, int *out_dirty_notify)
+    int safe_mode, uint64_t now_ms, int *out_dirty_notify, int *out_cal_event)
 {
     if (out_dirty_notify) *out_dirty_notify = 0;
+    if (out_cal_event)    *out_cal_event    = 0;
     if (safe_mode || pkt == NULL || pkt[0] != 0x01000000u) {
         return 0;
     }
@@ -984,50 +986,67 @@ static inline int g4input_tp_cal_process_pkt(
             uint32_t ly = (dir & 2u) ? raw_y : (255u - raw_y);
             if (state == 0u) {
                 /* 抬手确认单指无漂移角点 */
-                if (g_g4input_tp_cal.tracking != 0u && g_g4input_tp_cal.bad == 0u &&
-                    (xy_valid || xy == 0xffffffffu) &&
-                    g_g4input_tp_cal.track_dir == dir &&
-                    now_ms >= g_g4input_tp_cal.press_ms &&
-                    (now_ms - g_g4input_tp_cal.press_ms) <= G4INPUT_TP_CAL_TAP_MAX_MS) {
+                if (g_g4input_tp_cal.tracking != 0u) {
+                    uint64_t dur = (now_ms >= g_g4input_tp_cal.press_ms)
+                        ? (now_ms - g_g4input_tp_cal.press_ms) : 0ULL;
                     uint32_t cx = (uint32_t)g_g4input_tp_cal.track_x;
                     uint32_t cy = (uint32_t)g_g4input_tp_cal.track_y;
-                    int x_edge = (cx < G4INPUT_TP_CAL_MAX_INSET || cx >= (256u - G4INPUT_TP_CAL_MAX_INSET));
-                    int y_edge = (cy < G4INPUT_TP_CAL_MAX_INSET || cy >= (256u - G4INPUT_TP_CAL_MAX_INSET));
-                    if (x_edge && y_edge) {
-                        uint32_t idx = (cx < 128u) ? ((cy < 128u) ? 0u : 3u) : ((cy < 128u) ? 1u : 2u);
-                        g_g4input_tp_cal.pts_x[idx] = (uint8_t)cx;
-                        g_g4input_tp_cal.pts_y[idx] = (uint8_t)cy;
-                        g_g4input_tp_cal.corner_mask |= (uint8_t)(1u << idx);
-                        if (out_dirty_notify) *out_dirty_notify = 1;
-                        logf_("DG7_POINT #%u x=%u y=%u mask=%x",
-                              idx + 1u, cx, cy, (unsigned)g_g4input_tp_cal.corner_mask);
+                    if (g_g4input_tp_cal.bad != 0u ||
+                        !(xy_valid || xy == 0xffffffffu) ||
+                        g_g4input_tp_cal.track_dir != dir) {
+                        if (out_cal_event) *out_cal_event = -1;
+                        logf_("DG7_TAP_IGNORE reason=drift_or_slot x=%u y=%u dur=%llu bad=%u",
+                              cx, cy, (unsigned long long)dur, (unsigned)g_g4input_tp_cal.bad);
+                    } else if (now_ms < g_g4input_tp_cal.press_ms || dur > G4INPUT_TP_CAL_TAP_MAX_MS) {
+                        if (out_cal_event) *out_cal_event = -1;
+                        logf_("DG7_TAP_IGNORE reason=hold_too_long x=%u y=%u dur=%llu",
+                              cx, cy, (unsigned long long)dur);
+                    } else {
+                        int x_edge = (cx < G4INPUT_TP_CAL_MAX_INSET || cx >= (256u - G4INPUT_TP_CAL_MAX_INSET));
+                        int y_edge = (cy < G4INPUT_TP_CAL_MAX_INSET || cy >= (256u - G4INPUT_TP_CAL_MAX_INSET));
+                        if (!x_edge || !y_edge) {
+                            if (out_cal_event) *out_cal_event = -1;
+                            logf_("DG7_TAP_IGNORE reason=not_in_corner x=%u y=%u inset_lim=%u dur=%llu",
+                                  cx, cy, (unsigned)G4INPUT_TP_CAL_MAX_INSET, (unsigned long long)dur);
+                        } else {
+                            uint32_t idx = (cx < 128u) ? ((cy < 128u) ? 0u : 3u) : ((cy < 128u) ? 1u : 2u);
+                            g_g4input_tp_cal.pts_x[idx] = (uint8_t)cx;
+                            g_g4input_tp_cal.pts_y[idx] = (uint8_t)cy;
+                            g_g4input_tp_cal.corner_mask |= (uint8_t)(1u << idx);
+                            if (out_dirty_notify) *out_dirty_notify = 1;
+                            if (out_cal_event)    *out_cal_event    = 1;
+                            logf_("DG7_POINT #%u x=%u y=%u mask=%x",
+                                  idx + 1u, cx, cy, (unsigned)g_g4input_tp_cal.corner_mask);
 
-                        if ((g_g4input_tp_cal.corner_mask & 0x0fu) == 0x0fu) {
-                            uint32_t l_log = g4input_tp_cal_combine_pair(g_g4input_tp_cal.pts_x[0], g_g4input_tp_cal.pts_x[3]);
-                            uint32_t r_log = g4input_tp_cal_combine_pair(255u - g_g4input_tp_cal.pts_x[1], 255u - g_g4input_tp_cal.pts_x[2]);
-                            uint32_t t_log = g4input_tp_cal_combine_pair(g_g4input_tp_cal.pts_y[0], g_g4input_tp_cal.pts_y[1]);
-                            uint32_t b_log = g4input_tp_cal_combine_pair(255u - g_g4input_tp_cal.pts_y[2], 255u - g_g4input_tp_cal.pts_y[3]);
-                            uint32_t raw_l = (g_g4input_tp_cal.track_dir & 1u) ? l_log : r_log;
-                            uint32_t raw_r = (g_g4input_tp_cal.track_dir & 1u) ? r_log : l_log;
-                            uint32_t raw_t = (g_g4input_tp_cal.track_dir & 2u) ? t_log : b_log;
-                            uint32_t raw_b = (g_g4input_tp_cal.track_dir & 2u) ? b_log : t_log;
-                            uint32_t packed = (raw_l & 0xffu) |
-                                              ((raw_r & 0xffu) << 8u) |
-                                              ((raw_t & 0xffu) << 16u) |
-                                              ((raw_b & 0xffu) << 24u);
-                            if (g4input_tp_cal_valid_packed(packed)) {
-                                __atomic_store_n(&g_g4input_tp_cal.armed, 0, __ATOMIC_RELEASE);
-                                g_g4input_tp_cal.corner_mask = 0u;
-                                int saved = g4input_tp_cal_save_atomic(packed);
-                                __atomic_store_n(&g_g4input_tp_cal.packed_lrtb, packed, __ATOMIC_RELEASE);
-                                __atomic_store_n(&g_g4input_tp_cal.status,
-                                                 saved ? G4INPUT_TPCAL_SAVED : G4INPUT_TPCAL_TEMP,
-                                                 __ATOMIC_RELEASE);
-                                logf_("DG7_CAL L=%u R=%u T=%u B=%u saved=%d",
-                                      raw_l, raw_r, raw_t, raw_b, saved);
-                            } else {
-                                g_g4input_tp_cal.corner_mask = 0u;
-                                logf_("DG7_REJECT inset=%08x retry=1", packed);
+                            if ((g_g4input_tp_cal.corner_mask & 0x0fu) == 0x0fu) {
+                                uint32_t l_log = g4input_tp_cal_combine_pair(g_g4input_tp_cal.pts_x[0], g_g4input_tp_cal.pts_x[3]);
+                                uint32_t r_log = g4input_tp_cal_combine_pair(255u - g_g4input_tp_cal.pts_x[1], 255u - g_g4input_tp_cal.pts_x[2]);
+                                uint32_t t_log = g4input_tp_cal_combine_pair(g_g4input_tp_cal.pts_y[0], g_g4input_tp_cal.pts_y[1]);
+                                uint32_t b_log = g4input_tp_cal_combine_pair(255u - g_g4input_tp_cal.pts_y[2], 255u - g_g4input_tp_cal.pts_y[3]);
+                                uint32_t raw_l = (g_g4input_tp_cal.track_dir & 1u) ? l_log : r_log;
+                                uint32_t raw_r = (g_g4input_tp_cal.track_dir & 1u) ? r_log : l_log;
+                                uint32_t raw_t = (g_g4input_tp_cal.track_dir & 2u) ? t_log : b_log;
+                                uint32_t raw_b = (g_g4input_tp_cal.track_dir & 2u) ? b_log : t_log;
+                                uint32_t packed = (raw_l & 0xffu) |
+                                                  ((raw_r & 0xffu) << 8u) |
+                                                  ((raw_t & 0xffu) << 16u) |
+                                                  ((raw_b & 0xffu) << 24u);
+                                if (g4input_tp_cal_valid_packed(packed)) {
+                                    __atomic_store_n(&g_g4input_tp_cal.armed, 0, __ATOMIC_RELEASE);
+                                    g_g4input_tp_cal.corner_mask = 0u;
+                                    int saved = g4input_tp_cal_save_atomic(packed);
+                                    __atomic_store_n(&g_g4input_tp_cal.packed_lrtb, packed, __ATOMIC_RELEASE);
+                                    __atomic_store_n(&g_g4input_tp_cal.status,
+                                                     saved ? G4INPUT_TPCAL_SAVED : G4INPUT_TPCAL_TEMP,
+                                                     __ATOMIC_RELEASE);
+                                    if (out_cal_event) *out_cal_event = 2;
+                                    logf_("DG7_CAL L=%u R=%u T=%u B=%u saved=%d",
+                                          raw_l, raw_r, raw_t, raw_b, saved);
+                                } else {
+                                    g_g4input_tp_cal.corner_mask = 0u;
+                                    if (out_cal_event) *out_cal_event = -1;
+                                    logf_("DG7_REJECT inset=%08x retry=1", packed);
+                                }
                             }
                         }
                     }
@@ -1068,6 +1087,13 @@ static inline int g4input_tp_cal_process_pkt(
         }
     }
     return 0;
+}
+
+static inline int g4input_tp_cal_process_pkt(
+    uint32_t *pkt, uint8_t dir0, uint8_t dir1,
+    int safe_mode, uint64_t now_ms, int *out_dirty_notify)
+{
+    return g4input_tp_cal_process_pkt_ex(pkt, dir0, dir1, safe_mode, now_ms, out_dirty_notify, NULL);
 }
 
 #ifdef __cplusplus

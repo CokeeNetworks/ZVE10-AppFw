@@ -1361,18 +1361,22 @@ static void *g5_af_beep_worker_thread(void *unused)
             uint32_t out_rc = 0u, vol_rc = 0u, route_rc = 0u;
 #if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
             typedef void (*g5_audio_ipc_fn_t)(const uint32_t *in_p, uint32_t *out_p);
-            if (act == 2 || wake_vol_reinit) {
-                uint32_t target_vol = (act == 2 || volume >= 5u) ? 3u : volume;
+            if (act >= 2 || wake_vol_reinit) {
+                uint32_t target_vol = (act >= 2 || volume >= 5u) ? 3u : volume;
                 uint32_t vol_in[2] = { 4u, target_vol };
                 ((g5_audio_ipc_fn_t)(base + 0x02b28735u))(vol_in, &vol_rc);
             }
-            if ((act == 2 || wake_vol_reinit) && !g4isp_is_adf_0103_circuit_open()) {
+            if ((act >= 2 || wake_vol_reinit) && !g4isp_is_adf_0103_circuit_open()) {
                 uint32_t route_in[4] = { 0u, 3u, 0u, 0u };
                 ((g5_audio_ipc_fn_t)(base + 0x02b27f99u))(route_in, &route_rc);
             }
             {
                 uint32_t play_in[4] = { 4u, 1u, 0u, 0u };
                 ((g5_audio_ipc_fn_t)(base + 0x02b2ca59u))(play_in, &out_rc);
+                if (act == 3) {
+                    usleep(140000);
+                    ((g5_audio_ipc_fn_t)(base + 0x02b2ca59u))(play_in, &out_rc);
+                }
             }
 #endif
             __atomic_store_n(&g_g5_af_beep_synth_active, 0u, __ATOMIC_RELEASE);
@@ -1499,7 +1503,7 @@ static void g5_enqueue_af_beep_async(int act, uint32_t volume, int wake_vol_rein
         }
         pthread_attr_destroy(&attr);
     }
-    if (!g_af_beep_req_pend || act == 2) {
+    if (!g_af_beep_req_pend || act >= g_af_beep_req_act) {
         g_af_beep_req_act = act;
     }
     g_af_beep_req_vol = volume;
@@ -1730,6 +1734,30 @@ static int g5_inject_cam_pid_u8(uint16_t pid, uint8_t value)
 }
 
 static volatile int g_g5_movie_refocus_trk_active = 0;
+static volatile int g_g5_movie_trk_seen_obj = 0;
+
+static void g5_inject_nid_20b5_movie_tracking(int active)
+{
+    if (g_probe_osal_snd_msg == NULL || g_probe_osal_valloc_msg_wait == NULL ||
+        g_probe_osal_free_msg == NULL) {
+        return;
+    }
+    void *m = NULL;
+    if (g_probe_osal_valloc_msg_wait(0x00020002u, &m, 9u, 1u) != 0 || m == NULL) {
+        return;
+    }
+    *(uint32_t *)((uintptr_t)m - 4u) = 0x00030001u;
+    g5_build_nid_20b5_msg((uint8_t *)m, active);
+    int rc = g_probe_osal_snd_msg(0x00020002u, m);
+    if (rc != 0) {
+        (void)g_probe_osal_free_msg(0x00020002u, m);
+    }
+    static volatile uint32_t s_mv_20b5_inj_cnt = 0u;
+    uint32_t c = __sync_add_and_fetch(&s_mv_20b5_inj_cnt, 1u);
+    if (c <= 64u || rc != 0) {
+        logf_("G5_CAM_RX_SYNTH_20B5_MV #%u: active=%d rc=%d", c, active ? 1 : 0, rc);
+    }
+}
 
 static void g5_inject_nid_2037_movie_tracking(int active)
 {
@@ -1839,10 +1867,13 @@ static int g5_cokee_get_tp_cal_armed(void)
     return g4input_tp_cal_is_armed();
 }
 
+static void g5_request_screen_switch(int target_code, const char *reason);
+
 static void g5_cokee_set_tp_cal_action(int start)
 {
     if (start) {
         g4input_tp_cal_arm(g5_msec_now());
+        g5_request_screen_switch(2, "tp_cal_start");
     } else {
         g4input_tp_cal_cancel();
     }
@@ -2253,9 +2284,11 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
                     uint16_t fx4122 = g5_probe_u16le(&msg_rw[8]);
                     uint16_t fy4122 = g5_probe_u16le(&msg_rw[10]);
                     int now_act = (fx4122 == 0xffffu && fy4122 == 0xffffu) ? 0 : 1;
+                    __atomic_store_n(&g_g5_movie_trk_seen_obj, 0, __ATOMIC_RELEASE);
                     int prev_act = __atomic_exchange_n(&g_g5_movie_refocus_trk_active, now_act, __ATOMIC_ACQ_REL);
-                    if (now_act == 0 && prev_act != 0) {
-                        g5_inject_nid_2037_movie_tracking(0);
+                    if (now_act != prev_act) {
+                        g5_inject_nid_20b5_movie_tracking(now_act);
+                        g5_inject_nid_2037_movie_tracking(now_act);
                     }
                 }
             }
@@ -2561,6 +2594,17 @@ static int g5_probe_appfw_osal_rcv_msg_tmo(uint32_t qid, void **out_msg, int32_t
                 static int s_g5_touch_trk_active = 0;
                 int s1_down = g4pwr_is_s1_marked_down();
                 int mv_trk = __atomic_load_n(&g_g5_movie_refocus_trk_active, __ATOMIC_ACQUIRE);
+                if (mv_trk != 0) {
+                    if (msg_rw[9] != 0u || msg_rw[12] != 0u) {
+                        __atomic_store_n(&g_g5_movie_trk_seen_obj, 1, __ATOMIC_RELEASE);
+                    } else if (__atomic_load_n(&g_g5_movie_trk_seen_obj, __ATOMIC_ACQUIRE) != 0 &&
+                               msg_rw[8] == 0u) {
+                        __atomic_store_n(&g_g5_movie_trk_seen_obj, 0, __ATOMIC_RELEASE);
+                        __atomic_store_n(&g_g5_movie_refocus_trk_active, 0, __ATOMIC_RELEASE);
+                        mv_trk = 0;
+                        g5_inject_nid_20b5_movie_tracking(0);
+                    }
+                }
                 tail_val = g5_synthesize_nid_2037_tail_ex(
                     msg_rw, msz, s1_down, mv_trk, &s_g5_touch_trk_active);
                 static volatile uint32_t s_2037_log_cnt = 0u;
@@ -4506,6 +4550,7 @@ static void install_g4_key_intercept(uintptr_t libobj_base)
 #define IM_ELF_ADDR_FSCK_SETTING           G4PWR_IM_ELF_ADDR_FSCK_SETTING /* im.elf WBI 唤醒 /setting umount + fork/dosfsck */
 #define APPFW_OFF_GPS_LAT_FMT              0x01be0968u /* GPS 纬度 EXIF 格式化 (prolog 12B, 含 0x5e/0x62/0x66 除法) */
 #define APPFW_OFF_HDMI_GET_OUT_FRATE       0x02b289f0u /* Infra_HDMI::hdmi_get_output_frame_rate_set (4K24 HDMI 帧率修正) */
+#define APPFW_OFF_MOVIE_TRK_CANCEL_20B5    0x01c89b90u /* 视频模式触控/中央键取消跟踪 UI action 0x20b5 入口 */
 #define APPFW_OFF_GPS_DIR_FMT              0x01be0a30u /* GPS 方向/海拔 EXIF 格式化 (prolog 8B, 含 0xd2 除法) */
 #define APPFW_OFF_GPS_LON_FMT              0x01be0a80u /* GPS 经度 EXIF 格式化 (prolog 12B, 含 0x72/0x76/0x7a 除法) */
 #define ASTRA_WAKE_EVT_ID                  0x5a564551u
@@ -4584,7 +4629,9 @@ static im_write_power_state_fn_t    g_orig_im_write_power_state = NULL;
 static void                        *g_wbi_ob5_dl_handle = NULL;
 static g5_gps_exif_fmt_fn_t         g_orig_gps_lat_fmt = NULL;
 typedef void (*g5_hdmi_get_frate_fn_t)(const uint32_t *in_s, uint32_t *out_s);
+typedef void (*g5_void_fn_t)(void);
 static g5_hdmi_get_frate_fn_t       g_orig_hdmi_get_out_frate = NULL;
+static g5_void_fn_t                 g_orig_movie_trk_cancel_20b5 = NULL;
 static g5_gps_exif_fmt_fn_t         g_orig_gps_dir_fmt = NULL;
 static g5_gps_exif_fmt_fn_t         g_orig_gps_lon_fmt = NULL;
 
@@ -4594,7 +4641,6 @@ static volatile uint32_t g_g5_remap_same_log_cnt = 0;
 static volatile uint32_t g_g5_inhibit_bypass_cnt = 0;
 static volatile uint32_t g_caution_nolens_hook_cnt = 0u;
 static volatile uint32_t g_poweroff_i_inv_cnt = 0u;
-static volatile uint32_t g_remote_regist_guard_cnt = 0u;
 static pthread_mutex_t g_remote_regist_mu = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint32_t g_remote_regist_hooked_cnt = 0u;
 static volatile uint32_t g_gps_guard_cnt = 0u;
@@ -5436,20 +5482,50 @@ static void g5_hook_gps_lat_fmt(void *a0, void *out_w, void *a2, const void *inf
     }
 }
 
+static void g5_hook_movie_trk_cancel_20b5(void)
+{
+    if (g_orig_movie_trk_cancel_20b5 != NULL) {
+        g_orig_movie_trk_cancel_20b5();
+    }
+    if (!g4astra_is_safe_mode()) {
+        int was_act = __atomic_exchange_n(&g_g5_movie_refocus_trk_active, 0, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&g_g5_movie_trk_seen_obj, 0, __ATOMIC_RELEASE);
+        uint8_t hdr4[4] = { 0u, 0u, 0u, 0u };
+        pthread_mutex_lock(&g5_cam_tx_hdr_mu);
+        if (g5_cam_tx_hdr_valid != 0) {
+            memcpy(hdr4, g5_cam_tx_last_hdr, 4u);
+        }
+        pthread_mutex_unlock(&g5_cam_tx_hdr_mu);
+        uint8_t pkt4122[12];
+        g5_build_pid_4122_cancel_msg(pkt4122, hdr4);
+        int rc4122 = g5_inject_cam_pid_bytes(pkt4122, 12u, 20u, "G5_CAM_TRK_CANCEL_4122", NULL, NULL);
+        int rc4009 = g5_inject_cam_pid_u8(0x4009u, 0u);
+        g5_inject_nid_20b5_movie_tracking(0);
+        g5_inject_nid_2037_movie_tracking(0);
+        logf_("G5_MOVIE_TRK_CANCEL_20B5: was_act=%d rc4122=%d rc4009=%d", was_act, rc4122, rc4009);
+    }
+}
+
 static void g5_hook_hdmi_get_out_frate(const uint32_t *in_s, uint32_t *out_s)
 {
-    if (g_orig_hdmi_get_out_frate != NULL) {
-        g_orig_hdmi_get_out_frate(in_s, out_s);
+    if (g_orig_hdmi_get_out_frate == NULL) {
+        return;
     }
-    if (!g4astra_is_safe_mode() && in_s != NULL && out_s != NULL) {
-        uint32_t orig_qfhd = 0u;
-        if (g5_fix_hdmi_4k24_framerate_out(in_s, out_s, &orig_qfhd)) {
-            static volatile uint32_t s_4k24_fix_cnt = 0u;
-            uint32_t fc = __sync_add_and_fetch(&s_4k24_fix_cnt, 1u);
-            if (fc <= 32u) {
-                logf_("G5_HDMI_4K24_FIX #%u: sys_md=%u mv_fmt=%u mv_frate=%u o_qfhd=0x%x->0x%x",
-                      fc, in_s[0], in_s[5], in_s[6], orig_qfhd, out_s[2]);
-            }
+    if (g4astra_is_safe_mode() || in_s == NULL || out_s == NULL) {
+        g_orig_hdmi_get_out_frate(in_s, out_s);
+        return;
+    }
+    uint32_t in_adj[13];
+    int in_chg = g5_prepare_hdmi_frate_in(in_s, in_adj);
+    g_orig_hdmi_get_out_frate(in_adj, out_s);
+    uint32_t orig_qfhd = 0u;
+    int out_chg = g5_fix_hdmi_4k24_framerate_out(in_adj, out_s, &orig_qfhd);
+    if (in_chg || out_chg) {
+        static volatile uint32_t s_4k24_fix_cnt = 0u;
+        uint32_t fc = __sync_add_and_fetch(&s_4k24_fix_cnt, 1u);
+        if (fc <= 32u) {
+            logf_("G5_HDMI_4K24_FIX #%u: sys_md=%u mv_fmt=%u mv_frate=%u i_qfhd=0x%x->0x%x o_qfhd=0x%x->0x%x",
+                  fc, in_s[0], in_s[5], in_s[6], in_s[11], in_adj[11], orig_qfhd, out_s[2]);
         }
     }
 }
@@ -5587,44 +5663,35 @@ static int g5_hook_im_write_power_state(int is_warm)
     return rc;
 }
 
-static void g5_hook_remote_regist_board_info(void *obj_msg)
-{
-    uint32_t c = __sync_add_and_fetch(&g_remote_regist_guard_cnt, 1u);
-    if (c <= 16u || (c % 20u) == 0u) {
-        logf_("REMOTE_GUARD: 拦截不兼容跨代调用 MrpwAppBoardManager::RegistBoardInfo(msg=%p) 防 350MB memcpy 崩溃 (#%u)",
-              obj_msg, c);
-    }
-}
-
-/* 幂等安装四代 libInfraRemote:MrpwAppBoardManager::RegistBoardInfo 跳转防护（支持冷启动/RTLD_LOCAL/懒加载） */
+/* 幂等修补四代 libInfraRemote:MrpwAppBoardManager::RegistBoardInfo (0x0069fe58):
+ * 将 +0x20 / +0x4c 两处 MWF::ObjMsg::GetParam(0x102d/0x102c) 替换为 `movs r0, #0; nop`，
+ * 既彻底阻断五代不兼容参数引发的 350MB memcpy 崩溃，又走通原厂 0x0069ff08 默认桩表分支
+ * (AppBoardAcsr(ptr, 0, 0) -> RegistStubBoard -> *p_AppBoardAcsr = ptr)，修复 StartRemocon 100102e。 */
 static int g5_try_hook_remote_regist_board_info(void *dl_handle, const char *stage)
 {
     static const char kSym[] = "_ZN19MrpwAppBoardManager15RegistBoardInfoEPN3MWF6ObjMsgE";
-    static const uint8_t sig_regist_board[12] = {
-        0x45u, 0x49u, 0x46u, 0x4au, 0x2du, 0xe9u, 0xf0u, 0x43u, 0x83u, 0xb0u, 0x06u, 0x46u
-    };
+    static const char kPtrSym[] = "_ZN19MrpwAppBoardManager14p_AppBoardAcsrE";
     static const char *const kPaths[] = {
         "/usr/lib/libInfraRemote.so",
         "//usr/lib/libInfraRemote.so",
         "libInfraRemote.so"
     };
 
-    uint8_t want_patch[8] = { 0xdfu, 0xf8u, 0x00u, 0xf0u, 0u, 0u, 0u, 0u };
-    uint32_t to = (uint32_t)(uintptr_t)g5_hook_remote_regist_board_info;
-    memcpy(want_patch + 4u, &to, sizeof(to));
-
     pthread_mutex_lock(&g_remote_regist_mu);
 
     int rc = 0;
     void *p_reg = NULL;
+    void **pp_acsr = NULL;
     void *owned_h = NULL;
 
     if (dl_handle != NULL) {
         (void)dlerror();
         p_reg = dlsym(dl_handle, kSym);
+        pp_acsr = (void **)dlsym(dl_handle, kPtrSym);
     } else {
         (void)dlerror();
         p_reg = dlsym(RTLD_DEFAULT, kSym);
+        pp_acsr = (void **)dlsym(RTLD_DEFAULT, kPtrSym);
         if (p_reg == NULL) {
             for (size_t i = 0; i < sizeof(kPaths) / sizeof(kPaths[0]); i++) {
                 void *h = dlopen(kPaths[i], RTLD_NOLOAD | RTLD_LAZY);
@@ -5632,6 +5699,7 @@ static int g5_try_hook_remote_regist_board_info(void *dl_handle, const char *sta
                 (void)dlerror();
                 p_reg = dlsym(h, kSym);
                 if (p_reg != NULL) {
+                    pp_acsr = (void **)dlsym(h, kPtrSym);
                     owned_h = h;
                     break;
                 }
@@ -5642,19 +5710,17 @@ static int g5_try_hook_remote_regist_board_info(void *dl_handle, const char *sta
 
     if (p_reg != NULL) {
         uintptr_t reg_addr = ((uintptr_t)p_reg) & ~(uintptr_t)1u;
-        if (memcmp((const void *)reg_addr, want_patch, sizeof(want_patch)) == 0) {
+        int prc = g4wls_patch_remote_regist_board_stub((uint8_t *)reg_addr, 1);
+        if (prc > 0) {
             rc = 1;
-        } else if (memcmp((const void *)reg_addr, sig_regist_board, sizeof(sig_regist_board)) == 0) {
-            patch_thumb_jump((void *)reg_addr, (void *)g5_hook_remote_regist_board_info,
-                             "REMOTE:MrpwAppBoardManager::RegistBoardInfo");
-            if (memcmp((const void *)reg_addr, want_patch, sizeof(want_patch)) == 0) {
+            if (prc == 2) {
                 uint32_t cnt = __atomic_add_fetch(&g_remote_regist_hooked_cnt, 1u, __ATOMIC_RELAXED);
-                logf_("REMOTE_GUARD: [%s] RegistBoardInfo (%p) 防护就位 (#%u)",
-                      stage ? stage : "?", (void *)reg_addr, cnt);
-                rc = 1;
+                logf_("REMOTE_GUARD: [%s] RegistBoardInfo (%p) 默认 StubBoard 补丁就位 (#%u, acsr=%p)",
+                      stage ? stage : "?", (void *)reg_addr, cnt,
+                      (pp_acsr != NULL) ? *pp_acsr : NULL);
             }
         } else {
-            logf_("HOOK_WARN: [%s] RegistBoardInfo (%p) 签名不匹配，跳过防护",
+            logf_("HOOK_WARN: [%s] RegistBoardInfo (%p) 签名不匹配，跳过 StubBoard 补丁",
                   stage ? stage : "?", (void *)reg_addr);
         }
     }
@@ -5757,7 +5823,6 @@ static int g5_switch_to_screen_on_app(uint32_t target_scr, const char *reason)
     return 0;
 }
 
-#ifndef ZVE10_REAL_DEVICE
 static void g5_request_screen_switch(int target_code, const char *reason)
 {
     __atomic_store_n(&g_pending_switch_target, target_code, __ATOMIC_RELEASE);
@@ -5772,7 +5837,6 @@ static void g5_request_screen_switch(int target_code, const char *reason)
               ASTRA_SCR_SHOOTING, reason ? reason : "?", ev_rc, __atomic_load_n(&g_pcm_obj, __ATOMIC_ACQUIRE));
     }
 }
-#endif
 
 static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const uint32_t *next_scr,
                                    const uint32_t *opt_scr, uint32_t a4, uint32_t b1, uint32_t b2,
@@ -6330,6 +6394,18 @@ static void g5_install_menu_boot_hooks(uintptr_t app_base)
             p_gps_lon, (void *)g5_hook_gps_lon_fmt, "appFw.so gps_lon_fmt");
     } else {
         logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 gps_lon_fmt hook", (unsigned)APPFW_OFF_GPS_LON_FMT);
+    }
+
+    static const uint8_t sig_movie_trk_cancel[8] = {
+        0x80u, 0xb5u, 0x42u, 0xf2u, 0xb5u, 0x00u, 0x00u, 0xafu
+    };
+    uintptr_t p_trk_cancel = app_base + APPFW_OFF_MOVIE_TRK_CANCEL_20B5;
+    if (memcmp((const void *)p_trk_cancel, sig_movie_trk_cancel, sizeof(sig_movie_trk_cancel)) == 0) {
+        g_orig_movie_trk_cancel_20b5 = (g5_void_fn_t)make_thumb_trampoline_8(
+            p_trk_cancel, (void *)g5_hook_movie_trk_cancel_20b5, "appFw.so movie_trk_cancel_20b5");
+    } else {
+        logf_("HOOK_WARN: appFw+0x%x 签名不匹配，跳过 movie_trk_cancel_20b5 hook",
+              (unsigned)APPFW_OFF_MOVIE_TRK_CANCEL_20B5);
     }
 
     static const uint8_t sig_hdmi_frate[8] = {

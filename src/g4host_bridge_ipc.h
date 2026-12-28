@@ -741,10 +741,35 @@ static inline int g5_fix_hdmi_af_coord_inplace(
     return 1;
 }
 
-/* 4K 24p HDMI 无信号修复 (appFw+0x02b289f0 hdmi_get_output_frame_rate_set):
- * 当 sys_md==3 (Movie) && mv_fmt==2 (4K QFHD) && mv_frate 属于 24p (9/10/11) 时，
- * 若 PRM_qfhd_24hz_tv_connect_state(fp)==0，原厂跳过 o_frame_qfhd 更新使其残留 0x0f (30p)，
- * 与 24p VDF_SysClk 冲突导致外接监视器无信号。将其归整为 0x1f (AUTO -> libInfraHdmi rate=0x10 跟随 VDF_SysClk)。 */
+/* 4K 24p HDMI 输出与全视频模式黑屏修复 (appFw+0x02b289f0 hdmi_get_output_frame_rate_set):
+ * 1) 四代 libInfraHdmi 在 QFHD (def=2) 下不支持 0x1f (AUTO -> rate=0x10)，若 i_frame_qfhd (in_s[11])
+ *    或 o_frame_qfhd (out_s[2]) 残留 0x1f，会导致 seq 0x75 失败并使 4K/HD 全视频模式仅有信号无画面；
+ *    前置/后置统一将非法 0x1f 清洗回四代合法默认帧率 (NTSC=0x0f 30p, PAL=0x10 25p)。
+ * 2) 当 sys_md==3 (Movie) && mv_fmt==2 (4K QFHD) && mv_frate 属于 24p (9/10/11) 时，
+ *    前置将 in_adj 的 +0x1c (PRM_qfhd_24hz_tv_connect_state) 置 1，使原厂 0x02b28b50 分支原生输出
+ *    四代合法的 0x0b (24p -> libInfraHdmi rate=4)，后置同步兜底校准为 0x0b。 */
+static inline int g5_prepare_hdmi_frate_in(const uint32_t in_s[13], uint32_t out_in[13])
+{
+    if (in_s == NULL || out_in == NULL) {
+        return 0;
+    }
+    memcpy(out_in, in_s, 13u * sizeof(uint32_t));
+    int changed = 0;
+    if (out_in[11] == 0x1fu) {
+        out_in[11] = (out_in[2] == 1u) ? 0x10u : 0x0fu;
+        changed = 1;
+    }
+    if (out_in[0] == 3u && out_in[5] == 2u &&
+        (out_in[6] == 9u || out_in[6] == 10u || out_in[6] == 11u)) {
+        uint8_t *b = (uint8_t *)out_in;
+        if (b[0x1cu] == 0u) {
+            b[0x1cu] = 1u;
+            changed = 1;
+        }
+    }
+    return changed;
+}
+
 static inline int g5_fix_hdmi_4k24_framerate_out(
     const uint32_t *in_s, uint32_t *out_s, uint32_t *out_orig_qfhd)
 {
@@ -752,22 +777,27 @@ static inline int g5_fix_hdmi_4k24_framerate_out(
     if (in_s == NULL || out_s == NULL) {
         return 0;
     }
-    uint32_t sys_md   = in_s[0];
-    uint32_t mv_fmt   = in_s[5];
-    uint32_t mv_frate = in_s[6];
-    if (sys_md != 3u || mv_fmt != 2u) {
-        return 0;
-    }
-    if (mv_frate != 9u && mv_frate != 10u && mv_frate != 11u) {
-        return 0;
-    }
     uint32_t orig_qfhd = out_s[2];
     if (out_orig_qfhd) *out_orig_qfhd = orig_qfhd;
-    if (orig_qfhd == 0x1fu) {
-        return 0;
+
+    uint32_t sys_md   = in_s[0];
+    uint32_t ntsc_pal = in_s[2];
+    uint32_t mv_fmt   = in_s[5];
+    uint32_t mv_frate = in_s[6];
+    int is_movie_4k24 = (sys_md == 3u && mv_fmt == 2u &&
+                         (mv_frate == 9u || mv_frate == 10u || mv_frate == 11u)) ? 1 : 0;
+    if (is_movie_4k24) {
+        if (orig_qfhd == 0x0bu) {
+            return 0;
+        }
+        out_s[2] = 0x0bu;
+        return 1;
     }
-    out_s[2] = 0x1fu;
-    return 1;
+    if (orig_qfhd == 0x1fu) {
+        out_s[2] = (ntsc_pal == 1u) ? 0x10u : 0x0fu;
+        return 1;
+    }
+    return 0;
 }
 
 /* DG6_REC_VOL: 录像开始/结束提示音 (ADF 0x0058003f subsys=0x2004 cmd=0x0204, 12B, slot=5/6)
@@ -846,6 +876,41 @@ static inline int g5_audio_rec_beep_gate(
         return 0;
     }
     return 1;
+}
+
+/* 视频模式触摸跟踪取消按钮合成辅助:
+ *   - 五代 appFw (0x0110fcd8 / 0x011323fa) 仅依赖 9B NID 0x20b5 更新 [appFw+0x07432a4e] 以渲染视频跟踪取消图标；
+ *   - 点击取消按钮触发 0x01c89b90 (action 0x20b5) 时，需向四代 DSP 补发 12B PID 0x4122 (0xffff, 0xffff) 取消跟踪。 */
+static inline void g5_build_nid_20b5_msg(uint8_t out_msg[9], int active)
+{
+    if (!out_msg) {
+        return;
+    }
+    memset(out_msg, 0, 9u);
+    out_msg[0] = 6u;
+    out_msg[2] = 0xb5u;
+    out_msg[3] = 0x20u;
+    out_msg[8] = (active != 0) ? 1u : 0u;
+}
+
+static inline void g5_build_pid_4122_cancel_msg(uint8_t out_msg[12], const uint8_t hdr4[4])
+{
+    if (!out_msg) {
+        return;
+    }
+    out_msg[0] = 5u;
+    out_msg[1] = 0u;
+    out_msg[2] = 0x22u;
+    out_msg[3] = 0x41u;
+    if (hdr4 != NULL) {
+        memcpy(&out_msg[4], hdr4, 4u);
+    } else {
+        memset(&out_msg[4], 0, 4u);
+    }
+    out_msg[8]  = 0xffu;
+    out_msg[9]  = 0xffu;
+    out_msg[10] = 0xffu;
+    out_msg[11] = 0xffu;
 }
 
 #ifdef __cplusplus

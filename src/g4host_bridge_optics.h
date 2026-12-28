@@ -125,6 +125,8 @@ static inline void patch_thumb_jump(void *target, void *replacement, const char 
 #define G4OPTICS_APPFW_SHOOT_FAMILY_OFF           0x0743bf88u /* 0=拍照, 1=视频 */
 #define G4OPTICS_APPFW_MOVIE_FORMAT_OFF           0x074346d8u /* 录像文件格式 (7=XAVC S 4K QFHD) */
 #define G4OPTICS_APPFW_QFHD_LCD_CAP_OFF           0x0744096cu /* 4K QFHD LCD 上限对 (<=4 -> 5 NOLIMIT) */
+#define G4OPTICS_APPFW_SEQ_BRIGHTNESS_PRE_INS_OFF 0x02ad0a12u /* sequence_set_monitor_brightness pre: ldrb.w r3,[r0,#0x104] */
+#define G4OPTICS_APPFW_SEQ_BRIGHTNESS_RUN_OFF     0x02ad6774u /* sequence_set_monitor_brightness::run (VDF+UPM PWM) */
 #define G4OPTICS_APPFW_SET_LCD_BRIGHTNESS_IPC_OFF 0x02b256ecu /* set_lcd_brightness_ipc (VDF 0x2001/0x0102) */
 #define G4OPTICS_QFHD_LCD_NOLIMIT                 5u          /* PANEL_BRIGHTNESS_UPPER_LIMIT_FOR_QFHD_NOLIMIT */
 
@@ -990,11 +992,59 @@ static inline int g4optics_apply_qfhd_lcd_cap(
     return 0;
 }
 
-/* 拦截 appFw:0x02b256ec (set_lcd_brightness_ipc, VDF 0x2001/0x0102):
- * 输入结构体 24B 中 req[0x10] (uint8_t) 为 4K/HFR 屏幕降亮限幅开关，置 0 即可恢复正常原厂亮度分支。 */
+/* 拦截 appFw:0x02ad6774 (sequence_set_monitor_brightness::run) 与 0x02b256ec (set_lcd_brightness_ipc):
+ *   - seq[0x104] (uint8_t): 视频/排他态手动亮度中止标志（非 0 时会置零 key 0x1127 并直接跳过手动亮度调节）
+ *   - seq[0x10c] / req[0x0c] (uint32_t): 视频热功耗降亮标志（==1 时强制 VDF 亮度=10/6 且 UPM cmd=10 PWM=37）
+ *   - seq[0x110] / req[0x10] (uint8_t): 4K/HFR 屏幕亮度上限压制标志
+ * 统一清零三处降亮限幅位，恢复全视频模式下的原厂手动屏幕亮度与 UPM 背光控制。 */
+typedef void (*g4optics_seq_monitor_brightness_run_fn_t)(void *seq_obj);
 typedef void (*g4optics_set_lcd_brightness_ipc_fn_t)(const void *in_req, void *out_err);
+static g4optics_seq_monitor_brightness_run_fn_t g4optics_orig_seq_monitor_brightness_run = NULL;
 static g4optics_set_lcd_brightness_ipc_fn_t g4optics_orig_set_lcd_brightness_ipc = NULL;
 static volatile uint32_t g4optics_lcd_bright_unclamp_cnt = 0u;
+
+static inline int g4optics_sanitize_seq_monitor_brightness(uint8_t *seq_obj, int unlock_emount)
+{
+    if (!seq_obj || !unlock_emount) {
+        return 0;
+    }
+    int changed = 0;
+    if (seq_obj[0x104u] != 0u) {
+        seq_obj[0x104u] = 0u;
+        changed = 1;
+    }
+    uint32_t dim_flag = 0u;
+    memcpy(&dim_flag, seq_obj + 0x10cu, sizeof(dim_flag));
+    if (dim_flag != 0u) {
+        uint32_t zero = 0u;
+        memcpy(seq_obj + 0x10cu, &zero, sizeof(zero));
+        changed = 1;
+    }
+    if (seq_obj[0x110u] != 0u) {
+        seq_obj[0x110u] = 0u;
+        changed = 1;
+    }
+    return changed;
+}
+
+static void g4optics_hook_seq_monitor_brightness_run(void *seq_obj)
+{
+    if (!g4optics_orig_seq_monitor_brightness_run) {
+        return;
+    }
+    int unlock = __atomic_load_n(&g4optics_unlock_emount_enabled, __ATOMIC_ACQUIRE);
+    if (seq_obj != NULL && g4optics_sanitize_seq_monitor_brightness((uint8_t *)seq_obj, unlock)) {
+        uint32_t c = __sync_add_and_fetch(&g4optics_lcd_bright_unclamp_cnt, 1u);
+        if (c <= 16u || (c % 50u) == 0u) {
+            uint32_t mode = 0u, man = 0u;
+            memcpy(&mode, (const uint8_t *)seq_obj + 0xfcu, sizeof(mode));
+            memcpy(&man,  (const uint8_t *)seq_obj + 0x100u, sizeof(man));
+            g4optics_log("G4OPTICS_SEQ_BRIGHT #%u: unclamped movie brightness seq (+0x104/+0x10c/+0x110 -> 0, mode=%u man=%u)",
+                         c, mode, man);
+        }
+    }
+    g4optics_orig_seq_monitor_brightness_run(seq_obj);
+}
 
 static inline int g4optics_sanitize_lcd_brightness_req(
     const uint8_t in_req[24], uint8_t out_req[24], int unlock_emount)
@@ -1006,11 +1056,19 @@ static inline int g4optics_sanitize_lcd_brightness_req(
     if (!unlock_emount) {
         return 0;
     }
+    int changed = 0;
+    uint32_t dim_flag = 0u;
+    memcpy(&dim_flag, out_req + 0x0cu, sizeof(dim_flag));
+    if (dim_flag != 0u) {
+        uint32_t zero = 0u;
+        memcpy(out_req + 0x0cu, &zero, sizeof(zero));
+        changed = 1;
+    }
     if (out_req[0x10u] != 0u) {
         out_req[0x10u] = 0u;
-        return 1;
+        changed = 1;
     }
-    return 0;
+    return changed;
 }
 
 static void g4optics_hook_set_lcd_brightness_ipc(const void *in_req, void *out_err)
@@ -1502,6 +1560,28 @@ static inline void g4optics_install_emount_unlock_hooks(uintptr_t app_base)
         g4optics_log("[G4OPTICS_WARN] excl_model_accessor::set_active1 (+0x%x) 槽位不匹配 (got=0x%lx exp=0x%lx)，跳过",
                      G4OPTICS_APPFW_EXCL_VTABLE_SET_ACT1_OFF,
                      (unsigned long)*p_excl_vt1, (unsigned long)exp_act1);
+    }
+
+    static const uint8_t exp_seq_bright_pre[4] = { 0x90u, 0xf8u, 0x04u, 0x31u }; /* ldrb.w r3, [r0, #0x104] */
+    static const uint8_t pat_seq_bright_pre[4] = { 0x4fu, 0xf0u, 0x00u, 0x03u }; /* mov.w  r3, #0 */
+    if (__atomic_load_n(&g4optics_unlock_emount_enabled, __ATOMIC_ACQUIRE) != 0) {
+        (void)g4optics_patch_rx4(app_base + G4OPTICS_APPFW_SEQ_BRIGHTNESS_PRE_INS_OFF,
+                                 exp_seq_bright_pre, pat_seq_bright_pre, 1);
+    }
+
+    static const uint8_t exp_seq_bright_run[8] = {
+        0x2du, 0xe9u, 0xf0u, 0x41u, 0x98u, 0xb0u, 0x04u, 0x46u
+    };
+    uintptr_t seq_bright_va = app_base + G4OPTICS_APPFW_SEQ_BRIGHTNESS_RUN_OFF;
+    if (g4optics_orig_seq_monitor_brightness_run == NULL &&
+        memcmp((const void *)seq_bright_va, exp_seq_bright_run, sizeof(exp_seq_bright_run)) == 0) {
+        g4optics_orig_seq_monitor_brightness_run = (g4optics_seq_monitor_brightness_run_fn_t)make_thumb_trampoline_8(
+            seq_bright_va, (void *)g4optics_hook_seq_monitor_brightness_run, "appFw:seq_monitor_brightness_run");
+        g4optics_log("[G4OPTICS] 视频模式手动屏幕亮度与 UPM 背光解锁跳板就绪 (orig=%p)",
+                     (void *)g4optics_orig_seq_monitor_brightness_run);
+    } else if (g4optics_orig_seq_monitor_brightness_run == NULL) {
+        g4optics_log("[G4OPTICS_WARN] seq_monitor_brightness_run (+0x%x) 序言不匹配，跳过跳板",
+                     G4OPTICS_APPFW_SEQ_BRIGHTNESS_RUN_OFF);
     }
 
     static const uint8_t exp_lcd_bright[8] = {

@@ -187,6 +187,87 @@ static volatile int      g4wls_poweroff_quiesce = 0;
 static volatile int      g4wls_g4_rem_rel     = 0;
 static volatile int      g4wls_hooks_inited   = 0;
 
+/* 修补四代 libInfraRemote.so MrpwAppBoardManager::RegistBoardInfo (0x0069fe58):
+ *   +0x00..0x0b: 45 49 46 4a 2d e9 f0 43 83 b0 06 46 (12B 序言校验)
+ *   +0x20: b9 f7 36 ee (blx GetParam 0x102d) -> 00 20 00 bf (movs r0, #0; nop)
+ *   +0x4c: b9 f7 20 ee (blx GetParam 0x102c) -> 00 20 00 bf (movs r0, #0; nop)
+ * 返回值: 2=首次成功打补丁, 1=已处于补丁态, 0=签名不匹配或 mprotect 失败 */
+static inline int g4wls_patch_remote_regist_board_stub(uint8_t *reg_fn, int do_mprotect)
+{
+    static const uint8_t sig_head[12] = {
+        0x45u, 0x49u, 0x46u, 0x4au, 0x2du, 0xe9u, 0xf0u, 0x43u, 0x83u, 0xb0u, 0x06u, 0x46u
+    };
+    static const uint8_t exp_gp1[4] = { 0xb9u, 0xf7u, 0x36u, 0xeeu };
+    static const uint8_t exp_gp2[4] = { 0xb9u, 0xf7u, 0x20u, 0xeeu };
+    static const uint8_t pat_ret0[4] = { 0x00u, 0x20u, 0x00u, 0xbfu };
+
+    if (reg_fn == NULL || memcmp(reg_fn, sig_head, sizeof(sig_head)) != 0) {
+        return 0;
+    }
+    int p1_done = (memcmp(reg_fn + 0x20u, pat_ret0, 4u) == 0);
+    int p2_done = (memcmp(reg_fn + 0x4cu, pat_ret0, 4u) == 0);
+    if (p1_done && p2_done) {
+        return 1;
+    }
+    if ((!p1_done && memcmp(reg_fn + 0x20u, exp_gp1, 4u) != 0) ||
+        (!p2_done && memcmp(reg_fn + 0x4cu, exp_gp2, 4u) != 0)) {
+        return 0;
+    }
+    uintptr_t va = (uintptr_t)reg_fn;
+    uintptr_t page = va & ~(uintptr_t)4095u;
+    size_t len = ((va + 0x50u) > (page + 4096u)) ? 8192u : 4096u;
+    if (do_mprotect && mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return 0;
+    }
+    memcpy(reg_fn + 0x20u, pat_ret0, 4u);
+    memcpy(reg_fn + 0x4cu, pat_ret0, 4u);
+#if defined(__arm__)
+    __builtin___clear_cache((char *)reg_fn, (char *)(reg_fn + 0x50u));
+#endif
+    if (do_mprotect) {
+        (void)mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+    }
+    return 2;
+}
+
+static inline int g4wls_ensure_remote_regist_board_patched(
+    uintptr_t ir_base, const char *stage, int init_if_null)
+{
+    static const char kSym[] = "_ZN19MrpwAppBoardManager15RegistBoardInfoEPN3MWF6ObjMsgE";
+    static const char kPtrSym[] = "_ZN19MrpwAppBoardManager14p_AppBoardAcsrE";
+    void *h = dlopen("libInfraRemote.so", RTLD_NOLOAD | RTLD_LAZY);
+    if (h == NULL) {
+        h = dlopen("/usr/lib/libInfraRemote.so", RTLD_NOLOAD | RTLD_LAZY);
+    }
+    void *p_reg = (h != NULL) ? dlsym(h, kSym) : NULL;
+    void **pp_acsr = (h != NULL) ? (void **)dlsym(h, kPtrSym) : NULL;
+    if (p_reg == NULL && ir_base != 0u) {
+        p_reg = (void *)(ir_base + 0x0069fe59u);
+    }
+    if (pp_acsr == NULL && ir_base != 0u) {
+        pp_acsr = (void **)(ir_base + 0x008571b0u);
+    }
+    int prc = 0;
+    if (p_reg != NULL) {
+        uintptr_t reg_addr = ((uintptr_t)p_reg) & ~(uintptr_t)1u;
+        prc = g4wls_patch_remote_regist_board_stub((uint8_t *)reg_addr, 1);
+        if (prc == 2) {
+            logf_("G4WLS_REMOTE_STUB: [%s] RegistBoardInfo (%p) StubBoard 补丁就绪",
+                  stage ? stage : "?", (void *)reg_addr);
+        }
+        if (prc > 0 && init_if_null != 0 && pp_acsr != NULL && *pp_acsr == NULL) {
+            typedef void (*g4wls_reg_board_fn_t)(void *);
+            ((g4wls_reg_board_fn_t)(reg_addr | 1u))(NULL);
+            logf_("G4WLS_REMOTE_STUB: [%s] 懒初始化 p_AppBoardAcsr -> %p",
+                  stage ? stage : "?", *pp_acsr);
+        }
+    }
+    if (h != NULL) {
+        dlclose(h);
+    }
+    return prc;
+}
+
 static void g4wls_sync_wireless_lib_gots(void);
 
 static inline int g4wls_buf_ok(const void *p)
@@ -608,6 +689,7 @@ static void g4wls_sync_wireless_lib_gots(void)
                 base, "_ZN3UFW6Backup5WriteEtmPKvi", G4WLS_REMOTE_GOT_UFW_WR, 0);
             hook_got_slot(base, ufw_rd_off, (void *)g4wls_hook_ufw_bk_read,  "libInfraRemote GOT[UFW::Backup::Read]");
             hook_got_slot(base, ufw_wr_off, (void *)g4wls_hook_ufw_bk_write, "libInfraRemote GOT[UFW::Backup::Write]");
+            (void)g4wls_ensure_remote_regist_board_patched(base, "wlib_dlopen", 0);
         }
         logf_("G4WLS_WLIB_HOOKED: %s base=0x%lx rd=0x%lx wr=0x%lx nr=0x%lx",
               k_libs[i].so_name, (unsigned long)base, (unsigned long)rd_off,
@@ -619,6 +701,9 @@ static void g4wls_on_ondemand_dlopen(const char *filename)
 {
     if (filename == NULL) {
         return;
+    }
+    if (strstr(filename, "Remote") != NULL) {
+        (void)g4wls_ensure_remote_regist_board_patched(0u, "ondemand_dlopen", 0);
     }
     if (strstr(filename, "Net") != NULL ||
         strstr(filename, "Wlan") != NULL ||
@@ -1243,12 +1328,14 @@ static inline void g4wls_log_remocon_req(const void *fixed_p, const char *tag)
 
 static int g4wls_hook_start_remocon(void *fixed, int *out_err)
 {
+    (void)g4wls_ensure_remote_regist_board_patched(0u, "start_remocon", 1);
     g4wls_log_remocon_req(fixed, "START_REMOCON");
     return g4wls_orig_start_remocon ? g4wls_orig_start_remocon(fixed, out_err) : 0;
 }
 
 static int g4wls_hook_start_remocon_avoid(void *fixed, int *out_err)
 {
+    (void)g4wls_ensure_remote_regist_board_patched(0u, "start_rem_avoid", 1);
     g4wls_log_remocon_req(fixed, "START_REM_AVOID");
     return g4wls_orig_start_rem_av ? g4wls_orig_start_rem_av(fixed, out_err) : 0;
 }
@@ -1279,6 +1366,7 @@ static inline int g4wls_handle_osal_snd_sync_msg_with_orig(
         int rc = orig_sync ? orig_sync(qid, msg) : -1;
         if (cmd == 0x00940021u) {
             g4wls_sync_wireless_lib_gots();
+            (void)g4wls_ensure_remote_regist_board_patched(0u, "odl_load", 0);
 #ifdef G4HOST_BRIDGE_USB_H
             g4usb_try_install_ble_adv_spoof_hook();
             g4usb_try_install_ptp_model_spoof_hooks();
