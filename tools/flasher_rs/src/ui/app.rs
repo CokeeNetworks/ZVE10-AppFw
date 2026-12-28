@@ -1,8 +1,9 @@
 //! ZV-E10 Astra Flasher — 轻盈极简居中桌面界面 + Wi-Fi 全自动相机 IP 发现。
 
 use crate::builder::{
-    build_firmware, clone_or_pull_repo, detect_tool_env, inspect_repo, BuildMode, BuildOutcome,
-    BuildParams, InjectBackend, RepoStatus, ToolEnvStatus,
+    build_firmware, classify_build_source, detect_tool_env, inspect_source, pull_source, BuildMode,
+    BuildOutcome, BuildParams, BuildSource, InjectBackend, RepoStatus, ToolEnvStatus,
+    DEFAULT_REPO_URL,
 };
 use crate::image_audit::{
     audit_image, compute_diff_preview, default_cache_dir, detect_work_root, inspect_local_backups,
@@ -172,7 +173,7 @@ impl AstraFlasherApp {
 
         let default_a15 = backup_overview.nflasha15.path.to_string_lossy().to_string();
         let default_a5 = backup_overview.nflasha5.path.to_string_lossy().to_string();
-        let default_repo_dir = work_root.to_string_lossy().to_string();
+        let default_repo_dir = DEFAULT_REPO_URL.to_string();
         let default_build_base = local_images
             .iter()
             .find(|e| !e.is_zip && e.size_bytes == EXPECTED_A15_SIZE)
@@ -366,9 +367,9 @@ impl AstraFlasherApp {
     }
 
     fn trigger_inspect_repo(&mut self, fetch_remote: bool) {
-        let dir = self.build_repo_dir.trim().to_string();
-        if dir.is_empty() {
-            self.repo_error = Some("请先选择或填写项目目录".into());
+        let src = self.build_repo_dir.trim().to_string();
+        if src.is_empty() {
+            self.repo_error = Some("请填写 GitHub 项目地址，或选择本地目录 / 本地文件".into());
             return;
         }
         if self.repo_checking {
@@ -377,25 +378,28 @@ impl AstraFlasherApp {
         self.repo_checking = true;
         self.repo_error = None;
         let branch = self.build_branch.trim().to_string();
+        let root = self.work_root.clone();
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let res = inspect_repo(&PathBuf::from(dir), &branch, fetch_remote);
+            let res = inspect_source(&src, &root, &branch, fetch_remote);
             let _ = tx.send(BgMessage::RepoInspectDone(res));
         });
     }
 
     fn start_pull_only_job(&mut self) {
-        let dir = self.build_repo_dir.trim().to_string();
-        if dir.is_empty() {
-            self.toast_error = Some("请先选择或填写项目目录".into());
+        let src = self.build_repo_dir.trim().to_string();
+        if src.is_empty() {
+            self.toast_error = Some("请先填写 GitHub 地址或选择本地目录".into());
             return;
         }
         let branch = self.build_branch.trim().to_string();
+        let root = self.work_root.clone();
         let tx = self.bg_tx.clone();
         match self.runner.start("git_pull", "local", true, move |sink| {
-            let st = clone_or_pull_repo(&PathBuf::from(dir), &branch, &sink)?;
+            let st = pull_source(&src, &root, &branch, &sink)?;
             let summary = vec![
-                format!("仓库目录: {}", st.repo_dir.display()),
+                format!("来源类型: {}", st.source_kind),
+                format!("本地目录: {}", st.repo_dir.display()),
                 format!("当前分支: {} @ {} ({})", st.branch, st.head_sha, st.head_date),
                 format!("最新提交: {}", st.head_subject),
             ];
@@ -411,9 +415,9 @@ impl AstraFlasherApp {
     }
 
     fn start_build_firmware_job(&mut self) {
-        let dir = self.build_repo_dir.trim().to_string();
-        if dir.is_empty() {
-            self.toast_error = Some("请先选择项目目录".into());
+        let src = self.build_repo_dir.trim().to_string();
+        if src.is_empty() {
+            self.toast_error = Some("请先填写 GitHub 地址或选择本地目录 / 文件".into());
             return;
         }
         if self.build_mode == BuildMode::IncrementalInject {
@@ -433,7 +437,8 @@ impl AstraFlasherApp {
             }
         }
         let params = BuildParams {
-            repo_dir: PathBuf::from(&dir),
+            source: src.clone(),
+            work_root: self.work_root.clone(),
             branch: self.build_branch.trim().to_string(),
             pull_before_build: self.build_pull_before,
             mode: self.build_mode,
@@ -444,7 +449,7 @@ impl AstraFlasherApp {
             ssh_remote_base: self.build_ssh_remote_base.trim().to_string(),
         };
         let branch_after = params.branch.clone();
-        let repo_after = params.repo_dir.clone();
+        let root_after = params.work_root.clone();
         let tx = self.bg_tx.clone();
         match self.runner.start("build_fw", "local", true, move |sink| {
             let outcome = build_firmware(&params, &sink)?;
@@ -466,7 +471,7 @@ impl AstraFlasherApp {
                     if audit.ready_to_flash { "通过" } else { "未通过" }
                 ));
             }
-            if let Ok(repo_st) = inspect_repo(&repo_after, &branch_after, false) {
+            if let Ok(repo_st) = inspect_source(&src, &root_after, &branch_after, false) {
                 let _ = tx.send(BgMessage::RepoInspectDone(Ok(repo_st)));
             }
             let _ = tx.send(BgMessage::BuildOutcomeReady(outcome));
@@ -1733,25 +1738,79 @@ impl AstraFlasherApp {
         let running = self.runner.is_running();
         let snap = self.runner.snapshot();
         let is_build_job = snap.kind == "build_fw" || snap.kind == "git_pull";
+        let classified = classify_build_source(&self.build_repo_dir);
+        let is_git_source = matches!(
+            classified,
+            BuildSource::GitUrl { .. } | BuildSource::LocalDir(_)
+        );
+        let is_local_so = matches!(classified, BuildSource::LocalSo(_));
 
         surface_card(p).show(ui, |ui| {
             ui.label(RichText::new("拉取源码与一键编译固件").size(18.0).strong());
             ui.label(
-                RichText::new("从最新项目目录拉取 GitHub 源码，一键编译真机固件并自动执行离线体检，核对后直接载入刷写。")
+                RichText::new("直接填写 GitHub 项目地址，或选择本地项目目录 / 源码压缩包 (.zip) / 已编译 .so 文件。")
                     .size(12.5)
                     .color(p.text_sub),
             );
             ui.add_space(14.0);
 
-            // 1. 项目目录与分支
+            // 1. 项目来源（GitHub 地址 或 本地目录 / 本地文件）
             ui.horizontal(|ui| {
-                ui.label(RichText::new("项目目录").size(12.5).color(p.text_sub));
+                ui.label(RichText::new("项目来源").size(12.5).strong().color(p.text));
+                ui.label(
+                    RichText::new(format!("· {}", classified.kind_label()))
+                        .size(11.5)
+                        .color(p.accent),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !running,
+                            egui::Button::new(
+                                RichText::new("填本地工作区").size(11.5).color(p.text_sub),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.build_repo_dir = self.work_root.to_string_lossy().to_string();
+                        self.repo_status = None;
+                        self.repo_error = None;
+                        self.trigger_inspect_repo(false);
+                    }
+                    ui.label(RichText::new("|").size(11.0).color(p.line_strong));
+                    if ui
+                        .add_enabled(
+                            !running,
+                            egui::Button::new(
+                                RichText::new("填默认 GitHub 地址").size(11.5).color(p.accent),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.build_repo_dir = DEFAULT_REPO_URL.to_string();
+                        self.repo_status = None;
+                        self.repo_error = None;
+                        self.trigger_inspect_repo(false);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.build_repo_dir)
-                        .hint_text("选择已有 ZVE10-AppFw 目录，或空目录自动克隆")
-                        .desired_width((ui.available_width() - 95.0).max(180.0)),
+                        .hint_text("https://github.com/CokeeNetworks/ZVE10-AppFw 或本地目录 / .zip / .so")
+                        .desired_width((ui.available_width() - 185.0).max(180.0)),
                 );
                 if edit.changed() {
+                    if let BuildSource::GitUrl {
+                        inferred_branch: Some(br),
+                        ..
+                    } = classify_build_source(&self.build_repo_dir)
+                    {
+                        self.build_branch = br;
+                    }
                     self.repo_status = None;
                     self.repo_error = None;
                 }
@@ -1763,60 +1822,112 @@ impl AstraFlasherApp {
                         self.trigger_inspect_repo(false);
                     }
                 }
-            });
-
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("目标分支").size(12.5).color(p.text_sub));
-                for preset in ["dev", "main"] {
-                    let active = self.build_branch.trim() == preset;
-                    let btn = egui::Button::new(
-                        RichText::new(preset)
-                            .size(12.0)
-                            .color(if active { p.accent } else { p.text_sub }),
-                    )
-                    .fill(if active { p.accent_tint } else { p.surface_muted })
-                    .stroke(if active {
-                        Stroke::new(1.0_f32, p.accent)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .corner_radius(CornerRadius::same(6));
-                    if ui.add_enabled(!running, btn).clicked() {
-                        self.build_branch = preset.to_string();
+                if ui.add_enabled(!running, ghost_btn("选择文件", p)).clicked() {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .add_filter("源码包或编译产物 (.zip / .so)", &["zip", "so"])
+                        .pick_file()
+                    {
+                        self.build_repo_dir = file.to_string_lossy().to_string();
+                        if matches!(
+                            classify_build_source(&self.build_repo_dir),
+                            BuildSource::LocalSo(_)
+                        ) && self.build_mode == BuildMode::FullProdImage
+                        {
+                            self.build_mode = BuildMode::IncrementalInject;
+                        }
+                        self.repo_status = None;
+                        self.repo_error = None;
+                        self.trigger_inspect_repo(false);
                     }
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.build_branch)
-                        .hint_text("自定义分支名")
-                        .desired_width(120.0),
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!running && !self.repo_checking, ghost_btn("仅拉取源码", p))
-                        .clicked()
-                    {
-                        self.start_pull_only_job();
-                    }
-                    if ui
-                        .add_enabled(!running && !self.repo_checking, ghost_btn("检查远端更新", p))
-                        .clicked()
-                    {
-                        self.trigger_inspect_repo(true);
-                    }
-                    if self.repo_checking {
-                        ui.spinner();
-                    }
-                });
             });
+
+            if is_git_source {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("目标分支").size(12.5).color(p.text_sub));
+                    for preset in ["dev", "main"] {
+                        let active = self.build_branch.trim() == preset;
+                        let btn = egui::Button::new(
+                            RichText::new(preset)
+                                .size(12.0)
+                                .color(if active { p.accent } else { p.text_sub }),
+                        )
+                        .fill(if active { p.accent_tint } else { p.surface_muted })
+                        .stroke(if active {
+                            Stroke::new(1.0_f32, p.accent)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_enabled(!running, btn).clicked() {
+                            self.build_branch = preset.to_string();
+                        }
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.build_branch)
+                            .hint_text("自定义分支名")
+                            .desired_width(120.0),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!running && !self.repo_checking, ghost_btn("仅拉取源码", p))
+                            .clicked()
+                        {
+                            self.start_pull_only_job();
+                        }
+                        if ui
+                            .add_enabled(!running && !self.repo_checking, ghost_btn("检查远端更新", p))
+                            .clicked()
+                        {
+                            self.trigger_inspect_repo(true);
+                        }
+                        if self.repo_checking {
+                            ui.spinner();
+                        }
+                    });
+                });
+            }
 
             if let Some(err) = &self.repo_error {
                 ui.add_space(8.0);
                 soft_notice(ui, err, p.danger, p.danger_tint);
             } else if let Some(st) = self.repo_status.clone() {
                 ui.add_space(10.0);
-                if st.is_git_repo {
+                if st.is_local_file {
+                    kv_row(ui, "来源类型", &st.source_kind, p.accent, false, p);
+                    kv_row(
+                        ui,
+                        "文件大小",
+                        &human_size(st.local_file_size),
+                        p.text,
+                        true,
+                        p,
+                    );
+                    if let Some(sha) = &st.local_file_sha256 {
+                        let short = if sha.len() > 24 {
+                            format!("{} … {}", &sha[..14], &sha[sha.len() - 10..])
+                        } else {
+                            sha.clone()
+                        };
+                        kv_row(ui, "文件 SHA-256", &short, p.text_sub, true, p);
+                    }
+                    if let Some(stamp) = &st.local_so_stamp {
+                        kv_row(ui, "内嵌 Astra 版本戳", &stamp.display_short(), p.accent, true, p);
+                    }
+                } else if st.is_git_repo {
+                    if let Some(url) = &st.remote_url {
+                        kv_row(ui, "远程仓库", url, p.text_sub, true, p);
+                        kv_row(
+                            ui,
+                            "本地缓存目录",
+                            &st.repo_dir.to_string_lossy(),
+                            p.text_muted,
+                            true,
+                            p,
+                        );
+                    }
                     let head_txt = format!(
                         "{} @ {} ({})",
                         st.branch,
@@ -1896,6 +2007,46 @@ impl AstraFlasherApp {
                             });
                         }
                     }
+                } else if st.remote_url.is_some() {
+                    if let Some(rsha) = &st.remote_sha {
+                        kv_row(
+                            ui,
+                            "远端最新提交",
+                            &format!("{} @ {}（首次拉取将自动克隆至本地缓存）", st.branch, rsha),
+                            p.accent,
+                            true,
+                            p,
+                        );
+                    } else {
+                        soft_notice(
+                            ui,
+                            &format!(
+                                "尚未在本地克隆此 GitHub 仓库：点击「检查远端更新」可先预览最新提交，点击「一键拉取并编译」将自动克隆至 {}。",
+                                st.repo_dir.display()
+                            ),
+                            p.text_sub,
+                            p.surface_muted,
+                        );
+                    }
+                    if st.app_has_update {
+                        if let Some(tag) = &st.app_latest_tag {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                status_dot(
+                                    ui,
+                                    p.accent,
+                                    &format!("发现更新的刷机软件发布标签：{tag}"),
+                                    p.accent,
+                                );
+                                ui.hyperlink_to(
+                                    RichText::new("前往 GitHub Releases 查看")
+                                        .size(12.0)
+                                        .color(p.accent),
+                                    format!("{PROJECT_URL}/releases"),
+                                );
+                            });
+                        }
+                    }
                 } else if st.is_empty_dir || !st.exists {
                     soft_notice(
                         ui,
@@ -1906,7 +2057,7 @@ impl AstraFlasherApp {
                 } else {
                     soft_notice(
                         ui,
-                        "所选目录非空且不是 Git 仓库，请改选已有项目目录或空目录。",
+                        "所选目录非空且不是 Git 仓库，请改选已有项目目录、空目录，或直接填入 GitHub 地址。",
                         p.warn,
                         p.warn_tint,
                     );
@@ -1970,11 +2121,13 @@ impl AstraFlasherApp {
                 }
             });
 
-            ui.add_space(10.0);
-            ui.checkbox(
-                &mut self.build_pull_before,
-                "编译前自动拉取最新源码（git pull --ff-only；工作区有未提交改动时将自动拦截）",
-            );
+            if is_git_source {
+                ui.add_space(10.0);
+                ui.checkbox(
+                    &mut self.build_pull_before,
+                    "编译前自动拉取最新源码（git pull --ff-only；工作区有未提交改动时将自动拦截）",
+                );
+            }
 
             if self.build_mode == BuildMode::IncrementalInject {
                 ui.add_space(10.0);
@@ -2105,10 +2258,12 @@ impl AstraFlasherApp {
 
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                let primary_lbl = if self.build_pull_before {
+                let primary_lbl = if is_local_so {
+                    "校验并注入 300 MiB 底包"
+                } else if is_git_source && self.build_pull_before {
                     "一键拉取并编译最新固件"
                 } else {
-                    "一键编译当前目录源码"
+                    "一键编译固件"
                 };
                 if ui.add_enabled(!running, primary_btn(primary_lbl, p)).clicked() {
                     self.start_build_firmware_job();
@@ -2885,7 +3040,7 @@ impl AstraFlasherApp {
                         ),
                         (
                             "四、一键拉取最新源码并编译固件",
-                            "• 切换顶部「编译固件」页，选择本地项目目录（或空目录自动克隆 GitHub 仓库）与目标分支（dev / main）。\n• 点击「检查远端更新」可对比本地源码、远端提交、相机当前运行的 Astra 版本与刷机软件新版本。\n• 支持 3 种编译模式：① 增量注入底包 .bin（推荐，支持本地 WSL 或远端 Linux SSH 执行 debugfs + e2fsck 注入校验）；② 仅编译 appFwBoot_real.so（纯本机 uv，无需 WSL）；③ 从零完整组装（build_prod_image.py）。\n• 编译完成后软件会自动执行 300 MiB 离线体检与 .so 摘要核对，核对无误后点击「选用此固件包去刷写」或「以上一版镜像为基准差量刷写」即可直接进入刷机流程。",
+                            "• 切换顶部「编译固件」页，项目来源默认直接填入 GitHub 仓库地址（https://github.com/CokeeNetworks/ZVE10-AppFw），也可点「选择目录」选用本地仓库，或点「选择文件」选用本地源码压缩包 (.zip) / 已编译 .so 文件。\n• 点击「检查远端更新」可对比本地源码、远端提交、相机当前运行的 Astra 版本与刷机软件新版本。\n• 支持 3 种编译模式：① 增量注入底包 .bin（推荐，支持本地 WSL 或远端 Linux SSH 执行 debugfs + e2fsck 注入校验）；② 仅编译 appFwBoot_real.so（纯本机 uv，无需 WSL）；③ 从零完整组装（build_prod_image.py）。\n• 编译完成后软件会自动执行 300 MiB 离线体检与 .so 摘要核对，核对无误后点击「选用此固件包去刷写」或「以上一版镜像为基准差量刷写」即可直接进入刷机流程。",
                         ),
                         (
                             "五、异常中断、校验失败与救砖须知",

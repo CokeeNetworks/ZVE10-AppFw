@@ -14,12 +14,108 @@ use crate::models::{
 };
 use crate::safety::EXPECTED_A15_SIZE;
 use crate::transports::ProgressSink;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-pub const DEFAULT_REPO_URL: &str = "https://github.com/CokeeNetworks/ZVE10-AppFw.git";
+pub const DEFAULT_REPO_URL: &str = "https://github.com/CokeeNetworks/ZVE10-AppFw";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildSource {
+    /// GitHub / Git 远程地址（如 https://github.com/CokeeNetworks/ZVE10-AppFw）
+    GitUrl {
+        url: String,
+        inferred_branch: Option<String>,
+    },
+    /// 本地项目目录（已有 Git 仓库或空目录）
+    LocalDir(PathBuf),
+    /// 本地源码压缩包（.zip，例如 GitHub Download ZIP）
+    LocalZip(PathBuf),
+    /// 本地已编译好的真机 .so（跳过编译，直接校验并注入 300 MiB 底包）
+    LocalSo(PathBuf),
+}
+
+impl BuildSource {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            BuildSource::GitUrl { .. } => "GitHub / Git 远程仓库",
+            BuildSource::LocalDir(_) => "本地项目目录",
+            BuildSource::LocalZip(_) => "本地源码压缩包 (.zip)",
+            BuildSource::LocalSo(_) => "本地已编译 .so（免编译直接注入）",
+        }
+    }
+}
+
+/// 自动识别用户输入的是 GitHub 地址、本地目录、本地源码压缩包 (.zip) 还是已编译 .so 文件。
+pub fn classify_build_source(input: &str) -> BuildSource {
+    let trimmed = input.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    let is_url = lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("git@")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("github.com/");
+    if is_url {
+        let mut normalized = if lower.starts_with("github.com/") {
+            format!("https://{trimmed}")
+        } else {
+            trimmed.to_string()
+        };
+        let mut inferred_branch = None;
+        if let Some(idx) = normalized.find("/tree/") {
+            let rest = &normalized[idx + "/tree/".len()..];
+            let br = rest.split('/').next().unwrap_or("").trim();
+            if !br.is_empty() {
+                inferred_branch = Some(br.to_string());
+            }
+            normalized.truncate(idx);
+        }
+        let clean_url = normalized.trim_end_matches('/').to_string();
+        return BuildSource::GitUrl {
+            url: clean_url,
+            inferred_branch,
+        };
+    }
+
+    let path = PathBuf::from(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("zip") => BuildSource::LocalZip(path),
+        Some("so") => BuildSource::LocalSo(path),
+        _ => BuildSource::LocalDir(path),
+    }
+}
+
+/// 为远程 Git URL 生成稳定的本地缓存目录（`<work_root>/build_out/repo_cache/<slug>`）。
+pub fn cache_dir_for_git_url(work_root: &Path, url: &str) -> PathBuf {
+    let cleaned = url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
+    let parts: Vec<&str> = cleaned
+        .split(['/', ':'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let raw_slug = if parts.len() >= 2 {
+        format!("{}_{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else if let Some(last) = parts.last() {
+        (*last).to_string()
+    } else {
+        "repo".to_string()
+    };
+    let safe_slug: String = raw_slug
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    work_root
+        .join("build_out")
+        .join("repo_cache")
+        .join(if safe_slug.is_empty() { "repo".into() } else { safe_slug })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildMode {
@@ -50,10 +146,16 @@ pub struct ToolEnvStatus {
 
 #[derive(Debug, Clone, Default)]
 pub struct RepoStatus {
+    pub source_kind: String,
+    pub remote_url: Option<String>,
     pub repo_dir: PathBuf,
     pub exists: bool,
     pub is_git_repo: bool,
     pub is_empty_dir: bool,
+    pub is_local_file: bool,
+    pub local_file_size: u64,
+    pub local_so_stamp: Option<AstraBuildStamp>,
+    pub local_file_sha256: Option<String>,
     pub branch: String,
     pub head_sha: String,
     pub head_subject: String,
@@ -71,7 +173,9 @@ pub struct RepoStatus {
 
 #[derive(Debug, Clone)]
 pub struct BuildParams {
-    pub repo_dir: PathBuf,
+    /// 支持 GitHub 地址、本地项目目录、本地源码 .zip 或本地已编译 .so
+    pub source: String,
+    pub work_root: PathBuf,
     pub branch: String,
     pub pull_before_build: bool,
     pub mode: BuildMode,
@@ -272,6 +376,131 @@ fn git_output(repo_dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// 统一检查构建来源状态：支持 GitHub 地址（可无需本地克隆直接 `ls-remote` 检查更新）、
+/// 本地项目目录、本地源码压缩包 `.zip` 及本地已编译 `.so`。
+pub fn inspect_source(
+    source_input: &str,
+    work_root: &Path,
+    target_branch: &str,
+    fetch_remote: bool,
+) -> Result<RepoStatus, String> {
+    if source_input.trim().is_empty() {
+        return Err("请填写 GitHub 项目地址，或选择本地目录 / 本地文件".into());
+    }
+    let src = classify_build_source(source_input);
+    match src {
+        BuildSource::GitUrl {
+            url,
+            inferred_branch,
+        } => {
+            let eff_branch = if !target_branch.trim().is_empty() {
+                target_branch.trim().to_string()
+            } else {
+                inferred_branch.unwrap_or_else(|| "dev".to_string())
+            };
+            let cache_dir = cache_dir_for_git_url(work_root, &url);
+            let mut st = if cache_dir.join(".git").exists() {
+                inspect_repo(&cache_dir, &eff_branch, fetch_remote)?
+            } else {
+                RepoStatus {
+                    repo_dir: cache_dir,
+                    exists: false,
+                    is_empty_dir: true,
+                    branch: eff_branch.clone(),
+                    ..Default::default()
+                }
+            };
+            st.source_kind = "GitHub / Git 远程仓库".into();
+            st.remote_url = Some(url.clone());
+
+            // 尚未本地克隆但用户点了「检查远端更新」时，用 git ls-remote 轻量探测最新提交与软件 tag
+            if fetch_remote && !st.is_git_repo {
+                if let Ok(out) = new_hidden_cmd("git")
+                    .args(["ls-remote", &url, &format!("refs/heads/{eff_branch}")])
+                    .output()
+                {
+                    if out.status.success() {
+                        let txt = String::from_utf8_lossy(&out.stdout);
+                        if let Some(full_sha) = txt.split_whitespace().next() {
+                            if full_sha.len() >= 7 {
+                                st.remote_sha = Some(full_sha[..7].to_string());
+                                st.has_update = true;
+                            }
+                        }
+                    } else {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(format!("连接远程仓库失败: {err}"));
+                    }
+                }
+                if let Ok(out) = new_hidden_cmd("git")
+                    .args(["ls-remote", "--tags", "--refs", &url, "refs/tags/flasher-v*"])
+                    .output()
+                {
+                    if out.status.success() {
+                        let txt = String::from_utf8_lossy(&out.stdout);
+                        let mut tags: Vec<String> = txt
+                            .lines()
+                            .filter_map(|l| l.split_whitespace().nth(1))
+                            .filter_map(|r| r.strip_prefix("refs/tags/"))
+                            .map(ToString::to_string)
+                            .collect();
+                        tags.sort();
+                        if let Some(latest) = tags.pop() {
+                            let cur_prefix = format!("flasher-v{APP_VERSION}");
+                            st.app_has_update = !latest.starts_with(&cur_prefix);
+                            st.app_latest_tag = Some(latest);
+                        }
+                    }
+                }
+            }
+            Ok(st)
+        }
+        BuildSource::LocalDir(dir) => {
+            let mut st = inspect_repo(&dir, target_branch, fetch_remote)?;
+            st.source_kind = "本地项目目录".into();
+            Ok(st)
+        }
+        BuildSource::LocalZip(path) => {
+            if !path.is_file() {
+                return Err(format!("源码压缩包不存在: {}", path.display()));
+            }
+            let sz = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let sha = sha256_file(&path).ok();
+            Ok(RepoStatus {
+                source_kind: "本地源码压缩包 (.zip)".into(),
+                repo_dir: path,
+                exists: true,
+                is_local_file: true,
+                local_file_size: sz,
+                local_file_sha256: sha,
+                branch: target_branch.trim().to_string(),
+                ..Default::default()
+            })
+        }
+        BuildSource::LocalSo(path) => {
+            if !path.is_file() {
+                return Err(format!("所选 .so 文件不存在: {}", path.display()));
+            }
+            let bytes = fs::read(&path).map_err(|e| format!("读取 .so 失败: {e}"))?;
+            if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
+                return Err("所选文件不是有效的 ELF (.so) 共享库".into());
+            }
+            let stamp = extract_astra_stamp_from_elf(&bytes);
+            let sha = sha256_file(&path).ok();
+            Ok(RepoStatus {
+                source_kind: "本地已编译 .so（直接注入底包）".into(),
+                repo_dir: path,
+                exists: true,
+                is_local_file: true,
+                local_file_size: bytes.len() as u64,
+                local_so_stamp: stamp,
+                local_file_sha256: sha,
+                ..Default::default()
+            })
+        }
+    }
+}
+
 /// 检查项目目录 Git 状态，并可选向远端 `origin` 执行 `fetch` 以检测固件源码和刷机软件更新。
 pub fn inspect_repo(
     repo_dir: &Path,
@@ -279,6 +508,7 @@ pub fn inspect_repo(
     fetch_remote: bool,
 ) -> Result<RepoStatus, String> {
     let mut st = RepoStatus {
+        source_kind: "本地项目目录".into(),
         repo_dir: repo_dir.to_path_buf(),
         exists: repo_dir.exists(),
         branch: target_branch.trim().to_string(),
@@ -426,9 +656,44 @@ fn run_streamed_cmd(
     Ok(())
 }
 
+/// 统一拉取来源：支持 GitHub 地址（克隆/同步到本地缓存目录）或本地目录。
+pub fn pull_source(
+    source_input: &str,
+    work_root: &Path,
+    branch: &str,
+    sink: &ProgressSink,
+) -> Result<RepoStatus, String> {
+    match classify_build_source(source_input) {
+        BuildSource::GitUrl {
+            url,
+            inferred_branch,
+        } => {
+            let eff_branch = if !branch.trim().is_empty() {
+                branch.trim().to_string()
+            } else {
+                inferred_branch.unwrap_or_else(|| "dev".to_string())
+            };
+            let cache_dir = cache_dir_for_git_url(work_root, &url);
+            let mut st = clone_or_pull_repo(&cache_dir, &url, &eff_branch, sink)?;
+            st.source_kind = "GitHub / Git 远程仓库".into();
+            st.remote_url = Some(url);
+            Ok(st)
+        }
+        BuildSource::LocalDir(dir) => {
+            let mut st = clone_or_pull_repo(&dir, DEFAULT_REPO_URL, branch, sink)?;
+            st.source_kind = "本地项目目录".into();
+            Ok(st)
+        }
+        BuildSource::LocalZip(_) | BuildSource::LocalSo(_) => {
+            Err("当前来源为本地文件，无需联网拉取，请直接点击「一键编译」或「注入底包」".into())
+        }
+    }
+}
+
 /// 安全拉取或克隆项目源码（工作区有未提交修改时安全拦截，绝不覆盖用户改动）。
 pub fn clone_or_pull_repo(
     repo_dir: &Path,
+    repo_url: &str,
     branch: &str,
     sink: &ProgressSink,
 ) -> Result<RepoStatus, String> {
@@ -437,9 +702,14 @@ pub fn clone_or_pull_repo(
     } else {
         branch.trim()
     };
+    let clone_url = if repo_url.trim().is_empty() {
+        DEFAULT_REPO_URL
+    } else {
+        repo_url.trim()
+    };
 
     if !repo_dir.exists() || fs::read_dir(repo_dir).map(|mut r| r.next().is_none()).unwrap_or(false) {
-        sink.set_percent("git", format!("正在从 GitHub 克隆 {branch_name} 分支..."), 10.0);
+        sink.set_percent("git", format!("正在从 {clone_url} 克隆 {branch_name} 分支..."), 10.0);
         if let Some(parent) = repo_dir.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -449,7 +719,7 @@ pub fn clone_or_pull_repo(
             "--branch",
             branch_name,
             "--single-branch",
-            DEFAULT_REPO_URL,
+            clone_url,
         ])
         .arg(repo_dir);
         run_streamed_cmd(cmd, "git clone", sink)?;
@@ -469,6 +739,15 @@ pub fn clone_or_pull_repo(
             "工作区存在 {} 处未提交改动，为避免覆盖本地修改已安全拦截拉取。请先提交/暂存改动，或取消勾选「编译前自动拉取」直接编译当前代码。",
             before.dirty_count
         ));
+    }
+
+    // 若缓存目录对应远程 URL 发生变化，更新 origin
+    if !repo_url.trim().is_empty() {
+        if let Ok(cur_origin) = git_output(repo_dir, &["remote", "get-url", "origin"]) {
+            if cur_origin.trim().trim_end_matches(".git") != clone_url.trim_end_matches(".git") {
+                let _ = git_output(repo_dir, &["remote", "set-url", "origin", clone_url]);
+            }
+        }
     }
 
     sink.set_percent("git", format!("正在拉取远端 origin/{branch_name} ..."), 12.0);
@@ -495,30 +774,170 @@ pub fn clone_or_pull_repo(
     inspect_repo(repo_dir, branch_name, false)
 }
 
-/// 一键编译最新固件（支持 3 种模式 + 编译完自动离线体检）。
-pub fn build_firmware(params: &BuildParams, sink: &ProgressSink) -> Result<BuildOutcome, String> {
-    if params.pull_before_build {
-        let st = clone_or_pull_repo(&params.repo_dir, &params.branch, sink)?;
-        sink.log(format!(
-            "[+] 源码已同步至 {} @ {} ({})",
-            st.branch, st.head_sha, st.head_subject
-        ));
-    } else if !params.repo_dir.join("tools").join("build").join("build_appfwboot.py").is_file() {
-        return Err(format!(
-            "目录 {} 中未找到 tools/build/build_appfwboot.py，请选择正确的项目目录",
-            params.repo_dir.display()
-        ));
+/// 安全解压本地源码压缩包 `.zip`（防 Zip Slip 路径穿越）并定位包含 `tools/build/build_appfwboot.py` 的根目录。
+fn extract_source_zip(zip_path: &Path, work_root: &Path, sink: &ProgressSink) -> Result<PathBuf, String> {
+    if !zip_path.is_file() {
+        return Err(format!("本地源码压缩包不存在: {}", zip_path.display()));
+    }
+    let sha = sha256_file(zip_path).map_err(|e| format!("计算 zip 校验和失败: {e}"))?;
+    let dest = work_root
+        .join("build_out")
+        .join("repo_cache")
+        .join(format!("zip_{}", &sha[..12.min(sha.len())]));
+
+    let find_root = |base: &Path| -> Option<PathBuf> {
+        if base.join("tools").join("build").join("build_appfwboot.py").is_file() {
+            return Some(base.to_path_buf());
+        }
+        if let Ok(rd) = fs::read_dir(base) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() && p.join("tools").join("build").join("build_appfwboot.py").is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    };
+
+    if let Some(existing) = find_root(&dest) {
+        sink.log(format!("[*] 复用已解压源码缓存: {}", existing.display()));
+        return Ok(existing);
     }
 
+    sink.set_percent("extract", "正在解压本地源码压缩包...", 15.0);
+    if dest.exists() {
+        let _ = fs::remove_dir_all(&dest);
+    }
+    fs::create_dir_all(&dest).map_err(|e| format!("创建解压目录失败: {e}"))?;
+
+    let f = File::open(zip_path).map_err(|e| format!("打开压缩包失败: {e}"))?;
+    let mut archive = zip::ZipArchive::new(f).map_err(|e| format!("解析 .zip 压缩包失败: {e}"))?;
+    for i in 0..archive.len() {
+        sink.check_cancel()?;
+        let mut entry = archive.by_index(i).map_err(|e| format!("读取 zip 条目失败: {e}"))?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out_path = dest.join(rel);
+        if entry.is_dir() {
+            let _ = fs::create_dir_all(&out_path);
+        } else {
+            if let Some(parent) = out_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let mut out_file = File::create(&out_path)
+                .map_err(|e| format!("解压文件失败 {}: {e}", out_path.display()))?;
+            std::io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("写入解压内容失败: {e}"))?;
+        }
+    }
+
+    find_root(&dest).ok_or_else(|| {
+        format!(
+            "压缩包 {} 中未找到 tools/build/build_appfwboot.py，请确认它是 ZVE10-AppFw 源码压缩包",
+            zip_path.display()
+        )
+    })
+}
+
+/// 一键编译最新固件（支持 GitHub 地址 / 本地目录 / 本地源码 .zip / 本地 .so + 三模式 + 编译完自动离线体检）。
+pub fn build_firmware(params: &BuildParams, sink: &ProgressSink) -> Result<BuildOutcome, String> {
+    let source = classify_build_source(&params.source);
+
+    // 快捷路径：用户直接选择了本地已编译好的 appFwBoot_real.so
+    if let BuildSource::LocalSo(so_path) = source {
+        if !so_path.is_file() {
+            return Err(format!("所选 .so 文件不存在: {}", so_path.display()));
+        }
+        if params.mode == BuildMode::FullProdImage {
+            return Err("本地 .so 仅支持「增量注入底包 .bin」或「仅校验 .so」，从零完整组装请选择 GitHub 地址或源码目录".into());
+        }
+        sink.set_percent("verify_so", "正在校验所选本地 .so ...", 25.0);
+        let so_bytes = fs::read(&so_path).map_err(|e| format!("读取 .so 失败: {e}"))?;
+        if so_bytes.len() < 4 || &so_bytes[..4] != b"\x7fELF" {
+            return Err("所选文件不是合法的 ELF (.so) 文件".into());
+        }
+        let so_sha = sha256_file(&so_path).map_err(|e| format!("计算 .so SHA-256 失败: {e}"))?;
+        let so_stamp = extract_astra_stamp_from_elf(&so_bytes);
+        let git_sha = so_stamp
+            .as_ref()
+            .and_then(|s| s.git_sha.clone())
+            .unwrap_or_else(|| so_sha[..7.min(so_sha.len())].to_string());
+        sink.log(format!(
+            "[+] 使用本地 .so: {} ({}, sha256={so_sha})",
+            so_path.display(),
+            human_size(so_bytes.len() as u64)
+        ));
+
+        if params.mode == BuildMode::BootSoOnly {
+            sink.set_percent("done", "本地 .so 核验完成", 100.0);
+            return Ok(BuildOutcome {
+                mode: params.mode,
+                git_sha,
+                so_path,
+                so_sha256: so_sha,
+                so_stamp,
+                image_path: None,
+                image_audit: None,
+            });
+        }
+
+        let out_dir = params.work_root.join("build_out");
+        let _ = fs::create_dir_all(&out_dir);
+        let out_img = out_dir.join(format!("nflasha15_astra_prod_{git_sha}.bin"));
+        return finish_pack_and_audit(params, &params.work_root, &git_sha, so_path, so_sha, so_stamp, out_img, sink);
+    }
+
+    // 解析出用于编译的本地源码目录
+    let repo_dir = match source {
+        BuildSource::GitUrl {
+            url,
+            inferred_branch,
+        } => {
+            let eff_branch = if !params.branch.trim().is_empty() {
+                params.branch.trim().to_string()
+            } else {
+                inferred_branch.unwrap_or_else(|| "dev".to_string())
+            };
+            let cache_dir = cache_dir_for_git_url(&params.work_root, &url);
+            if params.pull_before_build || !cache_dir.join(".git").exists() {
+                let st = clone_or_pull_repo(&cache_dir, &url, &eff_branch, sink)?;
+                sink.log(format!(
+                    "[+] 已从 GitHub 同步源码至 {} @ {} ({})",
+                    st.branch, st.head_sha, st.head_subject
+                ));
+            }
+            cache_dir
+        }
+        BuildSource::LocalDir(dir) => {
+            if params.pull_before_build {
+                let st = clone_or_pull_repo(&dir, DEFAULT_REPO_URL, &params.branch, sink)?;
+                sink.log(format!(
+                    "[+] 源码已同步至 {} @ {} ({})",
+                    st.branch, st.head_sha, st.head_subject
+                ));
+            } else if !dir.join("tools").join("build").join("build_appfwboot.py").is_file() {
+                return Err(format!(
+                    "目录 {} 中未找到 tools/build/build_appfwboot.py，请选择正确的项目目录",
+                    dir.display()
+                ));
+            }
+            dir
+        }
+        BuildSource::LocalZip(zip_path) => extract_source_zip(&zip_path, &params.work_root, sink)?,
+        BuildSource::LocalSo(_) => unreachable!(),
+    };
+
     sink.check_cancel()?;
-    let git_sha = git_output(&params.repo_dir, &["rev-parse", "--short", "HEAD"])
+    let git_sha = git_output(&repo_dir, &["rev-parse", "--short", "HEAD"])
         .unwrap_or_else(|_| "custom".into());
 
     // 第 1 阶段：通过 uv 原生交叉编译 appFwBoot_real.so + ABI 硬门禁核验
     sink.set_percent("compile", format!("正在编译 appFwBoot_real.so ({git_sha}) ..."), 30.0);
     let mut build_cmd = new_hidden_cmd("uv");
     build_cmd
-        .current_dir(&params.repo_dir)
+        .current_dir(&repo_dir)
         .args([
             "run",
             "--with",
@@ -533,7 +952,7 @@ pub fn build_firmware(params: &BuildParams, sink: &ProgressSink) -> Result<Build
         ]);
     run_streamed_cmd(build_cmd, "uv 编译 appFwBoot_real.so", sink)?;
 
-    let so_path = params.repo_dir.join("build_out").join("appFwBoot_real.so");
+    let so_path = repo_dir.join("build_out").join("appFwBoot_real.so");
     if !so_path.is_file() {
         return Err(format!("未生成预期的 {}", so_path.display()));
     }
@@ -558,11 +977,23 @@ pub fn build_firmware(params: &BuildParams, sink: &ProgressSink) -> Result<Build
         });
     }
 
-    let out_img = params
-        .repo_dir
-        .join("build_out")
-        .join(format!("nflasha15_astra_prod_{git_sha}.bin"));
+    let out_dir = params.work_root.join("build_out");
+    let _ = fs::create_dir_all(&out_dir);
+    let out_img = out_dir.join(format!("nflasha15_astra_prod_{git_sha}.bin"));
+    finish_pack_and_audit(params, &repo_dir, &git_sha, so_path, so_sha, so_stamp, out_img, sink)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn finish_pack_and_audit(
+    params: &BuildParams,
+    repo_dir: &Path,
+    git_sha: &str,
+    so_path: PathBuf,
+    so_sha: String,
+    so_stamp: Option<AstraBuildStamp>,
+    out_img: PathBuf,
+    sink: &ProgressSink,
+) -> Result<BuildOutcome, String> {
     match params.mode {
         BuildMode::BootSoOnly => unreachable!(),
         BuildMode::IncrementalInject => {
@@ -576,7 +1007,7 @@ pub fn build_firmware(params: &BuildParams, sink: &ProgressSink) -> Result<Build
                         &params.ssh_target,
                         &params.ssh_remote_dir,
                         &params.ssh_remote_base,
-                        &git_sha,
+                        git_sha,
                         &so_path,
                         &so_sha,
                         &out_img,
@@ -589,7 +1020,7 @@ pub fn build_firmware(params: &BuildParams, sink: &ProgressSink) -> Result<Build
             sink.set_percent("pack", "正在通过 build_prod_image.py 从零组装完整生产镜像...", 60.0);
             let mut prod_cmd = new_hidden_cmd("uv");
             prod_cmd
-                .current_dir(&params.repo_dir)
+                .current_dir(repo_dir)
                 .args([
                     "run",
                     "--with",
@@ -606,7 +1037,7 @@ pub fn build_firmware(params: &BuildParams, sink: &ProgressSink) -> Result<Build
     // 第 3 阶段：编译完成后自动执行完整 300 MiB 离线体检，确保零误差才交由用户选用
     sink.check_cancel()?;
     sink.set_percent("audit", "正在对新生成的 300 MiB 镜像执行全量离线体检...", 88.0);
-    let cache = default_cache_dir(&params.repo_dir);
+    let cache = default_cache_dir(&params.work_root);
     let audit = audit_image(&out_img, &cache);
     if !audit.ready_to_flash {
         return Err(format!(
@@ -632,7 +1063,7 @@ pub fn build_firmware(params: &BuildParams, sink: &ProgressSink) -> Result<Build
 
     Ok(BuildOutcome {
         mode: params.mode,
-        git_sha,
+        git_sha: git_sha.to_string(),
         so_path,
         so_sha256: so_sha,
         so_stamp,
@@ -869,5 +1300,40 @@ mod tests {
             win_to_wsl_path(Path::new(r"H:\test\img.bin")),
             "/mnt/h/test/img.bin"
         );
+    }
+
+    #[test]
+    fn classifies_github_urls_and_local_sources() {
+        assert_eq!(
+            classify_build_source("https://github.com/CokeeNetworks/ZVE10-AppFw/tree/dev"),
+            BuildSource::GitUrl {
+                url: "https://github.com/CokeeNetworks/ZVE10-AppFw".into(),
+                inferred_branch: Some("dev".into()),
+            }
+        );
+        assert_eq!(
+            classify_build_source("github.com/CokeeNetworks/ZVE10-AppFw/"),
+            BuildSource::GitUrl {
+                url: "https://github.com/CokeeNetworks/ZVE10-AppFw".into(),
+                inferred_branch: None,
+            }
+        );
+        assert!(matches!(
+            classify_build_source(r"H:\fw\ZVE10-AppFw-dev.zip"),
+            BuildSource::LocalZip(_)
+        ));
+        assert!(matches!(
+            classify_build_source(r"H:\fw\appFwBoot_real.so"),
+            BuildSource::LocalSo(_)
+        ));
+        assert!(matches!(
+            classify_build_source(r"H:\fw\ZVE10-Astra-Public"),
+            BuildSource::LocalDir(_)
+        ));
+        let c = cache_dir_for_git_url(
+            Path::new("/tmp/work"),
+            "https://github.com/CokeeNetworks/ZVE10-AppFw.git",
+        );
+        assert!(c.ends_with("build_out/repo_cache/CokeeNetworks_ZVE10-AppFw"));
     }
 }
