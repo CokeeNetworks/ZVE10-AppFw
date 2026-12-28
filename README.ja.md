@@ -28,6 +28,12 @@
 >    - **カスタム User LUT**：`.zplook` 生成または [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) の学習・生成パイプラインを併用してください。
 > 4. **書き込み前の必須バックアップ**：実機への書き込み操作前には必ず純正 `nflasha15.bin`（`/usr`）および `nflasha5.bin`（`WBI1`）の完全バックアップを取得し、`0x2C000` セクタ保護ルールを厳守してください。
 
+> [!TIP]
+> **Astra Flasher デスクトップ書き込み＆ローカル一括ビルドツール（推奨）**
+> - **Windows 単一ファイル版デスクトップアプリ**（[tools/flasher_rs/](tools/flasher_rs/README.md) · [GitHub Releases](https://github.com/CokeeNetworks/ZVE10-AppFw/releases)）：Python 不要・純正ファーム非同梱の純 Rust `.exe`。オフライン安全モードで起動し、免責同意・使用ガイド内蔵。**Wi-Fi カメラ IP 自動検出**・有線 Fastboot（Pico UART 注入内蔵）・USB 通常起動エージェント配備に対応。**ローカル PC のみで GitHub URL（またはローカルフォルダ / `.zip` / `.so`）からファームをワンクリックビルド**（WSL 不要の純 Rust `ext2` 注入エンジンで 300 MiB イメージ生成＆自動検証）。純正バックアップ、WBI1 個別修復、**WBI1 先頭 512 バイト消去**（3 項目二重確認＋リードバック検証）、**アプリ＆カメラログの一括 `.zip` エクスポート**を搭載。
+> - **クロスプラットフォーム Web UI 版**（[ガイド（中国語）](docs/astra-flasher-guide.md)）：リポジトリルートで `python -IB tools/flasher/app.py`（Python 3.10+）を実行。
+> - **ブランチ統一**：書き込みアプリとファームウェアは `dev` / `main` ブランチで一元管理され、`flasher-v*` タグのプッシュで GitHub Actions が Windows 版 `.exe` を自動公開します。
+
 ---
 
 ## 実機動作デモ（静止画・動画 UI & タッチ操作実演）
@@ -136,7 +142,9 @@ ZVE10-AppFw/
 │   ├── build/                # 入力準備、同一 Hash シンボル改名、パッチ、`cn_wIcon.ttf` 合成、テーマ重ね合わせ、300 MB ext2 検証
 │   ├── diag/                 # 実機 `boot.log` 自動診断（`analyze_boot_log.py`）＆ARM/Thumb-2 逆アセンブル解析プローブ（`re_probe.py`）
 │   ├── qemu/                 # QEMU (-M zve10) initramfs 生成、ソフトラスタライザ＆Web タッチコンソール
-│   └── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保護差分フラッシュ＆復旧ツール
+│   ├── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保護差分フラッシュ＆復旧ツール
+│   ├── flasher_rs/           # Astra Flasher ネイティブデスクトップ版（Rust 単一 EXE：3 経路書き込み・WSL 不要ビルド・WBI1 操作・ログ ZIP）
+│   └── flasher/              # Astra Flasher クロスプラットフォーム Web UI（Python 版）
 ├── tests/                    # Python 回帰・設定キー スモークチェック・ビルド/フラッシュ単体テスト
 ├── manifests/                # prod_image_manifest.json、rename_plan.json 等の確定マニフェスト
 ├── docs/                     # アーキテクチャ図、設計公理、抽出・QEMU・実機書き込みガイド

@@ -114,9 +114,6 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 mode,
                 inject_backend: crate::builder::InjectBackend::BuiltinRust,
                 base_image_path: base_img,
-                ssh_target: String::new(),
-                ssh_remote_dir: "~/zve10-astra-build".into(),
-                ssh_remote_base: String::new(),
             };
             match crate::builder::build_firmware(&params, &sink) {
                 Ok(out) => {

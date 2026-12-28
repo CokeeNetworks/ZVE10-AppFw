@@ -28,7 +28,11 @@
 >    - **Custom User LUTs**: Can be generated as `.zplook` packages or paired with external LUT training/generation workflows via [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware).
 > 4. **Mandatory Pre-Flash Backup**: Always dump full factory backups of `nflasha15.bin` (`/usr`) and `nflasha5.bin` (`WBI1`) before any write operation, and obey the `0x2C000` lockout rules.
 
-**[Astra Flasher guide (Chinese)](docs/astra-flasher-guide.md)**: Run `python -IB tools/flasher/app.py` from the repository root with Python 3.10+. The local UI starts offline for BIN/ZIP audits, comparisons and dry runs without connecting to a camera.
+> [!TIP]
+> **Astra Flasher Desktop Utility & Local One-Click Firmware Builder (Recommended)**
+> - **Native Windows Single-File Desktop App** ([tools/flasher_rs/](tools/flasher_rs/README.md) · [GitHub Releases](https://github.com/CokeeNetworks/ZVE10-AppFw/releases)): Pure Rust zero-dependency `.exe` (no Python, zero proprietary Sony files), launches in Offline Safe Mode with a mandatory disclaimer & built-in guide; supports **automatic multi-NIC/ARP Wi-Fi camera IP discovery**, wired Fastboot (with built-in Pico UART injector), and USB normal-boot agent deployment; **local PC one-click firmware pull & build** (from GitHub URL or local folder / `.zip` / `.so`, featuring a built-in pure-Rust `ext2` injector that builds `e2fsck -fn`-clean 300 MiB images without WSL); factory backups, standalone WBI1 restore & **clear WBI1 first 512 bytes** (triple-confirmed + readback verified); and **one-click app + camera log export to `.zip`**.
+> - **Cross-Platform Local Web UI** ([Guide (Chinese)](docs/astra-flasher-guide.md)): Run `python -IB tools/flasher/app.py` from the repository root (Python 3.10+).
+> - **Unified Branching**: Both firmware and flasher live together on `dev` / `main`; pushing `flasher-v*` tags triggers GitHub Actions to publish Windows pre-release / stable `.exe` builds.
 
 ---
 
@@ -139,7 +143,8 @@ ZVE10-AppFw/
 │   ├── diag/                 # Boot log analyzer (`analyze_boot_log.py`) & ARM/Thumb-2 offline RE probe (`re_probe.py`)
 │   ├── qemu/                 # QEMU (-M zve10) initramfs builder, soft-rasterizer, and Web touch console
 │   ├── flash/                # camtool (Jiritsu/MSC), toolkit_fastboot, WBI1-safe differential flasher & recovery
-│   └── flasher/              # Astra Flasher: local UI for image checks, dry runs, backup and recovery
+│   ├── flasher_rs/           # Astra Flasher native desktop app (Rust single-file EXE: 3-channel flash, local no-WSL build, WBI1 tools & log zip)
+│   └── flasher/              # Astra Flasher cross-platform local Web UI (Python)
 ├── tests/                    # Python regression, config smoke & build/flash unit tests
 ├── manifests/                # Deterministic build manifests (prod_image_manifest.json, rename_plan.json, etc.)
 ├── docs/                     # Architecture diagrams, engineering axioms, extraction, QEMU & flashing guides

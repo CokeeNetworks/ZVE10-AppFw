@@ -142,9 +142,6 @@ pub struct AstraFlasherApp {
     build_mode: BuildMode,
     build_inject_backend: InjectBackend,
     build_base_image: String,
-    build_ssh_target: String,
-    build_ssh_remote_dir: String,
-    build_ssh_remote_base: String,
     tool_env: Option<ToolEnvStatus>,
     tool_env_loading: bool,
     repo_status: Option<RepoStatus>,
@@ -250,9 +247,6 @@ impl AstraFlasherApp {
             build_mode: BuildMode::IncrementalInject,
             build_inject_backend: InjectBackend::BuiltinRust,
             build_base_image: default_build_base,
-            build_ssh_target: String::new(),
-            build_ssh_remote_dir: "~/zve10-astra-build".into(),
-            build_ssh_remote_base: String::new(),
             tool_env: None,
             tool_env_loading: false,
             repo_status: None,
@@ -539,23 +533,11 @@ impl AstraFlasherApp {
             self.toast_error = Some("请先填写 GitHub 地址或选择本地目录 / 文件".into());
             return;
         }
-        if self.build_mode == BuildMode::IncrementalInject {
-            match self.build_inject_backend {
-                InjectBackend::BuiltinRust | InjectBackend::LocalWsl
-                    if self.build_base_image.trim().is_empty() =>
-                {
-                    self.toast_error = Some("增量注入模式需先选择本地 300 MiB 底包 .bin".into());
-                    return;
-                }
-                InjectBackend::RemoteSsh
-                    if self.build_ssh_target.trim().is_empty()
-                        || self.build_ssh_remote_base.trim().is_empty() =>
-                {
-                    self.toast_error = Some("远端 SSH 增量注入需填写 SSH 主机与远端底包路径".into());
-                    return;
-                }
-                _ => {}
-            }
+        if self.build_mode == BuildMode::IncrementalInject
+            && self.build_base_image.trim().is_empty()
+        {
+            self.toast_error = Some("增量注入模式需先选择本地 300 MiB 底包 .bin".into());
+            return;
         }
         let params = BuildParams {
             source: src.clone(),
@@ -565,9 +547,6 @@ impl AstraFlasherApp {
             mode: self.build_mode,
             inject_backend: self.build_inject_backend,
             base_image_path: PathBuf::from(self.build_base_image.trim()),
-            ssh_target: self.build_ssh_target.trim().to_string(),
-            ssh_remote_dir: self.build_ssh_remote_dir.trim().to_string(),
-            ssh_remote_base: self.build_ssh_remote_base.trim().to_string(),
         };
         let branch_after = params.branch.clone();
         let root_after = params.work_root.clone();
@@ -2253,7 +2232,7 @@ impl AstraFlasherApp {
             if self.build_mode == BuildMode::IncrementalInject {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("ext2 注入引擎").size(12.5).color(p.text_sub));
+                    ui.label(RichText::new("本机 ext2 注入引擎").size(12.5).color(p.text_sub));
                     ui.selectable_value(
                         &mut self.build_inject_backend,
                         InjectBackend::BuiltinRust,
@@ -2264,64 +2243,30 @@ impl AstraFlasherApp {
                         InjectBackend::LocalWsl,
                         "本地 WSL (debugfs)",
                     );
-                    ui.selectable_value(
-                        &mut self.build_inject_backend,
-                        InjectBackend::RemoteSsh,
-                        "远端 Linux SSH",
-                    );
                 });
 
                 ui.add_space(8.0);
-                match self.build_inject_backend {
-                    InjectBackend::BuiltinRust | InjectBackend::LocalWsl => {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("300 MiB 底包").size(12.5).color(p.text_sub));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.build_base_image)
-                                    .hint_text("选择本地已有 nflasha15 生产底包 .bin ...")
-                                    .desired_width((ui.available_width() - 100.0).max(160.0)),
-                            );
-                            if ui.add_enabled(!running, ghost_btn("选择底包", p)).clicked() {
-                                if let Some(f) = rfd::FileDialog::new()
-                                    .add_filter("nflasha15 底包 (.bin)", &["bin"])
-                                    .pick_file()
-                                {
-                                    self.build_base_image = f.to_string_lossy().to_string();
-                                }
-                            }
-                        });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("300 MiB 底包").size(12.5).color(p.text_sub));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.build_base_image)
+                            .hint_text("选择本地已有 nflasha15 生产底包 .bin ...")
+                            .desired_width((ui.available_width() - 100.0).max(160.0)),
+                    );
+                    if ui.add_enabled(!running, ghost_btn("选择底包", p)).clicked() {
+                        if let Some(f) = rfd::FileDialog::new()
+                            .add_filter("nflasha15 底包 (.bin)", &["bin"])
+                            .pick_file()
+                        {
+                            self.build_base_image = f.to_string_lossy().to_string();
+                        }
                     }
-                    InjectBackend::RemoteSsh => {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("SSH 主机").size(12.5).color(p.text_sub));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.build_ssh_target)
-                                    .hint_text("例如 user@192.168.x.x（需免密 SSH）")
-                                    .desired_width(220.0),
-                            );
-                            ui.label(RichText::new("远端工作目录").size(12.5).color(p.text_sub));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.build_ssh_remote_dir)
-                                    .hint_text("~/zve10-astra-build")
-                                    .desired_width((ui.available_width() - 10.0).max(140.0)),
-                            );
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("远端底包路径").size(12.5).color(p.text_sub));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.build_ssh_remote_base)
-                                    .hint_text("例如 ~/zve10-astra-build/base_img/nflasha15_base.bin")
-                                    .desired_width((ui.available_width() - 10.0).max(200.0)),
-                            );
-                        });
-                    }
-                }
+                });
             }
 
             ui.add_space(10.0);
             egui::CollapsingHeader::new(
-                RichText::new("本机编译环境检测（git / uv / WSL / ssh）")
+                RichText::new("本机编译环境检测（git / uv / 可选 WSL）")
                     .size(12.0)
                     .color(p.text_sub),
             )
@@ -2351,17 +2296,9 @@ impl AstraFlasherApp {
                     );
                     kv_row(
                         ui,
-                        "WSL e2fsprogs",
+                        "本地 WSL（仅从零完整组装需要）",
                         &env.wsl_note,
                         if env.wsl_ok { p.success } else { p.text_muted },
-                        false,
-                        p,
-                    );
-                    kv_row(
-                        ui,
-                        "OpenSSH (ssh / scp)",
-                        if env.ssh_ok { "可用" } else { "未检测到 ssh" },
-                        if env.ssh_ok { p.success } else { p.text_muted },
                         false,
                         p,
                     );
@@ -3369,8 +3306,8 @@ impl AstraFlasherApp {
                             "1. 若使用 Pico（已刷入 zve10_uart_od 15 固件），可在「备份与救砖」选择对应 COM 口点击「启动注入」，退出时会自动释放 UART。\n2. 设备进入 Fastboot（18D1:4EE0，绑定 WinUSB 驱动）后，软件会自动校验 stage1 指纹并切换至内置 stage2-flash 长会话（带看门狗保活），通过 1 MiB libsparse 分片写入并全分区回读校验 SHA-256。",
                         ),
                         (
-                            "四、一键拉取最新源码并编译固件",
-                            "• 切换顶部「编译固件」页，项目来源默认直接填入 GitHub 仓库地址（https://github.com/CokeeNetworks/ZVE10-AppFw），也可点「选择目录」选用本地仓库，或点「选择文件」选用本地源码压缩包 (.zip) / 已编译 .so 文件。\n• 点击「检查远端更新」可对比本地源码、远端提交、相机当前运行的 Astra 版本与刷机软件新版本。\n• 支持 3 种编译模式：① 增量注入底包 .bin（推荐，支持本地 WSL 或远端 Linux SSH 执行 debugfs + e2fsck 注入校验）；② 仅编译 appFwBoot_real.so（纯本机 uv，无需 WSL）；③ 从零完整组装（build_prod_image.py）。\n• 编译完成后软件会自动执行 300 MiB 离线体检与 .so 摘要核对，核对无误后点击「选用此固件包去刷写」或「以上一版镜像为基准差量刷写」即可直接进入刷机流程。",
+                            "四、本机一键拉取最新源码并编译固件",
+                            "• 切换顶部「编译固件」页，项目来源默认直接填入 GitHub 仓库地址（https://github.com/CokeeNetworks/ZVE10-AppFw），也可点「选择目录」选用本地仓库，或点「选择文件」选用本地源码压缩包 (.zip) / 已编译 .so 文件。\n• 点击「检查远端更新」可对比本地源码、远端提交、相机当前运行的 Astra 版本与刷机软件新版本。\n• 全部流程均在本机电脑完成，支持 3 种模式：① 增量注入底包 .bin（推荐，默认使用内置纯 Rust ext2 引擎免 WSL 直接生成 300 MiB 可刷镜像）；② 仅编译 appFwBoot_real.so（纯本机 uv）；③ 从零完整组装（build_prod_image.py，需本地 WSL）。\n• 编译完成后软件会自动执行 300 MiB 离线体检与 .so 摘要核对，核对无误后点击「选用此固件包去刷写」或「以上一版镜像为基准差量刷写」即可直接进入刷机流程。",
                         ),
                         (
                             "五、异常中断、校验失败与日志打包排查",

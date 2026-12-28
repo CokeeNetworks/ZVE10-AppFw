@@ -28,6 +28,12 @@
 >    - **自訂 User LUT**：可打包為 `.zplook` 或配合 [Erlla/sony-a7m4-custom-firmware](https://github.com/Erlla/sony-a7m4-custom-firmware) 之流程進行訓練與生成。
 > 4. **刷機前置備份**：執行任何實機寫入操作前，務必完整備份原廠 `nflasha15.bin`（`/usr`）與 `nflasha5.bin`（`WBI1`），並嚴格遵守 `0x2C000` 磁區保護規程。
 
+> [!TIP]
+> **Astra Flasher 桌面刷機與本機一鍵編譯工具（推薦）**
+> - **Windows 單檔原生桌面版**（[tools/flasher_rs/](tools/flasher_rs/README.md) · [GitHub Releases 下載](https://github.com/CokeeNetworks/ZVE10-AppFw/releases)）：純 Rust 零相依 `.exe`（免 Python、零專有韌體），預設離線安全啟動並內建免責與使用指南；支援 **Wi-Fi 自動掃描相機 IP**、有線 Fastboot（內建 Pico 注入）、USB 開機模式部署 Agent；支援 **本機電腦一鍵拉取 GitHub 原始碼（或選本地目錄 / `.zip` / `.so`）編譯韌體**（內建純 Rust `ext2` 引擎免 WSL 直接產出 300 MiB 映像並自動體檢）；支援原廠備份、獨立修復 WBI1 與**清除 WBI1 前 512 位元組**（3 項雙重確認 + 回讀校驗）；支援**一鍵匯出軟體與相機日誌並打包 `.zip`**。
+> - **跨平台本機網頁版**（[使用手冊](docs/astra-flasher-guide.md)）：於儲存庫根目錄執行 `python -IB tools/flasher/app.py`（Python 3.10+）。
+> - **統一分支約定**：刷機軟體與韌體原始碼統一於 `dev` / `main` 分支維護，推送 `flasher-v*` 標籤即可由 GitHub Actions 自動編譯發布測試版與正式版 `.exe`。
+
 ---
 
 ## 實機拍攝展示（拍照 / 錄影 UI & 觸控操作示範）
@@ -136,7 +142,9 @@ ZVE10-AppFw/
 │   ├── build/                # 輸入準備、等長同 Hash 符號重新命名、修補、`cn_wIcon.ttf` 字體合成、主題疊加與 300 MB ext2 校驗
 │   ├── diag/                 # 實機 `boot.log` 自動診斷（`analyze_boot_log.py`）與 ARM/Thumb-2 離線反組譯探針（`re_probe.py`）
 │   ├── qemu/                 # QEMU (-M zve10) initramfs 打包、軟體光柵與 Web 觸控控制台
-│   └── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保護差分刷寫與救磚工具
+│   ├── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保護差分刷寫與救磚工具
+│   ├── flasher_rs/           # Astra Flasher 原生桌面版（Rust 單檔 EXE：三通道刷寫、免 WSL 本機一鍵編譯、WBI1 維護與日誌打包）
+│   └── flasher/              # Astra 快速刷機工具（Python 跨平台本機網頁版）
 ├── tests/                    # Python 迴歸、設定鍵冒煙檢查與建置/刷寫單元測試套件
 ├── manifests/                # prod_image_manifest.json、rename_plan.json 等確定性清單
 ├── docs/                     # 架構圖、工程公理、韌體擷取、QEMU 建置與實機刷寫手冊

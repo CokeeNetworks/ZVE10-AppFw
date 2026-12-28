@@ -130,10 +130,10 @@ pub enum BuildMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectBackend {
-    /// 软件内置纯 Rust ext2 注入（免 WSL、免 SSH，Windows 原生秒级完成）
+    /// 软件内置纯 Rust ext2 注入（免 WSL、Windows 本机秒级完成）
     BuiltinRust,
+    /// 可选：本地 WSL (debugfs + e2fsck)
     LocalWsl,
-    RemoteSsh,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -144,7 +144,6 @@ pub struct ToolEnvStatus {
     pub uv_ver: String,
     pub wsl_ok: bool,
     pub wsl_note: String,
-    pub ssh_ok: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -184,9 +183,6 @@ pub struct BuildParams {
     pub mode: BuildMode,
     pub inject_backend: InjectBackend,
     pub base_image_path: PathBuf,
-    pub ssh_target: String,
-    pub ssh_remote_dir: String,
-    pub ssh_remote_base: String,
 }
 
 #[derive(Debug, Clone)]
@@ -336,7 +332,6 @@ fn quick_version(program: &str, args: &[&str]) -> Option<String> {
 pub fn detect_tool_env() -> ToolEnvStatus {
     let git = quick_version("git", &["--version"]);
     let uv = quick_version("uv", &["--version"]);
-    let ssh = quick_version("ssh", &["-V"]);
 
     let (wsl_ok, wsl_note) = if cfg!(target_os = "windows") {
         match new_hidden_cmd("wsl")
@@ -379,7 +374,6 @@ pub fn detect_tool_env() -> ToolEnvStatus {
         uv_ver: uv.unwrap_or_else(|| "未检测到 uv（编译 .so 需要）".into()),
         wsl_ok,
         wsl_note,
-        ssh_ok: ssh.is_some(),
     }
 }
 
@@ -1042,18 +1036,6 @@ fn finish_pack_and_audit(
                 InjectBackend::LocalWsl => {
                     inject_via_local_wsl(&params.base_image_path, &so_path, &so_sha, &out_img, sink)?;
                 }
-                InjectBackend::RemoteSsh => {
-                    inject_via_remote_ssh(
-                        &params.ssh_target,
-                        &params.ssh_remote_dir,
-                        &params.ssh_remote_base,
-                        git_sha,
-                        &so_path,
-                        &so_sha,
-                        &out_img,
-                        sink,
-                    )?;
-                }
             }
         }
         BuildMode::FullProdImage => {
@@ -1264,7 +1246,7 @@ echo "WSL_INJECT_OK"
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("启动 WSL/Linux debugfs 失败（若未安装 WSL，可改选远端 Linux SSH）: {e}"))?;
+        .map_err(|e| format!("启动 WSL/Linux debugfs 失败（推荐改用默认的「内置原生引擎」）: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let lf_script = script.replace('\r', "");
@@ -1297,117 +1279,6 @@ echo "WSL_INJECT_OK"
             "注入后镜像尺寸异常：{final_sz} B != {EXPECTED_A15_SIZE} B"
         ));
     }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn inject_via_remote_ssh(
-    ssh_target: &str,
-    remote_dir: &str,
-    remote_base: &str,
-    git_sha: &str,
-    so_path: &Path,
-    expected_so_sha: &str,
-    out_img: &Path,
-    sink: &ProgressSink,
-) -> Result<(), String> {
-    let target = ssh_target.trim();
-    if target.is_empty() {
-        return Err("请先填写远端 Linux SSH 地址（例如 user@192.168.x.x）".into());
-    }
-    let rdir = if remote_dir.trim().is_empty() {
-        "~/zve10-astra-build"
-    } else {
-        remote_dir.trim()
-    };
-    let rbase = remote_base.trim();
-    if rbase.is_empty() {
-        return Err("请填写远端底包路径（例如 ~/zve10-astra-build/base_img/nflasha15_base.bin）".into());
-    }
-
-    let remote_so = format!("{rdir}/in/appFwBoot_real_{git_sha}.so");
-    let remote_img = format!("{rdir}/out/nflasha15_astra_prod_{git_sha}.bin");
-
-    sink.log(format!("[*] 上传 appFwBoot_real.so -> {target}:{remote_so}"));
-    let mut mkdir_cmd = new_hidden_cmd("ssh");
-    mkdir_cmd.args([
-        "-o",
-        "BatchMode=yes",
-        target,
-        &format!("mkdir -p {rdir}/in {rdir}/out {rdir}/tmp"),
-    ]);
-    run_streamed_cmd(mkdir_cmd, "ssh 准备远端目录", sink)?;
-
-    let mut scp_up = new_hidden_cmd("scp");
-    scp_up.arg(so_path).arg(format!("{target}:{remote_so}"));
-    run_streamed_cmd(scp_up, "scp 上传 .so", sink)?;
-
-    let script = format!(
-        r#"set -e
-export PATH="$PATH:/usr/sbin:/sbin"
-BASE={rbase}
-SO={remote_so}
-IMG={remote_img}
-EXP='{expected_so_sha}'
-test "$(sha256sum "$SO" | cut -d' ' -f1)" = "$EXP"
-cp -f "$BASE" "$IMG"
-debugfs -w "$IMG" <<EOF
-rm /lib/appFwBoot.so
-write $SO /lib/appFwBoot.so
-sif /lib/appFwBoot.so mode 0100755
-sif /lib/appFwBoot.so uid 0
-sif /lib/appFwBoot.so gid 0
-rm /tool/LeakTracer.so
-write $SO /tool/LeakTracer.so
-sif /tool/LeakTracer.so mode 0100755
-sif /tool/LeakTracer.so uid 0
-sif /tool/LeakTracer.so gid 0
-quit
-EOF
-e2fsck -fn "$IMG"
-test "$(stat -c %s "$IMG")" -eq 314572800
-test "$(debugfs -R 'cat /lib/appFwBoot.so' "$IMG" 2>/dev/null | sha256sum | cut -d' ' -f1)" = "$EXP"
-test "$(debugfs -R 'cat /tool/LeakTracer.so' "$IMG" 2>/dev/null | sha256sum | cut -d' ' -f1)" = "$EXP"
-echo "SSH_INJECT_OK"
-"#
-    );
-
-    sink.log(format!("[*] 在 {target} 执行 debugfs + e2fsck 校验注入..."));
-    let mut child = new_hidden_cmd("ssh")
-        .args(["-o", "BatchMode=yes", target, "tr -d '\\r' | sh -s"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("执行远端 ssh 注入失败: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let lf_script = script.replace('\r', "");
-        stdin
-            .write_all(lf_script.as_bytes())
-            .map_err(|e| format!("发送远端脚本失败: {e}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("等待远端注入失败: {e}"))?;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if !line.trim().is_empty() {
-            sink.log(format!("  {line}"));
-        }
-    }
-    if !output.status.success() {
-        return Err(format!(
-            "远端 Linux debugfs/e2fsck 失败:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-
-    sink.set_percent("download", "正在拉回新组装的 300 MiB 镜像...", 78.0);
-    if let Some(parent) = out_img.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut scp_down = new_hidden_cmd("scp");
-    scp_down.arg(format!("{target}:{remote_img}")).arg(out_img);
-    run_streamed_cmd(scp_down, "scp 拉回最新镜像", sink)?;
     Ok(())
 }
 
