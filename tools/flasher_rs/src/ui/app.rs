@@ -1,4 +1,4 @@
-//! ZV-E10 Astra Flasher 原生桌面主界面（瑞士精密仪器风 + 4 步向导 + 可折叠专业抽屉）。
+//! ZV-E10 Astra Flasher — 轻盈极简居中桌面界面 + Wi-Fi 全自动相机 IP 发现。
 
 use crate::image_audit::{
     audit_image, compute_diff_preview, default_cache_dir, detect_work_root, inspect_local_backups,
@@ -20,13 +20,14 @@ use crate::transports::wifi::{
 };
 use crate::ui::theme::{apply_theme, configure_cjk_fonts, Palette, ThemeMode};
 use crate::ui::widgets::{
-    banner_frame, card_frame, danger_button, draw_badge, draw_block_heatmap, draw_lens_logo,
-    draw_metric_card, draw_status_pill, draw_stepper, primary_button, subcard_frame,
+    danger_btn, draw_drop_zone, draw_light_stepper, draw_minimal_logo, draw_slim_heatmap,
+    ghost_btn, kv_row, nav_tab, primary_btn, soft_notice, status_dot, subtle_divider, surface_card,
 };
-use egui::{Color32, RichText, ScrollArea, Ui};
+use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Stroke, Ui};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavPage {
@@ -65,14 +66,14 @@ pub struct AstraFlasherApp {
     nav: NavPage,
     wizard_step: usize,
 
-    // 本地镜像 & 体检 & 差量
+    // 镜像 & 体检 & 差量
     local_images: Vec<LocalImageEntry>,
     selected_image_path: String,
     audit_seq: u64,
     audit_loading: bool,
     audit_result: Option<ImageAuditResult>,
 
-    // 通道与参数（专业参数默认折叠）
+    // 通道与参数
     transport: TransportKind,
     flash_mode: FlashMode,
     base_image_path: String,
@@ -80,42 +81,44 @@ pub struct AstraFlasherApp {
     diff_result: Option<DiffPreviewResult>,
     diff_error: Option<String>,
 
-    // 折叠的专业参数
-    show_advanced: bool,
+    // 专业参数（默认折叠）
     chunk_kb: u32,
     verify_after_write: bool,
     reset_progress: bool,
     wifi_auto_reset_fuse: bool,
 
-    // Wi-Fi / Pico / 硬件遥测
+    // Wi-Fi 自动发现相机 IP
     wifi_ip: String,
+    wifi_ip_edited_by_user: bool,
     wifi_port: u16,
     wifi_custom_subnet: String,
+    wifi_auto_scan: bool,
     wifi_scanning: bool,
+    wifi_last_scan: Option<Instant>,
     wifi_candidates: Vec<WifiCandidate>,
+
+    // Pico & 硬件状态
     serial_ports: Vec<SerialPortEntry>,
     selected_pico_port: String,
     pico_duration: u32,
     pico_no_reset: bool,
-
     usb_presence: UsbPresence,
     backup_overview: BackupOverview,
     probe_loading: bool,
     probe_result: Option<DeviceProbeResult>,
 
-    // 备份 & 救砖字段
+    // 备份 & 救砖
     backup_include_wbi: bool,
     factory_a15_path: String,
     factory_a5_path: String,
     deploy_enable_preload: bool,
 
-    // 确认模态框状态
+    // 弹窗 & 轻提示
     modal: Option<PendingModal>,
     ack: SafetyAck,
     toast_error: Option<String>,
     toast_info: Option<String>,
 
-    // 后台任务与消息通道
     runner: Arc<JobRunner>,
     bg_rx: Receiver<BgMessage>,
     bg_tx: mpsc::Sender<BgMessage>,
@@ -149,15 +152,17 @@ impl AstraFlasherApp {
             diff_loading: false,
             diff_result: None,
             diff_error: None,
-            show_advanced: false,
             chunk_kb: 256,
             verify_after_write: true,
             reset_progress: false,
             wifi_auto_reset_fuse: true,
             wifi_ip: "192.168.122.1".into(),
+            wifi_ip_edited_by_user: false,
             wifi_port: DEFAULT_WIFI_PORT,
             wifi_custom_subnet: String::new(),
+            wifi_auto_scan: true,
             wifi_scanning: false,
+            wifi_last_scan: None,
             wifi_candidates: Vec::new(),
             serial_ports: Vec::new(),
             selected_pico_port: String::new(),
@@ -180,7 +185,6 @@ impl AstraFlasherApp {
             bg_tx,
         };
 
-        // 如果本地扫描到镜像，自动选中最新的并离线体检
         if let Some(first) = app.local_images.first().cloned() {
             app.selected_image_path = first.path.to_string_lossy().to_string();
             app.trigger_audit();
@@ -216,9 +220,13 @@ impl AstraFlasherApp {
                 }
                 BgMessage::WifiScanDone(cands) => {
                     self.wifi_scanning = false;
+                    self.wifi_last_scan = Some(Instant::now());
                     if let Some(first) = cands.first() {
-                        self.wifi_ip = first.ip.clone();
-                        self.wifi_port = first.port;
+                        // 首次发现或用户未手动改写 IP 时自动填入发现到的相机 IP
+                        if !self.wifi_ip_edited_by_user || self.wifi_ip.trim().is_empty() {
+                            self.wifi_ip = first.ip.clone();
+                            self.wifi_port = first.port;
+                        }
                     }
                     self.wifi_candidates = cands;
                 }
@@ -244,6 +252,29 @@ impl AstraFlasherApp {
                     self.backup_overview = backups;
                 }
             }
+        }
+    }
+
+    /// 硬件模式下若开启「自动扫描相机 IP」，在进入 Wi-Fi 通道且未发现相机时自动周期扫描。
+    fn tick_auto_wifi_scan(&mut self) {
+        if self.app_mode != AppMode::Hardware
+            || !self.wifi_auto_scan
+            || self.wifi_scanning
+            || self.runner.is_running()
+        {
+            return;
+        }
+        let on_wifi_context = (self.nav == NavPage::Wizard && self.transport == TransportKind::Wifi)
+            || self.nav == NavPage::BackupRescue;
+        if !on_wifi_context {
+            return;
+        }
+        let should_scan = match self.wifi_last_scan {
+            None => true,
+            Some(t) => self.wifi_candidates.is_empty() && t.elapsed() >= Duration::from_secs(6),
+        };
+        if should_scan {
+            self.trigger_wifi_scan();
         }
     }
 
@@ -306,7 +337,7 @@ impl AstraFlasherApp {
 
     fn trigger_probe(&mut self) {
         if self.app_mode != AppMode::Hardware {
-            self.toast_error = Some("当前处于离线安全模式，请先在顶部切换至「硬件连接模式」".into());
+            self.toast_error = Some("当前处于离线模式，请先在右上角切换至「硬件模式」".into());
             return;
         }
         self.probe_loading = true;
@@ -327,7 +358,10 @@ impl AstraFlasherApp {
 
     fn trigger_wifi_scan(&mut self) {
         if self.app_mode != AppMode::Hardware {
-            self.toast_error = Some("离线安全模式禁止扫描局域网".into());
+            self.toast_error = Some("离线模式已禁止局域网扫描，请先切换至「硬件模式」".into());
+            return;
+        }
+        if self.wifi_scanning {
             return;
         }
         self.wifi_scanning = true;
@@ -339,18 +373,14 @@ impl AstraFlasherApp {
         let port = self.wifi_port;
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            let found = scan_wifi_agents(subnet.as_deref(), port, 320);
+            let found = scan_wifi_agents(subnet.as_deref(), port, 280);
             let _ = tx.send(BgMessage::WifiScanDone(found));
         });
     }
 
     fn start_flash_job(&mut self, dry_run: bool) {
         if !dry_run && self.app_mode != AppMode::Hardware {
-            self.toast_error = Some("离线安全模式下仅允许「离线预演（零写入）」".into());
-            return;
-        }
-        if self.transport == TransportKind::UsbJiritsu {
-            self.toast_error = Some("USB 开机模式不支持直接刷写 /usr，请切换为有线 Fastboot 或 Wi-Fi".into());
+            self.toast_error = Some("离线模式下仅允许零写入预演".into());
             return;
         }
         let Some(audit) = self.audit_result.clone() else {
@@ -358,12 +388,12 @@ impl AstraFlasherApp {
             return;
         };
         if !audit.ready_to_flash {
-            self.toast_error = Some("镜像体检存在错误，禁止继续".into());
+            self.toast_error = Some("镜像体检未通过，禁止继续".into());
             return;
         }
         let diff_from = if self.flash_mode == FlashMode::Diff {
             if self.base_image_path.trim().is_empty() {
-                self.toast_error = Some("差量模式必须先选择基准镜像并计算差量".into());
+                self.toast_error = Some("差量模式必须先选择基准镜像".into());
                 return;
             }
             Some(PathBuf::from(self.base_image_path.trim()))
@@ -411,7 +441,7 @@ impl AstraFlasherApp {
                     };
                     WifiFlashTransport::new(root).flash_image(&params, &sink)
                 }
-                TransportKind::UsbJiritsu => Err("USB Jiritsu 不可直接刷写 /usr".into()),
+                TransportKind::UsbJiritsu => Err("USB 开机模式不可直接刷写 /usr".into()),
             }
         });
 
@@ -419,9 +449,9 @@ impl AstraFlasherApp {
             Ok(()) => {
                 self.toast_error = None;
                 self.toast_info = Some(if dry_run {
-                    "已开始离线预演（零写入）".into()
+                    "已运行零写入预演".into()
                 } else {
-                    "正式刷写任务已启动，请保持供电与连接".into()
+                    "正式刷写已启动，期间请保持连接与供电".into()
                 });
                 if !dry_run {
                     self.wizard_step = 3;
@@ -444,185 +474,126 @@ impl AstraFlasherApp {
             self.nav = NavPage::Wizard;
             self.wizard_step = 0;
             self.trigger_audit();
-            self.toast_info = Some(format!("已拖入镜像：{}", path.display()));
         }
     }
 
     fn draw_topbar(&mut self, ui: &mut Ui, p: &Palette) {
         let running = self.runner.is_running();
         ui.horizontal(|ui| {
-            draw_lens_logo(ui, p);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("ASTRA FLASHER")
-                            .size(16.0)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    draw_badge(
-                        ui,
-                        &format!("v{APP_VERSION} · {BUILD_CHANNEL} {BUILD_CHANNEL_LABEL}"),
-                        if BUILD_CHANNEL == "RELEASE" { p.success } else { p.accent },
-                        if BUILD_CHANNEL == "RELEASE" { p.success_soft } else { p.accent_soft },
-                    );
-                });
-                ui.label(
-                    RichText::new("SONY ZV-E10 · nflasha15 (/usr) 原生零依赖桌面刷写台")
-                        .size(11.0)
-                        .color(p.text_muted),
-                );
-            });
+            draw_minimal_logo(ui, p);
+            ui.label(RichText::new("Astra Flasher").size(15.0).strong().color(p.text));
+            ui.label(
+                RichText::new(format!("{BUILD_CHANNEL_LABEL} {APP_VERSION}"))
+                    .size(11.0)
+                    .color(if BUILD_CHANNEL == "RELEASE" { p.success } else { p.text_muted }),
+            );
 
-            ui.add_space(16.0);
-
-            // 离线安全模式 <-> 硬件连接模式 分段切换
-            egui::Frame::new()
-                .fill(p.bg_subtle)
-                .stroke(egui::Stroke::new(1.0_f32, p.border_strong))
-                .corner_radius(egui::CornerRadius::same(9))
-                .inner_margin(egui::Margin::same(3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        let off_active = self.app_mode == AppMode::Offline;
-                        let off_btn = egui::Button::new(
-                            RichText::new("🛡 离线安全模式")
-                                .size(12.0)
-                                .color(if off_active { Color32::WHITE } else { p.text_secondary })
-                                .strong(),
-                        )
-                        .fill(if off_active { p.success } else { Color32::TRANSPARENT })
-                        .stroke(egui::Stroke::NONE);
-                        if ui.add_enabled(!running, off_btn).clicked() && !off_active {
-                            self.app_mode = AppMode::Offline;
-                            self.probe_result = None;
-                            self.toast_info = Some("已切换至离线安全模式（所有硬件访问已禁用）".into());
-                        }
-
-                        let hw_active = self.app_mode == AppMode::Hardware;
-                        let hw_btn = egui::Button::new(
-                            RichText::new("⚡ 硬件连接模式")
-                                .size(12.0)
-                                .color(if hw_active { Color32::WHITE } else { p.text_secondary })
-                                .strong(),
-                        )
-                        .fill(if hw_active { p.accent } else { Color32::TRANSPARENT })
-                        .stroke(egui::Stroke::NONE);
-                        if ui.add_enabled(!running, hw_btn).clicked() && !hw_active {
-                            self.modal = Some(PendingModal::EnableHardware);
-                        }
-                    });
-                });
+            ui.add_space(28.0);
+            if nav_tab(ui, "刷写", self.nav == NavPage::Wizard, p) {
+                self.nav = NavPage::Wizard;
+            }
+            if nav_tab(ui, "备份与救砖", self.nav == NavPage::BackupRescue, p) {
+                self.nav = NavPage::BackupRescue;
+            }
+            if nav_tab(ui, "日志", self.nav == NavPage::Logs, p) {
+                self.nav = NavPage::Logs;
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let theme_lbl = match self.theme {
-                    ThemeMode::Light => "☾ 深色",
-                    ThemeMode::Dark => "☀ 浅色",
+                let theme_text = match self.theme {
+                    ThemeMode::Light => "深色",
+                    ThemeMode::Dark => "浅色",
                 };
-                if ui.button(theme_lbl).clicked() {
+                if ui.add(ghost_btn(theme_text, p)).clicked() {
                     self.theme = match self.theme {
                         ThemeMode::Light => ThemeMode::Dark,
                         ThemeMode::Dark => ThemeMode::Light,
                     };
                 }
 
-                if ui.button("↻ 刷新").clicked() {
-                    self.local_images = scan_local_images(&self.work_root);
-                    self.trigger_refresh_system();
-                }
+                // 轻盈的 离线 / 硬件 分段胶囊
+                egui::Frame::new()
+                    .fill(p.surface_muted)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let off = self.app_mode == AppMode::Offline;
+                            let off_btn = egui::Button::new(
+                                RichText::new("离线")
+                                    .size(12.0)
+                                    .color(if off { p.text } else { p.text_muted }),
+                            )
+                            .fill(if off { p.surface } else { Color32::TRANSPARENT })
+                            .stroke(if off { Stroke::new(1.0_f32, p.line) } else { Stroke::NONE })
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add_enabled(!running, off_btn).clicked() && !off {
+                                self.app_mode = AppMode::Offline;
+                                self.probe_result = None;
+                                self.wifi_candidates.clear();
+                                self.wifi_last_scan = None;
+                            }
 
-                let bk_color = if self.backup_overview.complete_factory_ready {
-                    p.success
-                } else {
-                    p.warn
-                };
-                let bk_val = if self.backup_overview.complete_factory_ready {
-                    "已核验"
-                } else {
-                    "待核实"
-                };
-                draw_status_pill(ui, "原厂备份", bk_val, bk_color, p);
-
-                if self.app_mode == AppMode::Hardware {
-                    let fb_col = if self.usb_presence.fastboot_present {
-                        p.success
-                    } else {
-                        p.text_muted
-                    };
-                    draw_status_pill(
-                        ui,
-                        "FASTBOOT",
-                        if self.usb_presence.fastboot_present { "在线" } else { "未连" },
-                        fb_col,
-                        p,
-                    );
-                } else {
-                    draw_status_pill(ui, "硬件探测", "离线锁定", p.text_muted, p);
-                }
+                            let hw = self.app_mode == AppMode::Hardware;
+                            let hw_btn = egui::Button::new(
+                                RichText::new("硬件")
+                                    .size(12.0)
+                                    .color(if hw { Color32::WHITE } else { p.text_muted }),
+                            )
+                            .fill(if hw { p.accent } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6));
+                            if ui.add_enabled(!running, hw_btn).clicked() && !hw {
+                                self.modal = Some(PendingModal::EnableHardware);
+                            }
+                        });
+                    });
             });
         });
     }
 
-    fn draw_sidebar(&mut self, ui: &mut Ui, p: &Palette) {
-        ui.add_space(6.0);
-        ui.label(RichText::new("工作台导航").size(11.0).color(p.text_muted).strong());
-        ui.add_space(4.0);
+    fn draw_footer(&mut self, ui: &mut Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            let bk_col = if self.backup_overview.complete_factory_ready {
+                p.success
+            } else {
+                p.warn
+            };
+            let bk_txt = if self.backup_overview.complete_factory_ready {
+                "原厂备份已核验"
+            } else {
+                "默认目录未发现完整原厂备份"
+            };
+            status_dot(ui, bk_col, bk_txt, p.text_sub);
 
-        for (page, title, desc) in [
-            (NavPage::Wizard, "① 刷写向导", "体检 · 预演 · 刷入"),
-            (NavPage::BackupRescue, "② 备份与救砖", "原厂备份 · WBI1 · Pico"),
-            (NavPage::Logs, "③ 诊断与日志", "日志提取 · 实时终端"),
-        ] {
-            let active = self.nav == page;
-            let frame = egui::Frame::new()
-                .fill(if active { p.accent_soft } else { Color32::TRANSPARENT })
-                .stroke(egui::Stroke::new(
-                    1.0_f32,
-                    if active { p.accent } else { Color32::TRANSPARENT },
-                ))
-                .corner_radius(egui::CornerRadius::same(9))
-                .inner_margin(egui::Margin::symmetric(11, 9));
-            let resp = frame
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(title)
-                            .size(13.5)
-                            .color(if active { p.accent } else { p.text_primary })
-                            .strong(),
-                    );
-                    ui.label(RichText::new(desc).size(11.0).color(p.text_muted));
-                })
-                .response
-                .interact(egui::Sense::click());
-            if resp.clicked() {
-                self.nav = page;
-            }
-            ui.add_space(4.0);
-        }
+            ui.label(RichText::new("·").color(p.line_strong));
+            ui.label(
+                RichText::new("仅写 nflasha15 · WBI1 硬锁 · 零专有固件")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
 
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            subcard_frame(p).show(ui, |ui| {
-                ui.label(RichText::new("安全红线硬锁").size(11.5).color(p.accent).strong());
-                ui.add_space(3.0);
-                for line in [
-                    "• 常规仅写 nflasha15 (/usr)",
-                    "• 0x2C000 WBI1 禁止误写",
-                    "• 严禁触碰 BACKUP.BIN",
-                    "• 零专有固件分发",
-                ] {
-                    ui.label(RichText::new(line).size(11.0).color(p.text_secondary));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.app_mode == AppMode::Hardware {
+                    if let Some(first) = self.wifi_candidates.first() {
+                        status_dot(
+                            ui,
+                            p.success,
+                            &format!("相机 Wi-Fi {}", first.ip),
+                            p.text_sub,
+                        );
+                    } else if self.usb_presence.fastboot_present {
+                        status_dot(ui, p.success, "Fastboot 已连接", p.text_sub);
+                    } else if self.wifi_scanning {
+                        ui.label(RichText::new("正在自动扫描局域网相机...").size(11.5).color(p.text_muted));
+                    } else {
+                        status_dot(ui, p.text_muted, "等待相机连接", p.text_muted);
+                    }
+                } else {
+                    status_dot(ui, p.text_muted, "离线安全模式", p.text_muted);
                 }
             });
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(format!("工作目录:\n{}", self.work_root.display()))
-                    .size(10.5)
-                    .color(p.text_muted)
-                    .monospace(),
-            );
         });
     }
 
@@ -634,15 +605,15 @@ impl AstraFlasherApp {
         let preview_done = snap.dry_run && snap.state == JobState::Succeeded;
         let flash_done = !snap.dry_run && snap.kind == "flash" && snap.state == JobState::Succeeded;
 
-        if let Some(target) = draw_stepper(
+        if let Some(step) = draw_light_stepper(
             ui,
             self.wizard_step,
             [audit_ok, channel_ok && audit_ok, preview_done, flash_done],
             p,
         ) {
-            self.wizard_step = target;
+            self.wizard_step = step;
         }
-        ui.add_space(10.0);
+        ui.add_space(18.0);
 
         match self.wizard_step {
             0 => self.draw_step_image(ui, p),
@@ -653,55 +624,63 @@ impl AstraFlasherApp {
     }
 
     fn draw_step_image(&mut self, ui: &mut Ui, p: &Palette) {
-        card_frame(p).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("第一步 · 选择并体检 nflasha15 镜像").size(15.5).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("支持直接拖入 .bin 或 .zip 到窗口").size(11.5).color(p.text_muted));
-                });
-            });
-            ui.add_space(8.0);
+        surface_card(p).show(ui, |ui| {
+            ui.label(RichText::new("选择固件镜像").size(18.0).strong());
+            ui.label(
+                RichText::new("选择你自己编译的 nflasha15 (.bin) 或发布压缩包 (.zip)，工具将自动完成离线体检。")
+                    .size(12.5)
+                    .color(p.text_sub),
+            );
+            ui.add_space(14.0);
 
-            ui.horizontal(|ui| {
-                let edit = egui::TextEdit::singleline(&mut self.selected_image_path)
-                    .hint_text("请选择或拖入自编译 nflasha15*.bin / 发布 .zip ...")
-                    .desired_width((ui.available_width() - 220.0).max(180.0));
-                ui.add(edit);
-
-                if ui.button("📂 浏览文件...").clicked() {
-                    if let Some(file) = rfd::FileDialog::new()
-                        .add_filter("Astra 镜像 (.bin / .zip)", &["bin", "zip"])
-                        .pick_file()
-                    {
-                        self.selected_image_path = file.to_string_lossy().to_string();
-                        self.trigger_audit();
-                    }
-                }
-                if ui.add(primary_button("🔍 离线体检", p)).clicked() {
+            let drop_title = if self.selected_image_path.trim().is_empty() {
+                "点击选择镜像文件，或直接将 .bin / .zip 拖入窗口"
+            } else {
+                "点击更换镜像，或拖入新文件覆盖"
+            };
+            let drop_sub = if self.selected_image_path.trim().is_empty() {
+                "支持 300 MiB nflasha15 原始镜像与含 SHA256SUMS 的发布包"
+            } else {
+                self.selected_image_path.as_str()
+            };
+            if draw_drop_zone(ui, drop_title, drop_sub, p) {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("Astra 镜像 (.bin / .zip)", &["bin", "zip"])
+                    .pick_file()
+                {
+                    self.selected_image_path = file.to_string_lossy().to_string();
                     self.trigger_audit();
                 }
-            });
+            }
 
             if !self.local_images.is_empty() {
-                ui.add_space(8.0);
-                ui.label(RichText::new("本机已扫描到的候选镜像（点击快速选用）：").size(12.0).color(p.text_secondary));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("本机发现的镜像").size(12.0).color(p.text_muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("重新扫描").size(11.5).color(p.text_sub)).frame(false)).clicked() {
+                            self.local_images = scan_local_images(&self.work_root);
+                        }
+                    });
+                });
                 ui.add_space(4.0);
-                ScrollArea::horizontal().max_height(40.0).show(ui, |ui| {
+                ScrollArea::horizontal().max_height(34.0).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let items = self.local_images.clone();
-                        for entry in items.iter().take(10) {
-                            let label = format!(
-                                "{} ({})",
-                                entry.name,
-                                human_size(entry.size_bytes)
-                            );
-                            let selected = self.selected_image_path == entry.path.to_string_lossy();
+                        for entry in items.iter().take(8) {
+                            let active = self.selected_image_path == entry.path.to_string_lossy();
                             let btn = egui::Button::new(
-                                RichText::new(label)
-                                    .size(11.5)
-                                    .color(if selected { p.accent } else { p.text_primary }),
+                                RichText::new(&entry.name)
+                                    .size(12.0)
+                                    .color(if active { p.accent } else { p.text_sub }),
                             )
-                            .fill(if selected { p.accent_soft } else { p.bg_subtle });
+                            .fill(if active { p.accent_tint } else { p.surface_muted })
+                            .stroke(if active {
+                                Stroke::new(1.0_f32, p.accent)
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(CornerRadius::same(7));
                             if ui.add(btn).clicked() {
                                 self.selected_image_path = entry.path.to_string_lossy().to_string();
                                 self.trigger_audit();
@@ -710,169 +689,145 @@ impl AstraFlasherApp {
                     });
                 });
             }
-        });
 
-        ui.add_space(10.0);
-
-        if self.audit_loading {
-            card_frame(p).show(ui, |ui| {
+            if self.audit_loading {
+                ui.add_space(18.0);
+                subtle_divider(ui, p);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("正在流式计算 300 MiB SHA-256 与解析 ext2 内部 ELF...");
+                    ui.label(RichText::new("正在计算 300 MiB SHA-256 并校验 ext2 内部文件...").color(p.text_sub));
                 });
-            });
-            return;
-        }
+            } else if let Some(audit) = self.audit_result.clone() {
+                ui.add_space(18.0);
+                subtle_divider(ui, p);
+                ui.add_space(14.0);
 
-        if let Some(audit) = self.audit_result.clone() {
-            card_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if audit.ready_to_flash {
-                        draw_badge(ui, "✓ 体检通过 · 可进入预演/刷写", p.success, p.success_soft);
+                        status_dot(ui, p.success, "离线体检通过", p.success);
                     } else {
-                        draw_badge(ui, "✕ 体检未通过 · 已禁止写入", p.danger, p.danger_soft);
+                        status_dot(ui, p.danger, "体检未通过（已禁止刷写）", p.danger);
                     }
-                    if audit.is_factory_image {
-                        draw_badge(ui, "已知原厂镜像", p.info, p.info_soft);
-                    } else if audit.ready_to_flash {
-                        draw_badge(ui, "自定义 / Astra 移植镜像", p.accent, p.accent_soft);
-                    }
-                    if let Some(ok) = audit.sha256sums_match {
-                        if ok {
-                            draw_badge(ui, "SHA256SUMS 核验一致", p.success, p.success_soft);
-                        } else {
-                            draw_badge(ui, "SHA256SUMS 不一致", p.danger, p.danger_soft);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("复制 SHA-256").size(11.5).color(p.text_sub)).frame(false)).clicked() {
+                            ui.ctx().copy_text(audit.sha256.clone());
+                            self.toast_info = Some("已复制镜像完整 SHA-256".into());
                         }
-                    }
+                    });
                 });
 
                 ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    draw_metric_card(
+                kv_row(
+                    ui,
+                    "分区容量",
+                    &human_size(audit.size_bytes),
+                    if audit.size_ok { p.text } else { p.danger },
+                    true,
+                    p,
+                );
+                if let Some(sb) = &audit.superblock {
+                    let sb_txt = if sb.valid_ext2 {
+                        format!("有效 (0xEF53 · 剩余 {})", human_size((sb.free_blocks as u64) * (sb.block_size as u64)))
+                    } else {
+                        format!("无效 (0x{:04X})", sb.magic)
+                    };
+                    kv_row(
                         ui,
-                        "分区尺寸",
-                        &human_size(audit.size_bytes),
-                        if audit.size_ok { p.success } else { p.danger },
+                        "ext2 文件系统",
+                        &sb_txt,
+                        if sb.valid_ext2 { p.text } else { p.danger },
+                        false,
                         p,
                     );
-                    if let Some(sb) = &audit.superblock {
-                        draw_metric_card(
-                            ui,
-                            "ext2 超级块",
-                            if sb.valid_ext2 { "0xEF53 正常" } else { "无效" },
-                            if sb.valid_ext2 { p.success } else { p.danger },
-                            p,
-                        );
-                        draw_metric_card(
-                            ui,
-                            "剩余空间",
-                            &human_size((sb.free_blocks as u64) * (sb.block_size as u64)),
-                            p.text_primary,
-                            p,
-                        );
-                    }
-                    if let Some(same) = audit.appfwboot_matches_leaktracer {
-                        draw_metric_card(
-                            ui,
-                            "Boot/Tracer 一致性",
-                            if same { "一致" } else { "不同" },
-                            if same { p.success } else { p.warn },
-                            p,
-                        );
-                    }
-                });
-
-                ui.add_space(8.0);
-                subcard_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("SHA-256:").size(11.5).color(p.text_muted));
-                        ui.label(RichText::new(&audit.sha256).monospace().size(12.0));
-                        if ui.small_button("复制").clicked() {
-                            ui.ctx().copy_text(audit.sha256.clone());
-                            self.toast_info = Some("已复制镜像 SHA-256".into());
-                        }
-                    });
-                });
-
-                if !audit.errors.is_empty() {
-                    ui.add_space(8.0);
-                    banner_frame(p.danger_soft, p.danger).show(ui, |ui| {
-                        for err in &audit.errors {
-                            ui.label(RichText::new(format!("✕ {err}")).color(p.danger));
-                        }
-                    });
                 }
-                if !audit.warnings.is_empty() {
+                let short_sha = if audit.sha256.len() > 24 {
+                    format!("{} … {}", &audit.sha256[..14], &audit.sha256[audit.sha256.len() - 10..])
+                } else {
+                    audit.sha256.clone()
+                };
+                kv_row(ui, "SHA-256 摘要", &short_sha, p.text_sub, true, p);
+                if let Some(matched) = audit.sha256sums_match {
+                    kv_row(
+                        ui,
+                        "SHA256SUMS 清单",
+                        if matched { "校验一致" } else { "校验不匹配" },
+                        if matched { p.success } else { p.danger },
+                        false,
+                        p,
+                    );
+                }
+
+                for err in &audit.errors {
                     ui.add_space(6.0);
-                    banner_frame(p.warn_soft, p.warn).show(ui, |ui| {
-                        for w in &audit.warnings {
-                            ui.label(RichText::new(format!("⚠ {w}")).color(p.warn));
-                        }
-                    });
+                    soft_notice(ui, err, p.danger, p.danger_tint);
                 }
 
-                // 折叠式内部 ELF 明细抽屉
                 ui.add_space(8.0);
                 egui::CollapsingHeader::new(
-                    RichText::new("展开内部关键 ELF 审计明细（5 项）").size(12.5).color(p.text_secondary),
+                    RichText::new("查看内部 ELF 审计明细与提示").size(12.0).color(p.text_sub),
                 )
                 .show(ui, |ui| {
+                    ui.add_space(4.0);
                     for f in &audit.internal_files {
-                        ui.horizontal(|ui| {
-                            let mark = if f.exists { "✓" } else { "✕" };
-                            let col = if f.exists { p.success } else { p.danger };
-                            ui.label(RichText::new(mark).color(col).strong());
-                            ui.label(RichText::new(&f.path).monospace().size(12.0));
-                            ui.label(
-                                RichText::new(if f.exists {
-                                    human_size(f.size)
-                                } else {
-                                    "缺失".into()
-                                })
-                                .size(11.5)
-                                .color(p.text_muted),
-                            );
-                            if let Some(sha) = &f.sha256 {
-                                ui.label(
-                                    RichText::new(format!("{}…", &sha[..16.min(sha.len())]))
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(p.text_muted),
-                                );
-                            }
-                        });
+                        let val = if f.exists {
+                            format!(
+                                "{} · {}…",
+                                human_size(f.size),
+                                f.sha256.as_deref().map(|s| &s[..10.min(s.len())]).unwrap_or("-")
+                            )
+                        } else {
+                            "缺失".into()
+                        };
+                        kv_row(
+                            ui,
+                            &f.path,
+                            &val,
+                            if f.exists { p.text_sub } else { p.danger },
+                            true,
+                            p,
+                        );
+                    }
+                    for w in &audit.warnings {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("提示：{w}")).size(11.5).color(p.text_muted));
                     }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(16.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(audit.ready_to_flash, primary_button("下一步：选择通道 →", p))
+                        .add_enabled(audit.ready_to_flash, primary_btn("下一步：连接通道", p))
                         .clicked()
                     {
                         self.wizard_step = 1;
                     }
                 });
-            });
-        }
+            }
+        });
     }
 
     fn draw_step_channel(&mut self, ui: &mut Ui, p: &Palette) {
-        card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("第二步 · 选择传输通道与刷写策略").size(15.5).strong());
-            ui.add_space(10.0);
+        surface_card(p).show(ui, |ui| {
+            ui.label(RichText::new("选择连接通道与写入策略").size(18.0).strong());
+            ui.label(
+                RichText::new("日常迭代推荐 Wi-Fi 差量（自动发现相机 IP）；首次或救砖推荐有线 Fastboot。")
+                    .size(12.5)
+                    .color(p.text_sub),
+            );
+            ui.add_space(14.0);
 
             ui.columns(2, |cols| {
                 for (i, (kind, title, sub)) in [
                     (
                         TransportKind::Fastboot,
-                        "有线 Fastboot（推荐）",
-                        "18D1:4EE0 · 稳定高速 · 支持 1 MiB Sparse 与全分区回读校验",
+                        "有线 Fastboot",
+                        "USB 18D1:4EE0 · 稳定高速 · 支持全分区校验与救砖",
                     ),
                     (
                         TransportKind::Wifi,
-                        "Wi-Fi 无线 (TCP 7777)",
-                        "免拆线 · 连接相机 zve10_agent.so · 推荐搭配差量刷写",
+                        "Wi-Fi 无线",
+                        "TCP 7777 · 自动扫描相机 IP · 免插线配合差量极快",
                     ),
                 ]
                 .into_iter()
@@ -880,203 +835,219 @@ impl AstraFlasherApp {
                 {
                     let active = self.transport == kind;
                     let frame = egui::Frame::new()
-                        .fill(if active { p.accent_soft } else { p.bg_subtle })
-                        .stroke(egui::Stroke::new(
-                            if active { 1.6_f32 } else { 1.0_f32 },
-                            if active { p.accent } else { p.border },
+                        .fill(if active { p.accent_tint } else { p.surface_muted })
+                        .stroke(Stroke::new(
+                            if active { 1.4_f32 } else { 1.0_f32 },
+                            if active { p.accent } else { p.line },
                         ))
-                        .corner_radius(egui::CornerRadius::same(10))
-                        .inner_margin(egui::Margin::same(14));
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(14));
                     let resp = frame
                         .show(&mut cols[i], |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
                                 RichText::new(title)
                                     .size(14.0)
-                                    .color(if active { p.accent } else { p.text_primary })
+                                    .color(if active { p.accent } else { p.text })
                                     .strong(),
                             );
                             ui.add_space(3.0);
-                            ui.label(RichText::new(sub).size(11.5).color(p.text_secondary));
+                            ui.label(RichText::new(sub).size(11.5).color(p.text_sub));
                         })
                         .response
                         .interact(egui::Sense::click());
                     if resp.clicked() {
                         self.transport = kind;
+                        if kind == TransportKind::Wifi
+                            && self.app_mode == AppMode::Hardware
+                            && self.wifi_auto_scan
+                        {
+                            self.wifi_last_scan = None;
+                        }
                     }
                 }
             });
 
             if self.transport == TransportKind::Wifi {
-                ui.add_space(10.0);
-                subcard_frame(p).show(ui, |ui| {
-                    ui.label(RichText::new("Wi-Fi 相机地址").size(12.5).strong());
-                    ui.horizontal(|ui| {
-                        ui.label("IP:");
-                        ui.add(egui::TextEdit::singleline(&mut self.wifi_ip).desired_width(160.0));
-                        ui.label("端口:");
-                        ui.add(egui::DragValue::new(&mut self.wifi_port).range(1..=65535));
+                ui.add_space(16.0);
+                subtle_divider(ui, p);
+                ui.add_space(12.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("相机 IP 自动发现").size(13.5).strong());
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut self.wifi_auto_scan, "自动扫描局域网");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let hw = self.app_mode == AppMode::Hardware;
                         if ui
-                            .add_enabled(
-                                self.app_mode == AppMode::Hardware && !self.wifi_scanning,
-                                egui::Button::new("📡 扫描局域网 7777"),
-                            )
+                            .add_enabled(hw && !self.wifi_scanning, ghost_btn("立即扫描", p))
                             .clicked()
                         {
                             self.trigger_wifi_scan();
                         }
                         if self.wifi_scanning {
                             ui.spinner();
+                            ui.label(RichText::new("正在扫描多网卡与 ARP 邻居...").size(11.5).color(p.text_muted));
                         }
                     });
-                    if !self.wifi_candidates.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            for c in self.wifi_candidates.clone() {
-                                if ui
-                                    .small_button(format!("{}:{} ({:.1}ms)", c.ip, c.port, c.latency_ms))
-                                    .clicked()
-                                {
-                                    self.wifi_ip = c.ip;
-                                    self.wifi_port = c.port;
-                                }
+                });
+
+                ui.add_space(6.0);
+                if self.app_mode == AppMode::Offline {
+                    soft_notice(
+                        ui,
+                        "当前处于离线安全模式，切换右上角至「硬件」后将自动扫描局域网并填入相机 IP。",
+                        p.text_sub,
+                        p.surface_muted,
+                    );
+                } else if !self.wifi_candidates.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for c in self.wifi_candidates.clone() {
+                            let selected = self.wifi_ip == c.ip && self.wifi_port == c.port;
+                            let lbl = format!("{}:{} · {:.1}ms ({})", c.ip, c.port, c.latency_ms, c.source);
+                            let btn = egui::Button::new(
+                                RichText::new(lbl)
+                                    .size(12.0)
+                                    .color(if selected { p.success } else { p.text }),
+                            )
+                            .fill(if selected { p.success_tint } else { p.surface_muted })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected { p.success } else { p.line },
+                            ))
+                            .corner_radius(CornerRadius::same(7));
+                            if ui.add(btn).clicked() {
+                                self.wifi_ip = c.ip;
+                                self.wifi_port = c.port;
+                                self.wifi_ip_edited_by_user = true;
                             }
-                        });
+                        }
+                    });
+                } else if !self.wifi_scanning && self.wifi_last_scan.is_some() {
+                    ui.label(
+                        RichText::new("暂未在局域网发现运行 TCP 7777 的相机，开启自动扫描后会每 6 秒静默重试，也可直接手填 IP。")
+                            .size(12.0)
+                            .color(p.text_muted),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("目标地址").size(12.5).color(p.text_sub));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.wifi_ip)
+                            .hint_text("192.168.122.1")
+                            .desired_width(170.0),
+                    );
+                    if resp.changed() {
+                        self.wifi_ip_edited_by_user = true;
                     }
+                    ui.label(RichText::new("端口").size(12.5).color(p.text_sub));
+                    ui.add(egui::DragValue::new(&mut self.wifi_port).range(1..=65535));
                 });
             }
 
+            ui.add_space(16.0);
+            subtle_divider(ui, p);
             ui.add_space(12.0);
+
             ui.horizontal(|ui| {
-                ui.label(RichText::new("写入方式：").strong());
+                ui.label(RichText::new("写入方式").size(13.0).strong());
+                ui.add_space(8.0);
                 ui.selectable_value(&mut self.flash_mode, FlashMode::Full, "全量写入 (300 MiB)");
-                ui.selectable_value(
-                    &mut self.flash_mode,
-                    FlashMode::Diff,
-                    "差量写入（仅写改动区块，极速）",
-                );
+                ui.selectable_value(&mut self.flash_mode, FlashMode::Diff, "差量写入（仅写变更块）");
             });
 
             if self.flash_mode == FlashMode::Diff {
-                ui.add_space(6.0);
-                subcard_frame(p).show(ui, |ui| {
-                    ui.label(
-                        RichText::new("差量基准镜像（须与相机当前分区内容一致，写入前会回读验证跳过区间）")
-                            .size(12.0)
-                            .color(p.text_secondary),
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.base_image_path)
+                            .hint_text("选择与相机当前分区一致的基准 .bin / .zip ...")
+                            .desired_width((ui.available_width() - 185.0).max(160.0)),
                     );
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.base_image_path)
-                                .hint_text("选择旧版本 .bin / .zip 作为差量基准...")
-                                .desired_width((ui.available_width() - 210.0).max(160.0)),
-                        );
-                        if ui.button("📂 选择基准...").clicked() {
-                            if let Some(file) = rfd::FileDialog::new()
-                                .add_filter("基准镜像 (.bin / .zip)", &["bin", "zip"])
-                                .pick_file()
-                            {
-                                self.base_image_path = file.to_string_lossy().to_string();
-                                self.trigger_diff();
-                            }
-                        }
-                        if ui.button("⚖ 计算差量").clicked() {
+                    if ui.add(ghost_btn("选择基准", p)).clicked() {
+                        if let Some(f) = rfd::FileDialog::new()
+                            .add_filter("基准镜像 (.bin / .zip)", &["bin", "zip"])
+                            .pick_file()
+                        {
+                            self.base_image_path = f.to_string_lossy().to_string();
                             self.trigger_diff();
                         }
-                    });
-                    if self.diff_loading {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("正在逐块比对 300 MiB 镜像差异...");
-                        });
                     }
-                    if let Some(err) = &self.diff_error {
-                        ui.label(RichText::new(format!("✕ {err}")).color(p.danger));
-                    }
-                    if let Some(diff) = &self.diff_result {
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            draw_metric_card(
-                                ui,
-                                "变更块数",
-                                &format!("{} / {}", diff.changed_chunks, diff.total_chunks),
-                                p.accent,
-                                p,
-                            );
-                            draw_metric_card(
-                                ui,
-                                "实际写入量",
-                                &human_size(diff.changed_bytes),
-                                p.info,
-                                p,
-                            );
-                            draw_metric_card(
-                                ui,
-                                "Fastboot 预估",
-                                &format_duration(diff.est_fastboot_sec),
-                                p.text_primary,
-                                p,
-                            );
-                            draw_metric_card(
-                                ui,
-                                "Wi-Fi 预估",
-                                &format_duration(diff.est_wifi_sec),
-                                p.text_primary,
-                                p,
-                            );
-                        });
+                    if ui.add(ghost_btn("计算差量", p)).clicked() {
+                        self.trigger_diff();
                     }
                 });
+                if self.diff_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("正在计算 300 MiB 区块差异...").color(p.text_sub));
+                    });
+                }
+                if let Some(err) = &self.diff_error {
+                    ui.add_space(4.0);
+                    soft_notice(ui, err, p.danger, p.danger_tint);
+                }
+                if let Some(diff) = &self.diff_result {
+                    ui.add_space(8.0);
+                    kv_row(
+                        ui,
+                        "变更区块",
+                        &format!("{} / {} 块（{}）", diff.changed_chunks, diff.total_chunks, human_size(diff.changed_bytes)),
+                        p.accent,
+                        true,
+                        p,
+                    );
+                    kv_row(
+                        ui,
+                        "参考传输耗时",
+                        &format!(
+                            "Fastboot {} · Wi-Fi {}",
+                            format_duration(diff.est_fastboot_sec),
+                            format_duration(diff.est_wifi_sec)
+                        ),
+                        p.text_sub,
+                        false,
+                        p,
+                    );
+                }
             }
 
-            // 可折叠的专业参数抽屉（默认收起，保持主界面清爽）
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             egui::CollapsingHeader::new(
-                RichText::new("⚙ 高级与专业参数（默认已采用安全推荐值）")
-                    .size(12.5)
-                    .color(p.text_secondary),
+                RichText::new("高级参数（默认已采用安全推荐配置）").size(12.0).color(p.text_sub),
             )
-            .default_open(self.show_advanced)
             .show(ui, |ui| {
-                self.show_advanced = true;
-                subcard_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("分块大小 (KiB):");
-                        for kb in [64u32, 128, 256, 512, 1024] {
-                            ui.selectable_value(&mut self.chunk_kb, kb, format!("{kb} KiB"));
-                        }
-                    });
-                    ui.checkbox(
-                        &mut self.verify_after_write,
-                        "写后自动回读校验（强烈建议保持开启；Fastboot 全分区 SHA-256 / Wi-Fi 逐块回读）",
-                    );
-                    ui.checkbox(
-                        &mut self.reset_progress,
-                        "忽略历史断点，从头重新规划写入（预演不改动断点文件）",
-                    );
-                    if self.transport == TransportKind::Wifi {
-                        ui.checkbox(
-                            &mut self.wifi_auto_reset_fuse,
-                            "Wi-Fi 刷写前自动清零 /setting/astra/fail_v2 熔断计数",
-                        );
-                        ui.horizontal(|ui| {
-                            ui.label("自定义扫描网段（可选）:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.wifi_custom_subnet)
-                                    .hint_text("例如 192.168.122.0/24")
-                                    .desired_width(180.0),
-                            );
-                        });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("分块大小").size(12.0).color(p.text_sub));
+                    for kb in [64u32, 128, 256, 512, 1024] {
+                        ui.selectable_value(&mut self.chunk_kb, kb, format!("{kb} KiB"));
                     }
                 });
+                ui.checkbox(&mut self.verify_after_write, "写后自动回读校验（强烈推荐保持开启）");
+                ui.checkbox(&mut self.reset_progress, "忽略历史断点，重新规划写入");
+                if self.transport == TransportKind::Wifi {
+                    ui.checkbox(&mut self.wifi_auto_reset_fuse, "Wi-Fi 写前自动清零 fail_v2 熔断计数");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("指定扫描网段（可选）").size(12.0).color(p.text_sub));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.wifi_custom_subnet)
+                                .hint_text("留空则自动扫全网卡+ARP，例如 192.168.100.0/24")
+                                .desired_width(280.0),
+                        );
+                    });
+                }
             });
 
-            ui.add_space(12.0);
+            ui.add_space(18.0);
             ui.horizontal(|ui| {
-                if ui.button("← 上一步").clicked() {
+                if ui.add(ghost_btn("上一步", p)).clicked() {
                     self.wizard_step = 0;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(primary_button("下一步：预演核对 →", p)).clicked() {
+                    if ui.add(primary_btn("下一步：预演核对", p)).clicked() {
                         self.wizard_step = 2;
                     }
                 });
@@ -1088,35 +1059,65 @@ impl AstraFlasherApp {
         let running = self.runner.is_running();
         let snap = self.runner.snapshot();
 
-        card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("第三步 · 离线预演与相机状态核对").size(15.5).strong());
-            ui.add_space(8.0);
+        surface_card(p).show(ui, |ui| {
+            ui.label(RichText::new("预演与设备核对").size(18.0).strong());
+            ui.label(
+                RichText::new("正式写入前可先零写入预演确认分片与耗时；硬件模式下可顺带探测相机遥测。")
+                    .size(12.5)
+                    .color(p.text_sub),
+            );
+            ui.add_space(14.0);
+
+            if let Some(a) = &self.audit_result {
+                kv_row(
+                    ui,
+                    "目标镜像",
+                    a.path.file_name().and_then(|n| n.to_str()).unwrap_or("-"),
+                    p.text,
+                    false,
+                    p,
+                );
+                let short = if a.sha256.len() > 20 {
+                    format!("{}…{}", &a.sha256[..12], &a.sha256[a.sha256.len() - 8..])
+                } else {
+                    a.sha256.clone()
+                };
+                kv_row(ui, "镜像 SHA-256", &short, p.text_sub, true, p);
+            }
+            let ch_desc = match self.transport {
+                TransportKind::Fastboot => "有线 Fastboot (18D1:4EE0)".into(),
+                TransportKind::Wifi => format!("Wi-Fi ({}:{})", self.wifi_ip, self.wifi_port),
+                TransportKind::UsbJiritsu => "USB 开机模式".into(),
+            };
+            kv_row(ui, "传输通道", &ch_desc, p.text, false, p);
+            kv_row(
+                ui,
+                "写后校验",
+                if self.verify_after_write { "开启（推荐）" } else { "已手动关闭" },
+                if self.verify_after_write { p.success } else { p.warn },
+                false,
+                p,
+            );
 
             if !self.backup_overview.complete_factory_ready {
-                banner_frame(p.warn_soft, p.warn).show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "⚠ 默认备份目录未确认完整原厂备份（nflasha15: {}；nflasha5: {}）。真机刷写前请务必确认你持有完整原厂备份。",
-                            self.backup_overview.nflasha15.detail,
-                            self.backup_overview.nflasha5.detail
-                        ))
-                        .color(p.warn),
-                    );
-                });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+                soft_notice(
+                    ui,
+                    "默认备份目录尚未核验到完整原厂 nflasha15 + nflasha5，请确保你已在其他位置妥善保存原厂备份。",
+                    p.warn,
+                    p.warn_tint,
+                );
             }
 
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!running, primary_button("🧪 执行离线预演（零写入）", p))
-                    .clicked()
-                {
+                if ui.add_enabled(!running, primary_btn("运行零写入预演", p)).clicked() {
                     self.start_flash_job(true);
                 }
                 if ui
                     .add_enabled(
                         self.app_mode == AppMode::Hardware && !self.probe_loading && !running,
-                        egui::Button::new("🔍 探测相机遥测"),
+                        ghost_btn("探测相机状态", p),
                     )
                     .clicked()
                 {
@@ -1128,46 +1129,45 @@ impl AstraFlasherApp {
             });
 
             if snap.dry_run && !snap.summary_lines.is_empty() {
-                ui.add_space(10.0);
-                subcard_frame(p).show(ui, |ui| {
-                    ui.label(RichText::new("离线预演报告（零硬件写入）").color(p.success).strong());
-                    for line in &snap.summary_lines {
-                        ui.label(RichText::new(line).monospace().size(12.0));
-                    }
-                    if !snap.block_states.is_empty() {
-                        ui.add_space(6.0);
-                        draw_block_heatmap(ui, &snap.block_states, p);
-                    }
-                });
+                ui.add_space(16.0);
+                subtle_divider(ui, p);
+                ui.add_space(12.0);
+                status_dot(ui, p.success, "离线预演结果（零写入）", p.success);
+                ui.add_space(6.0);
+                for line in &snap.summary_lines {
+                    ui.label(RichText::new(line).size(12.0).color(p.text_sub).monospace());
+                }
+                if !snap.block_states.is_empty() {
+                    ui.add_space(8.0);
+                    draw_slim_heatmap(ui, &snap.block_states, p);
+                }
             }
 
             if let Some(probe) = &self.probe_result {
-                ui.add_space(10.0);
-                subcard_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("相机实时遥测").strong());
-                        if probe.connected {
-                            draw_badge(ui, &format!("已连接 · {}", probe.identity), p.success, p.success_soft);
-                        } else {
-                            draw_badge(ui, "未连接", p.danger, p.danger_soft);
-                        }
-                    });
-                    if let Some(err) = &probe.error {
-                        ui.label(RichText::new(format!("✕ {err}")).color(p.danger));
-                    }
-                    for note in &probe.notes {
-                        ui.label(RichText::new(format!("• {note}")).size(12.0).color(p.text_secondary));
-                    }
-                });
+                ui.add_space(14.0);
+                subtle_divider(ui, p);
+                ui.add_space(12.0);
+                if probe.connected {
+                    status_dot(ui, p.success, &format!("相机在线 · {}", probe.identity), p.success);
+                } else {
+                    status_dot(ui, p.danger, "未连接到相机", p.danger);
+                }
+                if let Some(err) = &probe.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).size(12.0).color(p.danger));
+                }
+                for note in &probe.notes {
+                    ui.label(RichText::new(format!("· {note}")).size(12.0).color(p.text_sub));
+                }
             }
 
-            ui.add_space(12.0);
+            ui.add_space(18.0);
             ui.horizontal(|ui| {
-                if ui.button("← 上一步").clicked() {
+                if ui.add(ghost_btn("上一步", p)).clicked() {
                     self.wizard_step = 1;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(primary_button("下一步：执行刷写 →", p)).clicked() {
+                    if ui.add(primary_btn("下一步：执行刷写", p)).clicked() {
                         self.wizard_step = 3;
                     }
                 });
@@ -1178,116 +1178,115 @@ impl AstraFlasherApp {
     fn draw_step_execute(&mut self, ui: &mut Ui, p: &Palette) {
         let snap = self.runner.snapshot();
         let running = snap.state == JobState::Running;
-        let can_real_flash = self.app_mode == AppMode::Hardware
+        let can_real = self.app_mode == AppMode::Hardware
             && !running
             && self.audit_result.as_ref().is_some_and(|a| a.ready_to_flash);
 
-        card_frame(p).show(ui, |ui| {
+        surface_card(p).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("第四步 · 执行刷写与实时回读监控").size(15.5).strong());
+                ui.label(RichText::new("执行刷写").size(18.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (txt, fg, bg) = match snap.state {
-                        JobState::Idle => ("空闲就绪", p.text_muted, p.bg_subtle),
-                        JobState::Running => ("执行中", p.accent, p.accent_soft),
-                        JobState::Succeeded => ("已完成", p.success, p.success_soft),
-                        JobState::Failed => ("失败", p.danger, p.danger_soft),
-                        JobState::Cancelled => ("已中止", p.warn, p.warn_soft),
+                    let (col, txt) = match snap.state {
+                        JobState::Idle => (p.text_muted, "就绪"),
+                        JobState::Running => (p.accent, "执行中"),
+                        JobState::Succeeded => (p.success, "已完成"),
+                        JobState::Failed => (p.danger, "失败"),
+                        JobState::Cancelled => (p.warn, "已中止"),
                     };
-                    draw_badge(ui, txt, fg, bg);
+                    status_dot(ui, col, txt, col);
                 });
             });
 
             if self.app_mode == AppMode::Offline {
-                ui.add_space(8.0);
-                banner_frame(p.info_soft, p.info).show(ui, |ui| {
-                    ui.label(
-                        RichText::new("当前处于离线安全模式，仅可运行「离线预演」。如需真实写入相机，请在顶部切换至「硬件连接模式」。")
-                            .color(p.info),
-                    );
-                });
+                ui.add_space(10.0);
+                soft_notice(
+                    ui,
+                    "当前处于离线安全模式，仅支持零写入预演。如需真实写入，请先切换右上角为「硬件」。",
+                    p.text_sub,
+                    p.surface_muted,
+                );
             }
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!running, egui::Button::new("🧪 离线预演（零写入）"))
-                    .clicked()
-                {
-                    self.start_flash_job(true);
-                }
-                if ui
-                    .add_enabled(can_real_flash, primary_button("🚀 开始正式刷入 nflasha15", p))
-                    .clicked()
-                {
-                    self.ack = SafetyAck::default();
-                    self.modal = Some(PendingModal::ConfirmFlash);
-                }
-                if running && ui.add(danger_button("⏹ 请求中止", p)).clicked() {
-                    if snap.dry_run {
-                        self.runner.request_cancel();
-                    } else {
-                        self.modal = Some(PendingModal::ConfirmCancelWrite);
-                    }
-                }
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(format!("{:.1}%", snap.progress_pct))
+                        .size(36.0)
+                        .monospace()
+                        .strong()
+                        .color(if snap.state == JobState::Succeeded {
+                            p.success
+                        } else {
+                            p.text
+                        }),
+                );
+                ui.label(RichText::new(&snap.message).size(13.0).color(p.text_sub));
             });
 
             ui.add_space(12.0);
             let frac = (snap.progress_pct / 100.0).clamp(0.0, 1.0);
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .text(format!("{:.1}% · {}", snap.progress_pct, snap.message))
-                    .desired_height(22.0),
-            );
+            ui.add(egui::ProgressBar::new(frac).desired_height(8.0));
+
+            if !snap.block_states.is_empty() {
+                ui.add_space(8.0);
+                draw_slim_heatmap(ui, &snap.block_states, p);
+            }
 
             ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                draw_metric_card(ui, "当前阶段", &snap.phase, p.text_primary, p);
-                draw_metric_card(
-                    ui,
-                    "吞吐速度",
-                    &format!("{:.2} MB/s", snap.speed_mbps),
-                    p.accent,
-                    p,
-                );
-                draw_metric_card(
-                    ui,
-                    "预计剩余",
-                    &format_duration(snap.eta_sec),
-                    p.info,
-                    p,
-                );
-                draw_metric_card(
-                    ui,
-                    "已用时长",
-                    &format_duration(snap.elapsed_sec),
-                    p.text_secondary,
-                    p,
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "速度 {:.2} MB/s  ·  已用 {}  ·  剩余 {}",
+                        snap.speed_mbps,
+                        format_duration(snap.elapsed_sec),
+                        format_duration(snap.eta_sec)
+                    ))
+                    .size(12.0)
+                    .color(p.text_muted)
+                    .monospace(),
                 );
             });
 
-            if !snap.block_states.is_empty() {
-                ui.add_space(10.0);
-                ui.label(RichText::new("nflasha15 分区区块写入/校验热力图").size(12.0).color(p.text_secondary));
-                ui.add_space(4.0);
-                draw_block_heatmap(ui, &snap.block_states, p);
-            }
-
             if let Some(err) = &snap.error {
-                ui.add_space(10.0);
-                banner_frame(p.danger_soft, p.danger).show(ui, |ui| {
-                    ui.label(RichText::new(format!("✕ {err}")).color(p.danger));
-                });
+                ui.add_space(12.0);
+                soft_notice(ui, err, p.danger, p.danger_tint);
             }
 
             if !snap.summary_lines.is_empty() {
+                ui.add_space(12.0);
+                subtle_divider(ui, p);
                 ui.add_space(10.0);
-                subcard_frame(p).show(ui, |ui| {
-                    ui.label(RichText::new("任务结果摘要").strong().color(p.success));
-                    for line in &snap.summary_lines {
-                        ui.label(RichText::new(line).monospace().size(12.0));
+                for line in &snap.summary_lines {
+                    ui.label(RichText::new(line).size(12.0).color(p.text_sub).monospace());
+                }
+            }
+
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!running, ghost_btn("上一步", p)).clicked() {
+                    self.wizard_step = 2;
+                }
+                if ui.add_enabled(!running, ghost_btn("零写入预演", p)).clicked() {
+                    self.start_flash_job(true);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if running {
+                        if ui.add(danger_btn("请求中止", p)).clicked() {
+                            if snap.dry_run {
+                                self.runner.request_cancel();
+                            } else {
+                                self.modal = Some(PendingModal::ConfirmCancelWrite);
+                            }
+                        }
+                    } else if ui
+                        .add_enabled(can_real, primary_btn("开始正式刷入 nflasha15", p))
+                        .clicked()
+                    {
+                        self.ack = SafetyAck::default();
+                        self.modal = Some(PendingModal::ConfirmFlash);
                     }
                 });
-            }
+            });
         });
     }
 
@@ -1296,29 +1295,27 @@ impl AstraFlasherApp {
         let running = self.runner.is_running();
 
         if !hw {
-            banner_frame(p.info_soft, p.info).show(ui, |ui| {
-                ui.label(
-                    RichText::new("当前处于离线安全模式。如需备份、Pico 注入、清熔断或救砖恢复，请先在顶部切换至「硬件连接模式」。")
-                        .color(p.info),
-                );
-            });
-            ui.add_space(10.0);
+            soft_notice(
+                ui,
+                "当前处于离线安全模式。切换右上角至「硬件」即可执行分区备份、Pico 注入、清熔断与救砖恢复。",
+                p.text_sub,
+                p.surface_muted,
+            );
+            ui.add_space(12.0);
         }
 
-        // 1. 分区备份
-        card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("1. 原厂分区安全备份（自动 snapshot 防覆盖）").size(14.5).strong());
-            ui.add_space(6.0);
-            ui.checkbox(
-                &mut self.backup_include_wbi,
-                "同时备份 nflasha5 (60 MiB WBI1 暖启动引导分区，强烈推荐)",
+        surface_card(p).show(ui, |ui| {
+            ui.label(RichText::new("原厂分区备份").size(16.0).strong());
+            ui.label(
+                RichText::new("自动防覆盖：若默认目录已有备份，将另存至 snapshot-* 子目录。")
+                    .size(12.0)
+                    .color(p.text_sub),
             );
-            ui.add_space(6.0);
+            ui.add_space(10.0);
+            ui.checkbox(&mut self.backup_include_wbi, "同时备份 nflasha5 (60 MiB WBI1 引导分区)");
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(hw && !running, primary_button("💾 Fastboot 备份分区", p))
-                    .clicked()
-                {
+                if ui.add_enabled(hw && !running, primary_btn("Fastboot 备份", p)).clicked() {
                     let root = self.work_root.clone();
                     let inc = self.backup_include_wbi;
                     let _ = self.runner.start("backup", "fastboot", false, move |sink| {
@@ -1326,10 +1323,7 @@ impl AstraFlasherApp {
                             .backup_partitions(&root.join("firmware").join("backup"), inc, &sink)
                     });
                 }
-                if ui
-                    .add_enabled(hw && !running, egui::Button::new("💾 Wi-Fi 备份分区"))
-                    .clicked()
-                {
+                if ui.add_enabled(hw && !running, ghost_btn("Wi-Fi 备份", p)).clicked() {
                     let root = self.work_root.clone();
                     let ip = self.wifi_ip.clone();
                     let port = self.wifi_port;
@@ -1344,10 +1338,7 @@ impl AstraFlasherApp {
                         )
                     });
                 }
-                if ui
-                    .add_enabled(hw && !running, egui::Button::new("💾 USB Jiritsu 备份分区"))
-                    .clicked()
-                {
+                if ui.add_enabled(hw && !running, ghost_btn("USB 开机模式备份", p)).clicked() {
                     let root = self.work_root.clone();
                     let inc = self.backup_include_wbi;
                     let _ = self.runner.start("backup", "usb_jiritsu", false, move |sink| {
@@ -1356,39 +1347,35 @@ impl AstraFlasherApp {
                     });
                 }
             });
-        });
 
-        ui.add_space(10.0);
+            ui.add_space(18.0);
+            subtle_divider(ui, p);
+            ui.add_space(14.0);
 
-        // 2. Pico 注入 & USB/Wi-Fi 维护工具
-        card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("2. Pico 串口注入与维护工具").size(14.5).strong());
-            ui.add_space(6.0);
+            ui.label(RichText::new("Pico 串口注入与相机维护").size(16.0).strong());
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label("Pico 串口:");
-                egui::ComboBox::from_id_salt("pico_port_combo")
+                ui.label(RichText::new("串口").size(12.5).color(p.text_sub));
+                egui::ComboBox::from_id_salt("pico_port_minimal")
                     .selected_text(if self.selected_pico_port.is_empty() {
-                        "未选择串口".to_string()
+                        "未检测到串口".to_string()
                     } else {
                         self.selected_pico_port.clone()
                     })
                     .show_ui(ui, |ui| {
                         for sp in &self.serial_ports {
                             let lbl = if sp.is_pico_candidate {
-                                format!("★ {} ({})", sp.port, sp.description)
+                                format!("{} · Pico ({})", sp.port, sp.description)
                             } else {
                                 format!("{} ({})", sp.port, sp.description)
                             };
                             ui.selectable_value(&mut self.selected_pico_port, sp.port.clone(), lbl);
                         }
                     });
-                ui.label("窗口(秒):");
+                ui.label(RichText::new("秒").size(12.5).color(p.text_sub));
                 ui.add(egui::DragValue::new(&mut self.pico_duration).range(5..=120));
-                ui.checkbox(&mut self.pico_no_reset, "跳过 GP27 复位");
-                if ui
-                    .add_enabled(hw && !running, primary_button("⚡ 启动 Pico 注入", p))
-                    .clicked()
-                {
+                ui.checkbox(&mut self.pico_no_reset, "跳过复位");
+                if ui.add_enabled(hw && !running, primary_btn("启动注入", p)).clicked() {
                     let port = self.selected_pico_port.clone();
                     let dur = self.pico_duration;
                     let nr = self.pico_no_reset;
@@ -1400,12 +1387,9 @@ impl AstraFlasherApp {
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(hw && !running, egui::Button::new("🧹 Wi-Fi 清熔断 (fail_v2=0)"))
-                    .clicked()
-                {
+                if ui.add_enabled(hw && !running, ghost_btn("Wi-Fi 清熔断", p)).clicked() {
                     let root = self.work_root.clone();
                     let ip = self.wifi_ip.clone();
                     let port = self.wifi_port;
@@ -1413,19 +1397,13 @@ impl AstraFlasherApp {
                         WifiFlashTransport::new(root).reset_astra_fuse(&ip, port, &sink)
                     });
                 }
-                if ui
-                    .add_enabled(hw && !running, egui::Button::new("🧹 USB Jiritsu 清熔断"))
-                    .clicked()
-                {
+                if ui.add_enabled(hw && !running, ghost_btn("USB 清熔断", p)).clicked() {
                     let root = self.work_root.clone();
                     let _ = self.runner.start("reset_fuse", "usb_jiritsu", false, move |sink| {
                         UsbJiritsuTransport::new(root).reset_astra_fuse(&sink)
                     });
                 }
-                if ui
-                    .add_enabled(hw && !running, egui::Button::new("🔄 Wi-Fi 重启相机"))
-                    .clicked()
-                {
+                if ui.add_enabled(hw && !running, ghost_btn("Wi-Fi 重启相机", p)).clicked() {
                     let root = self.work_root.clone();
                     let ip = self.wifi_ip.clone();
                     let port = self.wifi_port;
@@ -1433,18 +1411,7 @@ impl AstraFlasherApp {
                         WifiFlashTransport::new(root).reboot_camera(&ip, port, &sink)
                     });
                 }
-            });
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut self.deploy_enable_preload,
-                    "部署 Wi-Fi Agent 时同步写入 /etc/ld.so.preload 开机自启（保留 libefence.so）",
-                );
-                if ui
-                    .add_enabled(hw && !running, egui::Button::new("📶 USB 推送 zve10_agent.so"))
-                    .clicked()
-                {
+                if ui.add_enabled(hw && !running, ghost_btn("USB 推送 Wi-Fi Agent", p)).clicked() {
                     if self.deploy_enable_preload {
                         self.ack = SafetyAck::default();
                         self.modal = Some(PendingModal::ConfirmDeployPreload);
@@ -1456,50 +1423,47 @@ impl AstraFlasherApp {
                     }
                 }
             });
-        });
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.deploy_enable_preload,
+                "推送 Wi-Fi Agent 时同步写入 /etc/ld.so.preload 开机自启（保留 libefence.so）",
+            );
 
-        ui.add_space(10.0);
+            ui.add_space(18.0);
+            subtle_divider(ui, p);
+            ui.add_space(14.0);
 
-        // 3. 原厂恢复 & WBI1 独立修复
-        card_frame(p).show(ui, |ui| {
-            ui.label(RichText::new("3. 救砖恢复（原厂 /usr 与 WBI1 严格分离）").size(14.5).strong());
-            ui.add_space(6.0);
+            ui.label(RichText::new("救砖与原厂恢复").size(16.0).strong());
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label("原厂 nflasha15:");
+                ui.label(RichText::new("原厂 /usr").size(12.5).color(p.text_sub));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.factory_a15_path)
-                        .desired_width((ui.available_width() - 260.0).max(160.0)),
+                        .desired_width((ui.available_width() - 210.0).max(150.0)),
                 );
-                if ui.button("📂 浏览").clicked() {
+                if ui.add(ghost_btn("浏览", p)).clicked() {
                     if let Some(f) = rfd::FileDialog::new().add_filter("BIN", &["bin"]).pick_file() {
                         self.factory_a15_path = f.to_string_lossy().to_string();
                     }
                 }
-                if ui
-                    .add_enabled(hw && !running, primary_button("🚑 恢复原厂 /usr", p))
-                    .clicked()
-                {
+                if ui.add_enabled(hw && !running, primary_btn("恢复原厂 /usr", p)).clicked() {
                     self.ack = SafetyAck::default();
                     self.modal = Some(PendingModal::ConfirmRestoreFactory);
                 }
             });
-
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label("原厂 nflasha5:");
+                ui.label(RichText::new("原厂 WBI1").size(12.5).color(p.text_sub));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.factory_a5_path)
-                        .desired_width((ui.available_width() - 260.0).max(160.0)),
+                        .desired_width((ui.available_width() - 210.0).max(150.0)),
                 );
-                if ui.button("📂 浏览").clicked() {
+                if ui.add(ghost_btn("浏览", p)).clicked() {
                     if let Some(f) = rfd::FileDialog::new().add_filter("BIN", &["bin"]).pick_file() {
                         self.factory_a5_path = f.to_string_lossy().to_string();
                     }
                 }
-                if ui
-                    .add_enabled(hw && !running, danger_button("⚠ 独立修复 WBI1 (512B)", p))
-                    .clicked()
-                {
+                if ui.add_enabled(hw && !running, danger_btn("独立修复 WBI1", p)).clicked() {
                     self.ack = SafetyAck::default();
                     self.modal = Some(PendingModal::ConfirmRestoreWbi);
                 }
@@ -1512,18 +1476,15 @@ impl AstraFlasherApp {
         let running = self.runner.is_running();
         let snap = self.runner.snapshot();
 
-        card_frame(p).show(ui, |ui| {
+        surface_card(p).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("诊断与实时控制台日志").size(15.5).strong());
+                ui.label(RichText::new("运行日志与相机日志提取").size(16.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("📋 复制全部日志").clicked() {
+                    if ui.add(ghost_btn("复制日志", p)).clicked() {
                         ui.ctx().copy_text(snap.logs.join("\n"));
-                        self.toast_info = Some("已复制全部日志到剪贴板".into());
+                        self.toast_info = Some("已复制日志到剪贴板".into());
                     }
-                    if ui
-                        .add_enabled(hw && !running, egui::Button::new("📥 Wi-Fi 拉取开机日志"))
-                        .clicked()
-                    {
+                    if ui.add_enabled(hw && !running, ghost_btn("Wi-Fi 拉取日志", p)).clicked() {
                         let root = self.work_root.clone();
                         let ip = self.wifi_ip.clone();
                         let port = self.wifi_port;
@@ -1532,10 +1493,7 @@ impl AstraFlasherApp {
                             WifiFlashTransport::new(root).pull_boot_logs(&ip, port, &out, &sink)
                         });
                     }
-                    if ui
-                        .add_enabled(hw && !running, egui::Button::new("📥 Fastboot 提取 FAT 日志"))
-                        .clicked()
-                    {
+                    if ui.add_enabled(hw && !running, ghost_btn("Fastboot 提取 FAT 日志", p)).clicked() {
                         let root = self.work_root.clone();
                         let out = root.join("build_out").join("flasher_logs");
                         let _ = self.runner.start("extract_logs", "fastboot", false, move |sink| {
@@ -1545,23 +1503,22 @@ impl AstraFlasherApp {
                 });
             });
 
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             egui::Frame::new()
-                .fill(p.bg_input)
-                .stroke(egui::Stroke::new(1.0_f32, p.border))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
+                .fill(p.surface_muted)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(12))
                 .show(ui, |ui| {
                     ScrollArea::vertical()
                         .auto_shrink([false; 2])
                         .stick_to_bottom(true)
-                        .max_height(430.0)
+                        .max_height(420.0)
                         .show(ui, |ui| {
                             if snap.logs.is_empty() {
-                                ui.label(RichText::new("暂无运行日志。执行体检、预演或硬件任务后将实时输出。").color(p.text_muted));
+                                ui.label(RichText::new("暂无输出。运行预演或硬件操作后将实时显示。").color(p.text_muted));
                             } else {
                                 for line in &snap.logs {
-                                    ui.label(RichText::new(line).monospace().size(12.0));
+                                    ui.label(RichText::new(line).monospace().size(12.0).color(p.text_sub));
                                 }
                             }
                         });
@@ -1576,10 +1533,10 @@ impl AstraFlasherApp {
 
         let title = match modal {
             PendingModal::EnableHardware => "切换至硬件连接模式",
-            PendingModal::ConfirmFlash => "正式刷写二次安全确认",
-            PendingModal::ConfirmRestoreFactory => "原厂 /usr 恢复二次确认",
-            PendingModal::ConfirmRestoreWbi => "高风险 WBI1 引导头写入双重确认",
-            PendingModal::ConfirmCancelWrite => "确认中止正在进行的硬件写入？",
+            PendingModal::ConfirmFlash => "正式刷写二次确认",
+            PendingModal::ConfirmRestoreFactory => "原厂 /usr 恢复确认",
+            PendingModal::ConfirmRestoreWbi => "高风险 WBI1 修复双重确认",
+            PendingModal::ConfirmCancelWrite => "确认中止当前写入？",
             PendingModal::ConfirmDeployPreload => "确认写入 /etc/ld.so.preload？",
         };
 
@@ -1587,141 +1544,175 @@ impl AstraFlasherApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .min_width(470.0)
+            .min_width(440.0)
             .show(ctx, |ui| {
                 match modal {
                     PendingModal::EnableHardware => {
-                        ui.label("切换至硬件连接模式后，本软件将允许枚举本机 USB 设备、串口与扫描局域网 TCP 7777。");
+                        ui.label("启用后将允许枚举本机 USB / 串口，并自动扫描局域网发现相机 IP。");
                         ui.add_space(4.0);
-                        ui.label(RichText::new("注：任何真实写入、原厂恢复与 WBI1 修复仍会强制要求二次安全确认。").color(p.text_secondary));
-                        ui.add_space(12.0);
+                        ui.label(RichText::new("所有真实写入操作仍需二次安全确认。").color(p.text_sub));
+                        ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            if ui.button("保持离线").clicked() {
+                            if ui.add(ghost_btn("保持离线", p)).clicked() {
                                 self.modal = None;
                             }
-                            if ui.add(primary_button("确认进入硬件模式", p)).clicked() {
-                                self.app_mode = AppMode::Hardware;
-                                self.modal = None;
-                                self.trigger_refresh_system();
-                                self.toast_info = Some("已启用硬件连接模式".into());
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(primary_btn("进入硬件模式", p)).clicked() {
+                                    self.app_mode = AppMode::Hardware;
+                                    self.modal = None;
+                                    self.wifi_last_scan = None;
+                                    self.trigger_refresh_system();
+                                    if self.wifi_auto_scan {
+                                        self.trigger_wifi_scan();
+                                    }
+                                }
+                            });
                         });
                     }
                     PendingModal::ConfirmFlash => {
                         if let Some(a) = &self.audit_result {
-                            ui.label(format!("目标镜像: {}", a.path.display()));
-                            ui.label(RichText::new(format!("SHA-256 : {}", a.sha256)).monospace().size(11.5));
+                            kv_row(
+                                ui,
+                                "镜像",
+                                a.path.file_name().and_then(|n| n.to_str()).unwrap_or("-"),
+                                p.text,
+                                false,
+                                p,
+                            );
+                            kv_row(ui, "SHA-256", &a.sha256, p.text_sub, true, p);
                         }
-                        ui.label(format!(
-                            "传输通道: {} · 写后回读校验: {}",
-                            self.transport.display_name(),
-                            if self.verify_after_write { "开启（推荐）" } else { "已关闭（存在风险）" }
-                        ));
+                        kv_row(ui, "通道", self.transport.display_name(), p.text, false, p);
+                        kv_row(
+                            ui,
+                            "写后校验",
+                            if self.verify_after_write { "开启" } else { "关闭（风险）" },
+                            if self.verify_after_write { p.success } else { p.warn },
+                            false,
+                            p,
+                        );
                         if !self.backup_overview.complete_factory_ready {
-                            ui.add_space(6.0);
-                            banner_frame(p.warn_soft, p.warn).show(ui, |ui| {
-                                ui.label(RichText::new("⚠ 默认目录未发现已确认的完整原厂备份，请确认已在其他位置妥善保存！").color(p.warn));
-                            });
+                            ui.add_space(8.0);
+                            soft_notice(
+                                ui,
+                                "默认目录未检测到已核验的原厂备份，请确认已在其他位置完整保存。",
+                                p.warn,
+                                p.warn_tint,
+                            );
                         }
-                        ui.add_space(8.0);
-                        ui.checkbox(&mut self.ack.has_backup, "我已核实并妥善保存本机原厂 nflasha15 + nflasha5 完整备份");
-                        ui.checkbox(&mut self.ack.understands_risk, "我确认目标分区仅限 nflasha15，刷写期间不断电、不拔线");
                         ui.add_space(10.0);
+                        ui.checkbox(&mut self.ack.has_backup, "我已核实并保存本机原厂 nflasha15 + nflasha5 完整备份");
+                        ui.checkbox(&mut self.ack.understands_risk, "我确认刷写期间不断电不拔线，仅写入 nflasha15");
+                        ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            if ui.button("取消").clicked() {
+                            if ui.add(ghost_btn("取消", p)).clicked() {
                                 self.modal = None;
                             }
-                            let ready = validate_safety_ack(&self.ack, false).is_ok();
-                            if ui.add_enabled(ready, primary_button("确认开始正式刷入", p)).clicked() {
-                                self.modal = None;
-                                self.start_flash_job(false);
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let ready = validate_safety_ack(&self.ack, false).is_ok();
+                                if ui.add_enabled(ready, primary_btn("确认开始刷入", p)).clicked() {
+                                    self.modal = None;
+                                    self.start_flash_job(false);
+                                }
+                            });
                         });
                     }
                     PendingModal::ConfirmRestoreFactory => {
-                        ui.label(format!("原厂镜像路径: {}", self.factory_a15_path));
-                        ui.label("将通过 Fastboot 校验已知原厂 SHA-256、强制全量写入 nflasha15 并全分区回读验证，不会改动 WBI1。");
-                        ui.add_space(8.0);
-                        ui.checkbox(&mut self.ack.has_backup, "我已核实此文件为有效原厂备份");
-                        ui.checkbox(&mut self.ack.understands_risk, "我确认相机处于 Fastboot 且电量充足");
+                        ui.label(format!("文件：{}", self.factory_a15_path));
+                        ui.label(RichText::new("仅接受已知原厂 SHA-256 镜像，强制 Fastboot 全量写入并全分区回读验证。").color(p.text_sub));
                         ui.add_space(10.0);
+                        ui.checkbox(&mut self.ack.has_backup, "已核实原厂备份文件");
+                        ui.checkbox(&mut self.ack.understands_risk, "已确认相机处于 Fastboot 且电量充足");
+                        ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            if ui.button("取消").clicked() {
+                            if ui.add(ghost_btn("取消", p)).clicked() {
                                 self.modal = None;
                             }
-                            let ready = validate_safety_ack(&self.ack, false).is_ok();
-                            if ui.add_enabled(ready, primary_button("确认恢复原厂 /usr", p)).clicked() {
-                                let root = self.work_root.clone();
-                                let path = PathBuf::from(self.factory_a15_path.trim());
-                                self.modal = None;
-                                if let Err(e) = self.runner.start("restore_factory", "fastboot", false, move |sink| {
-                                    FastbootTransport::new(root).restore_factory(&path, &sink)
-                                }) {
-                                    self.toast_error = Some(e);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let ready = validate_safety_ack(&self.ack, false).is_ok();
+                                if ui.add_enabled(ready, primary_btn("确认恢复", p)).clicked() {
+                                    let root = self.work_root.clone();
+                                    let path = PathBuf::from(self.factory_a15_path.trim());
+                                    self.modal = None;
+                                    if let Err(e) = self.runner.start("restore_factory", "fastboot", false, move |sink| {
+                                        FastbootTransport::new(root).restore_factory(&path, &sink)
+                                    }) {
+                                        self.toast_error = Some(e);
+                                    }
                                 }
-                            }
+                            });
                         });
                     }
                     PendingModal::ConfirmRestoreWbi => {
-                        banner_frame(p.danger_soft, p.danger).show(ui, |ui| {
-                            ui.label(RichText::new("⚠ 高风险操作：仅在确认 WBI1 引导头损坏且持有本机原厂 nflasha5 备份时使用！").color(p.danger));
-                        });
-                        ui.add_space(6.0);
-                        ui.label(format!("源文件: {}", self.factory_a5_path));
-                        ui.checkbox(&mut self.ack.has_backup, "我确认这是本台相机备份的原厂 nflasha5 文件");
-                        ui.checkbox(&mut self.ack.understands_risk, "我已理解写坏 0x2C000 扇区的风险");
-                        ui.checkbox(&mut self.ack.confirm_wbi_write, "我明确授权向 nflasha5 写回 512 字节 WBI1 引导头并回读校验");
-                        ui.add_space(10.0);
+                        soft_notice(
+                            ui,
+                            "仅在确认 WBI1 引导头损坏且持有本台相机原厂 nflasha5 备份时使用，只写回 512 字节头并回读校验。",
+                            p.danger,
+                            p.danger_tint,
+                        );
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut self.ack.has_backup, "确认此文件为本机原厂 nflasha5 备份");
+                        ui.checkbox(&mut self.ack.understands_risk, "已了解 0x2C000 扇区写入风险");
+                        ui.checkbox(&mut self.ack.confirm_wbi_write, "明确授权写回 512 字节 WBI1 引导头");
+                        ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            if ui.button("取消").clicked() {
+                            if ui.add(ghost_btn("取消", p)).clicked() {
                                 self.modal = None;
                             }
-                            let ready = validate_safety_ack(&self.ack, true).is_ok();
-                            if ui.add_enabled(ready, danger_button("确认写回 WBI1", p)).clicked() {
-                                let root = self.work_root.clone();
-                                let path = PathBuf::from(self.factory_a5_path.trim());
-                                self.modal = None;
-                                if let Err(e) = self.runner.start("restore_wbi", "fastboot", false, move |sink| {
-                                    FastbootTransport::new(root).restore_wbi(&path, &sink)
-                                }) {
-                                    self.toast_error = Some(e);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let ready = validate_safety_ack(&self.ack, true).is_ok();
+                                if ui.add_enabled(ready, danger_btn("确认写回 WBI1", p)).clicked() {
+                                    let root = self.work_root.clone();
+                                    let path = PathBuf::from(self.factory_a5_path.trim());
+                                    self.modal = None;
+                                    if let Err(e) = self.runner.start("restore_wbi", "fastboot", false, move |sink| {
+                                        FastbootTransport::new(root).restore_wbi(&path, &sink)
+                                    }) {
+                                        self.toast_error = Some(e);
+                                    }
                                 }
-                            }
+                            });
                         });
                     }
                     PendingModal::ConfirmCancelWrite => {
-                        banner_frame(p.warn_soft, p.warn).show(ui, |ui| {
-                            ui.label(RichText::new("中止不会撤销已写入设备的数据！中止后请切勿拔电池或直接重启，应先核对状态再续传或恢复。").color(p.warn));
-                        });
-                        ui.add_space(10.0);
+                        soft_notice(
+                            ui,
+                            "中止不会撤销已写入数据。中止后切勿拔电池或直接重启，应先核对设备状态再决定续传或恢复。",
+                            p.warn,
+                            p.warn_tint,
+                        );
+                        ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            if ui.button("继续刷写").clicked() {
+                            if ui.add(ghost_btn("继续写入", p)).clicked() {
                                 self.modal = None;
                             }
-                            if ui.add(danger_button("确认请求中止", p)).clicked() {
-                                self.runner.request_cancel();
-                                self.modal = None;
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(danger_btn("确认中止", p)).clicked() {
+                                    self.runner.request_cancel();
+                                    self.modal = None;
+                                }
+                            });
                         });
                     }
                     PendingModal::ConfirmDeployPreload => {
-                        ui.label("将在核对 /log/zve10_agent.so SHA-256 完全一致后，写入 /etc/ld.so.preload（保留 /usr/tool/libefence.so）。");
-                        ui.add_space(8.0);
-                        ui.checkbox(&mut self.ack.has_backup, "我已持有原厂备份与 Pico Fastboot 救砖条件");
-                        ui.checkbox(&mut self.ack.understands_risk, "我确认写入 ld.so.preload 开机自启 Wi-Fi Agent");
+                        ui.label("将在核对 /log/zve10_agent.so SHA-256 完全一致后写入 /etc/ld.so.preload（保留 libefence.so）。");
                         ui.add_space(10.0);
+                        ui.checkbox(&mut self.ack.has_backup, "已持有原厂备份与救砖条件");
+                        ui.checkbox(&mut self.ack.understands_risk, "确认启用 Wi-Fi Agent 开机自启");
+                        ui.add_space(14.0);
                         ui.horizontal(|ui| {
-                            if ui.button("取消").clicked() {
+                            if ui.add(ghost_btn("取消", p)).clicked() {
                                 self.modal = None;
                             }
-                            let ready = validate_safety_ack(&self.ack, false).is_ok();
-                            if ui.add_enabled(ready, primary_button("确认部署并启用自启", p)).clicked() {
-                                let root = self.work_root.clone();
-                                self.modal = None;
-                                let _ = self.runner.start("deploy_agent", "usb_jiritsu", false, move |sink| {
-                                    UsbJiritsuTransport::new(root).deploy_wifi_agent(true, &sink)
-                                });
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let ready = validate_safety_ack(&self.ack, false).is_ok();
+                                if ui.add_enabled(ready, primary_btn("确认部署", p)).clicked() {
+                                    let root = self.work_root.clone();
+                                    self.modal = None;
+                                    let _ = self.runner.start("deploy_agent", "usb_jiritsu", false, move |sink| {
+                                        UsbJiritsuTransport::new(root).deploy_wifi_agent(true, &sink)
+                                    });
+                                }
+                            });
                         });
                     }
                 }
@@ -1732,72 +1723,66 @@ impl AstraFlasherApp {
 impl eframe::App for AstraFlasherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_bg();
+        self.tick_auto_wifi_scan();
         self.handle_dropped_files(ctx);
         let p = apply_theme(ctx, self.theme);
 
-        if self.runner.is_running() || self.audit_loading || self.diff_loading || self.probe_loading || self.wifi_scanning {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        if self.runner.is_running()
+            || self.audit_loading
+            || self.diff_loading
+            || self.probe_loading
+            || self.wifi_scanning
+        {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        } else if self.app_mode == AppMode::Hardware && self.wifi_auto_scan && self.wifi_candidates.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
 
-        egui::TopBottomPanel::top("astra_topbar")
+        egui::TopBottomPanel::top("minimal_topbar")
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg_card)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border))
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .inner_margin(Margin::symmetric(22, 10)),
             )
             .show(ctx, |ui| self.draw_topbar(ui, &p));
 
-        egui::SidePanel::left("astra_sidebar")
-            .resizable(false)
-            .exact_width(196.0)
+        egui::TopBottomPanel::bottom("minimal_footer")
             .frame(
                 egui::Frame::new()
-                    .fill(p.bg_sidebar)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border))
-                    .inner_margin(egui::Margin::same(12)),
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.line))
+                    .inner_margin(Margin::symmetric(22, 7)),
             )
-            .show(ctx, |ui| self.draw_sidebar(ui, &p));
+            .show(ctx, |ui| self.draw_footer(ui, &p));
 
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg_canvas)
-                    .inner_margin(egui::Margin::same(18)),
-            )
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::symmetric(20, 22)))
             .show(ctx, |ui| {
                 ScrollArea::vertical().show(ui, |ui| {
-                    if let Some(err) = self.toast_error.clone() {
-                        banner_frame(p.danger_soft, p.danger).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("✕ {err}")).color(p.danger));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("关闭").clicked() {
-                                        self.toast_error = None;
-                                    }
-                                });
-                            });
-                        });
-                        ui.add_space(8.0);
-                    } else if let Some(info) = self.toast_info.clone() {
-                        banner_frame(p.success_soft, p.success).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("✓ {info}")).color(p.success));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("关闭").clicked() {
-                                        self.toast_info = None;
-                                    }
-                                });
-                            });
-                        });
-                        ui.add_space(8.0);
-                    }
+                    // 居中通透单栏容器（最大 760px，告别满屏铺满的压迫感）
+                    let content_w = ui.available_width().min(760.0);
+                    let side_pad = ((ui.available_width() - content_w) * 0.5).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(side_pad);
+                        ui.vertical(|ui| {
+                            ui.set_width(content_w);
 
-                    match self.nav {
-                        NavPage::Wizard => self.draw_wizard(ui, &p),
-                        NavPage::BackupRescue => self.draw_backup_rescue(ui, &p),
-                        NavPage::Logs => self.draw_logs_page(ui, &p),
-                    }
+                            if let Some(err) = self.toast_error.clone() {
+                                soft_notice(ui, &err, p.danger, p.danger_tint);
+                                ui.add_space(10.0);
+                            } else if let Some(info) = self.toast_info.clone() {
+                                soft_notice(ui, &info, p.success, p.success_tint);
+                                ui.add_space(10.0);
+                            }
+
+                            match self.nav {
+                                NavPage::Wizard => self.draw_wizard(ui, &p),
+                                NavPage::BackupRescue => self.draw_backup_rescue(ui, &p),
+                                NavPage::Logs => self.draw_logs_page(ui, &p),
+                            }
+                        });
+                    });
                 });
             });
 

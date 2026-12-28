@@ -26,7 +26,7 @@ use crate::transports::{
     atomic_write_json, load_resume_offsets, read_slice_at, resolve_backup_target_dir,
     verify_skipped_ranges, ProgressCheckpoint, ProgressSink,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
@@ -217,19 +217,125 @@ impl WifiAgentClient {
 
 fn local_ipv4_prefix_candidates() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
+    let mut push_unique = |ip: Ipv4Addr| {
+        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !out.contains(&ip) {
+            out.push(ip);
+        }
+    };
+
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
             if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
-                let ip = *v4.ip();
-                if !ip.is_loopback() && !ip.is_unspecified() {
-                    out.push(ip);
+                push_unique(*v4.ip());
+            }
+        }
+    }
+
+    // 枚举本机所有活跃 IPv4 网卡（支持多网卡 / 相机直连 Wi-Fi 热点 / 家用局域网同时发现）
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(output) = std::process::Command::new("ipconfig")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                if !line.contains("IPv4") && !line.contains("IP Address") && !line.contains("地址") {
+                    continue;
+                }
+                if let Some(val) = line.rsplit(':').next() {
+                    let cleaned = val.trim().trim_end_matches("(Preferred)").trim();
+                    if let Ok(ip) = cleaned.parse::<Ipv4Addr>() {
+                        push_unique(ip);
+                    }
                 }
             }
         }
     }
-    // 索尼相机常见直连热点网段也加入高频探测
-    out.push(Ipv4Addr::new(192, 168, 122, 1));
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(output) = std::process::Command::new("ip")
+            .args(["-4", "-o", "addr", "show"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                for tok in line.split_whitespace() {
+                    if let Some((ip_str, _)) = tok.split_once('/') {
+                        if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+                            push_unique(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 索尼相机常见直连热点网关
+    push_unique(Ipv4Addr::new(192, 168, 122, 1));
     out
+}
+
+fn arp_neighbor_ips() -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut push_unique = |ip: Ipv4Addr| {
+        if !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+            && ip.octets()[3] != 255
+        {
+            let s = ip.to_string();
+            if !hosts.contains(&s) {
+                hosts.push(s);
+            }
+        }
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(output) = std::process::Command::new("arp")
+            .arg("-a")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    if let Ok(ip) = parts[0].parse::<Ipv4Addr>() {
+                        let mac = parts[1].to_ascii_lowercase();
+                        if (mac.contains('-') || mac.contains(':'))
+                            && mac != "ff-ff-ff-ff-ff-ff"
+                            && mac != "00-00-00-00-00-00"
+                        {
+                            push_unique(ip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(text) = fs::read_to_string("/proc/net/arp") {
+            for line in text.lines().skip(1) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 4 && parts[3] != "00:00:00:00:00:00" {
+                    if let Ok(ip) = parts[0].parse::<Ipv4Addr>() {
+                        push_unique(ip);
+                    }
+                }
+            }
+        }
+    }
+    hosts
 }
 
 fn expand_subnet_hosts(spec: &str, max_hosts: usize) -> Vec<String> {
@@ -256,36 +362,56 @@ fn expand_subnet_hosts(spec: &str, max_hosts: usize) -> Vec<String> {
 }
 
 /// 并发探测局域网 TCP 7777，并用 `PING -> PONG` 验证是真正的相机 Agent。
+///
+/// 优先扫描 ARP 缓存中的活跃主机与索尼相机热点网关，再并发扫描本机全部 IPv4 网卡所在 `/24` 子网。
 pub fn scan_wifi_agents(
     custom_subnet: Option<&str>,
     port: u16,
     timeout_ms: u64,
 ) -> Vec<WifiCandidate> {
-    let mut targets: BTreeMap<String, String> = BTreeMap::new();
+    let mut ordered_targets: Vec<(String, String)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut add_target = |host: String, source: &str| {
+        if seen.insert(host.clone()) {
+            ordered_targets.push((host, source.to_string()));
+        }
+    };
+
     if let Some(sub) = custom_subnet.filter(|s| !s.trim().is_empty()) {
         for part in sub.split(',') {
             for host in expand_subnet_hosts(part, 254) {
-                targets.insert(host, "subnet".into());
+                add_target(host, "自定义网段");
             }
         }
     } else {
+        // 1. 最高优先级：索尼热点直连 IP 与 ARP 缓存邻居（毫秒级命中）
+        add_target("192.168.122.1".into(), "相机热点");
+        for host in arp_neighbor_ips() {
+            add_target(host, "ARP 邻居");
+        }
+        // 2. 全网卡 /24 子网补充扫描（最多扫描前 3 个私网 /24，避免虚拟网卡拖慢）
+        let mut scanned_prefixes: BTreeSet<[u8; 3]> = BTreeSet::new();
         for ip in local_ipv4_prefix_candidates() {
-            if ip == Ipv4Addr::new(192, 168, 122, 1) {
-                targets.insert(ip.to_string(), "camera-ap".into());
-            } else {
-                for host in expand_subnet_hosts(&ip.to_string(), 254) {
-                    targets.insert(host, "subnet".into());
-                }
+            let oct = ip.octets();
+            if oct == [192, 168, 122, 1] {
+                continue;
+            }
+            let prefix = [oct[0], oct[1], oct[2]];
+            if scanned_prefixes.len() >= 3 || !scanned_prefixes.insert(prefix) {
+                continue;
+            }
+            for host in expand_subnet_hosts(&ip.to_string(), 254) {
+                add_target(host, "局域网");
             }
         }
     }
-    targets.entry("127.0.0.1".into()).or_insert_with(|| "loopback".into());
+    add_target("127.0.0.1".into(), "本机回环");
 
-    let items: Vec<(String, String)> = targets.into_iter().collect();
+    let items = ordered_targets;
     let found = Arc::new(Mutex::new(Vec::<WifiCandidate>::new()));
     let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let timeout = Duration::from_millis(timeout_ms.max(80));
-    let workers = 48.min(items.len()).max(1);
+    let workers = 64.min(items.len()).max(1);
     let shared_items = Arc::new(items);
 
     let mut handles = Vec::with_capacity(workers);

@@ -26,6 +26,7 @@ pub const SECTOR_SIZE: u64 = 512;
 /// WBI1 引导头长度。
 pub const WBI_HEADER_SIZE: usize = 512;
 /// 默认分块大小（256 KiB）。
+#[allow(dead_code)]
 pub const DEFAULT_CHUNK_SIZE: u64 = 256 * 1024;
 /// Wi-Fi 允许写入的唯一设备。
 pub const ALLOWED_WIFI_DEVICE: &str = "/dev/nflasha15";

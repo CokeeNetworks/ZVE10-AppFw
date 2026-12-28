@@ -161,8 +161,8 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
-            .with_inner_size([1180.0, 780.0])
-            .with_min_inner_size([920.0, 620.0])
+            .with_inner_size([960.0, 700.0])
+            .with_min_inner_size([820.0, 580.0])
             .with_drag_and_drop(true)
             .with_icon(Arc::new(ui::theme::build_app_icon())),
         ..Default::default()
