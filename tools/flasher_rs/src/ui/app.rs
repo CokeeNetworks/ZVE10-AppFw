@@ -472,7 +472,7 @@ impl AstraFlasherApp {
         if let Some(path) = dropped.into_iter().next() {
             self.selected_image_path = path.to_string_lossy().to_string();
             self.nav = NavPage::Wizard;
-            self.wizard_step = 0;
+            self.wizard_step = 1;
             self.trigger_audit();
         }
     }
@@ -598,8 +598,10 @@ impl AstraFlasherApp {
     }
 
     fn draw_wizard(&mut self, ui: &mut Ui, p: &Palette) {
-        let audit_ok = self.audit_result.as_ref().is_some_and(|a| a.ready_to_flash);
-        let channel_ok = self.transport != TransportKind::UsbJiritsu
+        let connected_ok = self.probe_result.as_ref().is_some_and(|r| r.connected)
+            || (self.transport == TransportKind::Fastboot && self.usb_presence.fastboot_present)
+            || (self.transport == TransportKind::Wifi && !self.wifi_candidates.is_empty());
+        let audit_ok = self.audit_result.as_ref().is_some_and(|a| a.ready_to_flash)
             && (self.flash_mode == FlashMode::Full || !self.base_image_path.trim().is_empty());
         let snap = self.runner.snapshot();
         let preview_done = snap.dry_run && snap.state == JobState::Succeeded;
@@ -608,7 +610,7 @@ impl AstraFlasherApp {
         if let Some(step) = draw_light_stepper(
             ui,
             self.wizard_step,
-            [audit_ok, channel_ok && audit_ok, preview_done, flash_done],
+            [connected_ok, audit_ok, preview_done, flash_done],
             p,
         ) {
             self.wizard_step = step;
@@ -616,18 +618,307 @@ impl AstraFlasherApp {
         ui.add_space(18.0);
 
         match self.wizard_step {
-            0 => self.draw_step_image(ui, p),
-            1 => self.draw_step_channel(ui, p),
+            0 => self.draw_step_connect(ui, p),
+            1 => self.draw_step_image(ui, p),
             2 => self.draw_step_preview(ui, p),
             _ => self.draw_step_execute(ui, p),
         }
     }
 
+    fn draw_step_connect(&mut self, ui: &mut Ui, p: &Palette) {
+        let hw = self.app_mode == AppMode::Hardware;
+        let running = self.runner.is_running();
+
+        surface_card(p).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("连接相机").size(18.0).strong());
+                    ui.label(
+                        RichText::new("先选择连接方式并确认相机在线；也可跳过此步，仅在离线模式下体检与预演镜像。")
+                            .size(12.5)
+                            .color(p.text_sub),
+                    );
+                });
+            });
+            ui.add_space(14.0);
+
+            if !hw {
+                ui.horizontal(|ui| {
+                    soft_notice(
+                        ui,
+                        "当前处于离线安全模式，不会主动访问 USB 或扫描局域网。",
+                        p.text_sub,
+                        p.surface_muted,
+                    );
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!running, primary_btn("启用硬件模式并连接相机", p)).clicked() {
+                        self.modal = Some(PendingModal::EnableHardware);
+                    }
+                    if ui.add(ghost_btn("暂不连接，先离线选镜像", p)).clicked() {
+                        self.wizard_step = 1;
+                    }
+                });
+                ui.add_space(14.0);
+                subtle_divider(ui, p);
+                ui.add_space(12.0);
+            }
+
+            ui.columns(3, |cols| {
+                for (i, (kind, title, sub)) in [
+                    (
+                        TransportKind::Fastboot,
+                        "有线 Fastboot",
+                        "18D1:4EE0 · 稳定高速 · 刷写与救砖首选",
+                    ),
+                    (
+                        TransportKind::Wifi,
+                        "Wi-Fi 无线",
+                        "TCP 7777 · 自动扫描局域网相机 IP",
+                    ),
+                    (
+                        TransportKind::UsbJiritsu,
+                        "USB 开机模式",
+                        "054C:0D95 · 仅探测/备份/推送 Agent",
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let active = self.transport == kind;
+                    let frame = egui::Frame::new()
+                        .fill(if active { p.accent_tint } else { p.surface_muted })
+                        .stroke(Stroke::new(
+                            if active { 1.4_f32 } else { 1.0_f32 },
+                            if active { p.accent } else { p.line },
+                        ))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12));
+                    let resp = frame
+                        .show(&mut cols[i], |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(title)
+                                    .size(13.5)
+                                    .color(if active { p.accent } else { p.text })
+                                    .strong(),
+                            );
+                            ui.add_space(3.0);
+                            ui.label(RichText::new(sub).size(11.0).color(p.text_sub));
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        self.transport = kind;
+                        self.probe_result = None;
+                        if kind == TransportKind::Wifi && hw && self.wifi_auto_scan {
+                            self.wifi_last_scan = None;
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(14.0);
+            subtle_divider(ui, p);
+            ui.add_space(12.0);
+
+            match self.transport {
+                TransportKind::Fastboot => {
+                    ui.horizontal(|ui| {
+                        let col = if self.usb_presence.fastboot_present {
+                            p.success
+                        } else {
+                            p.text_muted
+                        };
+                        let txt = if !hw {
+                            "USB 检测已暂停（离线安全模式）".to_string()
+                        } else if self.usb_presence.fastboot_present {
+                            format!("检测到 Fastboot 设备：{}", self.usb_presence.fastboot_desc)
+                        } else {
+                            "未检测到 18D1:4EE0，请先用 Pico 注入 stage1 并确认 WinUSB 驱动".into()
+                        };
+                        status_dot(ui, col, &txt, p.text_sub);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(hw && !self.probe_loading && !running, primary_btn("连接并探测", p))
+                                .clicked()
+                            {
+                                self.trigger_probe();
+                            }
+                            if ui.add_enabled(hw && !running, ghost_btn("刷新 USB", p)).clicked() {
+                                self.trigger_refresh_system();
+                            }
+                            if self.probe_loading {
+                                ui.spinner();
+                            }
+                        });
+                    });
+                }
+                TransportKind::Wifi => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("相机 IP 自动发现").size(13.0).strong());
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut self.wifi_auto_scan, "自动扫描局域网");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(hw && !self.probe_loading && !running, primary_btn("连接并探测", p))
+                                .clicked()
+                            {
+                                self.trigger_probe();
+                            }
+                            if ui
+                                .add_enabled(hw && !self.wifi_scanning, ghost_btn("重新扫描", p))
+                                .clicked()
+                            {
+                                self.trigger_wifi_scan();
+                            }
+                            if self.wifi_scanning || self.probe_loading {
+                                ui.spinner();
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    if hw && !self.wifi_candidates.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for c in self.wifi_candidates.clone() {
+                                let selected = self.wifi_ip == c.ip && self.wifi_port == c.port;
+                                let lbl = format!(
+                                    "{}:{} · {:.1}ms ({})",
+                                    c.ip, c.port, c.latency_ms, c.source
+                                );
+                                let btn = egui::Button::new(
+                                    RichText::new(lbl)
+                                        .size(12.0)
+                                        .color(if selected { p.success } else { p.text }),
+                                )
+                                .fill(if selected { p.success_tint } else { p.surface_muted })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if selected { p.success } else { p.line },
+                                ))
+                                .corner_radius(CornerRadius::same(7));
+                                if ui.add(btn).clicked() {
+                                    self.wifi_ip = c.ip;
+                                    self.wifi_port = c.port;
+                                    self.wifi_ip_edited_by_user = true;
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                    } else if hw && self.wifi_scanning {
+                        ui.label(
+                            RichText::new("正在并发扫描本机多网卡与 ARP 邻居，发现后将自动填入相机 IP...")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(6.0);
+                    } else if hw && self.wifi_last_scan.is_some() {
+                        ui.label(
+                            RichText::new("暂未发现运行 TCP 7777 的相机，自动扫描每 6 秒重试；也可直接输入 IP。")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(6.0);
+                    }
+
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("目标 IP").size(12.5).color(p.text_sub));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.wifi_ip)
+                                .hint_text("192.168.122.1")
+                                .desired_width(170.0),
+                        );
+                        if resp.changed() {
+                            self.wifi_ip_edited_by_user = true;
+                        }
+                        ui.label(RichText::new("端口").size(12.5).color(p.text_sub));
+                        ui.add(egui::DragValue::new(&mut self.wifi_port).range(1..=65535));
+                    });
+                }
+                TransportKind::UsbJiritsu => {
+                    ui.horizontal(|ui| {
+                        let col = if self.usb_presence.msc_present || self.usb_presence.svc_present {
+                            p.success
+                        } else {
+                            p.text_muted
+                        };
+                        let txt = if !hw {
+                            "USB 检测已暂停（离线安全模式）".to_string()
+                        } else {
+                            self.usb_presence.usb_note.clone()
+                        };
+                        status_dot(ui, col, &txt, p.text_sub);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(hw && !self.probe_loading && !running, primary_btn("连接并探测", p))
+                                .clicked()
+                            {
+                                self.trigger_probe();
+                            }
+                            if ui.add(ghost_btn("前往备份与部署 Agent", p)).clicked() {
+                                self.nav = NavPage::BackupRescue;
+                            }
+                            if self.probe_loading {
+                                ui.spinner();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("注：USB 开机模式用于备份、清熔断与推送 Wi-Fi Agent；刷写 /usr 请使用 Fastboot 或 Wi-Fi。")
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                }
+            }
+
+            if let Some(probe) = &self.probe_result {
+                ui.add_space(14.0);
+                subtle_divider(ui, p);
+                ui.add_space(10.0);
+                if probe.connected {
+                    status_dot(
+                        ui,
+                        p.success,
+                        &format!("已连接相机 · {} ({})", probe.identity, probe.address),
+                        p.success,
+                    );
+                } else {
+                    status_dot(ui, p.danger, "连接失败", p.danger);
+                }
+                if let Some(err) = &probe.error {
+                    ui.add_space(4.0);
+                    soft_notice(ui, err, p.danger, p.danger_tint);
+                }
+                for note in &probe.notes {
+                    ui.label(RichText::new(format!("· {note}")).size(12.0).color(p.text_sub));
+                }
+            }
+
+            ui.add_space(18.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let next_lbl = if self.probe_result.as_ref().is_some_and(|r| r.connected) {
+                    "下一步：选择镜像"
+                } else {
+                    "下一步：选择镜像（可稍后连接）"
+                };
+                if ui.add(primary_btn(next_lbl, p)).clicked() {
+                    if self.transport == TransportKind::UsbJiritsu {
+                        self.transport = TransportKind::Fastboot;
+                    }
+                    self.wizard_step = 1;
+                }
+            });
+        });
+    }
+
     fn draw_step_image(&mut self, ui: &mut Ui, p: &Palette) {
         surface_card(p).show(ui, |ui| {
-            ui.label(RichText::new("选择固件镜像").size(18.0).strong());
+            ui.label(RichText::new("选择固件镜像与写入策略").size(18.0).strong());
             ui.label(
-                RichText::new("选择你自己编译的 nflasha15 (.bin) 或发布压缩包 (.zip)，工具将自动完成离线体检。")
+                RichText::new("选择自编译的 nflasha15 (.bin) 或发布包 (.zip)，工具将自动完成离线体检。")
                     .size(12.5)
                     .color(p.text_sub),
             );
@@ -658,7 +949,10 @@ impl AstraFlasherApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("本机发现的镜像").size(12.0).color(p.text_muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("重新扫描").size(11.5).color(p.text_sub)).frame(false)).clicked() {
+                        if ui
+                            .add(egui::Button::new(RichText::new("重新扫描").size(11.5).color(p.text_sub)).frame(false))
+                            .clicked()
+                        {
                             self.local_images = scan_local_images(&self.work_root);
                         }
                     });
@@ -691,17 +985,17 @@ impl AstraFlasherApp {
             }
 
             if self.audit_loading {
-                ui.add_space(18.0);
+                ui.add_space(16.0);
                 subtle_divider(ui, p);
-                ui.add_space(14.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(RichText::new("正在计算 300 MiB SHA-256 并校验 ext2 内部文件...").color(p.text_sub));
                 });
             } else if let Some(audit) = self.audit_result.clone() {
-                ui.add_space(18.0);
+                ui.add_space(16.0);
                 subtle_divider(ui, p);
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
                 ui.horizontal(|ui| {
                     if audit.ready_to_flash {
@@ -710,14 +1004,17 @@ impl AstraFlasherApp {
                         status_dot(ui, p.danger, "体检未通过（已禁止刷写）", p.danger);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("复制 SHA-256").size(11.5).color(p.text_sub)).frame(false)).clicked() {
+                        if ui
+                            .add(egui::Button::new(RichText::new("复制 SHA-256").size(11.5).color(p.text_sub)).frame(false))
+                            .clicked()
+                        {
                             ui.ctx().copy_text(audit.sha256.clone());
                             self.toast_info = Some("已复制镜像完整 SHA-256".into());
                         }
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 kv_row(
                     ui,
                     "分区容量",
@@ -728,7 +1025,10 @@ impl AstraFlasherApp {
                 );
                 if let Some(sb) = &audit.superblock {
                     let sb_txt = if sb.valid_ext2 {
-                        format!("有效 (0xEF53 · 剩余 {})", human_size((sb.free_blocks as u64) * (sb.block_size as u64)))
+                        format!(
+                            "有效 (0xEF53 · 剩余 {})",
+                            human_size((sb.free_blocks as u64) * (sb.block_size as u64))
+                        )
                     } else {
                         format!("无效 (0x{:04X})", sb.magic)
                     };
@@ -742,7 +1042,11 @@ impl AstraFlasherApp {
                     );
                 }
                 let short_sha = if audit.sha256.len() > 24 {
-                    format!("{} … {}", &audit.sha256[..14], &audit.sha256[audit.sha256.len() - 10..])
+                    format!(
+                        "{} … {}",
+                        &audit.sha256[..14],
+                        &audit.sha256[audit.sha256.len() - 10..]
+                    )
                 } else {
                     audit.sha256.clone()
                 };
@@ -763,7 +1067,7 @@ impl AstraFlasherApp {
                     soft_notice(ui, err, p.danger, p.danger_tint);
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 egui::CollapsingHeader::new(
                     RichText::new("查看内部 ELF 审计明细与提示").size(12.0).color(p.text_sub),
                 )
@@ -774,7 +1078,10 @@ impl AstraFlasherApp {
                             format!(
                                 "{} · {}…",
                                 human_size(f.size),
-                                f.sha256.as_deref().map(|s| &s[..10.min(s.len())]).unwrap_or("-")
+                                f.sha256
+                                    .as_deref()
+                                    .map(|s| &s[..10.min(s.len())])
+                                    .unwrap_or("-")
                             )
                         } else {
                             "缺失".into()
@@ -793,161 +1100,9 @@ impl AstraFlasherApp {
                         ui.label(RichText::new(format!("提示：{w}")).size(11.5).color(p.text_muted));
                     }
                 });
-
-                ui.add_space(16.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(audit.ready_to_flash, primary_btn("下一步：连接通道", p))
-                        .clicked()
-                    {
-                        self.wizard_step = 1;
-                    }
-                });
             }
-        });
-    }
 
-    fn draw_step_channel(&mut self, ui: &mut Ui, p: &Palette) {
-        surface_card(p).show(ui, |ui| {
-            ui.label(RichText::new("选择连接通道与写入策略").size(18.0).strong());
-            ui.label(
-                RichText::new("日常迭代推荐 Wi-Fi 差量（自动发现相机 IP）；首次或救砖推荐有线 Fastboot。")
-                    .size(12.5)
-                    .color(p.text_sub),
-            );
             ui.add_space(14.0);
-
-            ui.columns(2, |cols| {
-                for (i, (kind, title, sub)) in [
-                    (
-                        TransportKind::Fastboot,
-                        "有线 Fastboot",
-                        "USB 18D1:4EE0 · 稳定高速 · 支持全分区校验与救砖",
-                    ),
-                    (
-                        TransportKind::Wifi,
-                        "Wi-Fi 无线",
-                        "TCP 7777 · 自动扫描相机 IP · 免插线配合差量极快",
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let active = self.transport == kind;
-                    let frame = egui::Frame::new()
-                        .fill(if active { p.accent_tint } else { p.surface_muted })
-                        .stroke(Stroke::new(
-                            if active { 1.4_f32 } else { 1.0_f32 },
-                            if active { p.accent } else { p.line },
-                        ))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(14));
-                    let resp = frame
-                        .show(&mut cols[i], |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(title)
-                                    .size(14.0)
-                                    .color(if active { p.accent } else { p.text })
-                                    .strong(),
-                            );
-                            ui.add_space(3.0);
-                            ui.label(RichText::new(sub).size(11.5).color(p.text_sub));
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if resp.clicked() {
-                        self.transport = kind;
-                        if kind == TransportKind::Wifi
-                            && self.app_mode == AppMode::Hardware
-                            && self.wifi_auto_scan
-                        {
-                            self.wifi_last_scan = None;
-                        }
-                    }
-                }
-            });
-
-            if self.transport == TransportKind::Wifi {
-                ui.add_space(16.0);
-                subtle_divider(ui, p);
-                ui.add_space(12.0);
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("相机 IP 自动发现").size(13.5).strong());
-                    ui.add_space(8.0);
-                    ui.checkbox(&mut self.wifi_auto_scan, "自动扫描局域网");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let hw = self.app_mode == AppMode::Hardware;
-                        if ui
-                            .add_enabled(hw && !self.wifi_scanning, ghost_btn("立即扫描", p))
-                            .clicked()
-                        {
-                            self.trigger_wifi_scan();
-                        }
-                        if self.wifi_scanning {
-                            ui.spinner();
-                            ui.label(RichText::new("正在扫描多网卡与 ARP 邻居...").size(11.5).color(p.text_muted));
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-                if self.app_mode == AppMode::Offline {
-                    soft_notice(
-                        ui,
-                        "当前处于离线安全模式，切换右上角至「硬件」后将自动扫描局域网并填入相机 IP。",
-                        p.text_sub,
-                        p.surface_muted,
-                    );
-                } else if !self.wifi_candidates.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for c in self.wifi_candidates.clone() {
-                            let selected = self.wifi_ip == c.ip && self.wifi_port == c.port;
-                            let lbl = format!("{}:{} · {:.1}ms ({})", c.ip, c.port, c.latency_ms, c.source);
-                            let btn = egui::Button::new(
-                                RichText::new(lbl)
-                                    .size(12.0)
-                                    .color(if selected { p.success } else { p.text }),
-                            )
-                            .fill(if selected { p.success_tint } else { p.surface_muted })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if selected { p.success } else { p.line },
-                            ))
-                            .corner_radius(CornerRadius::same(7));
-                            if ui.add(btn).clicked() {
-                                self.wifi_ip = c.ip;
-                                self.wifi_port = c.port;
-                                self.wifi_ip_edited_by_user = true;
-                            }
-                        }
-                    });
-                } else if !self.wifi_scanning && self.wifi_last_scan.is_some() {
-                    ui.label(
-                        RichText::new("暂未在局域网发现运行 TCP 7777 的相机，开启自动扫描后会每 6 秒静默重试，也可直接手填 IP。")
-                            .size(12.0)
-                            .color(p.text_muted),
-                    );
-                }
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("目标地址").size(12.5).color(p.text_sub));
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.wifi_ip)
-                            .hint_text("192.168.122.1")
-                            .desired_width(170.0),
-                    );
-                    if resp.changed() {
-                        self.wifi_ip_edited_by_user = true;
-                    }
-                    ui.label(RichText::new("端口").size(12.5).color(p.text_sub));
-                    ui.add(egui::DragValue::new(&mut self.wifi_port).range(1..=65535));
-                });
-            }
-
-            ui.add_space(16.0);
             subtle_divider(ui, p);
             ui.add_space(12.0);
 
@@ -994,7 +1149,12 @@ impl AstraFlasherApp {
                     kv_row(
                         ui,
                         "变更区块",
-                        &format!("{} / {} 块（{}）", diff.changed_chunks, diff.total_chunks, human_size(diff.changed_bytes)),
+                        &format!(
+                            "{} / {} 块（{}）",
+                            diff.changed_chunks,
+                            diff.total_chunks,
+                            human_size(diff.changed_bytes)
+                        ),
                         p.accent,
                         true,
                         p,
@@ -1014,7 +1174,7 @@ impl AstraFlasherApp {
                 }
             }
 
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             egui::CollapsingHeader::new(
                 RichText::new("高级参数（默认已采用安全推荐配置）").size(12.0).color(p.text_sub),
             )
@@ -1041,13 +1201,14 @@ impl AstraFlasherApp {
                 }
             });
 
+            let ready = self.audit_result.as_ref().is_some_and(|a| a.ready_to_flash);
             ui.add_space(18.0);
             ui.horizontal(|ui| {
-                if ui.add(ghost_btn("上一步", p)).clicked() {
+                if ui.add(ghost_btn("上一步：连接相机", p)).clicked() {
                     self.wizard_step = 0;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(primary_btn("下一步：预演核对", p)).clicked() {
+                    if ui.add_enabled(ready, primary_btn("下一步：预演核对", p)).clicked() {
                         self.wizard_step = 2;
                     }
                 });

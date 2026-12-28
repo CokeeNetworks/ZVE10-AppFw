@@ -80,7 +80,7 @@ pub fn draw_light_stepper(
     done: [bool; 4],
     p: &Palette,
 ) -> Option<usize> {
-    const STEPS: [&str; 4] = ["选择镜像", "连接通道", "预演核对", "执行刷写"];
+    const STEPS: [&str; 4] = ["连接相机", "选择镜像", "预演核对", "执行刷写"];
     let mut clicked = None;
 
     ui.horizontal(|ui| {
