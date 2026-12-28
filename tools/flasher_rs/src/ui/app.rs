@@ -141,7 +141,6 @@ pub struct AstraFlasherApp {
     build_pull_before: bool,
     build_mode: BuildMode,
     build_inject_backend: InjectBackend,
-    build_backend_user_set: bool,
     build_base_image: String,
     build_ssh_target: String,
     build_ssh_remote_dir: String,
@@ -249,8 +248,7 @@ impl AstraFlasherApp {
             build_branch: "dev".into(),
             build_pull_before: true,
             build_mode: BuildMode::IncrementalInject,
-            build_inject_backend: InjectBackend::LocalWsl,
-            build_backend_user_set: false,
+            build_inject_backend: InjectBackend::BuiltinRust,
             build_base_image: default_build_base,
             build_ssh_target: String::new(),
             build_ssh_remote_dir: "~/zve10-astra-build".into(),
@@ -359,9 +357,6 @@ impl AstraFlasherApp {
                 }
                 BgMessage::ToolEnvDone(env) => {
                     self.tool_env_loading = false;
-                    if !self.build_backend_user_set && !env.wsl_ok {
-                        self.build_inject_backend = InjectBackend::RemoteSsh;
-                    }
                     self.tool_env = Some(env);
                 }
                 BgMessage::RepoInspectDone(res) => {
@@ -546,8 +541,10 @@ impl AstraFlasherApp {
         }
         if self.build_mode == BuildMode::IncrementalInject {
             match self.build_inject_backend {
-                InjectBackend::LocalWsl if self.build_base_image.trim().is_empty() => {
-                    self.toast_error = Some("增量注入模式（本地 WSL）需先选择 300 MiB 底包 .bin".into());
+                InjectBackend::BuiltinRust | InjectBackend::LocalWsl
+                    if self.build_base_image.trim().is_empty() =>
+                {
+                    self.toast_error = Some("增量注入模式需先选择本地 300 MiB 底包 .bin".into());
                     return;
                 }
                 InjectBackend::RemoteSsh
@@ -2255,33 +2252,28 @@ impl AstraFlasherApp {
 
             if self.build_mode == BuildMode::IncrementalInject {
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("ext2 注入后端").size(12.5).color(p.text_sub));
-                    if ui
-                        .selectable_value(
-                            &mut self.build_inject_backend,
-                            InjectBackend::LocalWsl,
-                            "本地 WSL (debugfs + e2fsck)",
-                        )
-                        .clicked()
-                    {
-                        self.build_backend_user_set = true;
-                    }
-                    if ui
-                        .selectable_value(
-                            &mut self.build_inject_backend,
-                            InjectBackend::RemoteSsh,
-                            "远端 Linux SSH",
-                        )
-                        .clicked()
-                    {
-                        self.build_backend_user_set = true;
-                    }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("ext2 注入引擎").size(12.5).color(p.text_sub));
+                    ui.selectable_value(
+                        &mut self.build_inject_backend,
+                        InjectBackend::BuiltinRust,
+                        "内置原生引擎（免 WSL · 推荐）",
+                    );
+                    ui.selectable_value(
+                        &mut self.build_inject_backend,
+                        InjectBackend::LocalWsl,
+                        "本地 WSL (debugfs)",
+                    );
+                    ui.selectable_value(
+                        &mut self.build_inject_backend,
+                        InjectBackend::RemoteSsh,
+                        "远端 Linux SSH",
+                    );
                 });
 
                 ui.add_space(8.0);
                 match self.build_inject_backend {
-                    InjectBackend::LocalWsl => {
+                    InjectBackend::BuiltinRust | InjectBackend::LocalWsl => {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("300 MiB 底包").size(12.5).color(p.text_sub));
                             ui.add(

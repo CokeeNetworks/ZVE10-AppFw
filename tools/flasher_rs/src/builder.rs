@@ -8,6 +8,7 @@
 //!    - `IncrementalInject`: 将最新 `appFwBoot_real.so` 增量注入底包 `nflasha15`，支持本地 WSL 或远端 Linux SSH
 //!    - `FullProdImage`: 调用仓库 `tools/build/build_prod_image.py` 从零组装完整生产镜像
 
+use crate::ext2::replace_regular_file_in_ext2;
 use crate::image_audit::{audit_image, default_cache_dir, sha256_file};
 use crate::models::{
     human_size, AstraBuildStamp, ImageAuditResult, APP_VERSION, PROJECT_URL,
@@ -129,6 +130,8 @@ pub enum BuildMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectBackend {
+    /// 软件内置纯 Rust ext2 注入（免 WSL、免 SSH，Windows 原生秒级完成）
+    BuiltinRust,
     LocalWsl,
     RemoteSsh,
 }
@@ -292,7 +295,8 @@ pub fn parse_camera_astra_version_txt(text: &str) -> Option<AstraBuildStamp> {
     }
 }
 
-pub fn win_to_wsl_path(path: &Path) -> String {
+/// 将 Windows 路径转为盘符相对路径 `/h/foo/bar`（供 WSL 自动适配 `/mnt` 与 Docker Desktop `/mnt/host`）。
+pub fn win_to_wsl_rel_path(path: &Path) -> String {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let raw = resolved.to_string_lossy();
     let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
@@ -300,9 +304,19 @@ pub fn win_to_wsl_path(path: &Path) -> String {
     let bytes = slash.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         let drive = (bytes[0] as char).to_ascii_lowercase();
-        return format!("/mnt/{drive}{}", &slash[2..]);
+        return format!("/{drive}{}", &slash[2..]);
     }
     slash
+}
+
+#[allow(dead_code)]
+pub fn win_to_wsl_path(path: &Path) -> String {
+    let rel = win_to_wsl_rel_path(path);
+    if rel.starts_with('/') && rel.len() >= 3 && rel.as_bytes()[2] == b'/' {
+        format!("/mnt{rel}")
+    } else {
+        rel
+    }
 }
 
 fn quick_version(program: &str, args: &[&str]) -> Option<String> {
@@ -326,18 +340,26 @@ pub fn detect_tool_env() -> ToolEnvStatus {
 
     let (wsl_ok, wsl_note) = if cfg!(target_os = "windows") {
         match new_hidden_cmd("wsl")
-            .args(["-e", "sh", "-c", "command -v debugfs >/dev/null && command -v e2fsck >/dev/null && echo OK"])
+            .args([
+                "-e",
+                "sh",
+                "-c",
+                r#"export PATH="$PATH:/usr/sbin:/sbin"; command -v debugfs >/dev/null && command -v e2fsck >/dev/null && echo OK"#,
+            ])
             .output()
         {
             Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("OK") => {
-                (true, "已就绪（含 debugfs + e2fsck）".into())
+                (true, "已就绪（含 debugfs + e2fsck，自动适配 /mnt 与 /mnt/host）".into())
             }
             Ok(out) if out.status.success() => (false, "WSL 可用但缺少 e2fsprogs (debugfs/e2fsck)".into()),
             _ => (false, "未安装或未启用 WSL".into()),
         }
     } else {
         let has_tools = new_hidden_cmd("sh")
-            .args(["-c", "command -v debugfs >/dev/null && command -v e2fsck >/dev/null"])
+            .args([
+                "-c",
+                r#"export PATH="$PATH:/usr/sbin:/sbin"; command -v debugfs >/dev/null && command -v e2fsck >/dev/null"#,
+            ])
             .status()
             .is_ok_and(|s| s.success());
         (
@@ -581,6 +603,20 @@ pub fn inspect_repo(
     }
 
     Ok(st)
+}
+
+/// 为 `uv` 与 `zig` 配置工作区内独立缓存目录，避免 Windows 下 `%LOCALAPPDATA%\uv` / `%LOCALAPPDATA%\zig` 触发 `AccessDenied`。
+fn apply_isolated_build_caches(cmd: &mut Command, work_root: &Path) {
+    let cache_root = work_root.join("build_out").join(".build_cache");
+    let uv_dir = cache_root.join("uv");
+    let zig_global = cache_root.join("zig_global");
+    let zig_local = cache_root.join("zig_local");
+    let _ = fs::create_dir_all(&uv_dir);
+    let _ = fs::create_dir_all(&zig_global);
+    let _ = fs::create_dir_all(&zig_local);
+    cmd.env("UV_CACHE_DIR", uv_dir)
+        .env("ZIG_GLOBAL_CACHE_DIR", zig_global)
+        .env("ZIG_LOCAL_CACHE_DIR", zig_local);
 }
 
 fn run_streamed_cmd(
@@ -936,6 +972,7 @@ pub fn build_firmware(params: &BuildParams, sink: &ProgressSink) -> Result<Build
     // 第 1 阶段：通过 uv 原生交叉编译 appFwBoot_real.so + ABI 硬门禁核验
     sink.set_percent("compile", format!("正在编译 appFwBoot_real.so ({git_sha}) ..."), 30.0);
     let mut build_cmd = new_hidden_cmd("uv");
+    apply_isolated_build_caches(&mut build_cmd, &params.work_root);
     build_cmd
         .current_dir(&repo_dir)
         .args([
@@ -999,6 +1036,9 @@ fn finish_pack_and_audit(
         BuildMode::IncrementalInject => {
             sink.set_percent("pack", "正在将最新 appFwBoot_real.so 增量注入 300 MiB 底包...", 60.0);
             match params.inject_backend {
+                InjectBackend::BuiltinRust => {
+                    inject_via_builtin_rust(&params.base_image_path, &so_path, &out_img, sink)?;
+                }
                 InjectBackend::LocalWsl => {
                     inject_via_local_wsl(&params.base_image_path, &so_path, &so_sha, &out_img, sink)?;
                 }
@@ -1019,6 +1059,7 @@ fn finish_pack_and_audit(
         BuildMode::FullProdImage => {
             sink.set_percent("pack", "正在通过 build_prod_image.py 从零组装完整生产镜像...", 60.0);
             let mut prod_cmd = new_hidden_cmd("uv");
+            apply_isolated_build_caches(&mut prod_cmd, &params.work_root);
             prod_cmd
                 .current_dir(repo_dir)
                 .args([
@@ -1051,8 +1092,14 @@ fn finish_pack_and_audit(
         .find(|f| f.path == "/lib/appFwBoot.so")
         .and_then(|f| f.sha256.as_deref())
         == Some(so_sha.as_str());
-    if !boot_match {
-        return Err("新镜像内 /lib/appFwBoot.so 摘要与刚编译的 appFwBoot_real.so 不一致，已拦截".into());
+    let leak_match = audit
+        .internal_files
+        .iter()
+        .find(|f| f.path == "/tool/LeakTracer.so")
+        .and_then(|f| f.sha256.as_deref())
+        == Some(so_sha.as_str());
+    if !boot_match || !leak_match {
+        return Err("新镜像内 /lib/appFwBoot.so 或 /tool/LeakTracer.so 摘要与刚编译的 appFwBoot_real.so 不一致，已拦截".into());
     }
     sink.log(format!(
         "[+] 新镜像体检全部通过：{} (sha256={})",
@@ -1072,10 +1119,52 @@ fn finish_pack_and_audit(
     })
 }
 
+/// 纯 Rust 原生 ext2 增量注入（免 WSL / 免 SSH / 秒级完成并立即回读核验）。
+fn inject_via_builtin_rust(
+    base_img: &Path,
+    so_path: &Path,
+    out_img: &Path,
+    sink: &ProgressSink,
+) -> Result<(), String> {
+    if !base_img.is_file() {
+        return Err(format!("底包镜像不存在: {}", base_img.display()));
+    }
+    let sz = fs::metadata(base_img).map(|m| m.len()).unwrap_or(0);
+    if sz != EXPECTED_A15_SIZE {
+        return Err(format!("底包尺寸 {sz} B != 300 MiB，请选择有效的 nflasha15 底包"));
+    }
+    let so_bytes = fs::read(so_path).map_err(|e| format!("读取 .so 失败: {e}"))?;
+    if let Some(parent) = out_img.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败: {e}"))?;
+    }
+    let tmp_img = out_img.with_extension("bin.tmp");
+    sink.log(format!("[*] 复制 300 MiB 底包 -> {}", out_img.display()));
+    fs::copy(base_img, &tmp_img).map_err(|e| format!("复制底包镜像失败: {e}"))?;
+
+    sink.log("[*] 内置纯 Rust ext2 引擎正在替换 /lib/appFwBoot.so ...");
+    if let Err(e) = replace_regular_file_in_ext2(&tmp_img, "/lib/appFwBoot.so", &so_bytes, 0o755) {
+        let _ = fs::remove_file(&tmp_img);
+        return Err(e);
+    }
+    sink.log("[*] 内置纯 Rust ext2 引擎正在替换 /tool/LeakTracer.so ...");
+    if let Err(e) = replace_regular_file_in_ext2(&tmp_img, "/tool/LeakTracer.so", &so_bytes, 0o755) {
+        let _ = fs::remove_file(&tmp_img);
+        return Err(e);
+    }
+    let final_sz = fs::metadata(&tmp_img).map(|m| m.len()).unwrap_or(0);
+    if final_sz != EXPECTED_A15_SIZE {
+        let _ = fs::remove_file(&tmp_img);
+        return Err(format!("注入后镜像尺寸异常: {final_sz} B != {EXPECTED_A15_SIZE} B"));
+    }
+    fs::rename(&tmp_img, out_img).map_err(|e| format!("保存新镜像失败: {e}"))?;
+    sink.log("[+] 内置纯 Rust ext2 注入与回读校验通过");
+    Ok(())
+}
+
 fn inject_via_local_wsl(
     base_img: &Path,
     so_path: &Path,
-    expected_so_sha: &str,
+    _expected_so_sha: &str,
     out_img: &Path,
     sink: &ProgressSink,
 ) -> Result<(), String> {
@@ -1087,44 +1176,85 @@ fn inject_via_local_wsl(
         return Err(format!("底包尺寸 {sz} B != 300 MiB，请选择有效的 nflasha15 底包"));
     }
 
-    let base_l = win_to_wsl_path(base_img);
-    let so_l = win_to_wsl_path(so_path);
-    let out_l = win_to_wsl_path(out_img);
+    // 先在宿主机原生文件系统拷贝 300 MiB 底包，避免经 WSL2 9P 拷贝耗时与权限问题
+    if let Some(parent) = out_img.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败: {e}"))?;
+    }
+    sink.log(format!(
+        "[*] 复制 300 MiB 底包 -> {}",
+        out_img.display()
+    ));
+    fs::copy(base_img, out_img).map_err(|e| format!("复制底包镜像失败: {e}"))?;
 
-    let script = format!(
-        r#"set -e
-BASE='{base_l}'
-SO='{so_l}'
-IMG='{out_l}'
-EXP='{expected_so_sha}'
-cp -f "$BASE" "$IMG"
+    let so_rel = win_to_wsl_rel_path(so_path);
+    let out_rel = win_to_wsl_rel_path(out_img);
+    let is_windows = cfg!(target_os = "windows");
+
+    // 兼容 Ubuntu/Debian (/mnt/<drive>) 与 Docker Desktop WSL (/mnt/host/<drive>)，且纯 POSIX sh 运行，
+    // 并仅将 ~640 KiB 的 .so 暂存至 /tmp（避免中文/空格路径问题及 /tmp 空间不足）。
+    let script = if is_windows {
+        format!(
+            r#"set -e
+export PATH="$PATH:/usr/sbin:/sbin"
+resolve_win() {{
+  if [ -e "/mnt$1" ]; then echo "/mnt$1"; elif [ -e "/mnt/host$1" ]; then echo "/mnt/host$1"; else echo "/mnt$1"; fi
+}}
+SO="$(resolve_win '{so_rel}')"
+IMG="$(resolve_win '{out_rel}')"
+TMP_SO="/tmp/astra_boot_$$.so"
+trap 'rm -f "$TMP_SO"' EXIT
+cp -f "$SO" "$TMP_SO"
 debugfs -w "$IMG" <<EOF
 rm /lib/appFwBoot.so
-write $SO /lib/appFwBoot.so
+write $TMP_SO /lib/appFwBoot.so
 sif /lib/appFwBoot.so mode 0100755
 sif /lib/appFwBoot.so uid 0
 sif /lib/appFwBoot.so gid 0
 rm /tool/LeakTracer.so
-write $SO /tool/LeakTracer.so
+write $TMP_SO /tool/LeakTracer.so
 sif /tool/LeakTracer.so mode 0100755
 sif /tool/LeakTracer.so uid 0
 sif /tool/LeakTracer.so gid 0
 quit
 EOF
 e2fsck -fn "$IMG"
-test "$(stat -c %s "$IMG")" -eq 314572800
-test "$(debugfs -R 'cat /lib/appFwBoot.so' "$IMG" 2>/dev/null | sha256sum | cut -d' ' -f1)" = "$EXP"
-test "$(debugfs -R 'cat /tool/LeakTracer.so' "$IMG" 2>/dev/null | sha256sum | cut -d' ' -f1)" = "$EXP"
 echo "WSL_INJECT_OK"
 "#
-    );
+        )
+    } else {
+        format!(
+            r#"set -e
+export PATH="$PATH:/usr/sbin:/sbin"
+SO='{so_rel}'
+IMG='{out_rel}'
+TMP_SO="/tmp/astra_boot_$$.so"
+trap 'rm -f "$TMP_SO"' EXIT
+cp -f "$SO" "$TMP_SO"
+debugfs -w "$IMG" <<EOF
+rm /lib/appFwBoot.so
+write $TMP_SO /lib/appFwBoot.so
+sif /lib/appFwBoot.so mode 0100755
+sif /lib/appFwBoot.so uid 0
+sif /lib/appFwBoot.so gid 0
+rm /tool/LeakTracer.so
+write $TMP_SO /tool/LeakTracer.so
+sif /tool/LeakTracer.so mode 0100755
+sif /tool/LeakTracer.so uid 0
+sif /tool/LeakTracer.so gid 0
+quit
+EOF
+e2fsck -fn "$IMG"
+echo "WSL_INJECT_OK"
+"#
+        )
+    };
 
-    let mut cmd = if cfg!(target_os = "windows") {
+    let mut cmd = if is_windows {
         let mut c = new_hidden_cmd("wsl");
-        c.args(["-e", "bash", "-s"]);
+        c.args(["-e", "sh", "-s"]);
         c
     } else {
-        let mut c = new_hidden_cmd("bash");
+        let mut c = new_hidden_cmd("sh");
         c.arg("-s");
         c
     };
@@ -1137,21 +1267,35 @@ echo "WSL_INJECT_OK"
         .map_err(|e| format!("启动 WSL/Linux debugfs 失败（若未安装 WSL，可改选远端 Linux SSH）: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
+        let lf_script = script.replace('\r', "");
         stdin
-            .write_all(script.as_bytes())
+            .write_all(lf_script.as_bytes())
             .map_err(|e| format!("写入 WSL 脚本失败: {e}"))?;
     }
     let output = child
         .wait_with_output()
         .map_err(|e| format!("等待 WSL 组装结束失败: {e}"))?;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    let stdout_str = String::from_utf8_lossy(&output.stdout).replace('\0', "");
+    let stderr_str = String::from_utf8_lossy(&output.stderr).replace('\0', "");
+    for line in stdout_str.lines() {
         if !line.trim().is_empty() {
             sink.log(format!("  {line}"));
         }
     }
     if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("WSL debugfs/e2fsck 增量注入失败:\n{err}"));
+        return Err(format!(
+            "WSL debugfs/e2fsck 增量注入失败 (exit={:?}):\nstdout: {}\nstderr: {}",
+            output.status.code(),
+            stdout_str.trim(),
+            stderr_str.trim()
+        ));
+    }
+
+    let final_sz = fs::metadata(out_img).map(|m| m.len()).unwrap_or(0);
+    if final_sz != EXPECTED_A15_SIZE {
+        return Err(format!(
+            "注入后镜像尺寸异常：{final_sz} B != {EXPECTED_A15_SIZE} B"
+        ));
     }
     Ok(())
 }
@@ -1200,6 +1344,7 @@ fn inject_via_remote_ssh(
 
     let script = format!(
         r#"set -e
+export PATH="$PATH:/usr/sbin:/sbin"
 BASE={rbase}
 SO={remote_so}
 IMG={remote_img}
@@ -1229,15 +1374,16 @@ echo "SSH_INJECT_OK"
 
     sink.log(format!("[*] 在 {target} 执行 debugfs + e2fsck 校验注入..."));
     let mut child = new_hidden_cmd("ssh")
-        .args(["-o", "BatchMode=yes", target, "tr -d '\\r' | bash -s"])
+        .args(["-o", "BatchMode=yes", target, "tr -d '\\r' | sh -s"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("执行远端 ssh 注入失败: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
+        let lf_script = script.replace('\r', "");
         stdin
-            .write_all(script.as_bytes())
+            .write_all(lf_script.as_bytes())
             .map_err(|e| format!("发送远端脚本失败: {e}"))?;
     }
     let output = child

@@ -80,6 +80,63 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 }
             }
         }
+        "--build-test" => {
+            let Some(source) = args.get(1) else {
+                eprintln!("用法: astra-flasher --build-test <source> [--base <base.bin>]");
+                return Some(2);
+            };
+            let mut base_img = PathBuf::new();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--base" {
+                    if let Some(v) = args.get(i + 1) {
+                        base_img = PathBuf::from(v);
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            let mode = if base_img.as_os_str().is_empty() {
+                crate::builder::BuildMode::BootSoOnly
+            } else {
+                crate::builder::BuildMode::IncrementalInject
+            };
+            let sink = ProgressSink::new(
+                Arc::new(Mutex::new(JobSnapshot::default())),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let params = crate::builder::BuildParams {
+                source: source.clone(),
+                work_root: work_root.clone(),
+                branch: "dev".into(),
+                pull_before_build: false,
+                mode,
+                inject_backend: crate::builder::InjectBackend::BuiltinRust,
+                base_image_path: base_img,
+                ssh_target: String::new(),
+                ssh_remote_dir: "~/zve10-astra-build".into(),
+                ssh_remote_base: String::new(),
+            };
+            match crate::builder::build_firmware(&params, &sink) {
+                Ok(out) => {
+                    println!(
+                        "BUILD_TEST_OK git={} so={} so_sha256={} stamp={:?} img={:?} ready={:?}",
+                        out.git_sha,
+                        out.so_path.display(),
+                        out.so_sha256,
+                        out.so_stamp.as_ref().map(|s| s.display_short()),
+                        out.image_path.as_ref().map(|p| p.display().to_string()),
+                        out.image_audit.as_ref().map(|a| a.ready_to_flash),
+                    );
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("BUILD_TEST_FAIL: {e}");
+                    Some(1)
+                }
+            }
+        }
         "--dry-run" => {
             let Some(img) = args.get(1) else {
                 eprintln!("用法: astra-flasher --dry-run <image> [--base <base>] [--transport fastboot|wifi]");
