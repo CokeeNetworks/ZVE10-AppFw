@@ -414,7 +414,6 @@ static void g4_handoff_real_device(void)
             g_g4_tp_saved_scale[0]    = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x80u);
             g_g4_tp_saved_scale[1]    = *(const volatile int32_t  *)((uintptr_t)pG4Tp + 0x84u);
             g_g4_tp_saved_valid = 1;
-            g4usb_panel_hall_init_from_g4_tp_dir((int)g_g4_tp_saved_dir0, (int)g_g4_tp_saved_dir1);
             logf_("G4_HANDOFF [3/5]: 采集 Gen4 pInfraTp=%p 状态: sus=%u dir=(%u,%u) sw=%u raw=%u mode=%u settings=(%u,%u,%u)",
                   pG4Tp, (unsigned)g_g4_tp_saved_sus, (unsigned)g_g4_tp_saved_dir0, (unsigned)g_g4_tp_saved_dir1,
                   (unsigned)g_g4_tp_saved_sw, (unsigned)g_g4_tp_saved_raw,
@@ -428,6 +427,39 @@ static void g4_handoff_real_device(void)
                   g_g4_tp_saved_raw_min[0], g_g4_tp_saved_raw_min[1],
                   g_g4_tp_saved_raw_max[0], g_g4_tp_saved_raw_max[1],
                   g_g4_tp_saved_scale[0], g_g4_tp_saved_scale[1]);
+        }
+        /* 直接从四代 libObj:InfraInput::GetPhyKeyStatus 读取 8 路物理霍尔电平，避免冷/暖启动初始方向颠倒 */
+        {
+            int32_t hw_vals[G4USB_PANEL_HALL_SLOTS] = { 0 };
+            uint8_t hw_valid[G4USB_PANEL_HALL_SLOTS] = { 0 };
+            typedef void *(*g4_in_get_inst_fn_t)(void);
+            typedef int (*g4_in_get_phy_fn_t)(void *self, int code, uint32_t *out_pair);
+            g4_in_get_inst_fn_t fn_in_inst = (g4_in_get_inst_fn_t)(hObj ? dlsym(hObj, "_ZN10InfraInput11GetInstanceEv") : NULL);
+            if (!fn_in_inst) fn_in_inst = (g4_in_get_inst_fn_t)(g4base + 0x008c22a1u);
+            g4_in_get_phy_fn_t fn_in_phy = (g4_in_get_phy_fn_t)(hObj ? dlsym(hObj, "_ZN10InfraInput15GetPhyKeyStatusEiP21_InfraInputPhyKeyData") : NULL);
+            if (!fn_in_phy) fn_in_phy = (g4_in_get_phy_fn_t)(g4base + 0x008c199du);
+            void *pG4In = fn_in_inst ? fn_in_inst() : NULL;
+            if ((uintptr_t)pG4In > 0x10000u && fn_in_phy != NULL) {
+                for (unsigned hi = 0u; hi < G4USB_PANEL_HALL_SLOTS; hi++) {
+                    uint32_t code = g4usb_panel_hall_code_from_slot(hi);
+                    uint32_t pair[2] = { 0u, 0u };
+                    int hrc = fn_in_phy(pG4In, (int)code, pair);
+                    if (hrc == 0 && pair[0] != 0x7fffffffu && pair[0] < 0x100u) {
+                        hw_vals[hi] = (int32_t)pair[0];
+                        hw_valid[hi] = 1u;
+                    }
+                }
+            }
+            int valid_cnt = g4usb_panel_hall_init_from_hw_levels(
+                hw_vals, hw_valid, (int)g_g4_tp_saved_dir0, (int)g_g4_tp_saved_dir1);
+            logf_("G4_HANDOFF [3/5]: 采集 Gen4 霍尔实测 valid=%d/8 pG4In=%p [70ff=%d(%u) 7104=%d(%u) 7103=%d(%u) 7102=%d(%u) 7105=%d(%u)] selfie=%d closed=%d",
+                  valid_cnt, pG4In,
+                  (int)hw_vals[0], (unsigned)hw_valid[0],
+                  (int)hw_vals[1], (unsigned)hw_valid[1],
+                  (int)hw_vals[2], (unsigned)hw_valid[2],
+                  (int)hw_vals[3], (unsigned)hw_valid[3],
+                  (int)hw_vals[7], (unsigned)hw_valid[7],
+                  g4usb_panel_hall_is_selfie(), g4usb_panel_hall_is_closed());
         }
     }
     g_real_handoff_stage = "3_infra_tp_sus";
@@ -481,6 +513,7 @@ static void g5_trigger_poweroff_bridge(uint32_t prev_st, const char *reason);
 
 #ifndef ZVE10_USB_SANDBOX
 static void g5_real_poll_s1_and_power_switch(uint32_t frame_done);
+static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_events);
 #endif
 
 static void real_ob5_draw_framebuffer(void *ge)
@@ -494,7 +527,8 @@ static void real_ob5_draw_framebuffer(void *ge)
     g_real_orig_ob5_drawfb(ge);
     uint32_t done = __sync_add_and_fetch(&g_real_drawfb_done_cnt, 1u);
     if (__atomic_load_n(&g4ui60_enabled, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&g4ui60_ws_step_applied, __ATOMIC_ACQUIRE) &&
+        ((done <= 8u) || ((done % 60u) == 0u) ||
+         !__atomic_load_n(&g4ui60_ws_step_applied, __ATOMIC_ACQUIRE)) &&
         g_pGetWS != NULL) {
         void *ws = g_pGetWS();
         if (ws != NULL) {
@@ -517,14 +551,8 @@ static void real_ob5_draw_framebuffer(void *ge)
             memset(on_buf, 0, sizeof(on_buf));
             int off_rc = g4pwr_get_ev_status(g_real_g5_in_obj, ev_cb_id, 0x01d2, off_buf);
             int on_rc  = g4pwr_get_ev_status(g_real_g5_in_obj, ev_cb_id, 0x01d1, on_buf);
-            /* Capture initial hinge state without duplicating native rotation events. */
-            if (g4astra_cfg_get_wake_orient_fix() && !g4astra_is_safe_mode()) {
-                for (int code = G4INPUT_RAW_PANEL_FLIP_V; code <= (int)G4INPUT_RAW_PANEL_POS_SIDEWAY; ++code) {
-                    union { g4pwr_infra_ev_layout_t ev; uint8_t buf[64]; } panel = {0};
-                    int rc = g4pwr_get_ev_status(g_real_g5_in_obj, ev_cb_id, code, panel.buf);
-                    logf_("G5_BOOT_PANEL: code=%x rc=%d reported=%x status=%d prev=%u",
-                          (unsigned)code, rc, panel.ev.event_code, panel.ev.status, panel.ev.prev_status);
-                }
+            if (!g4astra_is_safe_mode()) {
+                g5_real_resync_panel_hall_from_ob5("BOOT_MAIN", 1);
             }
             const g4pwr_infra_ev_layout_t *off_ev = (const g4pwr_infra_ev_layout_t *)off_buf;
             const g4pwr_infra_ev_layout_t *on_ev  = (const g4pwr_infra_ev_layout_t *)on_buf;
@@ -554,13 +582,14 @@ static int                    g_g5_tp_base_dir_valid = 0;
 
 static uintptr_t real_ob5_rm_present(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d)
 {
-    /* 自适应 180° 自拍 OSD XOR 旋转：以首帧基线为 0° 正向，翻转姿态时保留相对位并联动日志/可选触控 XOR */
+    /* 自适应 180° 自拍 OSD XOR 旋转：以物理霍尔自拍态校准首帧基线，翻转姿态时保留相对位并联动日志/可选触控 XOR */
     if (a && b == 0x8u) {
         uint32_t *desc = (uint32_t *)a;
         uint32_t raw_rot = desc[5] & 0x3u;
         int changed = 0;
-        desc[5] = g4disp_compute_osd_desc5(
-            &g_real_osd_rot, desc[5], g4astra_cfg_get_selfie_osd_xor(), &changed);
+        desc[5] = g4disp_compute_osd_desc5_ex(
+            &g_real_osd_rot, desc[5], g4astra_cfg_get_selfie_osd_xor(),
+            g4usb_panel_hall_is_selfie(), &changed);
         if (changed) {
             void *tp = g_real_g5_tp_obj;
             uint32_t out_rot = g_real_osd_rot.last_out_rot;
@@ -741,7 +770,12 @@ static int real_g5tp_vt4_hook(void *self, uint32_t msg0)
 
 static void real_appfw_post_mouse_press(void *ws, uint8_t id, uint8_t btn, const uint64_t *tm)
 {
+    static uint64_t s_last_touch_ms[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
     uint32_t cnt = __sync_add_and_fetch(&g_g5_mouse_press_cnt, 1u);
+    if (id < 4u && g4ui60_recover_stuck_ws_slot(ws, id, g5_msec_now(), &s_last_touch_ms[id])) {
+        logf_("G4TP_STUCK_RECOVER: cleared stale button_down_mask for slot=%u ws=%p scr=0x%x",
+              (unsigned)id, ws, g4ui60_get_cur_scr());
+    }
     if (cnt <= 32u && id < 4u && (uintptr_t)ws >= 0x10000u &&
         (uintptr_t)ws < 0xc0000000u && ((uintptr_t)ws & 3u) == 0u) {
         const volatile int16_t *xy = (const volatile int16_t *)((uintptr_t)ws + 0x4dcu + id * 0x14u);
@@ -895,6 +929,55 @@ static void g5_real_try_reconcile_s1_release(uint64_t now_ms, uint64_t min_hold_
         logf_("G5_S1_RECONCILE [%s]: 物理 S1 已松开(hw_st=0)但逻辑态悬空，自动补发 0x01f1 st=0 -> rc=%d",
               why ? why : "?", irc);
     }
+}
+
+static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_events)
+{
+    int32_t hw_vals[G4USB_PANEL_HALL_SLOTS] = { 0 };
+    uint8_t hw_valid[G4USB_PANEL_HALL_SLOTS] = { 0 };
+    void *in_obj = g_real_g5_in_obj;
+    if (in_obj != NULL && g4usb_orig_ob5_GetPhyKeyStatus != NULL) {
+        for (unsigned hi = 0u; hi < G4USB_PANEL_HALL_SLOTS; hi++) {
+            uint32_t code = g4usb_panel_hall_code_from_slot(hi);
+            uint32_t pair[2] = { 0u, 0u };
+            int rc = g4usb_orig_ob5_GetPhyKeyStatus(in_obj, (int)code, pair);
+            if (rc == 0 && pair[0] != 0x7fffffffu && pair[0] < 0x100u) {
+                hw_vals[hi] = (int32_t)pair[0];
+                hw_valid[hi] = 1u;
+            }
+        }
+    }
+    int valid_cnt = g4usb_panel_hall_init_from_hw_levels(
+        hw_vals, hw_valid, (int)g_g4_tp_saved_dir0, (int)g_g4_tp_saved_dir1);
+    int is_selfie = g4usb_panel_hall_is_selfie();
+    int is_closed = g4usb_panel_hall_is_closed();
+
+    static const uint32_t k_sync_codes[5] = {
+        G4INPUT_PHY_PANEL_POSTURE,
+        G4INPUT_PHY_PANEL_CLOSE_IN,
+        G4INPUT_PHY_PANEL_NORMAL_REAR,
+        G4INPUT_PHY_PANEL_SELFIE_180,
+        G4INPUT_PHY_PANEL_HINGE_OPEN
+    };
+    int32_t cur_vals[5] = { 1, 0, 1, 0, 0 };
+    for (unsigned i = 0u; i < 5u; i++) {
+        int32_t v = 0;
+        int live = 0;
+        if (g4usb_panel_hall_lookup(k_sync_codes[i], &v, &live)) {
+            cur_vals[i] = v;
+            (void)g4disp_update_panel_flip_flags(&g_real_osd_rot, k_sync_codes[i], v);
+        }
+    }
+    g4disp_osd_rot_reanchor(&g_real_osd_rot, is_selfie);
+    if (inject_events != 0) {
+        for (unsigned i = 0u; i < 5u; i++) {
+            (void)g5_inject_raw_infra_event(k_sync_codes[i], cur_vals[i], 0u);
+        }
+    }
+    logf_("G5_PANEL_HALL_RESYNC[%s]: valid=%d/8 [70ff=%d 7104=%d 7103=%d 7102=%d 7105=%d] selfie=%d closed=%d base_rot=%u inj=%d",
+          tag ? tag : "?", valid_cnt,
+          (int)cur_vals[0], (int)cur_vals[1], (int)cur_vals[2], (int)cur_vals[3], (int)cur_vals[4],
+          is_selfie, is_closed, g_real_osd_rot.baseline_rot, inject_events);
 }
 
 static void g5_real_poll_s1_and_power_switch(uint32_t frame_done)
@@ -1129,12 +1212,21 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
     if (g4usb_panel_hall_note_edge(ev->event_code, ev->status) ||
         g4disp_update_panel_flip_flags(&g_real_osd_rot, ev->event_code, ev->status)) {
         (void)g4disp_update_panel_flip_flags(&g_real_osd_rot, ev->event_code, ev->status);
+        if (ev->event_code == G4INPUT_PHY_PANEL_CLOSE_IN && ev->status == 0 && ev->prev_status != 0u) {
+            /* 屏幕从扣合态拉开为侧翻屏：重锚 OSD 旋转基线、唤醒 LCD 与触摸 IC，防止倒置或无响应 */
+            g4disp_osd_rot_reanchor(&g_real_osd_rot, g4usb_panel_hall_is_selfie());
+            if (g4pwr_is_sleeping()) {
+                g4pwr_on_usb_jack_wake("hall_lid_open");
+            }
+            g5_real_ensure_touch_panel_awake("HALL_OPEN", 0);
+        }
         void *tp = g_real_g5_tp_obj;
         uint8_t d0 = tp ? *(const volatile uint8_t *)((uintptr_t)tp + 0x30u) : 0u;
         uint8_t d1 = tp ? *(const volatile uint8_t *)((uintptr_t)tp + 0x31u) : 0u;
-        logf_("G5_PANEL_POSTURE: code=0x%04x st=%d flip_flags=0x%x base_rot=%u out_rot=%u tp_dir=(%u,%u)",
+        logf_("G5_PANEL_POSTURE: code=0x%04x st=%d flip_flags=0x%x base_rot=%u out_rot=%u selfie=%d closed=%d tp_dir=(%u,%u)",
               ev->event_code, ev->status, g_real_osd_rot.flip_flags,
               g_real_osd_rot.baseline_rot, g_real_osd_rot.last_out_rot,
+              g4usb_panel_hall_is_selfie(), g4usb_panel_hall_is_closed(),
               (unsigned)d0, (unsigned)d1);
     }
 
@@ -1700,6 +1792,7 @@ static __attribute__((unused)) int g5_real_try_trigger_bis_solidify(unsigned ela
     gate.ui_ok           = __atomic_load_n(&g_ui_ready_pcm_ok, __ATOMIC_ACQUIRE);
     gate.frames          = __atomic_load_n(&g_real_drawfb_done_cnt, __ATOMIC_ACQUIRE);
     gate.mpr_inflight_op = mpr_op;
+    gate.panel_closed    = g4usb_panel_hall_is_closed();
 
     int grc = g4pwr_eval_bis_solidify_gate(&gate);
     if (grc != 0) {

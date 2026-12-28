@@ -147,8 +147,20 @@ static inline int g4disp_update_panel_flip_flags(g4disp_osd_rot_state_t *st, uin
     return 1;
 }
 
-static inline uint32_t g4disp_compute_osd_desc5(
-    g4disp_osd_rot_state_t *st, uint32_t desc5, int enable_xor, int *out_changed)
+static inline void g4disp_osd_rot_reanchor(g4disp_osd_rot_state_t *st, int is_selfie)
+{
+    if (!st) return;
+    if (st->last_raw_valid) {
+        st->baseline_rot = is_selfie ? ((st->last_raw_rot ^ 3u) & 0x3u) : (st->last_raw_rot & 0x3u);
+        st->baseline_valid = 1;
+    } else {
+        st->baseline_valid = 0;
+        st->baseline_rot = 0u;
+    }
+}
+
+static inline uint32_t g4disp_compute_osd_desc5_ex(
+    g4disp_osd_rot_state_t *st, uint32_t desc5, int enable_xor, int known_selfie, int *out_changed)
 {
     if (out_changed) *out_changed = 0;
     uint32_t raw_rot = desc5 & 0x3u;
@@ -169,7 +181,9 @@ static inline uint32_t g4disp_compute_osd_desc5(
     }
 
     if (!st->baseline_valid) {
-        st->baseline_rot = raw_rot;
+        /* 仅当开机已知处于自拍 180° 态时，将基线锚定为 raw_rot^3 以保证首帧输出 3(180°)，
+         * 避免合盖/直接翻屏开机时把翻转态错锚定为 0° 导致上下画面颠倒。 */
+        st->baseline_rot = (known_selfie != 0) ? ((raw_rot ^ 3u) & 0x3u) : raw_rot;
         st->baseline_valid = 1;
     }
     out_rot = (raw_rot ^ st->baseline_rot) & 0x3u;
@@ -180,6 +194,12 @@ static inline uint32_t g4disp_compute_osd_desc5(
     st->last_raw_rot = raw_rot;
     st->last_out_rot = out_rot;
     return (desc5 & ~0x3u) | out_rot;
+}
+
+static inline uint32_t g4disp_compute_osd_desc5(
+    g4disp_osd_rot_state_t *st, uint32_t desc5, int enable_xor, int *out_changed)
+{
+    return g4disp_compute_osd_desc5_ex(st, desc5, enable_xor, 0, out_changed);
 }
 
 static inline void g4disp_compute_tp_dirs(

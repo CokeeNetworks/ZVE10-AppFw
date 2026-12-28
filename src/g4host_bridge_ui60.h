@@ -72,13 +72,14 @@ static inline uint64_t g4ui60_mono_ms(void)
     return g4ui60_mono_ns() / 1000000ULL;
 }
 
-/* 纯函数：计算 UI 主循环有效 osal_rcv_msg_tmo 超时 (ms) */
+/* 纯函数：计算 UI 主循环有效 osal_rcv_msg_tmo 超时 (ms)
+ * 严禁拉长原生短超时 (如 tick_9900 产生的 tmo=9ms 不得被拉长至 16ms 导致帧率跌落至 20-28fps) */
 static inline int32_t g4ui60_compute_pll_tmo_ms(
     int32_t tmout_ms, uint64_t now_ns, uint64_t *next_ns_io,
     uint64_t touch_wake_until_ms, uint64_t now_ms)
 {
-    if (now_ms < touch_wake_until_ms && (tmout_ms < 0 || tmout_ms > 8)) {
-        return 8;
+    if (now_ms < touch_wake_until_ms && (tmout_ms < 0 || tmout_ms > 2)) {
+        return 2;
     }
     if (tmout_ms < 0) {
         return 16;
@@ -92,10 +93,11 @@ static inline int32_t g4ui60_compute_pll_tmo_ms(
             }
             *next_ns_io = next_ns;
         }
-        uint64_t rem_ns = (next_ns > now_ns) ? (next_ns - now_ns) : 2000000ULL;
+        uint64_t rem_ns = (next_ns > now_ns) ? (next_ns - now_ns) : 1000000ULL;
         int32_t eff_ms = (int32_t)((rem_ns + 500000ULL) / 1000000ULL);
         if (eff_ms < 1) eff_ms = 1;
-        else if (eff_ms > 16) eff_ms = 16;
+        else if (eff_ms > 12) eff_ms = 12;
+        if (eff_ms > tmout_ms) eff_ms = tmout_ms;
         return eff_ms;
     }
     return tmout_ms;
@@ -130,13 +132,10 @@ static inline void g4ui60_reset_ws_frame_step(void)
     __atomic_store_n(&g4ui60_ws_step_applied, 0, __ATOMIC_RELEASE);
 }
 
-/* 延迟应用 WidgetSystem 60fps 帧步进 ([ws+0x4b0] -> 0)：
- * 启动早期 hook 阶段 WidgetSystem 单例尚未构造，改为在首帧/触控拿到有效 ws 后幂等生效。 */
+/* 持续校验 WidgetSystem 60fps 帧步进 ([ws+0x4b0] -> 0)：
+ * 每次切屏或唤醒后原厂可能重设 [ws+0x4b0]=1/2，因此改为可重入检查；关闭 60Hz 时恢复 1。 */
 static inline int g4ui60_apply_ws_frame_step(void *ws, int enabled)
 {
-    if (!enabled) {
-        return 0;
-    }
     uintptr_t wp = (uintptr_t)ws;
 #if UINTPTR_MAX == 0xffffffffu
     if (wp < 0x10000u || wp >= 0xc0000000u || (wp & 3u) != 0u) return 0;
@@ -145,17 +144,56 @@ static inline int g4ui60_apply_ws_frame_step(void *ws, int enabled)
 #endif
     volatile uint32_t *step = (volatile uint32_t *)(wp + G4UI60_WS_FRAME_STEP_OFF);
     uint32_t prev = *step;
-    __atomic_store_n(&g4ui60_ws_step_applied, 1, __ATOMIC_RELEASE);
-    if (prev != 0u) {
-        *step = 0u;
-        uint32_t n = __sync_add_and_fetch(&g4ui60_ws_step_log_cnt, 1u);
-        if (n <= 4u) {
-            logf_("G4UI60_WS_STEP #%u: WidgetSystem frame step %u -> 0 (60fps, ws=%p)",
-                  n, (unsigned)prev, ws);
+    if (enabled) {
+        __atomic_store_n(&g4ui60_ws_step_applied, 1, __ATOMIC_RELEASE);
+        if (prev != 0u) {
+            *step = 0u;
+            uint32_t n = __sync_add_and_fetch(&g4ui60_ws_step_log_cnt, 1u);
+            if (n <= 8u) {
+                logf_("G4UI60_WS_STEP #%u: WidgetSystem frame step %u -> 0 (60fps, ws=%p)",
+                      n, (unsigned)prev, ws);
+            }
+            return 1;
         }
+        return 0;
+    }
+    __atomic_store_n(&g4ui60_ws_step_applied, 0, __ATOMIC_RELEASE);
+    if (prev == 0u) {
+        *step = 1u;
         return 1;
     }
     return 0;
+}
+
+/* 偶发触摸失效自愈：若同槽距上次触摸 >=3s 仍残留非零 button_down_mask (+0x4e0)，
+ * 说明上次抬手因弹窗/切屏丢失，自动清零卡死掩码并重置坐标哨兵，防止 WidgetSystem 永远吞掉后续点击 */
+static inline int g4ui60_recover_stuck_ws_slot(
+    void *ws, uint8_t id, uint64_t now_ms, uint64_t *last_touch_ms_io)
+{
+    if (id >= 4u || last_touch_ms_io == NULL) {
+        return 0;
+    }
+    uintptr_t wp = (uintptr_t)ws;
+#if UINTPTR_MAX == 0xffffffffu
+    if (wp < 0x10000u || wp >= 0xc0000000u || (wp & 3u) != 0u) return 0;
+#else
+    if (ws == NULL || (wp & 3u) != 0u) return 0;
+#endif
+    uint64_t prev_ms = *last_touch_ms_io;
+    *last_touch_ms_io = now_ms;
+    if (prev_ms == 0ULL || now_ms <= prev_ms || (now_ms - prev_ms) < 3000ULL) {
+        return 0;
+    }
+    volatile uint32_t *btn_mask = (volatile uint32_t *)(wp + (uintptr_t)id * 0x14u + 0x4e0u);
+    uint32_t stale = *btn_mask;
+    if (stale == 0u) {
+        return 0;
+    }
+    *btn_mask = 0u;
+    volatile int16_t *slot_xy = (volatile int16_t *)(wp + (uintptr_t)id * 0x14u + 0x4dcu);
+    slot_xy[0] = (int16_t)0x7fff;
+    slot_xy[1] = (int16_t)0x7fff;
+    return 1;
 }
 
 /* 优化 WidgetSystem 手势参数，并于抬手时清零 last_x/y 坐标槽 (+0x4dc/+0x4de)，严禁覆写 +0x4e0 按键掩码 */
@@ -167,8 +205,7 @@ static inline void g4ui60_prep_ws_touch(void *ws, uint8_t id, uint32_t scr, int 
 #else
     if (ws == NULL || (wp & 3u) != 0u) return;
 #endif
-    if (__atomic_load_n(&g4ui60_enabled, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&g4ui60_ws_step_applied, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&g4ui60_enabled, __ATOMIC_ACQUIRE)) {
         (void)g4ui60_apply_ws_frame_step(ws, 1);
     }
     uint64_t until = g4ui60_mono_ms() + 250ULL;
@@ -291,35 +328,74 @@ static inline int g4ui60_patch_bytes(uintptr_t va, const uint8_t *exp_b, const u
     return (memcmp((const void *)va, new_b, n) == 0) ? 1 : 0;
 }
 
-static inline int g4ui60_patch_tick_9900(uintptr_t app_base)
+static inline int g4ui60_patch_tick_mode(uintptr_t app_base, int enable_60hz)
 {
-    static const uint8_t sig_chk[8] = {
-        0xd0u, 0xe9u, 0x00u, 0x23u, 0x46u, 0xf2u, 0xf4u, 0x20u
+    static const uint8_t ldrd_prefix[4]   = { 0xd0u, 0xe9u, 0x00u, 0x23u };
+    static const uint8_t movw_r0_25332[4] = { 0x46u, 0xf2u, 0xf4u, 0x20u };
+    static const uint8_t movw_r0_25333[4] = { 0x46u, 0xf2u, 0xf5u, 0x20u };
+    static const uint8_t movw_r2_25333[4] = { 0x46u, 0xf2u, 0xf5u, 0x22u };
+    static const uint8_t movw_r0_9900[4]  = { 0x42u, 0xf2u, 0xacu, 0x60u };
+    static const uint8_t movw_r0_9901[4]  = { 0x42u, 0xf2u, 0xadu, 0x60u };
+    static const uint8_t movw_r2_9901[4]  = { 0x42u, 0xf2u, 0xadu, 0x62u };
+    static const uint8_t mid_upd[14] = {
+        0x00u, 0x21u, 0x80u, 0x1au, 0x61u, 0xebu, 0x03u, 0x01u,
+        0xc7u, 0xe9u, 0x08u, 0x01u, 0x04u, 0xe0u
     };
-    static const uint8_t sig_upd[22] = {
-        0x46u, 0xf2u, 0xf5u, 0x20u, 0x00u, 0x21u, 0x80u, 0x1au,
-        0x61u, 0xebu, 0x03u, 0x01u, 0xc7u, 0xe9u, 0x08u, 0x01u,
-        0x04u, 0xe0u, 0x46u, 0xf2u, 0xf5u, 0x22u
-    };
-    static const uint8_t movw_r0_9900[4] = { 0x42u, 0xf2u, 0xacu, 0x60u };
-    static const uint8_t movw_r0_9901[4] = { 0x42u, 0xf2u, 0xadu, 0x60u };
-    static const uint8_t movw_r2_9901[4] = { 0x42u, 0xf2u, 0xadu, 0x62u };
 
-    if (memcmp((const void *)(app_base + G4UI60_TICK_CHK_OFF), sig_chk, sizeof(sig_chk)) != 0 ||
-        memcmp((const void *)(app_base + G4UI60_TICK_UPD_OFF), sig_upd, sizeof(sig_upd)) != 0) {
+    if (!app_base) {
         return 0;
+    }
+    const uint8_t *p_chk = (const uint8_t *)(app_base + G4UI60_TICK_CHK_OFF);
+    const uint8_t *p_cmp = (const uint8_t *)(app_base + G4UI60_TICK_CMP_OFF);
+    const uint8_t *p_upd = (const uint8_t *)(app_base + G4UI60_TICK_UPD_OFF);
+    const uint8_t *p_rst = (const uint8_t *)(app_base + G4UI60_TICK_RST_OFF);
+
+    if (memcmp(p_chk, ldrd_prefix, 4u) != 0 || memcmp(p_upd + 4u, mid_upd, sizeof(mid_upd)) != 0) {
+        return 0;
+    }
+    int is_factory = (memcmp(p_cmp, movw_r0_25332, 4u) == 0 &&
+                      memcmp(p_upd, movw_r0_25333, 4u) == 0 &&
+                      memcmp(p_rst, movw_r2_25333, 4u) == 0);
+    int is_60hz    = (memcmp(p_cmp, movw_r0_9900, 4u) == 0 &&
+                      memcmp(p_upd, movw_r0_9901, 4u) == 0 &&
+                      memcmp(p_rst, movw_r2_9901, 4u) == 0);
+    if (!is_factory && !is_60hz) {
+        return 0;
+    }
+    if ((enable_60hz && is_60hz) || (!enable_60hz && is_factory)) {
+        return 1;
     }
     uintptr_t page = (app_base + G4UI60_TICK_CHK_OFF) & ~(uintptr_t)4095u;
     if (mprotect((void *)page, 8192u, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
         return 0;
     }
-    memcpy((void *)(app_base + G4UI60_TICK_CMP_OFF), movw_r0_9900, 4u);
-    memcpy((void *)(app_base + G4UI60_TICK_UPD_OFF), movw_r0_9901, 4u);
-    memcpy((void *)(app_base + G4UI60_TICK_RST_OFF), movw_r2_9901, 4u);
-    __builtin___clear_cache((char *)(app_base + G4UI60_TICK_CMP_OFF),
-                            (char *)(app_base + G4UI60_TICK_RST_OFF + 4u));
+    memcpy((void *)p_cmp, enable_60hz ? movw_r0_9900 : movw_r0_25332, 4u);
+    memcpy((void *)p_upd, enable_60hz ? movw_r0_9901 : movw_r0_25333, 4u);
+    memcpy((void *)p_rst, enable_60hz ? movw_r2_9901 : movw_r2_25333, 4u);
+    __builtin___clear_cache((char *)p_cmp, (char *)(p_rst + 4u));
     (void)mprotect((void *)page, 8192u, PROT_READ | PROT_EXEC);
     return 1;
+}
+
+static inline int g4ui60_patch_tick_9900(uintptr_t app_base)
+{
+    return g4ui60_patch_tick_mode(app_base, 1);
+}
+
+/* Cokee 菜单实时热切换 UI 60Hz（无需重启即可生效） */
+static inline int g4ui60_set_enabled_live(int enabled, void *ws)
+{
+    int en = enabled ? 1 : 0;
+    __atomic_store_n(&g4ui60_enabled, en, __ATOMIC_RELEASE);
+    int ok_tick = 0;
+    if (g4ui60_app_base != 0u) {
+        ok_tick = g4ui60_patch_tick_mode(g4ui60_app_base, en);
+        __atomic_store_n(&g4ui60_tick_ok, en ? ok_tick : 0, __ATOMIC_RELEASE);
+    }
+    if (ws != NULL) {
+        (void)g4ui60_apply_ws_frame_step(ws, en);
+    }
+    return ok_tick;
 }
 
 static inline void g4ui60_install(uintptr_t app_base, int enabled)

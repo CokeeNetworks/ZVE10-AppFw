@@ -214,23 +214,31 @@ static inline int g5_apply_pid_4074_lens_comp_inplace(uint8_t *buf, uint32_t sz,
  *   byte[13]==0 -> NOT_TRACKING (隐藏取消按钮)
  *   byte[13]==1 -> S1_CUSTOM_TRACKING (半按跟踪, 不弹触屏取消按钮)
  *   byte[13]==3 -> CENTER_TOUCH_TRACKING (置 PRM_is_on_touch_tracking_for_display=1, 显示原生取消跟踪按钮)
+ * movie_refocus_active!=0 时（来自视频模式 NID 0x20b5 或 PID 0x4122 激活态）同样保持 b13=3 以显示取消跟踪按钮。
  */
-static inline uint8_t g5_synthesize_nid_2037_tail(
+static inline uint8_t g5_synthesize_nid_2037_tail_ex(
     const uint8_t *msg,
     uint32_t msz,
     int s1_pressed,
+    int movie_refocus_active,
     int *io_touch_tracking_active)
 {
     if (msg == NULL || msz < 13u) {
+        if (movie_refocus_active != 0) {
+            if (io_touch_tracking_active != NULL) {
+                *io_touch_tracking_active = 1;
+            }
+            return 3u;
+        }
         if (io_touch_tracking_active != NULL) {
             *io_touch_tracking_active = 0;
         }
         return 0u;
     }
     uint8_t obj_trk = msg[9];
-    if (obj_trk != 0u) {
+    if (obj_trk != 0u || movie_refocus_active != 0) {
         int was_touch = (io_touch_tracking_active != NULL && *io_touch_tracking_active != 0) ? 1 : 0;
-        if (was_touch || !s1_pressed) {
+        if (movie_refocus_active != 0 || was_touch || !s1_pressed) {
             if (io_touch_tracking_active != NULL) {
                 *io_touch_tracking_active = 1;
             }
@@ -242,6 +250,15 @@ static inline uint8_t g5_synthesize_nid_2037_tail(
         *io_touch_tracking_active = 0;
     }
     return 0u;
+}
+
+static inline uint8_t g5_synthesize_nid_2037_tail(
+    const uint8_t *msg,
+    uint32_t msz,
+    int s1_pressed,
+    int *io_touch_tracking_active)
+{
+    return g5_synthesize_nid_2037_tail_ex(msg, msz, s1_pressed, 0, io_touch_tracking_active);
 }
 
 /* NID 0x204e 跨代包原地重排 (兼容池桶尺寸 sz >= 0x5b9):
@@ -680,6 +697,77 @@ static inline int g5_sanitize_pid_4122_refocus_inplace(uint8_t *buf, uint32_t sz
         return 1;
     }
     return changed;
+}
+
+/* 补齐外接 HDMI 监视器时的 16:9 垂直坐标压缩 (等价于 appFw+0x01dbf980: y_out = 58.939716 + 0.756501 * y_in)
+ * appFw:0x02b5c004 (PID 0x4065) 与 0x02b58b78 (PID 0x4122) 仅在 hdmi==0 && is_movie==1 时调用 0x01dbf980，
+ * 而 touch_osd2yuv 在 hdmi==1 时仍将 OSD Y [59..421] 扩展为 [0..480]，导致外接 HDMI 时定点/跟踪 Y 偏移甚至失效。 */
+static inline uint16_t g5_apply_hdmi_movie_af_y_scale(uint16_t raw_y)
+{
+    if (raw_y == 0xffffu) {
+        return 0xffffu;
+    }
+    uint32_t scaled = (58939716u + (uint32_t)raw_y * 756501u + 500000u) / 1000000u;
+    if (scaled < 59u) scaled = 59u;
+    else if (scaled > 421u) scaled = 421u;
+    return (uint16_t)scaled;
+}
+
+static inline int g5_fix_hdmi_af_coord_inplace(
+    uint8_t *buf, uint32_t sz, uint16_t pid, int hdmi_connected, int is_movie,
+    uint16_t *out_orig_y, uint16_t *out_new_y)
+{
+    if (out_orig_y) *out_orig_y = 0u;
+    if (out_new_y)  *out_new_y  = 0u;
+    if (!hdmi_connected || !is_movie || buf == NULL || sz < 12u || buf[0] != 5u) {
+        return 0;
+    }
+    if (pid != 0x4065u && pid != 0x4122u) {
+        return 0;
+    }
+    uint16_t x = g5_ipc_u16le(&buf[8]);
+    uint16_t y = g5_ipc_u16le(&buf[10]);
+    if (x == 0xffffu || y == 0xffffu) {
+        return 0;
+    }
+    uint16_t ny = g5_apply_hdmi_movie_af_y_scale(y);
+    if (out_orig_y) *out_orig_y = y;
+    if (out_new_y)  *out_new_y  = ny;
+    if (ny == y) {
+        return 0;
+    }
+    buf[10] = (uint8_t)(ny & 0xffu);
+    buf[11] = (uint8_t)(ny >> 8);
+    return 1;
+}
+
+/* 4K 24p HDMI 无信号修复 (appFw+0x02b289f0 hdmi_get_output_frame_rate_set):
+ * 当 sys_md==3 (Movie) && mv_fmt==2 (4K QFHD) && mv_frate 属于 24p (9/10/11) 时，
+ * 若 PRM_qfhd_24hz_tv_connect_state(fp)==0，原厂跳过 o_frame_qfhd 更新使其残留 0x0f (30p)，
+ * 与 24p VDF_SysClk 冲突导致外接监视器无信号。将其归整为 0x1f (AUTO -> libInfraHdmi rate=0x10 跟随 VDF_SysClk)。 */
+static inline int g5_fix_hdmi_4k24_framerate_out(
+    const uint32_t *in_s, uint32_t *out_s, uint32_t *out_orig_qfhd)
+{
+    if (out_orig_qfhd) *out_orig_qfhd = 0u;
+    if (in_s == NULL || out_s == NULL) {
+        return 0;
+    }
+    uint32_t sys_md   = in_s[0];
+    uint32_t mv_fmt   = in_s[5];
+    uint32_t mv_frate = in_s[6];
+    if (sys_md != 3u || mv_fmt != 2u) {
+        return 0;
+    }
+    if (mv_frate != 9u && mv_frate != 10u && mv_frate != 11u) {
+        return 0;
+    }
+    uint32_t orig_qfhd = out_s[2];
+    if (out_orig_qfhd) *out_orig_qfhd = orig_qfhd;
+    if (orig_qfhd == 0x1fu) {
+        return 0;
+    }
+    out_s[2] = 0x1fu;
+    return 1;
 }
 
 /* DG6_REC_VOL: 录像开始/结束提示音 (ADF 0x0058003f subsys=0x2004 cmd=0x0204, 12B, slot=5/6)

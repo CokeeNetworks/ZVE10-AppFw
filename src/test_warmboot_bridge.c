@@ -988,6 +988,7 @@ static void test_bug9_native_bis_solidify_and_reusable_wbi1_epoch(void)
     g.frames = 50u;        TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -9); g.frames = 720u;
     g.ui_ok = 0u;          TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -9); g.ui_ok = 1u;
     g.mpr_inflight_op = 5u;TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -10);g.mpr_inflight_op = 0u;
+    g.panel_closed = 1;    TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == -11);g.panel_closed = 0;
     TEST_ASSERT(g4pwr_eval_bis_solidify_gate(&g) == 0);
 
     /* 9.4 完整模拟索尼 4 阶段 SSBI 固化 -> 可重入 WBI1 多次冷电唤醒 -> WBI1 后 STR 唤醒状态机 */

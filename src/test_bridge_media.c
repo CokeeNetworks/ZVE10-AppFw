@@ -5675,9 +5675,12 @@ static void test_phase01_port_fixes_and_enhancements(void)
     /* 6. UI60 60Hz PLL & WidgetSystem 单击触控 */
     uint64_t next_ns = 0ULL;
     TEST_ASSERT(g4ui60_compute_pll_tmo_ms(-1, 1000000000ULL, &next_ns, 0ULL, 1000ULL) == 16);
-    TEST_ASSERT(g4ui60_compute_pll_tmo_ms(-1, 1000000000ULL, &next_ns, 2000ULL, 1000ULL) == 8);
+    TEST_ASSERT(g4ui60_compute_pll_tmo_ms(-1, 1000000000ULL, &next_ns, 2000ULL, 1000ULL) == 2);
     int32_t pll_tmo = g4ui60_compute_pll_tmo_ms(20, 1000000000ULL, &next_ns, 0ULL, 1000ULL);
-    TEST_ASSERT(pll_tmo >= 1 && pll_tmo <= 16);
+    TEST_ASSERT(pll_tmo >= 1 && pll_tmo <= 12);
+    /* 严禁拉长原生短超时 (如 tick_9900 产生的 tmo=9ms) */
+    int32_t short_tmo = g4ui60_compute_pll_tmo_ms(9, 1000000000ULL, &next_ns, 0ULL, 1000ULL);
+    TEST_ASSERT(short_tmo >= 1 && short_tmo <= 9);
 
     uint32_t ws_buf_u32[0x600u / 4u];
     uint8_t *ws_buf = (uint8_t *)ws_buf_u32;
@@ -5850,9 +5853,8 @@ static void test_phase01_port_fixes_and_enhancements(void)
 
         uint32_t qfhd[2] = { 2u, 2u };
         TEST_ASSERT(g4optics_apply_qfhd_lcd_cap(qfhd, 2u, 0u, 7u) == 0);
-        TEST_ASSERT(g4optics_apply_qfhd_lcd_cap(qfhd, 3u, 1u, 5u) == 0);
-        TEST_ASSERT(g4optics_apply_qfhd_lcd_cap(qfhd, 3u, 1u, 7u) == 1);
-        TEST_ASSERT(qfhd[0] == 4u && qfhd[1] == 4u);
+        TEST_ASSERT(g4optics_apply_qfhd_lcd_cap(qfhd, 3u, 1u, 5u) == 1);
+        TEST_ASSERT(qfhd[0] == G4OPTICS_QFHD_LCD_NOLIMIT && qfhd[1] == G4OPTICS_QFHD_LCD_NOLIMIT);
         TEST_ASSERT(g4optics_apply_qfhd_lcd_cap(qfhd, 3u, 1u, 7u) == 0);
     }
 
@@ -8611,7 +8613,27 @@ int main(void)
             0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu,
             0xffu, 0xffu, 0x00u, 0xffu, 0x00u, 0xeeu, 0x00u, 0x80u
         };
+        static const uint8_t cc00_real_be[16] = {
+            0x80u, 0x00u, 0xccu, 0x00u, 0xccu, 0x00u, 0xffu, 0xffu,
+            0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu
+        };
+        static const uint8_t cc00_real_le[16] = {
+            0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu,
+            0xffu, 0xffu, 0x00u, 0xccu, 0x00u, 0xccu, 0x00u, 0x80u
+        };
+        static const uint8_t ee00_real_be[16] = {
+            0x80u, 0x00u, 0xeeu, 0x00u, 0xeeu, 0x00u, 0xffu, 0xffu,
+            0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu
+        };
+        static const uint8_t ee00_real_le[16] = {
+            0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu,
+            0xffu, 0xffu, 0x00u, 0xeeu, 0x00u, 0xeeu, 0x00u, 0x80u
+        };
         static const uint8_t other[16] = { 0 };
+        TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(cc00_real_be, 16u) == 0xcc00u);
+        TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(cc00_real_le, 16u) == 0xcc00u);
+        TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(ee00_real_be, 16u) == 0xee00u);
+        TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(ee00_real_le, 16u) == 0xee00u);
         TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(cc00_be, 16u) == 0xcc00u);
         TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(cc00_le, 16u) == 0xcc00u);
         TEST_ASSERT(g4usb_ble_g5_match_svc_uuid(ee00_be, 16u) == 0xee00u);
@@ -8745,8 +8767,11 @@ int main(void)
         TEST_ASSERT(g4optics_resolve_iso_limit_min_slot(real_min, ab + G4OPTICS_APPFW_ISO_LIMIT_MIN_REG2_RET) == real_min);
         TEST_ASSERT(g4optics_resolve_iso_limit_min_slot(real_min, ab + 0x00100000u) == real_min);
 
-        /* 用户主动保存 ISO 125 下限时必须尊重用户下限；调回 ISO 50 后恢复影子 */
+        /* 供体默认 ISO 125 (6) 不应锁死用户下限；仅用户主动设置 > ISO 125 (如 ISO 160=7) 时尊重用户下限 */
         g4optics_record_limit(0x02cf0b67u, (uint8_t)G4OPTICS_ISO_ENUM_125);
+        TEST_ASSERT(g4optics_has_user_floor(ab) == 0);
+        TEST_ASSERT(g4optics_resolve_iso_limit_min_slot(real_min, ab + 0x0124b276u) != real_min);
+        g4optics_record_limit(0x02cf0b67u, (uint8_t)(G4OPTICS_ISO_ENUM_125 + 1u));
         TEST_ASSERT(g4optics_has_user_floor(ab) == 1);
         TEST_ASSERT(g4optics_resolve_iso_limit_min_slot(real_min, ab + 0x0124b276u) == real_min);
         uint8_t inh_floor[40];
@@ -9727,7 +9752,100 @@ int main(void)
     }
     printf("[PASS 82] Module D: 四点触摸校准 (DG7-TP) 与 Cokee 第 12 项供体测试通过\n");
 
+    /* =====================================================================
+     * 测试 83: Batch 1-3 真机 11 项问题综合回归测试
+     *   (a) 4K 亮度降暗标志清除 (set_lcd_brightness_ipc +0x10 -> 0)
+     *   (b) 4K24 HDMI 帧率归整 (o_frame_qfhd -> 0x1f AUTO) + VDF 0x0117 预黑名单
+     *   (c) 视频跟踪取消按钮 (NID 0x20b5 联动 0x2037 b13=3) + HDMI AF 16:9 Y 坐标压缩
+     *   (d) 索尼官方 App StartFunctionCmd 模式表 [5]: 4 -> 1
+     *   (e) 翻转屏 8 槽物理霍尔初始化 + 自拍开机 OSD 基线反锚 + 扣盖检测
+     *   (f) UI60 持续帧步进/实时开关与偶发触摸卡死 button_down_mask 自愈
+     * ===================================================================== */
+    {
+        /* (a) 4K 亮度降暗限制清除 */
+        uint8_t lcd_req[24], lcd_out[24];
+        memset(lcd_req, 0, sizeof(lcd_req));
+        memset(lcd_out, 0, sizeof(lcd_out));
+        lcd_req[0x00] = 1u; /* MANUAL */
+        lcd_req[0x04] = 4u; /* +2 */
+        lcd_req[0x10] = 1u; /* QFHD/HFR 降暗生效标志 */
+        lcd_req[0x14] = 2u; /* 上限 0 */
+        TEST_ASSERT(g4optics_sanitize_lcd_brightness_req(lcd_req, lcd_out, 0) == 0);
+        TEST_ASSERT(g4optics_sanitize_lcd_brightness_req(lcd_req, lcd_out, 1) == 1 && lcd_out[0x10] == 0u);
+        TEST_ASSERT(g4optics_sanitize_lcd_brightness_req(lcd_out, lcd_req, 1) == 0);
+
+        /* (b) 4K24 HDMI 帧率修正 & VDF 0x0117 预置黑名单 */
+        uint32_t hin[13], hout[4];
+        memset(hin, 0, sizeof(hin));
+        memset(hout, 0, sizeof(hout));
+        hin[0] = 3u; hin[5] = 2u; hin[6] = 11u; /* Movie + 4K + 24p */
+        hout[1] = 0x13u; hout[2] = 0x0fu;       /* 原厂 fp==0 残留 30p */
+        uint32_t oq = 0u;
+        TEST_ASSERT(g5_fix_hdmi_4k24_framerate_out(hin, hout, &oq) == 1 && oq == 0x0fu && hout[2] == 0x1fu);
+        TEST_ASSERT(g5_fix_hdmi_4k24_framerate_out(hin, hout, &oq) == 0 && hout[2] == 0x1fu);
+        hin[6] = 15u; hout[2] = 0x0fu;          /* 4K30 不改动 */
+        TEST_ASSERT(g5_fix_hdmi_4k24_framerate_out(hin, hout, &oq) == 0 && hout[2] == 0x0fu);
+        (void)g4isp_vdf_bl_add(G4ISP_CMD_VDF_SET_HDMI_EX);
+        TEST_ASSERT(g4isp_vdf_bl_contains(G4ISP_CMD_VDF_SET_HDMI_EX) == 1);
+
+        /* (c) 视频跟踪取消按钮 + HDMI AF Y 坐标压缩 */
+        uint8_t n2037[14];
+        memset(n2037, 0, sizeof(n2037));
+        n2037[0] = 6u; n2037[2] = 0x37u; n2037[3] = 0x20u;
+        int trk_mv = 0;
+        TEST_ASSERT(g5_synthesize_nid_2037_tail_ex(n2037, 13u, 0, 1, &trk_mv) == 3u && trk_mv == 1);
+        TEST_ASSERT(g5_synthesize_nid_2037_tail_ex(n2037, 13u, 0, 0, &trk_mv) == 0u && trk_mv == 0);
+
+        uint8_t p4065[12] = { 5u, 0u, 0x65u, 0x40u, 0u, 0u, 0u, 0u, 0xbfu, 0x01u, 0x73u, 0x01u }; /* (447, 371) */
+        uint16_t oy = 0u, ny = 0u;
+        TEST_ASSERT(g5_fix_hdmi_af_coord_inplace(p4065, 12u, 0x4065u, 0, 1, &oy, &ny) == 0);
+        TEST_ASSERT(g5_fix_hdmi_af_coord_inplace(p4065, 12u, 0x4065u, 1, 0, &oy, &ny) == 0);
+        TEST_ASSERT(g5_fix_hdmi_af_coord_inplace(p4065, 12u, 0x4065u, 1, 1, &oy, &ny) == 1 &&
+                    oy == 371u && ny == 340u && g5_ipc_u16le(&p4065[10]) == 340u);
+        uint8_t p4122_c[12] = { 5u, 0u, 0x22u, 0x41u, 0u, 0u, 0u, 0u, 0xffu, 0xffu, 0xffu, 0xffu };
+        TEST_ASSERT(g5_fix_hdmi_af_coord_inplace(p4122_c, 12u, 0x4122u, 1, 1, &oy, &ny) == 0);
+
+        /* (d) 8 槽物理霍尔初始化（扣合 / 自拍开机）+ 自拍首帧基线反锚 */
+        g4usb_panel_hall_reset_for_test();
+        int32_t hw_closed[G4USB_PANEL_HALL_SLOTS] = { 4, 1, 0, 0, 0, 0, 0, 0 };
+        uint8_t hv_closed[G4USB_PANEL_HALL_SLOTS] = { 1, 1, 1, 1, 0, 0, 0, 0 };
+        TEST_ASSERT(g4usb_panel_hall_init_from_hw_levels(hw_closed, hv_closed, 1, 1) == 4);
+        TEST_ASSERT(g4usb_panel_hall_is_closed() == 1 && g4usb_panel_hall_is_selfie() == 0);
+
+        g4usb_panel_hall_reset_for_test();
+        int32_t hw_selfie[G4USB_PANEL_HALL_SLOTS] = { 2, 0, 1, 1, 0, 0, 0, 1 };
+        uint8_t hv_selfie[G4USB_PANEL_HALL_SLOTS] = { 1, 1, 1, 1, 0, 0, 0, 1 };
+        TEST_ASSERT(g4usb_panel_hall_init_from_hw_levels(hw_selfie, hv_selfie, 1, 1) == 5);
+        TEST_ASSERT(g4usb_panel_hall_is_closed() == 0 && g4usb_panel_hall_is_selfie() == 1);
+
+        g4disp_osd_rot_state_t rself;
+        g4disp_osd_rot_reset(&rself);
+        int rchg = 0;
+        uint32_t d0 = g4disp_compute_osd_desc5_ex(&rself, 0x12340000u, 1, 1, &rchg);
+        /* 自拍开机 raw=0 -> baseline=3 -> out_rot=3 (翻转 180°，不再倒置) */
+        TEST_ASSERT((d0 & 3u) == 3u && rself.baseline_rot == 3u && rchg == 1);
+        /* 掰回正向 raw=3 -> out_rot=0 */
+        uint32_t d1 = g4disp_compute_osd_desc5_ex(&rself, 0x12340003u, 1, 0, &rchg);
+        TEST_ASSERT((d1 & 3u) == 0u && rchg == 1);
+        g4usb_panel_hall_reset_for_test();
+
+        /* (f) UI60 实时开关恢复 [ws+0x4b0]=1 & 偶发触摸卡死自愈 */
+        uint32_t ws83[0x600u / 4u];
+        memset(ws83, 0, sizeof(ws83));
+        uint8_t *wsp = (uint8_t *)ws83;
+        *(uint32_t *)(wsp + 0x4b0u) = 2u;
+        TEST_ASSERT(g4ui60_apply_ws_frame_step(wsp, 1) == 1 && *(uint32_t *)(wsp + 0x4b0u) == 0u);
+        TEST_ASSERT(g4ui60_apply_ws_frame_step(wsp, 0) == 1 && *(uint32_t *)(wsp + 0x4b0u) == 1u);
+
+        *(uint32_t *)(wsp + 0x4e0u) = 1u; /* 模拟丢抬手导致 slot 0 button_down_mask 卡死 */
+        uint64_t last_t = 1000ULL;
+        TEST_ASSERT(g4ui60_recover_stuck_ws_slot(wsp, 0u, 2000ULL, &last_t) == 0 && *(uint32_t *)(wsp + 0x4e0u) == 1u);
+        TEST_ASSERT(g4ui60_recover_stuck_ws_slot(wsp, 0u, 6000ULL, &last_t) == 1 && *(uint32_t *)(wsp + 0x4e0u) == 0u &&
+                    *(int16_t *)(wsp + 0x4dcu) == (int16_t)0x7fff);
+    }
+    printf("[PASS 83] Batch 1-3 真机 11 项问题综合回归测试通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 82 项单元测试全部通过！===\n");
+    printf("=== 全部 83 项单元测试全部通过！===\n");
     return 0;
 }
