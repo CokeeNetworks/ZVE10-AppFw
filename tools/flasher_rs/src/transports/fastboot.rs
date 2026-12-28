@@ -1226,6 +1226,142 @@ impl FastbootTransport {
         Ok(summary)
     }
 
+    /// Fastboot 全分区完整备份：动态读取设备分区表中全部非零分区，逐一原子落盘并生成 `SHA256SUMS.txt` 与元数据清单。
+    pub fn backup_all_partitions(
+        &self,
+        output_base: &Path,
+        sink: &ProgressSink,
+    ) -> Result<Vec<String>, String> {
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let target_dir = output_base.join(format!("full_backup_{ts}"));
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("创建全分区备份目录 {} 失败: {e}", target_dir.display()))?;
+
+        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        let parts = client.get_partitions()?;
+
+        // 过滤掉 0 字节或整盘别名，按分区名自然排序（nflasha1, nflasha2, ..., nflasha15, ..., nflashaB0）
+        let mut ordered: Vec<(String, PartitionInfo)> = parts
+            .into_iter()
+            .filter(|(name, info)| info.size_bytes > 0 && name != "nflasha")
+            .collect();
+        ordered.sort_by(|(a, _), (b, _)| {
+            let key = |s: &str| -> (u8, u32, String) {
+                if let Some(rest) = s.strip_prefix("nflasha") {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        return (0, n, s.to_string());
+                    }
+                    return (1, 0, s.to_string());
+                }
+                (2, 0, s.to_string())
+            };
+            key(a).cmp(&key(b))
+        });
+
+        if ordered.is_empty() {
+            return Err("设备分区表为空，无法执行全分区备份".into());
+        }
+
+        let total_all_bytes: u64 = ordered.iter().map(|(_, p)| p.size_bytes).sum();
+        let total_parts = ordered.len();
+        sink.log(format!(
+            "[*] Fastboot 全分区备份共 {total_parts} 个分区（总计 {}）-> {}",
+            human_size(total_all_bytes),
+            target_dir.display()
+        ));
+
+        let mut summary = vec![
+            format!("全分区备份目录: {}", target_dir.display()),
+            format!("分区总数: {total_parts} 个（总计 {}）", human_size(total_all_bytes)),
+        ];
+        let mut meta = serde_json::Map::new();
+        let mut sums_lines = Vec::new();
+        let mut done_all_bytes = 0u64;
+
+        for (idx, (name, info)) in ordered.into_iter().enumerate() {
+            sink.check_cancel()?;
+            let total = info.size_bytes;
+            let out_path = target_dir.join(format!("{name}.bin"));
+            let tmp_path = target_dir.join(format!("{name}.bin.part"));
+            let mut file = File::create(&tmp_path).map_err(|e| format!("创建 {name}.bin 失败: {e}"))?;
+            let mut hasher = Sha256::new();
+            let mut pos = 0u64;
+            sink.log(format!(
+                "[*] [{}/{}] 备份 {name} ({}) ...",
+                idx + 1,
+                total_parts,
+                human_size(total)
+            ));
+            while pos < total {
+                sink.check_cancel()?;
+                let want = (FETCH_BATCH_BYTES as u64).min(total - pos) as usize;
+                let data = client.fetch_exact(&name, pos, want)?;
+                file.write_all(&data).map_err(|e| format!("写入 {name}.bin 失败: {e}"))?;
+                hasher.update(&data);
+                pos += data.len() as u64;
+                let cur_total = done_all_bytes + pos;
+                sink.update_progress(
+                    "backup_all",
+                    format!(
+                        "[{}/{}] 备份 {name}: {} / {}",
+                        idx + 1,
+                        total_parts,
+                        human_size(pos),
+                        human_size(total)
+                    ),
+                    idx,
+                    total_parts,
+                    cur_total,
+                    total_all_bytes,
+                    0.0,
+                    0.0,
+                    None,
+                );
+            }
+            file.flush().map_err(|e| format!("刷新 {name}.bin 失败: {e}"))?;
+            drop(file);
+            if out_path.exists() {
+                let _ = fs::remove_file(&out_path);
+            }
+            fs::rename(&tmp_path, &out_path).map_err(|e| format!("保存 {name}.bin 失败: {e}"))?;
+            done_all_bytes += total;
+            let digest = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            sink.log(format!("[+] {name}.bin 完成 ({}) sha256={digest}", human_size(total)));
+            summary.push(format!("{name}.bin ({}) SHA-256: {digest}", human_size(total)));
+            sums_lines.push(format!("{digest}  {name}.bin"));
+            meta.insert(
+                name.clone(),
+                serde_json::json!({
+                    "file": format!("{name}.bin"),
+                    "size_bytes": total,
+                    "start_lba": info.start_lba,
+                    "sha256": digest,
+                }),
+            );
+        }
+
+        let _ = fs::write(
+            target_dir.join("SHA256SUMS.txt"),
+            sums_lines.join("\n") + "\n",
+        );
+        let _ = atomic_write_json(
+            &target_dir.join("backup_metadata.json"),
+            &serde_json::json!({
+                "transport": "fastboot",
+                "full_backup": true,
+                "total_partitions": total_parts,
+                "total_bytes": total_all_bytes,
+                "partitions": meta,
+            }),
+        );
+        sink.set_percent("done", "Fastboot 全分区备份全部完成", 100.0);
+        Ok(summary)
+    }
+
     /// 原厂 `/usr` 恢复：强制核对已知原厂 SHA-256 + 强制全量写入 + 强制全分区回读校验 + 完成后尝试重启。
     pub fn restore_factory(
         &self,

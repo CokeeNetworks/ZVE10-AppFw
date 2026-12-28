@@ -1051,6 +1051,159 @@ impl WifiFlashTransport {
         Ok(summary)
     }
 
+    /// Wi-Fi 全分区备份：枚举相机 `/dev/nflasha*` 全部独立分区并逐一拉回落盘与计算 SHA-256。
+    pub fn backup_all_partitions(
+        &self,
+        ip: &str,
+        port: u16,
+        output_base: &Path,
+        sink: &ProgressSink,
+    ) -> Result<Vec<String>, String> {
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let target_dir = output_base.join(format!("full_backup_wifi_{ts}"));
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("创建全分区备份目录 {} 失败: {e}", target_dir.display()))?;
+
+        let mut client = WifiAgentClient::connect(ip, port, Duration::from_secs(30))?;
+        if !client.ping()? {
+            return Err("相机 Wi-Fi Agent 未响应 PING".into());
+        }
+
+        let listing = client.run("ls -1 /dev/nflasha* 2>/dev/null")?;
+        let mut devs: Vec<String> = listing
+            .lines()
+            .map(str::trim)
+            .filter(|s| s.starts_with("/dev/nflasha") && *s != "/dev/nflasha")
+            .map(ToString::to_string)
+            .collect();
+        devs.sort_by(|a, b| {
+            let key = |s: &str| -> (u8, u32, String) {
+                let name = s.trim_start_matches("/dev/");
+                if let Some(rest) = name.strip_prefix("nflasha") {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        return (0, n, name.to_string());
+                    }
+                    return (1, 0, name.to_string());
+                }
+                (2, 0, name.to_string())
+            };
+            key(a).cmp(&key(b))
+        });
+
+        let mut sized_parts: Vec<(String, String, u64)> = Vec::new();
+        for dev in devs {
+            if let Ok(sz) = client.size(&dev) {
+                if sz > 0 {
+                    let name = dev.trim_start_matches("/dev/").to_string();
+                    sized_parts.push((name, dev, sz));
+                }
+            }
+        }
+        if sized_parts.is_empty() {
+            return Err("未在相机上发现可读取的 /dev/nflasha* 分区".into());
+        }
+
+        let total_all_bytes: u64 = sized_parts.iter().map(|(_, _, s)| *s).sum();
+        let total_parts = sized_parts.len();
+        sink.log(format!(
+            "[*] Wi-Fi 全分区备份共 {total_parts} 个分区（总计 {}）-> {}",
+            human_size(total_all_bytes),
+            target_dir.display()
+        ));
+
+        let mut summary = vec![
+            format!("全分区备份目录: {}", target_dir.display()),
+            format!("通道: Wi-Fi ({ip}:{port}) · 共 {total_parts} 个分区（{}）", human_size(total_all_bytes)),
+        ];
+        let mut meta = serde_json::Map::new();
+        let mut sums_lines = Vec::new();
+        let mut done_all_bytes = 0u64;
+
+        for (idx, (name, dev_path, total)) in sized_parts.into_iter().enumerate() {
+            sink.check_cancel()?;
+            sink.log(format!(
+                "[*] [{}/{}] Wi-Fi 备份 {name} ({}) ...",
+                idx + 1,
+                total_parts,
+                human_size(total)
+            ));
+            let out_path = target_dir.join(format!("{name}.bin"));
+            let tmp_path = target_dir.join(format!("{name}.bin.part"));
+            let mut file = File::create(&tmp_path).map_err(|e| format!("创建 {name}.bin 失败: {e}"))?;
+            let mut hasher = sha2::Sha256::new();
+            let mut pos = 0u64;
+            let chunk = 512 * 1024usize;
+            while pos < total {
+                sink.check_cancel()?;
+                let want = (chunk as u64).min(total - pos) as usize;
+                let data = client.get_chunk(&dev_path, pos, want)?;
+                file.write_all(&data).map_err(|e| format!("写入 {name}.bin 失败: {e}"))?;
+                use sha2::Digest;
+                hasher.update(&data);
+                pos += data.len() as u64;
+                sink.update_progress(
+                    "backup_all",
+                    format!(
+                        "[{}/{}] 备份 {name}: {} / {}",
+                        idx + 1,
+                        total_parts,
+                        human_size(pos),
+                        human_size(total)
+                    ),
+                    idx,
+                    total_parts,
+                    done_all_bytes + pos,
+                    total_all_bytes,
+                    0.0,
+                    0.0,
+                    None,
+                );
+            }
+            file.flush().map_err(|e| format!("刷新 {name}.bin 失败: {e}"))?;
+            drop(file);
+            if out_path.exists() {
+                let _ = fs::remove_file(&out_path);
+            }
+            fs::rename(&tmp_path, &out_path).map_err(|e| format!("保存 {name}.bin 失败: {e}"))?;
+            done_all_bytes += total;
+            use sha2::Digest;
+            let digest = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            sink.log(format!("[+] {name}.bin 完成 ({}) sha256={digest}", human_size(total)));
+            summary.push(format!("{name}.bin ({}) SHA-256: {digest}", human_size(total)));
+            sums_lines.push(format!("{digest}  {name}.bin"));
+            meta.insert(
+                name.clone(),
+                serde_json::json!({
+                    "file": format!("{name}.bin"),
+                    "size_bytes": total,
+                    "sha256": digest,
+                }),
+            );
+        }
+
+        let _ = fs::write(
+            target_dir.join("SHA256SUMS.txt"),
+            sums_lines.join("\n") + "\n",
+        );
+        let _ = atomic_write_json(
+            &target_dir.join("backup_metadata.json"),
+            &serde_json::json!({
+                "transport": "wifi",
+                "address": format!("{ip}:{port}"),
+                "full_backup": true,
+                "total_partitions": total_parts,
+                "total_bytes": total_all_bytes,
+                "partitions": meta,
+            }),
+        );
+        sink.set_percent("done", "Wi-Fi 全分区备份全部完成", 100.0);
+        Ok(summary)
+    }
+
     pub fn pull_boot_logs(
         &self,
         ip: &str,

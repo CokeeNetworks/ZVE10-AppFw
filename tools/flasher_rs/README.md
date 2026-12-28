@@ -54,6 +54,8 @@ cargo build --release --target x86_64-pc-windows-msvc --no-default-features --fe
 .\AstraFlasher-Dev.exe --version
 .\AstraFlasher-Dev.exe --self-check
 .\AstraFlasher-Dev.exe --env-check
+.\AstraFlasher-Dev.exe --pico-inject [COM7] [--duration 15] [--no-reset]
+.\AstraFlasher-Dev.exe --backup-all --transport fastboot [--output .\firmware\backup]
 .\AstraFlasher-Dev.exe --audit <path\to\nflasha15.bin|release.zip>
 .\AstraFlasher-Dev.exe --diff <new.bin> <base.bin> [chunk_kb]
 .\AstraFlasher-Dev.exe --dry-run <new.bin> --base <base.bin> --transport fastboot

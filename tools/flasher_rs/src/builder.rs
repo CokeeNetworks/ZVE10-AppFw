@@ -172,6 +172,13 @@ pub struct BuildEnvSelfCheck {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct CommitSummary {
+    pub sha: String,
+    pub date: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct RepoStatus {
     pub source_kind: String,
     pub remote_url: Option<String>,
@@ -196,6 +203,130 @@ pub struct RepoStatus {
     pub has_update: bool,
     pub app_latest_tag: Option<String>,
     pub app_has_update: bool,
+    pub recent_commits: Vec<CommitSummary>,
+}
+
+/// 将任意 Git/GitHub 仓库 URL 规范化为可点击的网页主页（默认回退至 `PROJECT_URL`）。
+pub fn github_repo_web_url(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PROJECT_URL.to_string();
+    };
+    if let Some(rest) = s.strip_prefix("git@github.com:") {
+        return format!(
+            "https://github.com/{}",
+            rest.trim_end_matches('/').trim_end_matches(".git")
+        );
+    }
+    let clean = s.trim_end_matches('/').trim_end_matches(".git");
+    if clean.starts_with("https://github.com/") || clean.starts_with("http://github.com/") {
+        clean.to_string()
+    } else {
+        PROJECT_URL.to_string()
+    }
+}
+
+/// 清理版本戳中的 `_dirty` 后缀，返回可用于拼接 GitHub `/commit/<sha>` 的纯十六进制 SHA。
+pub fn clean_git_sha_for_url(sha: &str) -> Option<String> {
+    let core = sha.trim().strip_suffix("_dirty").unwrap_or(sha.trim());
+    if core.len() >= 7 && core.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(core.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_github_owner_repo(url: &str) -> Option<(String, String)> {
+    let web = github_repo_web_url(Some(url));
+    let rest = web
+        .strip_prefix("https://github.com/")
+        .or_else(|| web.strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split('/').filter(|s| !s.is_empty());
+    let owner = parts.next()?.to_string();
+    let repo = parts.next()?.to_string();
+    Some((owner, repo))
+}
+
+/// 无需本地克隆即可通过 GitHub 公开 API（curl）拉取分支最近 6 条固件提交说明。
+fn fetch_github_recent_commits(url: &str, branch: &str) -> Vec<CommitSummary> {
+    let Some((owner, repo)) = parse_github_owner_repo(url) else {
+        return Vec::new();
+    };
+    let api_url = format!(
+        "https://api.github.com/repos/{owner}/{repo}/commits?sha={branch}&per_page=6"
+    );
+    let Ok(out) = new_hidden_cmd("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "6",
+            "-H",
+            "User-Agent: AstraFlasher",
+            "-H",
+            "Accept: application/vnd.github+json",
+            &api_url,
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let full_sha = item.get("sha")?.as_str()?;
+            let sha = full_sha.chars().take(7).collect::<String>();
+            let msg = item
+                .get("commit")?
+                .get("message")?
+                .as_str()?
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let date = item
+                .get("commit")
+                .and_then(|c| c.get("committer").or_else(|| c.get("author")))
+                .and_then(|a| a.get("date"))
+                .and_then(|d| d.as_str())
+                .map(|d| d.chars().take(10).collect::<String>())
+                .unwrap_or_default();
+            Some(CommitSummary {
+                sha,
+                date,
+                subject: msg,
+            })
+        })
+        .collect()
+}
+
+fn read_local_recent_commits(repo_dir: &Path, target_ref: &str) -> Vec<CommitSummary> {
+    let raw = git_output(
+        repo_dir,
+        &["log", "-n", "6", "--pretty=format:%h|%cs|%s", target_ref],
+    )
+    .or_else(|_| git_output(repo_dir, &["log", "-n", "6", "--pretty=format:%h|%cs|%s"]))
+    .unwrap_or_default();
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '|');
+            let sha = parts.next()?.trim().to_string();
+            let date = parts.next()?.trim().to_string();
+            let subject = parts.next()?.trim().to_string();
+            if sha.is_empty() {
+                None
+            } else {
+                Some(CommitSummary { sha, date, subject })
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -696,7 +827,7 @@ pub fn inspect_source(
             st.source_kind = "GitHub / Git 远程仓库".into();
             st.remote_url = Some(url.clone());
 
-            // 尚未本地克隆但用户点了「检查远端更新」时，用 git ls-remote 轻量探测最新提交与软件 tag
+            // 尚未本地克隆但用户点了「检查远端更新」时，用 git ls-remote + GitHub API 探测最新提交与更新说明
             if fetch_remote && !st.is_git_repo {
                 if let Ok(out) = new_hidden_cmd("git")
                     .args(["ls-remote", &url, &format!("refs/heads/{eff_branch}")])
@@ -715,6 +846,14 @@ pub fn inspect_source(
                         return Err(format!("连接远程仓库失败: {err}"));
                     }
                 }
+                let commits = fetch_github_recent_commits(&url, &eff_branch);
+                if let Some(first) = commits.first() {
+                    if st.remote_sha.is_none() {
+                        st.remote_sha = Some(first.sha.clone());
+                    }
+                    st.remote_subject = Some(first.subject.clone());
+                }
+                st.recent_commits = commits;
                 if let Ok(out) = new_hidden_cmd("git")
                     .args(["ls-remote", "--tags", "--refs", &url, "refs/tags/flasher-v*"])
                     .output()
@@ -837,6 +976,11 @@ pub fn inspect_repo(
     }
 
     let remote_ref = format!("origin/{check_branch}");
+    if let Ok(origin_url) = git_output(repo_dir, &["remote", "get-url", "origin"]) {
+        if !origin_url.trim().is_empty() {
+            st.remote_url = Some(github_repo_web_url(Some(&origin_url)));
+        }
+    }
     if let Ok(r_sha) = git_output(repo_dir, &["rev-parse", "--short", &remote_ref]) {
         st.remote_sha = Some(r_sha);
         st.remote_subject = git_output(repo_dir, &["log", "-1", "--pretty=%s", &remote_ref]).ok();
@@ -849,6 +993,9 @@ pub fn inspect_repo(
             st.behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
             st.has_update = st.behind > 0;
         }
+        st.recent_commits = read_local_recent_commits(repo_dir, &remote_ref);
+    } else {
+        st.recent_commits = read_local_recent_commits(repo_dir, "HEAD");
     }
 
     // 顺便检查远端是否存在更新的刷机软件 release tag (`flasher-v*`)

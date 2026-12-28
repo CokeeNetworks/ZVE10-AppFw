@@ -1,9 +1,10 @@
 //! ZV-E10 Astra Flasher — 轻盈极简居中桌面界面 + Wi-Fi 全自动相机 IP 发现。
 
 use crate::builder::{
-    build_firmware, classify_build_source, detect_tool_env, inspect_source, pull_source,
-    run_build_env_self_check, BuildEnvSelfCheck, BuildMode, BuildOutcome, BuildParams, BuildSource,
-    CheckLevel, InjectBackend, RepoStatus, ToolEnvStatus, DEFAULT_REPO_URL,
+    build_firmware, classify_build_source, clean_git_sha_for_url, detect_tool_env,
+    github_repo_web_url, inspect_source, pull_source, run_build_env_self_check, BuildEnvSelfCheck,
+    BuildMode, BuildOutcome, BuildParams, BuildSource, CheckLevel, InjectBackend, RepoStatus,
+    ToolEnvStatus, DEFAULT_REPO_URL,
 };
 use crate::image_audit::{
     audit_image, compute_diff_preview, default_cache_dir, detect_work_root, inspect_local_backups,
@@ -945,6 +946,125 @@ impl AstraFlasherApp {
         });
     }
 
+    /// 安全的非阻塞外链按钮：
+    /// - 左键在后台线程通过系统桌面 Shell 打开浏览器（Windows 使用 `explorer.exe`，避免直接继承权限阻塞 UI）
+    /// - 右键直接复制链接到剪贴板（若用户现有 Edge 以管理员权限运行导致 Edge 弹窗，右键即可零摩擦粘贴访问）
+    fn external_link(&mut self, ui: &mut Ui, label: &str, url: &str, color: Color32, size: f32) {
+        let btn = egui::Button::new(RichText::new(label).size(size).color(color).underline())
+            .frame(false);
+        let resp = ui
+            .add(btn)
+            .on_hover_text(format!("{url}\n左键在浏览器打开 · 右键复制网址"));
+        if resp.clicked() {
+            open_url_nonblocking(url);
+            self.toast_error = None;
+            self.toast_info = Some(format!(
+                "已在浏览器打开 {url}（若浏览器因管理员权限弹窗，右键该链接可直接复制网址）"
+            ));
+        } else if resp.secondary_clicked() {
+            ui.ctx().copy_text(url.to_string());
+            self.toast_error = None;
+            self.toast_info = Some(format!("已复制网址到剪贴板：{url}"));
+        }
+    }
+
+    /// 直观展示 GitHub 固件版本跳转链接与最近更新说明列表（软件内直接可见，点击跳转对应 commit / compare 页面）。
+    fn draw_github_changelog_box(&mut self, ui: &mut Ui, st: &RepoStatus, p: &Palette) {
+        let repo_web = github_repo_web_url(st.remote_url.as_deref());
+        let branch = if st.branch.trim().is_empty() {
+            self.build_branch.trim().to_string()
+        } else {
+            st.branch.trim().to_string()
+        };
+        let branch = if branch.is_empty() {
+            "dev".to_string()
+        } else {
+            branch
+        };
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("快捷查看：").size(11.5).color(p.text_muted));
+            self.external_link(
+                ui,
+                &format!("分支 {branch} 更新日志"),
+                &format!("{repo_web}/commits/{branch}"),
+                p.accent,
+                11.5,
+            );
+            if let Some(rsha) = st.remote_sha.as_deref().and_then(clean_git_sha_for_url) {
+                ui.label(RichText::new("·").color(p.line_strong));
+                self.external_link(
+                    ui,
+                    &format!("最新提交 {rsha} 详情"),
+                    &format!("{repo_web}/commit/{rsha}"),
+                    p.accent,
+                    11.5,
+                );
+                // 若存在本地旧提交或相机当前版本，提供一键直达两版差异对比页
+                let base_sha = self
+                    .probe_result
+                    .as_ref()
+                    .and_then(|pr| pr.camera_astra_stamp.as_ref())
+                    .and_then(|s| s.git_sha.as_deref())
+                    .and_then(clean_git_sha_for_url)
+                    .or_else(|| clean_git_sha_for_url(&st.head_sha));
+                if let Some(bsha) = base_sha {
+                    if bsha != rsha {
+                        ui.label(RichText::new("·").color(p.line_strong));
+                        self.external_link(
+                            ui,
+                            &format!("查看 {bsha} → {rsha} 变更对比"),
+                            &format!("{repo_web}/compare/{bsha}...{rsha}"),
+                            p.accent,
+                            11.5,
+                        );
+                    }
+                }
+            }
+            ui.label(RichText::new("·").color(p.line_strong));
+            self.external_link(
+                ui,
+                "GitHub Releases",
+                &format!("{repo_web}/releases"),
+                p.text_sub,
+                11.5,
+            );
+        });
+
+        if !st.recent_commits.is_empty() {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(p.surface_muted)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("最近固件与软件更新说明（{branch} 分支 · 点击可跳 GitHub 对应提交，右键复制网址）"))
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                    ui.add_space(4.0);
+                    for c in st.recent_commits.iter().take(6) {
+                        ui.horizontal(|ui| {
+                            let url = format!("{repo_web}/commit/{}", c.sha);
+                            self.external_link(ui, &c.sha, &url, p.accent, 11.5);
+                            if !c.date.is_empty() {
+                                ui.label(
+                                    RichText::new(&c.date)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                );
+                            }
+                            ui.label(RichText::new(&c.subject).size(11.5).color(p.text_sub));
+                        });
+                    }
+                });
+        }
+    }
+
     fn draw_footer(&mut self, ui: &mut Ui, p: &Palette) {
         ui.horizontal(|ui| {
             let bk_col = if self.backup_overview.complete_factory_ready {
@@ -966,11 +1086,7 @@ impl AstraFlasherApp {
                     .color(p.text_muted),
             );
             ui.label(RichText::new("·").color(p.line_strong));
-            ui.hyperlink_to(
-                RichText::new("GitHub 开源项目").size(11.5).color(p.text_sub),
-                PROJECT_URL,
-            )
-            .on_hover_text(PROJECT_URL);
+            self.external_link(ui, "GitHub 开源项目", PROJECT_URL, p.text_sub, 11.5);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.app_mode == AppMode::Hardware {
@@ -1152,6 +1268,78 @@ impl AstraFlasherApp {
                             }
                         });
                     });
+
+                    // 在第 1 步直接提供 Pico stage1 注入入口，免去来回切换标签页
+                    ui.add_space(10.0);
+                    egui::Frame::new()
+                        .fill(p.surface_muted)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Pico stage1 注入").size(12.5).strong());
+                                egui::ComboBox::from_id_salt("pico_port_step1")
+                                    .selected_text(if self.selected_pico_port.is_empty() {
+                                        "未检测到串口".to_string()
+                                    } else {
+                                        self.selected_pico_port.clone()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for sp in &self.serial_ports {
+                                            let lbl = if sp.is_pico_candidate {
+                                                format!("{} · Pico ({})", sp.port, sp.description)
+                                            } else {
+                                                format!("{} ({})", sp.port, sp.description)
+                                            };
+                                            ui.selectable_value(
+                                                &mut self.selected_pico_port,
+                                                sp.port.clone(),
+                                                lbl,
+                                            );
+                                        }
+                                    });
+                                ui.label(RichText::new("秒").size(12.0).color(p.text_sub));
+                                ui.add(egui::DragValue::new(&mut self.pico_duration).range(5..=120));
+                                ui.checkbox(&mut self.pico_no_reset, "跳过复位");
+                                if ui
+                                    .add_enabled(hw && !running, ghost_btn("注入 stage1 进入 Fastboot", p))
+                                    .clicked()
+                                {
+                                    let port = self.selected_pico_port.clone();
+                                    let dur = self.pico_duration;
+                                    let nr = self.pico_no_reset;
+                                    if let Err(e) = self.runner.start("pico_inject", "fastboot", false, move |sink| {
+                                        run_pico_inject(&port, dur, nr, &sink)
+                                    }) {
+                                        self.toast_error = Some(e);
+                                    }
+                                }
+                            });
+                            let snap = self.runner.snapshot();
+                            if snap.kind == "pico_inject" && snap.state != JobState::Idle {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if snap.state == JobState::Running {
+                                        ui.spinner();
+                                    }
+                                    ui.label(RichText::new(&snap.message).size(11.5).color(p.text_sub));
+                                    if snap.state == JobState::Running {
+                                        if ui.add(danger_btn("中止", p)).clicked() {
+                                            self.runner.request_cancel();
+                                        }
+                                    } else if snap.state == JobState::Succeeded {
+                                        if ui.add(ghost_btn("刷新并探测 Fastboot", p)).clicked() {
+                                            self.trigger_refresh_system();
+                                            self.trigger_probe();
+                                        }
+                                    }
+                                });
+                                if let Some(err) = &snap.error {
+                                    ui.label(RichText::new(err).size(11.5).color(p.danger));
+                                }
+                            }
+                        });
                 }
                 TransportKind::Wifi => {
                     ui.horizontal(|ui| {
@@ -1272,7 +1460,7 @@ impl AstraFlasherApp {
                 }
             }
 
-            if let Some(probe) = &self.probe_result {
+            if let Some(probe) = self.probe_result.clone() {
                 ui.add_space(14.0);
                 subtle_divider(ui, p);
                 ui.add_space(10.0);
@@ -1289,8 +1477,20 @@ impl AstraFlasherApp {
                     if let Some(fw) = &probe.camera_fw_version {
                         kv_row(ui, "机身系统固件", fw, p.text, true, p);
                     }
-                    if let Some(st) = &probe.camera_astra_stamp {
+                    if let Some(st) = &probe.camera_astra_stamp.clone() {
                         kv_row(ui, "相机当前 Astra", &st.display_short(), p.accent, true, p);
+                        if let Some(clean_sha) = st.git_sha.as_deref().and_then(clean_git_sha_for_url) {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("对应固件说明：").size(11.5).color(p.text_muted));
+                                self.external_link(
+                                    ui,
+                                    &format!("查看提交 {clean_sha} 更新说明"),
+                                    &format!("{PROJECT_URL}/commit/{clean_sha}"),
+                                    p.accent,
+                                    11.5,
+                                );
+                            });
+                        }
                     }
                 } else {
                     status_dot(ui, p.danger, "连接失败", p.danger);
@@ -1460,6 +1660,13 @@ impl AstraFlasherApp {
                 kv_row(ui, "SHA-256 摘要", &short_sha, p.text_sub, true, p);
                 if let Some(stamp) = &audit.astra_stamp {
                     kv_row(ui, "镜像 Astra 版本", &stamp.display_short(), p.accent, true, p);
+                    let img_clean_sha = stamp.git_sha.as_deref().and_then(clean_git_sha_for_url);
+                    let cam_clean_sha = self
+                        .probe_result
+                        .as_ref()
+                        .and_then(|pr| pr.camera_astra_stamp.as_ref())
+                        .and_then(|s| s.git_sha.as_deref())
+                        .and_then(clean_git_sha_for_url);
                     if let Some(cam_stamp) = self
                         .probe_result
                         .as_ref()
@@ -1467,6 +1674,31 @@ impl AstraFlasherApp {
                     {
                         let (cmp_txt, cmp_col) = compare_stamps(cam_stamp, stamp, p);
                         kv_row(ui, "版本对比（相机 → 镜像）", &cmp_txt, cmp_col, true, p);
+                    }
+                    if img_clean_sha.is_some() {
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(isha) = &img_clean_sha {
+                                self.external_link(
+                                    ui,
+                                    &format!("查看 {isha} 更新说明"),
+                                    &format!("{PROJECT_URL}/commit/{isha}"),
+                                    p.accent,
+                                    11.5,
+                                );
+                            }
+                            if let (Some(csha), Some(isha)) = (&cam_clean_sha, &img_clean_sha) {
+                                if csha != isha {
+                                    ui.label(RichText::new("·").color(p.line_strong));
+                                    self.external_link(
+                                        ui,
+                                        &format!("查看 {csha} → {isha} 完整变更"),
+                                        &format!("{PROJECT_URL}/compare/{csha}...{isha}"),
+                                        p.accent,
+                                        11.5,
+                                    );
+                                }
+                            }
+                        });
                     }
                 } else if audit.is_factory_image {
                     kv_row(ui, "镜像类型", "已知原厂镜像", p.text_sub, false, p);
@@ -1735,7 +1967,7 @@ impl AstraFlasherApp {
                 }
             }
 
-            if let Some(probe) = &self.probe_result {
+            if let Some(probe) = self.probe_result.clone() {
                 ui.add_space(14.0);
                 subtle_divider(ui, p);
                 ui.add_space(12.0);
@@ -2147,21 +2379,28 @@ impl AstraFlasherApp {
                                     &format!("发现更新的刷机软件发布标签：{tag}"),
                                     p.accent,
                                 );
-                                ui.hyperlink_to(
-                                    RichText::new("前往 GitHub Releases 查看")
-                                        .size(12.0)
-                                        .color(p.accent),
-                                    format!("{PROJECT_URL}/releases"),
+                                self.external_link(
+                                    ui,
+                                    "查看刷机软件发布说明",
+                                    &format!("{PROJECT_URL}/releases/tag/{tag}"),
+                                    p.accent,
+                                    12.0,
                                 );
                             });
                         }
                     }
+                    self.draw_github_changelog_box(ui, &st, p);
                 } else if st.remote_url.is_some() {
                     if let Some(rsha) = &st.remote_sha {
+                        let subj = st
+                            .remote_subject
+                            .as_deref()
+                            .map(|s| format!(" · {s}"))
+                            .unwrap_or_default();
                         kv_row(
                             ui,
-                            "远端最新提交",
-                            &format!("{} @ {}（首次拉取将自动克隆至本地缓存）", st.branch, rsha),
+                            "GitHub 最新固件版本",
+                            &format!("{} @ {}{subj}", st.branch, rsha),
                             p.accent,
                             true,
                             p,
@@ -2170,7 +2409,7 @@ impl AstraFlasherApp {
                         soft_notice(
                             ui,
                             &format!(
-                                "尚未在本地克隆此 GitHub 仓库：点击「检查远端更新」可先预览最新提交，点击「一键拉取并编译」将自动克隆至 {}。",
+                                "尚未在本地克隆此 GitHub 仓库：点击「检查远端更新」可先预览最新固件版本与更新说明，点击「一键拉取并编译」将自动克隆至 {}。",
                                 st.repo_dir.display()
                             ),
                             p.text_sub,
@@ -2187,15 +2426,17 @@ impl AstraFlasherApp {
                                     &format!("发现更新的刷机软件发布标签：{tag}"),
                                     p.accent,
                                 );
-                                ui.hyperlink_to(
-                                    RichText::new("前往 GitHub Releases 查看")
-                                        .size(12.0)
-                                        .color(p.accent),
-                                    format!("{PROJECT_URL}/releases"),
+                                self.external_link(
+                                    ui,
+                                    "查看刷机软件发布说明",
+                                    &format!("{PROJECT_URL}/releases/tag/{tag}"),
+                                    p.accent,
+                                    12.0,
                                 );
                             });
                         }
                     }
+                    self.draw_github_changelog_box(ui, &st, p);
                 } else if st.is_empty_dir || !st.exists {
                     soft_notice(
                         ui,
@@ -2667,6 +2908,37 @@ impl AstraFlasherApp {
                     let _ = self.runner.start("backup", "usb_jiritsu", false, move |sink| {
                         UsbJiritsuTransport::new(root.clone())
                             .backup_partitions(&root.join("firmware").join("backup"), inc, &sink)
+                    });
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("全分区完整备份（所有 nflasha* + SHA256SUMS）：").size(12.0).color(p.text_sub));
+                if ui.add_enabled(hw && !running, ghost_btn("Fastboot 全分区备份", p)).clicked() {
+                    let root = self.work_root.clone();
+                    let _ = self.runner.start("backup_all", "fastboot", false, move |sink| {
+                        FastbootTransport::new(root.clone())
+                            .backup_all_partitions(&root.join("firmware").join("backup"), &sink)
+                    });
+                }
+                if ui.add_enabled(hw && !running, ghost_btn("Wi-Fi 全分区备份", p)).clicked() {
+                    let root = self.work_root.clone();
+                    let ip = self.wifi_ip.clone();
+                    let port = self.wifi_port;
+                    let _ = self.runner.start("backup_all", "wifi", false, move |sink| {
+                        WifiFlashTransport::new(root.clone()).backup_all_partitions(
+                            &ip,
+                            port,
+                            &root.join("firmware").join("backup"),
+                            &sink,
+                        )
+                    });
+                }
+                if ui.add_enabled(hw && !running, ghost_btn("USB 全分区备份", p)).clicked() {
+                    let root = self.work_root.clone();
+                    let _ = self.runner.start("backup_all", "usb_jiritsu", false, move |sink| {
+                        UsbJiritsuTransport::new(root.clone())
+                            .backup_all_partitions(&root.join("firmware").join("backup"), &sink)
                     });
                 }
             });
@@ -3390,10 +3662,14 @@ impl AstraFlasherApp {
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("项目开源地址：").size(12.5).color(p.text_sub));
-                        ui.hyperlink_to(
-                            RichText::new(PROJECT_URL).size(12.5).color(p.accent),
-                            PROJECT_URL,
-                        );
+                        self.external_link(ui, PROJECT_URL, PROJECT_URL, p.accent, 12.5);
+                        if ui
+                            .add(egui::Button::new(RichText::new("复制网址").size(11.5).color(p.text_sub)).frame(false))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(PROJECT_URL.to_string());
+                            self.toast_info = Some("已复制项目地址到剪贴板".into());
+                        }
                     });
                 }
                 GuideTab::Manual => {
@@ -3464,11 +3740,7 @@ impl AstraFlasherApp {
                                         .size(11.5)
                                         .color(p.text_muted),
                                     );
-                                    ui.hyperlink_to(
-                                        RichText::new("GitHub 开源仓库").size(11.5).color(p.accent),
-                                        PROJECT_URL,
-                                    )
-                                    .on_hover_text(PROJECT_URL);
+                                    self.external_link(ui, "GitHub 开源仓库", PROJECT_URL, p.accent, 11.5);
                                 });
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3633,6 +3905,27 @@ impl eframe::App for AstraFlasherApp {
         self.draw_modal(ctx, &p);
         self.draw_help_modal(ctx, &p);
     }
+}
+
+fn open_url_nonblocking(url: &str) {
+    let target = url.to_string();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            // 通过桌面 Shell (explorer.exe) 异步拉起，避免阻塞刷机软件主线程
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&target)
+                .spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(&target).spawn();
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+        }
+    });
 }
 
 fn compare_stamps(

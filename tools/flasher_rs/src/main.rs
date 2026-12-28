@@ -146,6 +146,133 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 }
             }
         }
+        "--pico-inject" => {
+            let mut port_name = String::new();
+            let mut duration: u32 = 15;
+            let mut no_reset = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--duration" | "-d" => {
+                        if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u32>().ok()) {
+                            duration = v;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "--no-reset" => {
+                        no_reset = true;
+                    }
+                    s if !s.starts_with('-') && port_name.is_empty() => {
+                        port_name = s.to_string();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if port_name.is_empty() {
+                let ports = crate::transports::fastboot::list_serial_ports();
+                if let Some(p) = ports
+                    .iter()
+                    .find(|p| p.is_pico_candidate)
+                    .or_else(|| ports.first())
+                {
+                    port_name = p.port.clone();
+                    println!("[*] 自动选用 Pico 串口: {} ({})", p.port, p.description);
+                } else {
+                    eprintln!("未检测到可用串口，请指定串口名（如 --pico-inject COM7 或 /dev/cu.usbmodem*）");
+                    return Some(1);
+                }
+            }
+            let sink = ProgressSink::new(
+                Arc::new(Mutex::new(JobSnapshot::default())),
+                Arc::new(AtomicBool::new(false)),
+            );
+            match crate::transports::fastboot::run_pico_inject(&port_name, duration, no_reset, &sink)
+            {
+                Ok(lines) => {
+                    println!("PICO_INJECT_OK");
+                    for l in lines {
+                        println!("  {l}");
+                    }
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("PICO_INJECT_FAIL: {e}");
+                    Some(1)
+                }
+            }
+        }
+        "--backup-all" => {
+            let mut transport = "fastboot".to_string();
+            let mut ip = "192.168.122.1".to_string();
+            let mut port = DEFAULT_WIFI_PORT;
+            let mut out_dir = work_root.join("firmware").join("backup");
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--transport" | "-t" => {
+                        if let Some(v) = args.get(i + 1) {
+                            transport = v.to_ascii_lowercase();
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "--ip" => {
+                        if let Some(v) = args.get(i + 1) {
+                            ip = v.clone();
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "--port" => {
+                        if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<u16>().ok()) {
+                            port = v;
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    "--output" | "-o" => {
+                        if let Some(v) = args.get(i + 1) {
+                            out_dir = PathBuf::from(v);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let sink = ProgressSink::new(
+                Arc::new(Mutex::new(JobSnapshot::default())),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let res = match transport.as_str() {
+                "fastboot" | "fb" => {
+                    FastbootTransport::new(work_root).backup_all_partitions(&out_dir, &sink)
+                }
+                "wifi" => WifiFlashTransport::new(work_root)
+                    .backup_all_partitions(&ip, port, &out_dir, &sink),
+                "usb" | "usb_jiritsu" | "jiritsu" => {
+                    crate::transports::usb_jiritsu::UsbJiritsuTransport::new(work_root)
+                        .backup_all_partitions(&out_dir, &sink)
+                }
+                other => Err(format!("不支持的通道 {other}，可选: fastboot | wifi | usb")),
+            };
+            match res {
+                Ok(lines) => {
+                    println!("BACKUP_ALL_OK");
+                    for l in lines {
+                        println!("  {l}");
+                    }
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("BACKUP_ALL_FAIL: {e}");
+                    Some(1)
+                }
+            }
+        }
         "--dry-run" => {
             let Some(img) = args.get(1) else {
                 eprintln!("用法: astra-flasher --dry-run <image> [--base <base>] [--transport fastboot|wifi]");

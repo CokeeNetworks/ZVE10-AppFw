@@ -13,7 +13,7 @@ use crate::transports::fastboot::futures_lite_block_on;
 use crate::transports::{atomic_write_json, resolve_backup_target_dir, ProgressSink};
 use nusb::transfer::{ControlOut, ControlType, Recipient, RequestBuffer};
 use sha2::{Digest, Sha256};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -532,6 +532,95 @@ impl UsbJiritsuTransport {
                 "partitions": meta,
             }),
         );
+        Ok(summary)
+    }
+
+    /// USB 开机模式（Jiritsu）全分区备份：遍历 ZV-E10 全部 18 个已知 `/dev/nflasha*` 分区并逐一保存与校验 SHA-256。
+    pub fn backup_all_partitions(
+        &self,
+        output_base: &Path,
+        sink: &ProgressSink,
+    ) -> Result<Vec<String>, String> {
+        const KNOWN_PARTS: [&str; 18] = [
+            "nflasha1", "nflasha2", "nflasha3", "nflasha4", "nflasha5", "nflasha6",
+            "nflasha7", "nflasha10", "nflasha11", "nflasha12", "nflasha13", "nflasha15",
+            "nflasha16", "nflasha17", "nflasha18", "nflasha23", "nflashaB0", "nflashaB1",
+        ];
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let target_dir = output_base.join(format!("full_backup_usb_{ts}"));
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("创建全分区备份目录 {} 失败: {e}", target_dir.display()))?;
+        sink.update_phase("backup_all", "正在建立 USB Senser 服务连接...");
+        let mut session = SenserSession::connect_service(Duration::from_secs(45))?;
+
+        let total_parts = KNOWN_PARTS.len();
+        let mut summary = vec![format!("全分区备份目录: {}", target_dir.display())];
+        let mut meta = serde_json::Map::new();
+        let mut sums_lines = Vec::new();
+        let mut ok_count = 0usize;
+
+        for (idx, part) in KNOWN_PARTS.iter().enumerate() {
+            sink.check_cancel()?;
+            sink.update_progress(
+                "backup_all",
+                format!("USB 正在读取 /dev/{part} ({}/{total_parts})...", idx + 1),
+                idx,
+                total_parts,
+                0,
+                0,
+                0.0,
+                0.0,
+                None,
+            );
+            match session.file_read(&format!("/dev/{part}")) {
+                Ok(data) if !data.is_empty() => {
+                    let out_path = target_dir.join(format!("{part}.bin"));
+                    let mut f = File::create(&out_path)
+                        .map_err(|e| format!("保存 {part}.bin 失败: {e}"))?;
+                    f.write_all(&data)
+                        .map_err(|e| format!("写入 {part}.bin 失败: {e}"))?;
+                    let sha = sha256_hex(&data);
+                    sink.log(format!(
+                        "[+] {part}.bin 完成 ({}) sha256={sha}",
+                        human_size(data.len() as u64)
+                    ));
+                    summary.push(format!(
+                        "{part}.bin ({}) SHA-256: {sha}",
+                        human_size(data.len() as u64)
+                    ));
+                    sums_lines.push(format!("{sha}  {part}.bin"));
+                    meta.insert(
+                        (*part).into(),
+                        serde_json::json!({
+                            "file": format!("{part}.bin"),
+                            "size_bytes": data.len(),
+                            "sha256": sha,
+                        }),
+                    );
+                    ok_count += 1;
+                }
+                Ok(_) => sink.log(format!("[!] 跳过空分区 /dev/{part}")),
+                Err(e) => sink.log(format!("[!] 跳过不可读分区 /dev/{part}: {e}")),
+            }
+        }
+
+        if ok_count == 0 {
+            return Err("未能从 USB 读取到任何分区，请确认相机状态与驱动".into());
+        }
+        let _ = fs::write(
+            target_dir.join("SHA256SUMS.txt"),
+            sums_lines.join("\n") + "\n",
+        );
+        let _ = atomic_write_json(
+            &target_dir.join("backup_metadata.json"),
+            &serde_json::json!({
+                "transport": "usb_jiritsu",
+                "full_backup": true,
+                "total_partitions": ok_count,
+                "partitions": meta,
+            }),
+        );
+        sink.set_percent("done", "USB 全分区备份完成", 100.0);
         Ok(summary)
     }
 
