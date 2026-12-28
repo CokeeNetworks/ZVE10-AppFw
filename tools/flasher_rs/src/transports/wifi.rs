@@ -9,6 +9,7 @@
 //! - `WR <off> <len>\n<path>\0<bytes>` -> `OK`
 //! - `SYNC\n` -> `OK`
 
+use crate::builder::parse_camera_astra_version_txt;
 use crate::ext2::parse_ext2_superblock;
 use crate::image_audit::{
     changed_chunk_indices, default_cache_dir, estimate_write_seconds, require_image,
@@ -580,7 +581,14 @@ impl WifiFlashTransport {
         if let Ok(ver) = client.run(&format!("cat {WIFI_VERSION_PATH} 2>/dev/null")) {
             let v = ver.trim();
             if !v.is_empty() {
-                res.notes.push(format!("相机版本: {v}"));
+                res.camera_fw_version = Some(v.to_string());
+                res.notes.push(format!("相机官方固件: {v}"));
+            }
+        }
+        if let Ok(astra_ver) = client.run("cat /log/astra/version.txt 2>/dev/null") {
+            if let Some(stamp) = parse_camera_astra_version_txt(&astra_ver) {
+                res.notes.push(format!("相机当前 Astra: {}", stamp.display_short()));
+                res.camera_astra_stamp = Some(stamp);
             }
         }
         res

@@ -1,5 +1,6 @@
 //! 离线镜像扫描、ZIP 校验与隔离解包、ext2 内部 ELF 审计、差量预览与原厂备份核查。
 
+use crate::builder::extract_astra_stamp_from_elf;
 use crate::ext2::{parse_ext2_superblock, Ext2Reader, EXT2_MAGIC, SUPERBLOCK_HEAD_BYTES};
 use crate::models::{
     BackupFileStatus, BackupOverview, DiffPreviewResult, ImageAuditResult, ImageFileCheck,
@@ -421,6 +422,19 @@ fn audit_internal_files(bin_path: &Path, result: &mut ImageAuditResult) {
             Ok(Some(ino)) => match reader.read_file(ino, result.size_bytes) {
                 Ok((meta, data)) => {
                     let digest = sha256_hex(&data);
+                    if remote_path == "/lib/appFwBoot.so" {
+                        let stamp = extract_astra_stamp_from_elf(&data);
+                        if let Some(ref s) = stamp {
+                            if let Some(ref tgt) = s.target {
+                                if tgt != "REAL-DEVICE" {
+                                    result.warnings.push(format!(
+                                        "检测到 appFwBoot.so 编译目标为 {tgt}（真机刷写应为 REAL-DEVICE），请仔细核实"
+                                    ));
+                                }
+                            }
+                        }
+                        result.astra_stamp = stamp;
+                    }
                     if (data.len() as u64) < meta.size {
                         result.errors.push(format!(
                             "{remote_path} 数据不完整: 读到 {} B < inode {} B",

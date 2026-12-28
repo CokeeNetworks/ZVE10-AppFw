@@ -1,16 +1,21 @@
 //! ZV-E10 Astra Flasher — 轻盈极简居中桌面界面 + Wi-Fi 全自动相机 IP 发现。
 
+use crate::builder::{
+    build_firmware, clone_or_pull_repo, detect_tool_env, inspect_repo, BuildMode, BuildOutcome,
+    BuildParams, InjectBackend, RepoStatus, ToolEnvStatus,
+};
 use crate::image_audit::{
     audit_image, compute_diff_preview, default_cache_dir, detect_work_root, inspect_local_backups,
     scan_local_images,
 };
 use crate::job_runner::JobRunner;
 use crate::models::{
-    format_duration, human_size, AppMode, BackupOverview, DeviceProbeResult, DiffPreviewResult,
-    FlashMode, ImageAuditResult, JobState, LocalImageEntry, SerialPortEntry, TransportKind,
-    UsbPresence, WifiCandidate, APP_VERSION, BUILD_CHANNEL, BUILD_CHANNEL_LABEL, PROJECT_URL,
+    format_duration, human_size, AppMode, AstraBuildStamp, BackupOverview, DeviceProbeResult,
+    DiffPreviewResult, FlashMode, ImageAuditResult, JobState, LocalImageEntry, SerialPortEntry,
+    TransportKind, UsbPresence, WifiCandidate, APP_VERSION, BUILD_CHANNEL, BUILD_CHANNEL_LABEL,
+    PROJECT_URL,
 };
-use crate::safety::{validate_safety_ack, SafetyAck};
+use crate::safety::{validate_safety_ack, SafetyAck, EXPECTED_A15_SIZE};
 use crate::transports::fastboot::{
     list_serial_ports, run_pico_inject, FastbootFlashParams, FastbootTransport,
 };
@@ -32,6 +37,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavPage {
     Wizard,
+    Build,
     BackupRescue,
     Logs,
 }
@@ -48,6 +54,7 @@ enum PendingModal {
     ConfirmFlash,
     ConfirmRestoreFactory,
     ConfirmRestoreWbi,
+    ConfirmClearWbi,
     ConfirmCancelWrite,
     ConfirmDeployPreload,
 }
@@ -57,6 +64,9 @@ enum BgMessage {
     DiffDone(Result<DiffPreviewResult, String>),
     ProbeDone(DeviceProbeResult),
     WifiScanDone(Vec<WifiCandidate>),
+    ToolEnvDone(ToolEnvStatus),
+    RepoInspectDone(Result<RepoStatus, String>),
+    BuildOutcomeReady(BuildOutcome),
     SystemRefreshed {
         usb: UsbPresence,
         serials: Vec<SerialPortEntry>,
@@ -119,6 +129,24 @@ pub struct AstraFlasherApp {
     factory_a5_path: String,
     deploy_enable_preload: bool,
 
+    // 一键拉取与编译固件
+    build_repo_dir: String,
+    build_branch: String,
+    build_pull_before: bool,
+    build_mode: BuildMode,
+    build_inject_backend: InjectBackend,
+    build_backend_user_set: bool,
+    build_base_image: String,
+    build_ssh_target: String,
+    build_ssh_remote_dir: String,
+    build_ssh_remote_base: String,
+    tool_env: Option<ToolEnvStatus>,
+    tool_env_loading: bool,
+    repo_status: Option<RepoStatus>,
+    repo_checking: bool,
+    repo_error: Option<String>,
+    last_build_outcome: Option<BuildOutcome>,
+
     // 弹窗 & 轻提示
     startup_gate_open: bool,
     startup_agreed: bool,
@@ -144,6 +172,12 @@ impl AstraFlasherApp {
 
         let default_a15 = backup_overview.nflasha15.path.to_string_lossy().to_string();
         let default_a5 = backup_overview.nflasha5.path.to_string_lossy().to_string();
+        let default_repo_dir = work_root.to_string_lossy().to_string();
+        let default_build_base = local_images
+            .iter()
+            .find(|e| !e.is_zip && e.size_bytes == EXPECTED_A15_SIZE)
+            .map(|e| e.path.to_string_lossy().to_string())
+            .unwrap_or_default();
 
         let mut app = Self {
             work_root,
@@ -186,6 +220,22 @@ impl AstraFlasherApp {
             factory_a15_path: default_a15,
             factory_a5_path: default_a5,
             deploy_enable_preload: false,
+            build_repo_dir: default_repo_dir,
+            build_branch: "dev".into(),
+            build_pull_before: true,
+            build_mode: BuildMode::IncrementalInject,
+            build_inject_backend: InjectBackend::LocalWsl,
+            build_backend_user_set: false,
+            build_base_image: default_build_base,
+            build_ssh_target: String::new(),
+            build_ssh_remote_dir: "~/zve10-astra-build".into(),
+            build_ssh_remote_base: String::new(),
+            tool_env: None,
+            tool_env_loading: false,
+            repo_status: None,
+            repo_checking: false,
+            repo_error: None,
+            last_build_outcome: None,
             startup_gate_open: true,
             startup_agreed: false,
             help_modal_open: false,
@@ -265,7 +315,168 @@ impl AstraFlasherApp {
                 BgMessage::BackupOnlyRefreshed(backups) => {
                     self.backup_overview = backups;
                 }
+                BgMessage::ToolEnvDone(env) => {
+                    self.tool_env_loading = false;
+                    if !self.build_backend_user_set && !env.wsl_ok {
+                        self.build_inject_backend = InjectBackend::RemoteSsh;
+                    }
+                    self.tool_env = Some(env);
+                }
+                BgMessage::RepoInspectDone(res) => {
+                    self.repo_checking = false;
+                    match res {
+                        Ok(st) => {
+                            self.repo_status = Some(st);
+                            self.repo_error = None;
+                        }
+                        Err(e) => {
+                            self.repo_error = Some(e);
+                        }
+                    }
+                }
+                BgMessage::BuildOutcomeReady(outcome) => {
+                    self.local_images = scan_local_images(&self.work_root);
+                    if outcome.image_path.is_some() {
+                        self.toast_info = Some(format!(
+                            "最新固件 ({}) 编译并体检通过，请核对下方产物后点击选用",
+                            outcome.git_sha
+                        ));
+                    } else {
+                        self.toast_info = Some(format!(
+                            "appFwBoot_real.so ({}) 编译与 ABI 校验通过",
+                            outcome.git_sha
+                        ));
+                    }
+                    self.last_build_outcome = Some(outcome);
+                }
             }
+        }
+    }
+
+    fn trigger_detect_tool_env(&mut self) {
+        if self.tool_env_loading {
+            return;
+        }
+        self.tool_env_loading = true;
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let env = detect_tool_env();
+            let _ = tx.send(BgMessage::ToolEnvDone(env));
+        });
+    }
+
+    fn trigger_inspect_repo(&mut self, fetch_remote: bool) {
+        let dir = self.build_repo_dir.trim().to_string();
+        if dir.is_empty() {
+            self.repo_error = Some("请先选择或填写项目目录".into());
+            return;
+        }
+        if self.repo_checking {
+            return;
+        }
+        self.repo_checking = true;
+        self.repo_error = None;
+        let branch = self.build_branch.trim().to_string();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let res = inspect_repo(&PathBuf::from(dir), &branch, fetch_remote);
+            let _ = tx.send(BgMessage::RepoInspectDone(res));
+        });
+    }
+
+    fn start_pull_only_job(&mut self) {
+        let dir = self.build_repo_dir.trim().to_string();
+        if dir.is_empty() {
+            self.toast_error = Some("请先选择或填写项目目录".into());
+            return;
+        }
+        let branch = self.build_branch.trim().to_string();
+        let tx = self.bg_tx.clone();
+        match self.runner.start("git_pull", "local", true, move |sink| {
+            let st = clone_or_pull_repo(&PathBuf::from(dir), &branch, &sink)?;
+            let summary = vec![
+                format!("仓库目录: {}", st.repo_dir.display()),
+                format!("当前分支: {} @ {} ({})", st.branch, st.head_sha, st.head_date),
+                format!("最新提交: {}", st.head_subject),
+            ];
+            let _ = tx.send(BgMessage::RepoInspectDone(Ok(st)));
+            Ok(summary)
+        }) {
+            Ok(()) => {
+                self.toast_error = None;
+                self.toast_info = Some("正在拉取最新源码...".into());
+            }
+            Err(e) => self.toast_error = Some(e),
+        }
+    }
+
+    fn start_build_firmware_job(&mut self) {
+        let dir = self.build_repo_dir.trim().to_string();
+        if dir.is_empty() {
+            self.toast_error = Some("请先选择项目目录".into());
+            return;
+        }
+        if self.build_mode == BuildMode::IncrementalInject {
+            match self.build_inject_backend {
+                InjectBackend::LocalWsl if self.build_base_image.trim().is_empty() => {
+                    self.toast_error = Some("增量注入模式（本地 WSL）需先选择 300 MiB 底包 .bin".into());
+                    return;
+                }
+                InjectBackend::RemoteSsh
+                    if self.build_ssh_target.trim().is_empty()
+                        || self.build_ssh_remote_base.trim().is_empty() =>
+                {
+                    self.toast_error = Some("远端 SSH 增量注入需填写 SSH 主机与远端底包路径".into());
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let params = BuildParams {
+            repo_dir: PathBuf::from(&dir),
+            branch: self.build_branch.trim().to_string(),
+            pull_before_build: self.build_pull_before,
+            mode: self.build_mode,
+            inject_backend: self.build_inject_backend,
+            base_image_path: PathBuf::from(self.build_base_image.trim()),
+            ssh_target: self.build_ssh_target.trim().to_string(),
+            ssh_remote_dir: self.build_ssh_remote_dir.trim().to_string(),
+            ssh_remote_base: self.build_ssh_remote_base.trim().to_string(),
+        };
+        let branch_after = params.branch.clone();
+        let repo_after = params.repo_dir.clone();
+        let tx = self.bg_tx.clone();
+        match self.runner.start("build_fw", "local", true, move |sink| {
+            let outcome = build_firmware(&params, &sink)?;
+            let mut summary = vec![
+                format!("源码版本: {}", outcome.git_sha),
+                format!("真机 .so: {}", outcome.so_path.display()),
+                format!(".so SHA-256: {}", outcome.so_sha256),
+            ];
+            if let Some(st) = &outcome.so_stamp {
+                summary.push(format!("内嵌版本戳: {}", st.display_short()));
+            }
+            if let Some(img) = &outcome.image_path {
+                summary.push(format!("输出镜像: {}", img.display()));
+            }
+            if let Some(audit) = &outcome.image_audit {
+                summary.push(format!("镜像 SHA-256: {}", audit.sha256));
+                summary.push(format!(
+                    "离线体检: {}",
+                    if audit.ready_to_flash { "通过" } else { "未通过" }
+                ));
+            }
+            if let Ok(repo_st) = inspect_repo(&repo_after, &branch_after, false) {
+                let _ = tx.send(BgMessage::RepoInspectDone(Ok(repo_st)));
+            }
+            let _ = tx.send(BgMessage::BuildOutcomeReady(outcome));
+            Ok(summary)
+        }) {
+            Ok(()) => {
+                self.toast_error = None;
+                self.toast_info = Some("已开始编译最新固件，可在下方查看实时进度".into());
+            }
+            Err(e) => self.toast_error = Some(e),
         }
     }
 
@@ -505,6 +716,15 @@ impl AstraFlasherApp {
             ui.add_space(28.0);
             if nav_tab(ui, "刷写", self.nav == NavPage::Wizard, p) {
                 self.nav = NavPage::Wizard;
+            }
+            if nav_tab(ui, "编译固件", self.nav == NavPage::Build, p) {
+                self.nav = NavPage::Build;
+                if self.tool_env.is_none() && !self.tool_env_loading {
+                    self.trigger_detect_tool_env();
+                }
+                if self.repo_status.is_none() && !self.repo_checking {
+                    self.trigger_inspect_repo(false);
+                }
             }
             if nav_tab(ui, "备份与救砖", self.nav == NavPage::BackupRescue, p) {
                 self.nav = NavPage::BackupRescue;
@@ -910,6 +1130,15 @@ impl AstraFlasherApp {
                         &format!("已连接相机 · {} ({})", probe.identity, probe.address),
                         p.success,
                     );
+                    if probe.camera_fw_version.is_some() || probe.camera_astra_stamp.is_some() {
+                        ui.add_space(6.0);
+                    }
+                    if let Some(fw) = &probe.camera_fw_version {
+                        kv_row(ui, "机身系统固件", fw, p.text, true, p);
+                    }
+                    if let Some(st) = &probe.camera_astra_stamp {
+                        kv_row(ui, "相机当前 Astra", &st.display_short(), p.accent, true, p);
+                    }
                 } else {
                     status_dot(ui, p.danger, "连接失败", p.danger);
                 }
@@ -1076,6 +1305,19 @@ impl AstraFlasherApp {
                     audit.sha256.clone()
                 };
                 kv_row(ui, "SHA-256 摘要", &short_sha, p.text_sub, true, p);
+                if let Some(stamp) = &audit.astra_stamp {
+                    kv_row(ui, "镜像 Astra 版本", &stamp.display_short(), p.accent, true, p);
+                    if let Some(cam_stamp) = self
+                        .probe_result
+                        .as_ref()
+                        .and_then(|pr| pr.camera_astra_stamp.as_ref())
+                    {
+                        let (cmp_txt, cmp_col) = compare_stamps(cam_stamp, stamp, p);
+                        kv_row(ui, "版本对比（相机 → 镜像）", &cmp_txt, cmp_col, true, p);
+                    }
+                } else if audit.is_factory_image {
+                    kv_row(ui, "镜像类型", "已知原厂镜像", p.text_sub, false, p);
+                }
                 if let Some(matched) = audit.sha256sums_match {
                     kv_row(
                         ui,
@@ -1269,6 +1511,17 @@ impl AstraFlasherApp {
                     a.sha256.clone()
                 };
                 kv_row(ui, "镜像 SHA-256", &short, p.text_sub, true, p);
+                if let Some(stamp) = &a.astra_stamp {
+                    kv_row(ui, "镜像 Astra 版本", &stamp.display_short(), p.accent, true, p);
+                    if let Some(cam_stamp) = self
+                        .probe_result
+                        .as_ref()
+                        .and_then(|pr| pr.camera_astra_stamp.as_ref())
+                    {
+                        let (cmp_txt, cmp_col) = compare_stamps(cam_stamp, stamp, p);
+                        kv_row(ui, "版本对比（相机 → 镜像）", &cmp_txt, cmp_col, true, p);
+                    }
+                }
             }
             let ch_desc = match self.transport {
                 TransportKind::Fastboot => "有线 Fastboot (18D1:4EE0)".into(),
@@ -1476,9 +1729,542 @@ impl AstraFlasherApp {
         });
     }
 
+    fn draw_build_page(&mut self, ui: &mut Ui, p: &Palette) {
+        let running = self.runner.is_running();
+        let snap = self.runner.snapshot();
+        let is_build_job = snap.kind == "build_fw" || snap.kind == "git_pull";
+
+        surface_card(p).show(ui, |ui| {
+            ui.label(RichText::new("拉取源码与一键编译固件").size(18.0).strong());
+            ui.label(
+                RichText::new("从最新项目目录拉取 GitHub 源码，一键编译真机固件并自动执行离线体检，核对后直接载入刷写。")
+                    .size(12.5)
+                    .color(p.text_sub),
+            );
+            ui.add_space(14.0);
+
+            // 1. 项目目录与分支
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("项目目录").size(12.5).color(p.text_sub));
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.build_repo_dir)
+                        .hint_text("选择已有 ZVE10-AppFw 目录，或空目录自动克隆")
+                        .desired_width((ui.available_width() - 95.0).max(180.0)),
+                );
+                if edit.changed() {
+                    self.repo_status = None;
+                    self.repo_error = None;
+                }
+                if ui.add_enabled(!running, ghost_btn("选择目录", p)).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.build_repo_dir = dir.to_string_lossy().to_string();
+                        self.repo_status = None;
+                        self.repo_error = None;
+                        self.trigger_inspect_repo(false);
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("目标分支").size(12.5).color(p.text_sub));
+                for preset in ["dev", "main"] {
+                    let active = self.build_branch.trim() == preset;
+                    let btn = egui::Button::new(
+                        RichText::new(preset)
+                            .size(12.0)
+                            .color(if active { p.accent } else { p.text_sub }),
+                    )
+                    .fill(if active { p.accent_tint } else { p.surface_muted })
+                    .stroke(if active {
+                        Stroke::new(1.0_f32, p.accent)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add_enabled(!running, btn).clicked() {
+                        self.build_branch = preset.to_string();
+                    }
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.build_branch)
+                        .hint_text("自定义分支名")
+                        .desired_width(120.0),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!running && !self.repo_checking, ghost_btn("仅拉取源码", p))
+                        .clicked()
+                    {
+                        self.start_pull_only_job();
+                    }
+                    if ui
+                        .add_enabled(!running && !self.repo_checking, ghost_btn("检查远端更新", p))
+                        .clicked()
+                    {
+                        self.trigger_inspect_repo(true);
+                    }
+                    if self.repo_checking {
+                        ui.spinner();
+                    }
+                });
+            });
+
+            if let Some(err) = &self.repo_error {
+                ui.add_space(8.0);
+                soft_notice(ui, err, p.danger, p.danger_tint);
+            } else if let Some(st) = self.repo_status.clone() {
+                ui.add_space(10.0);
+                if st.is_git_repo {
+                    let head_txt = format!(
+                        "{} @ {} ({})",
+                        st.branch,
+                        st.head_sha,
+                        if st.head_date.is_empty() { "-" } else { &st.head_date }
+                    );
+                    kv_row(ui, "本地源码版本", &head_txt, p.text, true, p);
+                    if !st.head_subject.is_empty() {
+                        kv_row(ui, "最新提交说明", &st.head_subject, p.text_sub, false, p);
+                    }
+                    let wt_txt = if st.dirty {
+                        format!("存在 {} 处未提交改动（拉取将被安全拦截）", st.dirty_count)
+                    } else {
+                        "工作区干净（可安全 pull --ff-only）".into()
+                    };
+                    kv_row(
+                        ui,
+                        "工作区状态",
+                        &wt_txt,
+                        if st.dirty { p.warn } else { p.success },
+                        false,
+                        p,
+                    );
+                    if let Some(rsha) = &st.remote_sha {
+                        let (upd_txt, upd_col) = if st.behind > 0 {
+                            (
+                                format!(
+                                    "发现新固件源码：远端 {}（落后 {} 个提交）",
+                                    rsha, st.behind
+                                ),
+                                p.accent,
+                            )
+                        } else if st.ahead > 0 {
+                            (
+                                format!("本地领先远端 {} 个提交（远端 {}）", st.ahead, rsha),
+                                p.text_sub,
+                            )
+                        } else {
+                            (format!("已是最新（与远端 {} 一致）", rsha), p.success)
+                        };
+                        kv_row(ui, "远端更新对比", &upd_txt, upd_col, true, p);
+                    }
+                    if let Some(cam_stamp) = self
+                        .probe_result
+                        .as_ref()
+                        .and_then(|pr| pr.camera_astra_stamp.as_ref())
+                    {
+                        let target_sha = st.remote_sha.as_deref().unwrap_or(&st.head_sha);
+                        let cam_sha = cam_stamp.git_sha.as_deref().unwrap_or("未知");
+                        let same = !target_sha.is_empty() && cam_sha.starts_with(target_sha);
+                        let (txt, col) = if same {
+                            (format!("相机已运行最新源码 ({cam_sha})"), p.success)
+                        } else {
+                            (
+                                format!("相机 {cam_sha} → 仓库 {target_sha}（可编译升级）"),
+                                p.accent,
+                            )
+                        };
+                        kv_row(ui, "相机与源码对比", &txt, col, true, p);
+                    }
+                    if st.app_has_update {
+                        if let Some(tag) = &st.app_latest_tag {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                status_dot(
+                                    ui,
+                                    p.accent,
+                                    &format!("发现更新的刷机软件发布标签：{tag}"),
+                                    p.accent,
+                                );
+                                ui.hyperlink_to(
+                                    RichText::new("前往 GitHub Releases 查看")
+                                        .size(12.0)
+                                        .color(p.accent),
+                                    format!("{PROJECT_URL}/releases"),
+                                );
+                            });
+                        }
+                    }
+                } else if st.is_empty_dir || !st.exists {
+                    soft_notice(
+                        ui,
+                        "所选目录为空或尚未创建：点击「仅拉取源码」或「一键编译」将自动从 GitHub 克隆仓库。",
+                        p.text_sub,
+                        p.surface_muted,
+                    );
+                } else {
+                    soft_notice(
+                        ui,
+                        "所选目录非空且不是 Git 仓库，请改选已有项目目录或空目录。",
+                        p.warn,
+                        p.warn_tint,
+                    );
+                }
+            }
+
+            ui.add_space(16.0);
+            subtle_divider(ui, p);
+            ui.add_space(14.0);
+
+            // 2. 编译模式选择
+            ui.label(RichText::new("选择编译模式").size(15.0).strong());
+            ui.add_space(8.0);
+            ui.columns(3, |cols| {
+                for (i, (mode, title, sub)) in [
+                    (
+                        BuildMode::IncrementalInject,
+                        "增量注入底包 .bin",
+                        "推荐 · 替换 .so 输出 300 MiB 可刷镜像",
+                    ),
+                    (
+                        BuildMode::BootSoOnly,
+                        "仅编译 appFwBoot_real.so",
+                        "纯本机 uv · 无需 WSL 或 Linux",
+                    ),
+                    (
+                        BuildMode::FullProdImage,
+                        "从零完整组装",
+                        "调用 build_prod_image.py（需 WSL + gen5）",
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let active = self.build_mode == mode;
+                    let frame = egui::Frame::new()
+                        .fill(if active { p.accent_tint } else { p.surface_muted })
+                        .stroke(Stroke::new(
+                            if active { 1.4_f32 } else { 1.0_f32 },
+                            if active { p.accent } else { p.line },
+                        ))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(11));
+                    let resp = frame
+                        .show(&mut cols[i], |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(title)
+                                    .size(13.0)
+                                    .color(if active { p.accent } else { p.text })
+                                    .strong(),
+                            );
+                            ui.add_space(3.0);
+                            ui.label(RichText::new(sub).size(11.0).color(p.text_sub));
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() && !running {
+                        self.build_mode = mode;
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.checkbox(
+                &mut self.build_pull_before,
+                "编译前自动拉取最新源码（git pull --ff-only；工作区有未提交改动时将自动拦截）",
+            );
+
+            if self.build_mode == BuildMode::IncrementalInject {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("ext2 注入后端").size(12.5).color(p.text_sub));
+                    if ui
+                        .selectable_value(
+                            &mut self.build_inject_backend,
+                            InjectBackend::LocalWsl,
+                            "本地 WSL (debugfs + e2fsck)",
+                        )
+                        .clicked()
+                    {
+                        self.build_backend_user_set = true;
+                    }
+                    if ui
+                        .selectable_value(
+                            &mut self.build_inject_backend,
+                            InjectBackend::RemoteSsh,
+                            "远端 Linux SSH",
+                        )
+                        .clicked()
+                    {
+                        self.build_backend_user_set = true;
+                    }
+                });
+
+                ui.add_space(8.0);
+                match self.build_inject_backend {
+                    InjectBackend::LocalWsl => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("300 MiB 底包").size(12.5).color(p.text_sub));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.build_base_image)
+                                    .hint_text("选择本地已有 nflasha15 生产底包 .bin ...")
+                                    .desired_width((ui.available_width() - 100.0).max(160.0)),
+                            );
+                            if ui.add_enabled(!running, ghost_btn("选择底包", p)).clicked() {
+                                if let Some(f) = rfd::FileDialog::new()
+                                    .add_filter("nflasha15 底包 (.bin)", &["bin"])
+                                    .pick_file()
+                                {
+                                    self.build_base_image = f.to_string_lossy().to_string();
+                                }
+                            }
+                        });
+                    }
+                    InjectBackend::RemoteSsh => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("SSH 主机").size(12.5).color(p.text_sub));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.build_ssh_target)
+                                    .hint_text("例如 user@192.168.x.x（需免密 SSH）")
+                                    .desired_width(220.0),
+                            );
+                            ui.label(RichText::new("远端工作目录").size(12.5).color(p.text_sub));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.build_ssh_remote_dir)
+                                    .hint_text("~/zve10-astra-build")
+                                    .desired_width((ui.available_width() - 10.0).max(140.0)),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("远端底包路径").size(12.5).color(p.text_sub));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.build_ssh_remote_base)
+                                    .hint_text("例如 ~/zve10-astra-build/base_img/nflasha15_base.bin")
+                                    .desired_width((ui.available_width() - 10.0).max(200.0)),
+                            );
+                        });
+                    }
+                }
+            }
+
+            ui.add_space(10.0);
+            egui::CollapsingHeader::new(
+                RichText::new("本机编译环境检测（git / uv / WSL / ssh）")
+                    .size(12.0)
+                    .color(p.text_sub),
+            )
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                if self.tool_env_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("正在检测本机工具链...").size(12.0).color(p.text_sub));
+                    });
+                } else if let Some(env) = &self.tool_env {
+                    kv_row(
+                        ui,
+                        "git",
+                        &env.git_ver,
+                        if env.git_ok { p.success } else { p.danger },
+                        true,
+                        p,
+                    );
+                    kv_row(
+                        ui,
+                        "uv (Python + Zig 编译)",
+                        &env.uv_ver,
+                        if env.uv_ok { p.success } else { p.danger },
+                        true,
+                        p,
+                    );
+                    kv_row(
+                        ui,
+                        "WSL e2fsprogs",
+                        &env.wsl_note,
+                        if env.wsl_ok { p.success } else { p.text_muted },
+                        false,
+                        p,
+                    );
+                    kv_row(
+                        ui,
+                        "OpenSSH (ssh / scp)",
+                        if env.ssh_ok { "可用" } else { "未检测到 ssh" },
+                        if env.ssh_ok { p.success } else { p.text_muted },
+                        false,
+                        p,
+                    );
+                }
+                ui.add_space(4.0);
+                if ui.add_enabled(!self.tool_env_loading, ghost_btn("重新检测环境", p)).clicked() {
+                    self.trigger_detect_tool_env();
+                }
+            });
+
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let primary_lbl = if self.build_pull_before {
+                    "一键拉取并编译最新固件"
+                } else {
+                    "一键编译当前目录源码"
+                };
+                if ui.add_enabled(!running, primary_btn(primary_lbl, p)).clicked() {
+                    self.start_build_firmware_job();
+                }
+                if running && is_build_job {
+                    if ui.add(danger_btn("中止编译", p)).clicked() {
+                        self.runner.request_cancel();
+                    }
+                    ui.spinner();
+                    ui.label(RichText::new(&snap.message).size(12.5).color(p.text_sub));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(ghost_btn("查看完整日志", p)).clicked() {
+                        self.nav = NavPage::Logs;
+                    }
+                });
+            });
+
+            if is_build_job && snap.state != JobState::Idle {
+                ui.add_space(10.0);
+                let frac = (snap.progress_pct / 100.0).clamp(0.0, 1.0);
+                ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+                if let Some(err) = &snap.error {
+                    ui.add_space(8.0);
+                    soft_notice(ui, err, p.danger, p.danger_tint);
+                } else if !snap.logs.is_empty() {
+                    ui.add_space(6.0);
+                    let start = snap.logs.len().saturating_sub(6);
+                    for line in &snap.logs[start..] {
+                        ui.label(RichText::new(line).monospace().size(11.5).color(p.text_muted));
+                    }
+                }
+            }
+
+            // 3. 最近一次编译产物（核对后一键送去刷写）
+            if let Some(outcome) = self.last_build_outcome.clone() {
+                ui.add_space(18.0);
+                subtle_divider(ui, p);
+                ui.add_space(14.0);
+                status_dot(
+                    ui,
+                    p.success,
+                    &format!("编译产物已就绪 · git {}", outcome.git_sha),
+                    p.success,
+                );
+                ui.add_space(8.0);
+                let mode_label = match outcome.mode {
+                    BuildMode::IncrementalInject => "增量注入底包 .bin",
+                    BuildMode::BootSoOnly => "仅编译 appFwBoot_real.so",
+                    BuildMode::FullProdImage => "从零完整组装",
+                };
+                kv_row(ui, "编译模式", mode_label, p.text_sub, false, p);
+                kv_row(
+                    ui,
+                    "appFwBoot_real.so",
+                    &outcome.so_path.to_string_lossy(),
+                    p.text_sub,
+                    true,
+                    p,
+                );
+                let short_so = if outcome.so_sha256.len() > 24 {
+                    format!(
+                        "{} … {}",
+                        &outcome.so_sha256[..14],
+                        &outcome.so_sha256[outcome.so_sha256.len() - 10..]
+                    )
+                } else {
+                    outcome.so_sha256.clone()
+                };
+                kv_row(ui, ".so SHA-256", &short_so, p.text_sub, true, p);
+                if let Some(st) = &outcome.so_stamp {
+                    kv_row(ui, "内嵌版本戳", &st.display_short(), p.accent, true, p);
+                }
+
+                if let (Some(img_path), Some(audit)) = (outcome.image_path, outcome.image_audit) {
+                    kv_row(
+                        ui,
+                        "生成 300 MiB 镜像",
+                        &img_path.to_string_lossy(),
+                        p.text,
+                        true,
+                        p,
+                    );
+                    let short_img = if audit.sha256.len() > 24 {
+                        format!(
+                            "{} … {}",
+                            &audit.sha256[..14],
+                            &audit.sha256[audit.sha256.len() - 10..]
+                        )
+                    } else {
+                        audit.sha256.clone()
+                    };
+                    kv_row(ui, "镜像 SHA-256", &short_img, p.text_sub, true, p);
+                    kv_row(
+                        ui,
+                        "离线体检结果",
+                        if audit.ready_to_flash {
+                            "全部通过（ext2 + 5 项 ELF + .so 摘要一致）"
+                        } else {
+                            "未通过"
+                        },
+                        if audit.ready_to_flash { p.success } else { p.danger },
+                        false,
+                        p,
+                    );
+
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let new_path_str = img_path.to_string_lossy().to_string();
+                        if ui
+                            .add_enabled(
+                                audit.ready_to_flash,
+                                primary_btn("核对无误 · 选用此固件包去刷写", p),
+                            )
+                            .clicked()
+                        {
+                            self.selected_image_path = new_path_str.clone();
+                            self.audit_result = Some(audit.clone());
+                            self.audit_loading = false;
+                            self.diff_result = None;
+                            self.diff_error = None;
+                            self.nav = NavPage::Wizard;
+                            self.wizard_step = 2;
+                            self.toast_info = Some(format!(
+                                "已载入新编译镜像 ({})，请核对预演后刷写",
+                                outcome.git_sha
+                            ));
+                        }
+
+                        let prev_selected = self.selected_image_path.trim().to_string();
+                        if audit.ready_to_flash
+                            && !prev_selected.is_empty()
+                            && prev_selected != new_path_str
+                        {
+                            if ui.add(ghost_btn("以上一版镜像为基准差量刷写", p)).clicked() {
+                                self.base_image_path = prev_selected;
+                                self.selected_image_path = new_path_str;
+                                self.audit_result = Some(audit);
+                                self.audit_loading = false;
+                                self.flash_mode = FlashMode::Diff;
+                                self.nav = NavPage::Wizard;
+                                self.wizard_step = 1;
+                                self.trigger_diff();
+                                self.toast_info = Some("已自动设为差量刷写并计算区块差异".into());
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
     fn draw_backup_rescue(&mut self, ui: &mut Ui, p: &Palette) {
         let hw = self.app_mode == AppMode::Hardware;
         let running = self.runner.is_running();
+        let snap = self.runner.snapshot();
 
         if !hw {
             soft_notice(
@@ -1487,6 +2273,44 @@ impl AstraFlasherApp {
                 p.text_sub,
                 p.surface_muted,
             );
+            ui.add_space(12.0);
+        }
+
+        if snap.state != JobState::Idle
+            && snap.kind != "flash"
+            && snap.kind != "build_fw"
+            && snap.kind != "git_pull"
+        {
+            surface_card(p).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (col, lbl) = match snap.state {
+                        JobState::Running => (p.accent, "维护任务执行中"),
+                        JobState::Succeeded => (p.success, "维护任务已完成"),
+                        JobState::Failed => (p.danger, "维护任务失败"),
+                        JobState::Cancelled => (p.warn, "维护任务已中止"),
+                        JobState::Idle => (p.text_muted, "就绪"),
+                    };
+                    status_dot(ui, col, &format!("{lbl} · {}", snap.message), col);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(ghost_btn("查看日志", p)).clicked() {
+                            self.nav = NavPage::Logs;
+                        }
+                        if running {
+                            if ui.add(danger_btn("中止", p)).clicked() {
+                                self.runner.request_cancel();
+                            }
+                            ui.spinner();
+                        }
+                    });
+                });
+                if let Some(err) = &snap.error {
+                    ui.add_space(6.0);
+                    soft_notice(ui, err, p.danger, p.danger_tint);
+                }
+                for line in &snap.summary_lines {
+                    ui.label(RichText::new(line).monospace().size(11.5).color(p.text_sub));
+                }
+            });
             ui.add_space(12.0);
         }
 
@@ -1654,6 +2478,26 @@ impl AstraFlasherApp {
                     self.modal = Some(PendingModal::ConfirmRestoreWbi);
                 }
             });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("清除 WBI1 前 512 字节（仅限 Fastboot）").size(13.0).strong());
+                    ui.label(
+                        RichText::new("将 nflasha5 偏移 0x0 的 512 字节清零，禁用旧暖启动快照、强制下次走冷启动；写后立即回读校验全零。")
+                            .size(11.5)
+                            .color(p.text_sub),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(hw && !running, danger_btn("清除 WBI1 前 512 字节", p))
+                        .clicked()
+                    {
+                        self.ack = SafetyAck::default();
+                        self.modal = Some(PendingModal::ConfirmClearWbi);
+                    }
+                });
+            });
         });
     }
 
@@ -1722,6 +2566,7 @@ impl AstraFlasherApp {
             PendingModal::ConfirmFlash => "正式刷写二次确认",
             PendingModal::ConfirmRestoreFactory => "原厂 /usr 恢复确认",
             PendingModal::ConfirmRestoreWbi => "高风险 WBI1 修复双重确认",
+            PendingModal::ConfirmClearWbi => "高风险：清除 WBI1 前 512 字节双重确认",
             PendingModal::ConfirmCancelWrite => "确认中止当前写入？",
             PendingModal::ConfirmDeployPreload => "确认写入 /etc/ld.so.preload？",
         };
@@ -1852,6 +2697,54 @@ impl AstraFlasherApp {
                                     self.modal = None;
                                     if let Err(e) = self.runner.start("restore_wbi", "fastboot", false, move |sink| {
                                         FastbootTransport::new(root).restore_wbi(&path, &sink)
+                                    }) {
+                                        self.toast_error = Some(e);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    PendingModal::ConfirmClearWbi => {
+                        soft_notice(
+                            ui,
+                            "本操作仅通过 Fastboot 向 nflasha5（0x2C000）偏移 0x0 写入 512 字节 0x00 并立即回读校验全零，用于清除旧暖启动快照、强制冷启动；不会擦除其余扇区，后续可随时用「独立修复 WBI1」写回原厂 512 字节头。",
+                            p.danger,
+                            p.danger_tint,
+                        );
+                        if !self.backup_overview.nflasha5.valid {
+                            ui.add_space(8.0);
+                            soft_notice(
+                                ui,
+                                "警告：默认备份目录尚未核验到有效的原厂 nflasha5.bin 备份！强烈建议先备份 nflasha5 再执行清除。",
+                                p.warn,
+                                p.warn_tint,
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.checkbox(
+                            &mut self.ack.has_backup,
+                            "我已在安全位置完整保存本台相机的原厂 nflasha5.bin（含有效 WBI1 头）",
+                        );
+                        ui.checkbox(
+                            &mut self.ack.understands_risk,
+                            "我了解清零 WBI1 前 512 字节的风险，并确认相机处于 Fastboot 且电量充足",
+                        );
+                        ui.checkbox(
+                            &mut self.ack.confirm_wbi_write,
+                            "明确授权向 nflasha5 偏移 0x0 写入 512 字节 0x00 并执行回读校验",
+                        );
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(ghost_btn("取消", p)).clicked() {
+                                self.modal = None;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let ready = validate_safety_ack(&self.ack, true).is_ok();
+                                if ui.add_enabled(ready, danger_btn("确认清零 WBI1 前 512 字节", p)).clicked() {
+                                    let root = self.work_root.clone();
+                                    self.modal = None;
+                                    if let Err(e) = self.runner.start("clear_wbi", "fastboot", false, move |sink| {
+                                        FastbootTransport::new(root).clear_wbi_header(&sink)
                                     }) {
                                         self.toast_error = Some(e);
                                     }
@@ -1991,8 +2884,12 @@ impl AstraFlasherApp {
                             "1. 若使用 Pico（已刷入 zve10_uart_od 15 固件），可在「备份与救砖」选择对应 COM 口点击「启动注入」，退出时会自动释放 UART。\n2. 设备进入 Fastboot（18D1:4EE0，绑定 WinUSB 驱动）后，软件会自动校验 stage1 指纹并切换至内置 stage2-flash 长会话（带看门狗保活），通过 1 MiB libsparse 分片写入并全分区回读校验 SHA-256。",
                         ),
                         (
-                            "四、异常中断、校验失败与救砖须知",
-                            "• 中止或校验失败不会自动撤销已写入的数据。\n• 一旦刷写中途失败或中止，请切勿立刻拔电池、拔线或强行重启！保持供电，先检查日志与分区状态，再决定继续断点续传，或使用 Pico Fastboot 进入「备份与救砖」执行「恢复原厂 /usr」。\n• 「独立修复 WBI1」仅在确认 0x2C000 引导头损坏且持有本机原厂 nflasha5.bin 时使用，只写回 512 字节头并立即回读核验。",
+                            "四、一键拉取最新源码并编译固件",
+                            "• 切换顶部「编译固件」页，选择本地项目目录（或空目录自动克隆 GitHub 仓库）与目标分支（dev / main）。\n• 点击「检查远端更新」可对比本地源码、远端提交、相机当前运行的 Astra 版本与刷机软件新版本。\n• 支持 3 种编译模式：① 增量注入底包 .bin（推荐，支持本地 WSL 或远端 Linux SSH 执行 debugfs + e2fsck 注入校验）；② 仅编译 appFwBoot_real.so（纯本机 uv，无需 WSL）；③ 从零完整组装（build_prod_image.py）。\n• 编译完成后软件会自动执行 300 MiB 离线体检与 .so 摘要核对，核对无误后点击「选用此固件包去刷写」或「以上一版镜像为基准差量刷写」即可直接进入刷机流程。",
+                        ),
+                        (
+                            "五、异常中断、校验失败与救砖须知",
+                            "• 中止或校验失败不会自动撤销已写入的数据。\n• 一旦刷写中途失败或中止，请切勿立刻拔电池、拔线或强行重启！保持供电，先检查日志与分区状态，再决定继续断点续传，或使用 Pico Fastboot 进入「备份与救砖」执行「恢复原厂 /usr」。\n• 「独立修复 WBI1」与「清除 WBI1 前 512 字节」均为仅限 Fastboot 的高风险独立操作，须完成 3 项双重确认；前者写回原厂 512 字节引导头，后者将 nflasha5 偏移 0x0 的 512 字节清零以禁用旧暖启动快照、强制冷启动，写后均立即回读核验。",
                         ),
                     ] {
                         ui.label(RichText::new(title).size(13.5).strong().color(p.text));
@@ -2145,6 +3042,8 @@ impl eframe::App for AstraFlasherApp {
             || self.diff_loading
             || self.probe_loading
             || self.wifi_scanning
+            || self.tool_env_loading
+            || self.repo_checking
         {
             ctx.request_repaint_after(Duration::from_millis(80));
         } else if self.app_mode == AppMode::Hardware && self.wifi_auto_scan && self.wifi_candidates.is_empty() {
@@ -2196,6 +3095,7 @@ impl eframe::App for AstraFlasherApp {
 
                             match self.nav {
                                 NavPage::Wizard => self.draw_wizard(ui, &p),
+                                NavPage::Build => self.draw_build_page(ui, &p),
                                 NavPage::BackupRescue => self.draw_backup_rescue(ui, &p),
                                 NavPage::Logs => self.draw_logs_page(ui, &p),
                             }
@@ -2205,5 +3105,19 @@ impl eframe::App for AstraFlasherApp {
 
         self.draw_modal(ctx, &p);
         self.draw_help_modal(ctx, &p);
+    }
+}
+
+fn compare_stamps(
+    cam: &AstraBuildStamp,
+    img: &AstraBuildStamp,
+    p: &Palette,
+) -> (String, Color32) {
+    let cam_sha = cam.git_sha.as_deref().unwrap_or("未知");
+    let img_sha = img.git_sha.as_deref().unwrap_or("未知");
+    if cam_sha != "未知" && cam_sha == img_sha {
+        (format!("版本一致 ({cam_sha})"), p.success)
+    } else {
+        (format!("{cam_sha} → {img_sha}"), p.accent)
     }
 }

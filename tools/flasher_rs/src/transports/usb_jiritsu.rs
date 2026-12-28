@@ -5,6 +5,7 @@
 //! - `SenserPacketHeader` 读写（`pFunc = 0x40` Jiritsu / `0xFF01` FileControl）
 //! - 探测、自检、清熔断、安全只读备份、带 SHA-256 严格核验的 `zve10_agent.so` 部署
 
+use crate::builder::parse_camera_astra_version_txt;
 use crate::models::{human_size, DeviceProbeResult, UsbPresence};
 use crate::payloads::{sha256_hex, WIFI_AGENT_SO};
 use crate::safety::assert_path_not_forbidden;
@@ -440,7 +441,15 @@ impl UsbJiritsuTransport {
         if let Ok(ver) = session.file_read("/version.txt") {
             let text = String::from_utf8_lossy(&ver).trim().to_string();
             if !text.is_empty() {
-                res.notes.push(format!("固件版本: {text}"));
+                res.camera_fw_version = Some(text.clone());
+                res.notes.push(format!("相机官方固件: {text}"));
+            }
+        }
+        if let Ok(astra_ver) = session.file_read("/log/astra/version.txt") {
+            let text = String::from_utf8_lossy(&astra_ver);
+            if let Some(stamp) = parse_camera_astra_version_txt(&text) {
+                res.notes.push(format!("相机当前 Astra: {}", stamp.display_short()));
+                res.camera_astra_stamp = Some(stamp);
             }
         }
         if let Ok(fail) = session.file_read("/setting/astra/fail_v2") {

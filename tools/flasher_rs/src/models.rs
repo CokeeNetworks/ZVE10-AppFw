@@ -97,6 +97,33 @@ pub struct LocalImageEntry {
     pub is_zip: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AstraBuildStamp {
+    pub git_sha: Option<String>,
+    pub build_time: Option<String>,
+    pub target: Option<String>,
+}
+
+impl AstraBuildStamp {
+    pub fn display_short(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(sha) = &self.git_sha {
+            parts.push(sha.clone());
+        }
+        if let Some(bt) = &self.build_time {
+            parts.push(bt.clone());
+        }
+        if let Some(tgt) = &self.target {
+            parts.push(tgt.clone());
+        }
+        if parts.is_empty() {
+            "未识别 Astra 版本戳".into()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImageAuditResult {
     pub path: PathBuf,
@@ -109,6 +136,7 @@ pub struct ImageAuditResult {
     pub sha256sums_match: Option<bool>,
     pub superblock: Option<SuperblockInfo>,
     pub is_factory_image: bool,
+    pub astra_stamp: Option<AstraBuildStamp>,
     pub internal_files: Vec<ImageFileCheck>,
     pub appfwboot_matches_leaktracer: Option<bool>,
     pub libobj_matches_stock: Option<bool>,
@@ -150,6 +178,8 @@ pub struct DeviceProbeResult {
     pub superblock: Option<SuperblockInfo>,
     pub wbi: Option<WbiStatus>,
     pub fail_v2: Option<String>,
+    pub camera_fw_version: Option<String>,
+    pub camera_astra_stamp: Option<AstraBuildStamp>,
     pub notes: Vec<String>,
     pub error: Option<String>,
 }

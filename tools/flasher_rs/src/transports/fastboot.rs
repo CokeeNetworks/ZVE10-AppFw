@@ -1279,6 +1279,39 @@ impl FastbootTransport {
         ])
     }
 
+    /// 独立高风险 WBI1 前 512 字节清零（禁用旧暖启动快照、强制下次走冷启动）：
+    /// 仅限 Fastboot，需用户完成 3 项双重确认；写后立即回读验证 512 字节全为 0x00。
+    pub fn clear_wbi_header(&self, sink: &ProgressSink) -> Result<Vec<String>, String> {
+        assert_partition_writable(WBI_PARTITION, Some(FORBIDDEN_SECTOR_WBI), true)
+            .map_err(|e| e.to_string())?;
+        sink.check_cancel()?;
+
+        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        let before = client.fetch_exact(WBI_PARTITION, 0, WBI_HEADER_SIZE)?;
+        let before_magic = String::from_utf8_lossy(&before[..4.min(before.len())]).to_string();
+        let before_nonzero = before.iter().filter(|&&b| b != 0).count();
+        sink.log(format!(
+            "[*] 清除前 nflasha5 前 512 B: magic={before_magic:?}, 非零 {before_nonzero}/512 B"
+        ));
+
+        sink.check_cancel()?;
+        let zeros = vec![0u8; WBI_HEADER_SIZE];
+        sink.update_phase("clear_wbi", "正在将 nflasha5 前 512 字节清零（清除 WBI1 暖启动头）...");
+        client.download_and_flash(WBI_PARTITION, &zeros)?;
+
+        sink.update_phase("verify", "正在回读校验 nflasha5 前 512 字节是否全部清零...");
+        let readback = client.fetch_exact(WBI_PARTITION, 0, WBI_HEADER_SIZE)?;
+        if readback.len() != WBI_HEADER_SIZE || readback.iter().any(|&b| b != 0) {
+            return Err("清除 WBI1 后回读校验失败（前 512 字节未全为零），请勿断电并核实连接".into());
+        }
+        sink.log("[+] nflasha5 前 512 字节已全部清零并通过回读校验");
+        Ok(vec![
+            format!("清除前状态: magic={before_magic:?}，非零 {before_nonzero}/512 B"),
+            "写入操作: 已向 nflasha5 偏移 0x0 写入 512 字节 0x00".into(),
+            "写后回读校验: 512 字节全部为 0x00（下次开机将走冷启动，可用「独立修复 WBI1」随时恢复）".into(),
+        ])
+    }
+
     /// Fastboot 只读 FAT12/16 日志提取（`nflasha11`/`nflasha2`/`nflasha10`）。
     pub fn extract_fat_logs(&self, output_dir: &Path, sink: &ProgressSink) -> Result<Vec<String>, String> {
         fs::create_dir_all(output_dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
