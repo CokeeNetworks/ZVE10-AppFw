@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <time.h>
+#include <string.h>
 #include <sys/mman.h>
 #include "g4host_bridge_custom_menu.h"
 #include "g4host_bridge_custom_menu_render.h"
@@ -24,16 +25,19 @@ typedef struct {
     uint32_t (*get_error)(void);
     void (*get_integerv)(g4cm_gl_enum_t, g4cm_gl_int_t *);
     g4cm_gl_bool_t (*is_enabled)(g4cm_gl_enum_t);
+    const char *(*get_string)(g4cm_gl_enum_t);
     void (*active_texture)(g4cm_gl_enum_t);
     void (*use_program)(g4cm_gl_uint_t);
     g4cm_gl_uint_t (*create_shader)(g4cm_gl_enum_t);
     void (*shader_source)(g4cm_gl_uint_t, g4cm_gl_size_t, const char *const *, const g4cm_gl_int_t *);
     void (*compile_shader)(g4cm_gl_uint_t);
     void (*get_shaderiv)(g4cm_gl_uint_t, g4cm_gl_enum_t, g4cm_gl_int_t *);
+    void (*get_shader_info_log)(g4cm_gl_uint_t, g4cm_gl_size_t, g4cm_gl_size_t *, char *);
     g4cm_gl_uint_t (*create_program)(void);
     void (*attach_shader)(g4cm_gl_uint_t, g4cm_gl_uint_t);
     void (*link_program)(g4cm_gl_uint_t);
     void (*get_programiv)(g4cm_gl_uint_t, g4cm_gl_enum_t, g4cm_gl_int_t *);
+    void (*get_program_info_log)(g4cm_gl_uint_t, g4cm_gl_size_t, g4cm_gl_size_t *, char *);
     g4cm_gl_int_t (*get_attrib_location)(g4cm_gl_uint_t, const char *);
     g4cm_gl_int_t (*get_uniform_location)(g4cm_gl_uint_t, const char *);
     void (*vertex_attrib_pointer)(g4cm_gl_uint_t, g4cm_gl_int_t, g4cm_gl_enum_t, g4cm_gl_bool_t, g4cm_gl_size_t, const void *);
@@ -64,6 +68,9 @@ static int (*g_g4cm_gl_orig_slot3c)(int, int, int, int) = NULL;
 static int g_g4cm_gl_installed = 0;
 static uintptr_t g_g4cm_gl_pending_base = 0u;
 static uint32_t g_g4cm_gl_install_tries = 0u;
+static int g_g4cm_gl_sd_checked = 0;
+static int g_g4cm_gl_sd_ok = 0;
+static uint32_t g_g4cm_gl_sd_wait_frames = 0u;
 static int g_g4cm_gl_ready = 0;
 static int g_g4cm_gl_failed = 0;
 static int g_g4cm_gl_logged_first = 0;
@@ -90,16 +97,19 @@ static void g4cm_gl_load_api(void)
     G4CM_GL_API_LOAD(get_error, 0x16ac90u);
     G4CM_GL_API_LOAD(get_integerv, 0x16a7d0u);
     G4CM_GL_API_LOAD(is_enabled, 0x169880u);
+    G4CM_GL_API_LOAD(get_string, 0x16a100u);
     G4CM_GL_API_LOAD(active_texture, 0x16deb0u);
     G4CM_GL_API_LOAD(use_program, 0x167590u);
     G4CM_GL_API_LOAD(create_shader, 0x16cab0u);
     G4CM_GL_API_LOAD(shader_source, 0x168c80u);
     G4CM_GL_API_LOAD(compile_shader, 0x16d0c0u);
     G4CM_GL_API_LOAD(get_shaderiv, 0x16a410u);
+    G4CM_GL_API_LOAD(get_shader_info_log, 0x16a320u);
     G4CM_GL_API_LOAD(create_program, 0x16cbb0u);
     G4CM_GL_API_LOAD(attach_shader, 0x16dda0u);
     G4CM_GL_API_LOAD(link_program, 0x1692e0u);
     G4CM_GL_API_LOAD(get_programiv, 0x16a6e0u);
+    G4CM_GL_API_LOAD(get_program_info_log, 0x16a5f0u);
     G4CM_GL_API_LOAD(get_attrib_location, 0x16afa0u);
     G4CM_GL_API_LOAD(get_uniform_location, 0x169ca0u);
     G4CM_GL_API_LOAD(vertex_attrib_pointer, 0x166f80u);
@@ -138,6 +148,13 @@ static int g4cm_gl_init_resources(void)
     const char *fsrc = fs_src;
     g4cm_gl_uint_t vs, fs, prog;
     g4cm_gl_int_t ok = 0;
+    const char *gl_ver = g_g4cm_gl.get_string(0x1F02u); /* GL_VERSION */
+    const char *gl_vendor = g_g4cm_gl.get_string(0x1F00u);
+    const char *gl_renderer = g_g4cm_gl.get_string(0x1F01u);
+    const char *glsl_ver = g_g4cm_gl.get_string(0x8B8Cu); /* GL_SHADING_LANGUAGE_VERSION */
+    logf_("G4CM_GL: context version=%s vendor=%s renderer=%s glsl=%s",
+          gl_ver ? gl_ver : "(null)", gl_vendor ? gl_vendor : "(null)",
+          gl_renderer ? gl_renderer : "(null)", glsl_ver ? glsl_ver : "(null)");
 
     vs = g_g4cm_gl.create_shader(0x8B31u); /* GL_VERTEX_SHADER */
     fs = g_g4cm_gl.create_shader(0x8B30u); /* GL_FRAGMENT_SHADER */
@@ -150,16 +167,37 @@ static int g4cm_gl_init_resources(void)
     g_g4cm_gl.compile_shader(fs);
     logf_("G4CM_GL: compile_shader done err=0x%x", g_g4cm_gl.get_error());
     ok = 0; g_g4cm_gl.get_shaderiv(vs, 0x8B81u, &ok); /* GL_COMPILE_STATUS */
-    if (!ok) { logf_("G4CM_GL: vertex shader compile failed ok=%d err=0x%x", ok, g_g4cm_gl.get_error()); return 0; }
+    if (!ok) {
+        char info[512]; g4cm_gl_size_t ilen = 0;
+        memset(info, 0, sizeof(info));
+        g_g4cm_gl.get_shader_info_log(vs, sizeof(info) - 1u, &ilen, info);
+        logf_("G4CM_GL: vertex shader compile failed ok=%d err=0x%x len=%u info=%s",
+              ok, g_g4cm_gl.get_error(), (unsigned)ilen, info);
+        return 0;
+    }
     ok = 0; g_g4cm_gl.get_shaderiv(fs, 0x8B81u, &ok);
-    if (!ok) { logf_("G4CM_GL: fragment shader compile failed ok=%d err=0x%x", ok, g_g4cm_gl.get_error()); return 0; }
+    if (!ok) {
+        char info[512]; g4cm_gl_size_t ilen = 0;
+        memset(info, 0, sizeof(info));
+        g_g4cm_gl.get_shader_info_log(fs, sizeof(info) - 1u, &ilen, info);
+        logf_("G4CM_GL: fragment shader compile failed ok=%d err=0x%x len=%u info=%s",
+              ok, g_g4cm_gl.get_error(), (unsigned)ilen, info);
+        return 0;
+    }
     prog = g_g4cm_gl.create_program();
     if (!prog) { logf_("G4CM_GL: create_program failed"); return 0; }
     g_g4cm_gl.attach_shader(prog, vs);
     g_g4cm_gl.attach_shader(prog, fs);
     g_g4cm_gl.link_program(prog);
     ok = 0; g_g4cm_gl.get_programiv(prog, 0x8B82u, &ok); /* GL_LINK_STATUS */
-    if (!ok) { logf_("G4CM_GL: program link failed"); return 0; }
+    if (!ok) {
+        char info[512]; g4cm_gl_size_t ilen = 0;
+        memset(info, 0, sizeof(info));
+        g_g4cm_gl.get_program_info_log(prog, sizeof(info) - 1u, &ilen, info);
+        logf_("G4CM_GL: program link failed ok=%d err=0x%x len=%u info=%s",
+              ok, g_g4cm_gl.get_error(), (unsigned)ilen, info);
+        return 0;
+    }
     g_g4cm_gl_program = prog;
     g_g4cm_gl_a_pos = g_g4cm_gl.get_attrib_location(prog, "aPos");
     g_g4cm_gl_a_tex = g_g4cm_gl.get_attrib_location(prog, "aTex");
@@ -280,6 +318,23 @@ static int g4cm_gl_slot3c(int a, int b, int c, int d)
 static void g4custommenu_gl_try_install(void)
 {
     if (g_g4cm_gl_installed || g_g4cm_gl_pending_base == 0u) return;
+    if (!g_g4cm_gl_sd_checked) {
+        if (!g4media_is_drive_mounted_in_g4((uint8_t)'A')) {
+            if (g_g4cm_gl_sd_wait_frames < 300u) {
+                g_g4cm_gl_sd_wait_frames++;
+                return;
+            }
+            g_g4cm_gl_sd_checked = 1;
+            g_g4cm_gl_sd_ok = 0;
+            g_g4cm_gl_pending_base = 0u;
+            logf_("G4CM_SAFE: SD card not mounted after grace; custom menu/GL overlay disabled for boot safety");
+            return;
+        }
+        g_g4cm_gl_sd_checked = 1;
+        g_g4cm_gl_sd_ok = 1;
+        logf_("G4CM_SAFE: SD card mounted; custom menu overlay allowed");
+    }
+    if (!g_g4cm_gl_sd_ok) return;
     uintptr_t ob5_base = g_g4cm_gl_pending_base;
     uintptr_t table_ptr_addr = ob5_base + 0x3c82d0u;
     uintptr_t table = *(volatile uintptr_t *)table_ptr_addr;
