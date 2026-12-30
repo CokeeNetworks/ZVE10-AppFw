@@ -137,19 +137,15 @@ static void g4cm_gl_load_api(void)
 static int g4cm_gl_init_resources(void)
 {
     static const char vs_src[] =
-        "#version 100\n"
-        "precision highp float;\n"
         "attribute vec2 aPos;\n"
         "attribute vec2 aTex;\n"
-        "varying mediump vec2 vTex;\n"
+        "varying vec2 vTex;\n"
         "void main(void) {\n"
         "  vTex = aTex;\n"
         "  gl_Position = vec4(aPos, 0.0, 1.0);\n"
         "}\n";
     static const char fs_src[] =
-        "#version 100\n"
-        "precision mediump float;\n"
-        "varying mediump vec2 vTex;\n"
+        "varying vec2 vTex;\n"
         "uniform sampler2D uTex;\n"
         "void main(void) {\n"
         "  gl_FragColor = texture2D(uTex, vTex);\n"
@@ -171,17 +167,14 @@ static int g4cm_gl_init_resources(void)
     logf_("G4CM_GL: create_shader vs=%u fs=%u err=0x%x", vs, fs, g_g4cm_gl.get_error());
     if (!vs || !fs) { logf_("G4CM_GL: create_shader failed vs=%u fs=%u", vs, fs); return 0; }
     g_g4cm_gl.shader_source(vs, 1, &vsrc, NULL);
-    g_g4cm_gl.shader_source(fs, 1, &fsrc, NULL);
     {
         char rbuf[256]; g4cm_gl_size_t rlen = 0;
         memset(rbuf, 0, sizeof(rbuf));
         g_g4cm_gl.get_shader_source(vs, sizeof(rbuf) - 1u, &rlen, rbuf);
         logf_("G4CM_GL: shader_source readback len=%u src=%s", (unsigned)rlen, rbuf);
     }
-    logf_("G4CM_GL: shader_source done err=0x%x", g_g4cm_gl.get_error());
     g_g4cm_gl.compile_shader(vs);
-    g_g4cm_gl.compile_shader(fs);
-    logf_("G4CM_GL: compile_shader done err=0x%x", g_g4cm_gl.get_error());
+    logf_("G4CM_GL: vertex compile done err=0x%x", g_g4cm_gl.get_error());
     ok = 0; g_g4cm_gl.get_shaderiv(vs, 0x8B81u, &ok); /* GL_COMPILE_STATUS */
     if (!ok) {
         char info[512]; g4cm_gl_size_t ilen = 0;
@@ -191,6 +184,10 @@ static int g4cm_gl_init_resources(void)
               ok, g_g4cm_gl.get_error(), (unsigned)ilen, info);
         return 0;
     }
+    g_g4cm_gl.shader_source(fs, 1, &fsrc, NULL);
+    logf_("G4CM_GL: fragment shader_source done err=0x%x", g_g4cm_gl.get_error());
+    g_g4cm_gl.compile_shader(fs);
+    logf_("G4CM_GL: fragment compile done err=0x%x", g_g4cm_gl.get_error());
     ok = 0; g_g4cm_gl.get_shaderiv(fs, 0x8B81u, &ok);
     if (!ok) {
         char info[512]; g4cm_gl_size_t ilen = 0;

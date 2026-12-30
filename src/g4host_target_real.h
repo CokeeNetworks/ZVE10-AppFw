@@ -1960,8 +1960,9 @@ static void g5_real_try_sync_sd_once(const char *stage)
             (void)g4liro_resync_if_active("sd_override");
         }
     }
+    int n_grp = 0;
+    int hold_sd_mount_for_packs = 0;
     if (!g4astra_is_safe_mode()) {
-        int n_grp = 0;
         if (g4media_is_drive_mounted_in_g4((uint8_t)'A')) {
             n_grp = g4liro_scan_pf2_packs();
             if (n_grp >= 1) {
@@ -1976,11 +1977,20 @@ static void g5_real_try_sync_sd_once(const char *stage)
             g4menu_cokee_notify_dirty(0x0455u);
             g4menu_cokee_notify_dirty(0x058bu);
         }
+        /* 滤镜包组保存的是 /tmp/astra_sd/... 路径：扫描完成后保持这次临时只读挂载，
+         * 直到本次开机结束；否则 release 立即卸载，菜单路径失效只剩内置滤镜。 */
+        if (!using_pf2_stage && sd_tok > 0 && n_grp > 1) {
+            hold_sd_mount_for_packs = 1;
+        }
     }
     /* 严禁自动布防或自动触发 OFF_BY_BIS (0x99 -> "warm") 写 /dev/nflasha5 快照：
      * 日常热启动统一使用 STR ("mem", im_mode=4)，保持 NAND bootmode=NORM 每次断电冷启动 100% 干净一致 */
     (void)unlink(MAKE_WBI_PATH);
-    g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
+    if (hold_sd_mount_for_packs) {
+        logf_("REAL_SD_SYNC: retaining temp RO SD mount for scanned /tmp/astra_sd pack paths (n_grp=%d)", n_grp);
+    } else {
+        g4astra_sd_mount_ro_release(sd_tok, stage ? stage : "REAL_SD_SYNC");
+    }
     __atomic_store_n(&g4astra_sd_synced, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_real_sd_sync_mu);
     logf_("REAL_SD_SYNC: synced from %s (pf2=%d stage=%s)",
