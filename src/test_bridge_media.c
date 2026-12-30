@@ -6807,16 +6807,17 @@ static void test_custom_menu_render_preview(void)
     g_g4cm_render_has_sig = 0;
     g_g4cm_texture_dirty = 1;
 
-    static const char *paths[3] = {
+    static const char *paths[4] = {
         "/mnt/e/afwdump/cm_preview_home.ppm",
         "/mnt/e/afwdump/cm_preview_tpcal.ppm",
-        "/mnt/e/afwdump/cm_preview_done.ppm"
+        "/mnt/e/afwdump/cm_preview_done.ppm",
+        "/mnt/e/afwdump/cm_preview_battery.ppm"
     };
     const uint16_t *px = g4custommenu_render_pixels();
 
     TEST_ASSERT(g4custommenu_open(1000ULL) == 1);
     g4custommenu_render_update(1000ULL);
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < 4; ++k) {
         if (k == 1) {
             TEST_ASSERT(g4custommenu_start_tpcal(2000ULL) == 1);
             g_g4input_tp_cal.corner_mask = 0x05u; /* 左上+右下已采 */
@@ -6828,6 +6829,16 @@ static void test_custom_menu_render_preview(void)
             g_g4input_tp_cal_complete_seq++;
             g4custommenu_tick(3000ULL);
             g4custommenu_render_update(3000ULL);
+        } else if (k == 3) {
+            g4custommenu_close();
+            TEST_ASSERT(g4custommenu_open(4000ULL) == 1);
+            __atomic_store_n(&g4batt_upm_pct, 72, __ATOMIC_RELEASE);
+            __atomic_store_n(&g4batt_upm_btyp, 2, __ATOMIC_RELEASE);
+            g4pwr_stats_reset();
+            g4pwr_stats_tick(5000000ULL);
+            TEST_ASSERT(g4custommenu_touch_down(100u, 300u, 5000ULL) == 1);
+            TEST_ASSERT(g4custommenu_get_screen() == G4CM_SCREEN_BATTERY);
+            g4custommenu_render_update(5000ULL);
         }
         px = g4custommenu_render_pixels();
         uint32_t nonzero = 0u;
@@ -6851,7 +6862,7 @@ static void test_custom_menu_render_preview(void)
     g4custommenu_close();
     unlink(bin_p);
     unlink(tmp_p);
-    printf("[PASS 92] 自定义菜单软件渲染 HOME/TPCAL/DONE 预览输出通过\n");
+    printf("[PASS 92] 自定义菜单软件渲染 HOME/TPCAL/DONE/BATTERY 预览输出通过\n");
 }
 
 int main(void)

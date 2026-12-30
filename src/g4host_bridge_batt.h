@@ -36,6 +36,7 @@ static g4batt_cb_fn_t    g4batt_orig_cb     = NULL;
 static g4batt_tr_fn_t    g4batt_orig_tr     = NULL;
 static volatile int      g4batt_enabled     = 1;
 static volatile int32_t  g4batt_upm_pct     = -1;
+static volatile int32_t  g4batt_upm_btyp    = -1;
 static volatile uint32_t g4batt_cb_log_cnt  = 0u;
 static volatile uint32_t g4batt_tr_log_cnt  = 0u;
 
@@ -125,6 +126,7 @@ static void g4batt_hook_cb(void *msg)
         int      accepted = g4batt_extract_upm_pct(p, &ext_pct);
         if (accepted != 0) {
             __atomic_store_n(&g4batt_upm_pct, ext_pct, __ATOMIC_RELEASE);
+            __atomic_store_n(&g4batt_upm_btyp, (int32_t)btyp, __ATOMIC_RELEASE);
         }
         uint32_t n = __sync_add_and_fetch(&g4batt_cb_log_cnt, 1u);
         if (n <= 10u) {
@@ -202,6 +204,16 @@ static inline void g4batt_install_hooks(uintptr_t app_base, int enabled)
     }
     logf_("G4BATT_INIT: disp_spec=%d type_spec=%d cb=%p tr=%p",
           ok_disp, ok_type, (void *)g4batt_orig_cb, (void *)g4batt_orig_tr);
+}
+
+static inline int32_t g4batt_get_upm_pct(void)
+{
+    return __atomic_load_n(&g4batt_upm_pct, __ATOMIC_ACQUIRE);
+}
+
+static inline int32_t g4batt_get_upm_btyp(void)
+{
+    return __atomic_load_n(&g4batt_upm_btyp, __ATOMIC_ACQUIRE);
 }
 
 #ifdef __cplusplus

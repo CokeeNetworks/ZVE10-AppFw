@@ -28,6 +28,10 @@ extern "C" {
 #define G4CUSTOM_MENU_ITEM_Y0      120u
 #define G4CUSTOM_MENU_ITEM_X1      608u
 #define G4CUSTOM_MENU_ITEM_Y1      232u
+#define G4CUSTOM_MENU_ITEM2_X0     32u
+#define G4CUSTOM_MENU_ITEM2_Y0     244u
+#define G4CUSTOM_MENU_ITEM2_X1     608u
+#define G4CUSTOM_MENU_ITEM2_Y1     356u
 #define G4CUSTOM_MENU_CLOSE_X0     544u
 #define G4CUSTOM_MENU_CLOSE_Y0     12u
 #define G4CUSTOM_MENU_CLOSE_X1     624u
@@ -37,7 +41,8 @@ extern "C" {
 typedef enum {
     G4CM_SCREEN_HOME = 0,
     G4CM_SCREEN_TPCAL = 1,
-    G4CM_SCREEN_DONE = 2
+    G4CM_SCREEN_DONE = 2,
+    G4CM_SCREEN_BATTERY = 3
 } g4custom_menu_screen_t;
 
 typedef enum {
@@ -298,6 +303,14 @@ static inline int g4custommenu_touch_down(uint32_t x, uint32_t y, uint64_t now_m
             (void)g4custommenu_start_tpcal(now_ms);
             return 1;
         }
+        if (g4custommenu_hit_rect(x, y, G4CUSTOM_MENU_ITEM2_X0,
+                                  G4CUSTOM_MENU_ITEM2_Y0,
+                                  G4CUSTOM_MENU_ITEM2_X1,
+                                  G4CUSTOM_MENU_ITEM2_Y1)) {
+            g_g4custom_menu.selected = 1;
+            g_g4custom_menu.screen = G4CM_SCREEN_BATTERY;
+            return 1;
+        }
         return 1; /* 模态菜单：吞掉背景点击 */
     }
 
@@ -312,6 +325,10 @@ static inline int g4custommenu_touch_down(uint32_t x, uint32_t y, uint64_t now_m
         } else {
             g4custommenu_close();
         }
+        return 1;
+    }
+    if (g_g4custom_menu.screen == G4CM_SCREEN_BATTERY) {
+        g4custommenu_reset_home();
         return 1;
     }
     return 0;
