@@ -56,16 +56,22 @@ typedef struct {
     uint32_t tpcal_seq_start;
     uint64_t tpcal_arm_ms;
     uint64_t done_ms;
+    uint64_t open_ms;
     uint32_t open_count;
 } g4custom_menu_state_t;
 
 static g4custom_menu_state_t g_g4custom_menu = {
-    0, G4CM_SCREEN_HOME, 0, 0, G4CM_TPCAL_IDLE, 0u, 0ULL, 0ULL, 0u
+    0, G4CM_SCREEN_HOME, 0, 0, G4CM_TPCAL_IDLE, 0u, 0ULL, 0ULL, 0ULL, 0u
 };
 
 static inline int g4custommenu_is_open(void)
 {
     return g_g4custom_menu.open;
+}
+
+static inline uint64_t g4custommenu_get_open_ms(void)
+{
+    return g_g4custom_menu.open_ms;
 }
 
 static inline int g4custommenu_get_screen(void)
@@ -199,11 +205,11 @@ static inline void g4custommenu_close(void)
 
 static inline int g4custommenu_open(uint64_t now_ms)
 {
-    (void)now_ms;
     if (g4astra_is_safe_mode()) {
         return 0;
     }
     g_g4custom_menu.open = 1;
+    g_g4custom_menu.open_ms = now_ms;
     g_g4custom_menu.open_count++;
     g4custommenu_reset_home();
     return 1;

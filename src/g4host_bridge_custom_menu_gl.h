@@ -253,6 +253,12 @@ static int g4cm_gl_slot3c(int a, int b, int c, int d)
             g4custommenu_tick(now);
             g4custommenu_render_update(now);
             g4cm_gl_draw_overlay();
+            if (g_g4cm_gl_failed) {
+                /* GLES 初始化失败：立即关闭自定义菜单并让原始渲染/触摸继续，避免吞触摸或空白模态 */
+                logf_("G4CM_GL: overlay init failed; closing custom menu and falling back to native UI");
+                g4custommenu_close();
+                return g_g4cm_gl_orig_slot3c != NULL ? g_g4cm_gl_orig_slot3c(a, b, c, d) : 0;
+            }
             uint64_t dt = g4cm_now_us() - t0;
             uint32_t n = __sync_add_and_fetch(&g_g4cm_gl_draw_count, 1u);
             if (n <= 8u || (n % 600u) == 0u) {
