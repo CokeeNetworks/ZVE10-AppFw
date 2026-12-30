@@ -6739,6 +6739,7 @@ static void test_custom_menu_tpcal_wizard(void)
     TEST_ASSERT(g4input_tp_cal_is_armed() == 1);
     TEST_ASSERT(g4custommenu_tpcal_progress() == 0u);
     TEST_ASSERT(g4custommenu_tpcal_target_corner() == 0u);
+    TEST_ASSERT(strcmp(g4custommenu_tpcal_missing_text(), "四角") == 0);
     TEST_ASSERT(strcmp(g4custommenu_tpcal_prompt(2100ULL), "左上") == 0);
 
     /* 采到左上后，目标变右上 */
@@ -6746,7 +6747,11 @@ static void test_custom_menu_tpcal_wizard(void)
     g4custommenu_tick(2200ULL);
     TEST_ASSERT(g4custommenu_tpcal_progress() == 1u);
     TEST_ASSERT(g4custommenu_tpcal_target_corner() == 1u);
+    TEST_ASSERT(strcmp(g4custommenu_tpcal_missing_text(), "右上+右下+左下") == 0);
     TEST_ASSERT(strcmp(g4custommenu_tpcal_prompt(2200ULL), "右上") == 0);
+    g_g4input_tp_cal.corner_mask = 0x0au; /* 已有右上+左下，缺左上+右下 */
+    TEST_ASSERT(strcmp(g4custommenu_tpcal_missing_text(), "左上+右下") == 0);
+    g_g4input_tp_cal.corner_mask = 0x01u;
 
     /* 模拟 DG7-TP 成功采满四角：armed 清零、status=SAVED、完成序号+1 */
     g_g4input_tp_cal.armed = 0u;

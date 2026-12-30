@@ -122,6 +122,29 @@ static inline const char *g4custommenu_tpcal_corner_name(uint32_t corner)
     }
 }
 
+/* 把当前缺角 mask 变成直接可显示的提示，例如“缺左上+右下”。 */
+static inline const char *g4custommenu_tpcal_missing_text(void)
+{
+    switch ((uint32_t)g4input_tp_cal_get_missing_mask() & 0x0fu) {
+        case 0x0u: return "无";
+        case 0x1u: return "左上";
+        case 0x2u: return "右上";
+        case 0x3u: return "左上+右上";
+        case 0x4u: return "右下";
+        case 0x5u: return "左上+右下";
+        case 0x6u: return "右上+右下";
+        case 0x7u: return "左上+右上+右下";
+        case 0x8u: return "左下";
+        case 0x9u: return "左上+左下";
+        case 0xau: return "右上+左下";
+        case 0xbu: return "左上+右上+左下";
+        case 0xcu: return "右下+左下";
+        case 0xdu: return "左上+右下+左下";
+        case 0xeu: return "右上+右下+左下";
+        default:   return "四角";
+    }
+}
+
 static inline uint32_t g4custommenu_tpcal_remaining_ms(uint64_t now_ms)
 {
     if (!g4custommenu_tpcal_is_running()) return 0u;
