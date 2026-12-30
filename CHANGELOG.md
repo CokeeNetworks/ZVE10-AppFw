@@ -113,6 +113,15 @@
 
 ## Astra Flasher 刷机软件版本记录
 
+### `flasher-v1.0.0-dev.7`（`dev` · `6261b3f` · 2026-12-30）— 四平台（Windows / macOS / Linux / Android）统一版本号治理与 CI Tag 自动注入
+- **单一版本真相源与自动覆盖**：新增 `tools/FLASHER_VERSION` 作为四平台本地默认版本源；GitHub Actions 在 `flasher-v<semver>` 标签触发时自动剥离前缀并统一向 Windows / macOS / Linux / Android 注入精确版本号。
+- **桌面端 Rust & PE / Info.plist 版本注入**：`tools/flasher_rs/build.rs` 优先读取 `ASTRA_FLASHER_VERSION` → `tools/FLASHER_VERSION` 并输出 `ASTRA_APP_VERSION` 驱动 `APP_VERSION`（UI 标题、免责声明、`--version`、诊断快照），同时为 Windows `.exe` 写入精确的 4 段 `FileVersion`/`ProductVersion`（`FILEVERSION`/`PRODUCTVERSION`）；macOS `Info.plist` 动态写入 `CFBundleShortVersionString` 与完整 `CFBundleVersion`。
+- **Android 统一 `BuildConfig` 与单调递增 `versionCode`**：`tools/flasher_android/app/build.gradle` 启用 `buildConfig = true`，从 `-PappVersionName` / `ASTRA_FLASHER_VERSION` / `tools/FLASHER_VERSION` 解析 `versionName`，并按 `major*10_000_000 + minor*100_000 + patch*1_000 + suffix`（`dev` 0..299、`alpha` 300..499、`beta` 500..699、`rc` 700..899、正式版 `999`）确定性计算 `versionCode`（`1.0.0-dev.7 → 10000007`），确保升级覆盖安装严格单调不降级；`Interface.kt` 与日志 `manifest.json` 全部改读 `BuildConfig.VERSION_NAME` / `VERSION_CODE` / `BUILD_CHANNEL`，零硬编码；新增 `native/build.rs` 对齐原生库版本并将 `native/Cargo.toml` 同步至 `1.0.0`。
+- **CI 升级**：`.github/workflows/flasher-release.yml` 升级 `actions/setup-java@v5`，在 `build-android` 中传入统一 `ASTRA_FLASHER_VERSION`、`ASTRA_CHANNEL` 与 Gradle `-PappVersionName` / `-PappChannel`。
+- **验证状态**：Android Native 单测 **34/34 PASS**、桌面端单测 **35/35 PASS**（均为 0 警告）；桌面实测 `--version` 输出 `ZV-E10 Astra Flasher v1.0.0-dev.7 (DEV 开发版)`；Android APK 经 `aapt2 dump badging` 实测 `versionCode='10000007' versionName='1.0.0-dev.7'`。
+- **注意事项**：Android APK 当前仍为调试签名测试预览版，新 `versionCode` (`10000007`) 高于旧版测试包 (`1..3`)，可直接覆盖升级。
+- **查看提交**：[6261b3f](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/6261b3f) · **Release**：[flasher-v1.0.0-dev.7](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/flasher-v1.0.0-dev.7)
+
 ### `flasher-v1.0.0-dev.6`（`dev` · `9dcd3f9` · 2026-12-30）— Android 版 `0.3.0-dev` 全功能移植（USB 开机模式 / Pico OTG / 离线 `.so` 注入 / 自定义端口）与 CI 自动构建 APK
 - **Android USB OTG 加固与 Fastboot `stage1 → stage2` 自动接管**：`otg.rs` 实现按 `16 KiB` 分块循环续写与读取钳位，适配 Android usbfs 16 KiB 限制并带超时/取消感知；`fastboot.rs` Android 端开启内嵌负载校验与 `stage1 → stage2` 自动 ABI 指纹核验接管，并新增 Fastboot 独立「重启相机」指令。
 - **Android USB 开机模式全通道（`054C:0D95` / `054C:0336`）**：扩展 JNI `bridge.c` 与 Kotlin `UsbPipe`（支持 `controlTransfer (0x43)`、`CLEAR_FEATURE(ENDPOINT_HALT)` 与 `0D95 → 0336` 自动重新授权续接），直接复用共享 `usb_jiritsu.rs` 完整兼容 ZV-E10 **2.02 FileControl & 2.03 Jiritsu**，实现手机 OTG 原厂分区/全分区备份、清熔断、一键部署 Wi-Fi Agent（可选写入 `/etc/ld.so.preload`）及 `/tmp/jiritsu` 工作区检查/清理。
