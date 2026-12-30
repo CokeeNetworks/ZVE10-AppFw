@@ -9,6 +9,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <time.h>
 #include <sys/mman.h>
 #include "g4host_bridge_custom_menu.h"
 #include "g4host_bridge_custom_menu_render.h"
@@ -70,6 +71,15 @@ static g4cm_gl_int_t g_g4cm_gl_a_pos = -1;
 static g4cm_gl_int_t g_g4cm_gl_a_tex = -1;
 static g4cm_gl_int_t g_g4cm_gl_u_tex = -1;
 static int g_g4cm_gl_tex_uploaded = 0;
+static uint32_t g_g4cm_gl_draw_count = 0u;
+
+static uint64_t g4cm_now_us(void)
+{
+    struct timespec ts;
+    ts.tv_sec = 0; ts.tv_nsec = 0;
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
 
 #define G4CM_GL_API_LOAD(field, off) g_g4cm_gl.field = (void *)(g_g4cm_gl_ob5_base + (uintptr_t)(off) | 1u)
 
@@ -238,10 +248,16 @@ static int g4cm_gl_slot3c(int a, int b, int c, int d)
 {
     if (__atomic_load_n(&g_g4cm_gl_installed, __ATOMIC_ACQUIRE) != 0) {
         if (g4custommenu_is_open()) {
+            uint64_t t0 = g4cm_now_us();
             uint64_t now = g5_msec_now();
             g4custommenu_tick(now);
             g4custommenu_render_update(now);
             g4cm_gl_draw_overlay();
+            uint64_t dt = g4cm_now_us() - t0;
+            uint32_t n = __sync_add_and_fetch(&g_g4cm_gl_draw_count, 1u);
+            if (n <= 8u || (n % 600u) == 0u) {
+                logf_("G4CM_GL_FRAME #%u: draw+render+upload=%llu us (menu open)", n, (unsigned long long)dt);
+            }
         }
     }
     if (g_g4cm_gl_orig_slot3c != NULL) {
