@@ -41,6 +41,7 @@ typedef struct {
     void (*get_program_info_log)(g4cm_gl_uint_t, g4cm_gl_size_t, g4cm_gl_size_t *, char *);
     g4cm_gl_int_t (*get_attrib_location)(g4cm_gl_uint_t, const char *);
     g4cm_gl_int_t (*get_uniform_location)(g4cm_gl_uint_t, const char *);
+    void (*uniform2f)(g4cm_gl_int_t, float, float);
     void (*vertex_attrib_pointer)(g4cm_gl_uint_t, g4cm_gl_int_t, g4cm_gl_enum_t, g4cm_gl_bool_t, g4cm_gl_size_t, const void *);
     void (*enable_vertex_attrib_array)(g4cm_gl_uint_t);
     void (*gen_textures)(g4cm_gl_size_t, g4cm_gl_uint_t *);
@@ -78,8 +79,12 @@ static int g_g4cm_gl_logged_first = 0;
 static g4cm_gl_uint_t g_g4cm_gl_program = 0u;
 static g4cm_gl_uint_t g_g4cm_gl_texture = 0u;
 static g4cm_gl_int_t g_g4cm_gl_a_pos = -1;
-static g4cm_gl_int_t g_g4cm_gl_a_tex = -1;
+static g4cm_gl_int_t g_g4cm_gl_a_color = -1;
+static g4cm_gl_int_t g_g4cm_gl_a_uv = -1;
+static g4cm_gl_int_t g_g4cm_gl_a_m0 = -1;
+static g4cm_gl_int_t g_g4cm_gl_a_m1 = -1;
 static g4cm_gl_int_t g_g4cm_gl_u_tex = -1;
+static g4cm_gl_int_t g_g4cm_gl_u_inv_screen = -1;
 static int g_g4cm_gl_tex_uploaded = 0;
 static uint32_t g_g4cm_gl_draw_count = 0u;
 
@@ -114,6 +119,7 @@ static void g4cm_gl_load_api(void)
     G4CM_GL_API_LOAD(get_program_info_log, 0x16a5f0u);
     G4CM_GL_API_LOAD(get_attrib_location, 0x16afa0u);
     G4CM_GL_API_LOAD(get_uniform_location, 0x169ca0u);
+    G4CM_GL_API_LOAD(uniform2f, 0x167fc0u);
     G4CM_GL_API_LOAD(vertex_attrib_pointer, 0x166f80u);
     G4CM_GL_API_LOAD(enable_vertex_attrib_array, 0x16be00u);
     G4CM_GL_API_LOAD(gen_textures, 0x16b3b0u);
@@ -137,19 +143,32 @@ static void g4cm_gl_load_api(void)
 static int g4cm_gl_init_resources(void)
 {
     static const char vs_src[] =
-        "attribute vec2 aPos;\n"
-        "attribute vec2 aTex;\n"
-        "varying vec2 vTex;\n"
-        "void main(void) {\n"
-        "  vTex = aTex;\n"
-        "  gl_Position = vec4(aPos, 0.0, 1.0);\n"
-        "}\n";
+        "attribute vec3 inPosition;\n"
+        " attribute vec4 inColor;\n"
+        " attribute vec2 inUV;\n"
+        " attribute vec3 mtxL2W_0;\n"
+        " attribute vec3 mtxL2W_1;\n"
+        " varying vec4 varColor;\n"
+        " varying vec2 varUV;\n"
+        " uniform vec2 invScreenSize;\n"
+        " void main()\n"
+        " {\n"
+        "    gl_Position.x = dot(inPosition, mtxL2W_0);\n"
+        "    gl_Position.y = dot(inPosition, mtxL2W_1);\n"
+        "    gl_Position.xy *= invScreenSize;\n"
+        "    gl_Position.xy = gl_Position.xy * 2.0 - 1.0;\n"
+        "    gl_Position.y *= -1.0;\n"
+        "    gl_Position.w = 1.0;\n"
+        "    varColor = inColor;\n"
+        "    varUV = inUV;\n"
+        " }\n";
     static const char fs_src[] =
-        "varying vec2 vTex;\n"
-        "uniform sampler2D uTex;\n"
-        "void main(void) {\n"
-        "  gl_FragColor = texture2D(uTex, vTex);\n"
-        "}\n";
+        "varying vec2 varUV;\n"
+        " uniform sampler2D tex;\n"
+        " void main()\n"
+        " {\n"
+        "    gl_FragColor = texture2D(tex, varUV);\n"
+        " }\n";
     const char *vsrc = vs_src;
     const char *fsrc = fs_src;
     g4cm_gl_uint_t vs, fs, prog;
@@ -212,28 +231,38 @@ static int g4cm_gl_init_resources(void)
         return 0;
     }
     g_g4cm_gl_program = prog;
-    g_g4cm_gl_a_pos = g_g4cm_gl.get_attrib_location(prog, "aPos");
-    g_g4cm_gl_a_tex = g_g4cm_gl.get_attrib_location(prog, "aTex");
-    g_g4cm_gl_u_tex = g_g4cm_gl.get_uniform_location(prog, "uTex");
-    if (g_g4cm_gl_a_pos < 0 || g_g4cm_gl_a_tex < 0) {
-        logf_("G4CM_GL: attrib lookup failed aPos=%d aTex=%d", g_g4cm_gl_a_pos, g_g4cm_gl_a_tex);
+    g_g4cm_gl_a_pos = g_g4cm_gl.get_attrib_location(prog, "inPosition");
+    g_g4cm_gl_a_color = g_g4cm_gl.get_attrib_location(prog, "inColor");
+    g_g4cm_gl_a_uv = g_g4cm_gl.get_attrib_location(prog, "inUV");
+    g_g4cm_gl_a_m0 = g_g4cm_gl.get_attrib_location(prog, "mtxL2W_0");
+    g_g4cm_gl_a_m1 = g_g4cm_gl.get_attrib_location(prog, "mtxL2W_1");
+    g_g4cm_gl_u_tex = g_g4cm_gl.get_uniform_location(prog, "tex");
+    g_g4cm_gl_u_inv_screen = g_g4cm_gl.get_uniform_location(prog, "invScreenSize");
+    if (g_g4cm_gl_a_pos < 0 || g_g4cm_gl_a_color < 0 || g_g4cm_gl_a_uv < 0 ||
+        g_g4cm_gl_a_m0 < 0 || g_g4cm_gl_a_m1 < 0 || g_g4cm_gl_u_inv_screen < 0) {
+        logf_("G4CM_GL: attrib/uniform lookup failed pos=%d color=%d uv=%d m0=%d m1=%d inv=%d",
+              g_g4cm_gl_a_pos, g_g4cm_gl_a_color, g_g4cm_gl_a_uv,
+              g_g4cm_gl_a_m0, g_g4cm_gl_a_m1, g_g4cm_gl_u_inv_screen);
         return 0;
     }
     g_g4cm_gl.gen_textures(1, &g_g4cm_gl_texture);
     if (!g_g4cm_gl_texture) { logf_("G4CM_GL: gen_textures failed"); return 0; }
-    logf_("G4CM_GL: initialized prog=%u tex=%u aPos=%d aTex=%d uTex=%d",
-          g_g4cm_gl_program, g_g4cm_gl_texture, g_g4cm_gl_a_pos, g_g4cm_gl_a_tex, g_g4cm_gl_u_tex);
+    logf_("G4CM_GL: initialized prog=%u tex=%u pos=%d color=%d uv=%d m0=%d m1=%d inv=%d texloc=%d",
+          g_g4cm_gl_program, g_g4cm_gl_texture, g_g4cm_gl_a_pos, g_g4cm_gl_a_color,
+          g_g4cm_gl_a_uv, g_g4cm_gl_a_m0, g_g4cm_gl_a_m1, g_g4cm_gl_u_inv_screen, g_g4cm_gl_u_tex);
     g_g4cm_gl_tex_uploaded = 0;
     return 1;
 }
 
 static void g4cm_gl_draw_overlay(void)
 {
-    static const float verts[16] = {
-        -1.0f, -1.0f, 0.0f, 1.0f,
-         1.0f, -1.0f, 1.0f, 1.0f,
-        -1.0f,  1.0f, 0.0f, 0.0f,
-         1.0f,  1.0f, 1.0f, 0.0f
+    /* 与 libOb5 内置 sprite shader 相同的属性布局：
+     * pos3 + color4 + uv2 + mtxL2W_0(3) + mtxL2W_1(3) = 15 floats/vertex。 */
+    static const float verts[60] = {
+         0.0f,480.0f,0.0f, 1.0f,1.0f,1.0f,1.0f, 0.0f,1.0f, 1.0f,0.0f,0.0f, 0.0f,1.0f,0.0f,
+       640.0f,480.0f,0.0f, 1.0f,1.0f,1.0f,1.0f, 1.0f,1.0f, 1.0f,0.0f,0.0f, 0.0f,1.0f,0.0f,
+         0.0f,  0.0f,0.0f, 1.0f,1.0f,1.0f,1.0f, 0.0f,0.0f, 1.0f,0.0f,0.0f, 0.0f,1.0f,0.0f,
+       640.0f,  0.0f,0.0f, 1.0f,1.0f,1.0f,1.0f, 1.0f,0.0f, 1.0f,0.0f,0.0f, 0.0f,1.0f,0.0f
     };
     if (g_g4cm_gl_failed) return;
     if (!g_g4cm_gl_ready) {
@@ -253,6 +282,7 @@ static void g4cm_gl_draw_overlay(void)
     g_g4cm_gl.get_integerv(0x8069u, &prev_tex);    /* GL_TEXTURE_BINDING_2D */
 
     g_g4cm_gl.use_program(g_g4cm_gl_program);
+    g_g4cm_gl.uniform2f(g_g4cm_gl_u_inv_screen, 1.0f / (float)G4CM_W, 1.0f / (float)G4CM_H);
     g_g4cm_gl.bind_texture(0x0DE1u, g_g4cm_gl_texture);
     if (!g_g4cm_gl_tex_uploaded) {
         g_g4cm_gl.tex_parameteri(0x0DE1u, 0x2801u, 0x2600u); /* MIN_FILTER, NEAREST */
@@ -280,10 +310,16 @@ static void g4cm_gl_draw_overlay(void)
     if (g_g4cm_gl_u_tex >= 0) {
         /* 只画一个纹理，sampler 默认0；无需 glUniform1i（texture unit 0） */
     }
-    g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_pos, 2, 0x1406u, 0, 16, &verts[0]);
-    g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_tex, 2, 0x1406u, 0, 16, &verts[2]);
+    g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_pos, 3, 0x1406u, 0, 60, &verts[0]);
+    g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_color, 4, 0x1406u, 0, 60, &verts[3]);
+    g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_uv, 2, 0x1406u, 0, 60, &verts[7]);
+    g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_m0, 3, 0x1406u, 0, 60, &verts[9]);
+    g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_m1, 3, 0x1406u, 0, 60, &verts[12]);
     g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_pos);
-    g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_tex);
+    g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_color);
+    g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_uv);
+    g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_m0);
+    g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_m1);
     g_g4cm_gl.draw_arrays(0x0005u, 0, 4); /* GL_TRIANGLE_STRIP */
     if (!g_g4cm_gl_logged_first) {
         g_g4cm_gl_logged_first = 1;
@@ -332,7 +368,7 @@ static void g4custommenu_gl_try_install(void)
 {
     if (g_g4cm_gl_installed || g_g4cm_gl_pending_base == 0u) return;
     if (!g_g4cm_gl_sd_checked) {
-        if (!(g4astra_sd_is_mounted_raw() || g4astra_sd_dev_present_raw())) {
+        if (!g4astra_sd_is_mounted_raw()) {
             if (g_g4cm_gl_sd_wait_frames < 300u) {
                 g_g4cm_gl_sd_wait_frames++;
                 return;
