@@ -543,6 +543,7 @@ static void real_ob5_draw_framebuffer(void *ge)
     g4sched_on_frame_drawn(done);
     uint64_t fb_now_ms = g5_msec_now();
     g4pwr_stats_tick(fb_now_ms);
+    g4custommenu_gl_try_install();
     if (g4custommenu_is_open()) {
         g4custommenu_tick(fb_now_ms);
         /* 打开后给异步切屏 1.5s 宽限；若原生 MENU/回放等把当前屏切走，自动关闭自定义菜单，避免模态吞触摸。 */

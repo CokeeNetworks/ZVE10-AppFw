@@ -62,6 +62,8 @@ static g4cm_gl_api_t g_g4cm_gl;
 static uintptr_t g_g4cm_gl_ob5_base = 0u;
 static int (*g_g4cm_gl_orig_slot3c)(int, int, int, int) = NULL;
 static int g_g4cm_gl_installed = 0;
+static uintptr_t g_g4cm_gl_pending_base = 0u;
+static uint32_t g_g4cm_gl_install_tries = 0u;
 static int g_g4cm_gl_ready = 0;
 static int g_g4cm_gl_failed = 0;
 static int g_g4cm_gl_logged_first = 0;
@@ -272,14 +274,19 @@ static int g4cm_gl_slot3c(int a, int b, int c, int d)
     return 0;
 }
 
-static void g4custommenu_gl_install(uintptr_t ob5_base)
+static void g4custommenu_gl_try_install(void)
 {
-    if (g_g4cm_gl_installed || ob5_base == 0u) return;
+    if (g_g4cm_gl_installed || g_g4cm_gl_pending_base == 0u) return;
+    uintptr_t ob5_base = g_g4cm_gl_pending_base;
     uintptr_t table_ptr_addr = ob5_base + 0x3c82d0u;
     uintptr_t table = *(volatile uintptr_t *)table_ptr_addr;
     if (table < 0x10000u || table >= 0xf0000000u) {
-        logf_("G4CM_GL: invalid renderer table pointer 0x%lx at 0x%lx; overlay disabled",
-              (unsigned long)table, (unsigned long)table_ptr_addr);
+        if (g_g4cm_gl_install_tries == 0u || g_g4cm_gl_install_tries == 60u ||
+            (g_g4cm_gl_install_tries % 600u) == 0u) {
+            logf_("G4CM_GL: renderer table still zero/invalid (0x%lx at 0x%lx, try=%u); will retry",
+                  (unsigned long)table, (unsigned long)table_ptr_addr, g_g4cm_gl_install_tries);
+        }
+        g_g4cm_gl_install_tries++;
         return;
     }
     uintptr_t *slot = (uintptr_t *)(table + 0x3cu);
@@ -300,7 +307,17 @@ static void g4custommenu_gl_install(uintptr_t ob5_base)
     __builtin___clear_cache((char *)slot, (char *)slot + 4);
     (void)mprotect((void *)page, 4096u, PROT_READ);
     __atomic_store_n(&g_g4cm_gl_installed, 1, __ATOMIC_RELEASE);
-    logf_("G4CM_GL: installed slot3c overlay wrapper (old=0x%lx new=%p)", (unsigned long)old_fn, (void *)&g4cm_gl_slot3c);
+    logf_("G4CM_GL: installed slot3c overlay wrapper after %u tries (old=0x%lx new=%p)",
+          g_g4cm_gl_install_tries, (unsigned long)old_fn, (void *)&g4cm_gl_slot3c);
+}
+
+static void g4custommenu_gl_install(uintptr_t ob5_base)
+{
+    if (g_g4cm_gl_installed || g_g4cm_gl_pending_base != 0u || ob5_base == 0u) return;
+    g_g4cm_gl_pending_base = ob5_base;
+    g_g4cm_gl_install_tries = 0u;
+    logf_("G4CM_GL: armed lazy slot3c install (base=0x%lx)", (unsigned long)ob5_base);
+    g4custommenu_gl_try_install();
 }
 
 #endif /* G4HOST_BRIDGE_CUSTOM_MENU_GL_H */
