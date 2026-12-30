@@ -25,9 +25,53 @@ pub const ZADIG_FILENAME: &str = "zadig-2.9.exe";
 pub const ZADIG_PRIMARY_URL: &str =
     "https://github.com/pbatard/libwdi/releases/download/v1.5.1/zadig-2.9.exe";
 #[allow(dead_code)]
-pub const ZADIG_FALLBACK_URL: &str = "https://zadig.akeo.ie/downloads/zadig-2.9.exe";
+pub const ZADIG_FALLBACK_URL: &str =
+    "https://github.com/pbatard/libwdi/releases/latest/download/zadig-2.9.exe";
 #[allow(dead_code)]
 pub const ZADIG_MIN_BYTES: u64 = 1_000_000;
+
+#[cfg(target_os = "windows")]
+fn win32_shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option<&str>) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let w_verb = to_wide(verb);
+    let w_file = to_wide(file);
+    let w_params = params.map(to_wide);
+    let w_dir = dir.map(to_wide);
+    const SW_SHOWNORMAL: i32 = 1;
+
+    let ret = unsafe {
+        ShellExecuteW(
+            0,
+            w_verb.as_ptr(),
+            w_file.as_ptr(),
+            w_params.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            w_dir.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if ret <= 32 {
+        return Err(format!("Windows ShellExecuteW 返回错误码 {ret}"));
+    }
+    Ok(())
+}
 
 #[allow(dead_code)]
 pub const LINUX_UDEV_RULES_CONTENT: &str = r#"# Sony ZV-E10 Astra Flasher — USB / Fastboot / Pico udev rules
@@ -45,12 +89,14 @@ pub enum DriverStatusKind {
     NeedWinUsb,
     WrongCameraMode,
     InfoOnly,
+    NotInstalled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraUsbDriverEntry {
     pub vid_pid: String,
     pub role: String,
+    pub online: bool,
     pub driver_name: String,
     pub status: DriverStatusKind,
     pub hint: String,
@@ -80,96 +126,367 @@ pub fn is_valid_pe_exe(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && &magic == b"MZ"
 }
 
-/// 枚举当前已连接的 ZV-E10 / Fastboot USB 设备及其驱动绑定状态。
-pub fn inspect_camera_usb_drivers() -> Vec<CameraUsbDriverEntry> {
-    let Ok(devs) = nusb::list_devices() else {
-        return Vec::new();
+#[cfg(any(target_os = "windows", test))]
+fn parse_reg_service_values(stdout: &str) -> Vec<String> {
+    let mut services = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Service") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("REG_SZ") {
+                let svc = parts[1..].join(" ").trim().to_string();
+                if !svc.is_empty() && !services.iter().any(|s: &String| s.eq_ignore_ascii_case(&svc))
+                {
+                    services.push(svc);
+                }
+            }
+        }
+    }
+    services
+}
+
+/// 检查某个 `Enum\USB` 键名是否匹配指定的 `VID_xxxx&PID_yyyy`（兼容精确键与 `&MI_00` / `&REV_*` 复合子键）。
+#[cfg(any(target_os = "windows", test))]
+fn usb_enum_key_matches(key_line: &str, vid: u16, pid: u16) -> bool {
+    let needle = format!("VID_{vid:04X}&PID_{pid:04X}");
+    let upper = key_line.trim().to_ascii_uppercase();
+    let Some(pos) = upper.find(&needle) else {
+        return false;
     };
-    let mut out = Vec::new();
-    for dev in devs {
-        let vid = dev.vendor_id();
-        let pid = dev.product_id();
-        let matched = (vid == SONY_VID && matches!(pid, MSC_PID | SVC_PID | MTP_PID | HID_PID))
-            || (vid == FASTBOOT_VID && pid == FASTBOOT_PID);
-        if !matched {
+    let after = &upper[pos + needle.len()..];
+    after.is_empty() || after.starts_with('&') || after.starts_with('\\')
+}
+
+/// 检查一段 `.inf` 文本是否同时声明了指定 `VID_xxxx&PID_yyyy` 与 `WinUSB` 驱动服务。
+#[cfg(any(target_os = "windows", test))]
+fn inf_declares_winusb_for(inf_text: &str, vid: u16, pid: u16) -> bool {
+    let needle = format!("VID_{vid:04X}&PID_{pid:04X}");
+    let upper = inf_text.to_ascii_uppercase();
+    upper.contains(&needle) && upper.contains("WINUSB")
+}
+
+/// 扫描 `C:\Windows\INF\oem*.inf`（免管理员只读）判断 Windows Driver Store 是否已装过该 VID:PID 的 WinUSB 驱动包。
+#[cfg(target_os = "windows")]
+fn windows_inf_store_has_winusb(vid: u16, pid: u16) -> bool {
+    let windir = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let inf_dir = windir.join("INF");
+    let Ok(entries) = fs::read_dir(&inf_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !(name.starts_with("oem") && name.ends_with(".inf")) {
             continue;
         }
-        let vid_pid = format!("{vid:04X}:{pid:04X}");
-        let role = match (vid, pid) {
-            (SONY_VID, MSC_PID) => "Sony 大容量存储 (MSC)".to_string(),
-            (SONY_VID, SVC_PID) => "Sony 服务模式 (Senser)".to_string(),
-            (FASTBOOT_VID, FASTBOOT_PID) => "ZV-E10 Fastboot 模式".to_string(),
-            (SONY_VID, MTP_PID) => "Sony MTP/PTP 模式".to_string(),
-            (SONY_VID, HID_PID) => "Sony HID 模式".to_string(),
-            _ => "USB 设备".to_string(),
+        let Ok(bytes) = fs::read(entry.path()) else {
+            continue;
         };
+        // Zadig 生成的 .inf 可能是 ASCII/UTF-8，也可能是 UTF-16LE（带或不带 BOM）
+        let text = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+            let u16s: Vec<u16> = bytes[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&u16s)
+        } else if bytes.len() >= 4 && bytes[1] == 0 && bytes[3] == 0 {
+            let u16s: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&u16s)
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        if inf_declares_winusb_for(&text, vid, pid) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 枚举 `HKLM\SYSTEM\CurrentControlSet\Enum\USB` 下全部子键（含 `&MI_00` 等复合接口键），免管理员权限。
+#[cfg(target_os = "windows")]
+fn list_windows_usb_enum_keys() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Ok(out) = std::process::Command::new("reg.exe")
+        .args(["query", r"HKLM\SYSTEM\CurrentControlSet\Enum\USB"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.to_ascii_uppercase().starts_with(r"HKEY_LOCAL_MACHINE\SYSTEM\CURRENTCONTROLSET\ENUM\USB\"))
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// 查询指定 `VID:PID` 在 Windows 注册表（含精确键与 `&MI_*` 复合子键）中的全部已绑定 `Service`，
+/// 并结合 `C:\Windows\INF\oem*.inf` 判断 Driver Store 是否已安装 WinUSB 驱动包。
+#[cfg(target_os = "windows")]
+fn query_windows_installed_usb_services(
+    all_enum_keys: &[String],
+    vid: u16,
+    pid: u16,
+) -> (bool, Vec<String>, bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut matched_keys: Vec<String> = all_enum_keys
+        .iter()
+        .filter(|k| usb_enum_key_matches(k, vid, pid))
+        .cloned()
+        .collect();
+
+    if matched_keys.is_empty() {
+        let fallback = format!(
+            r"HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_{vid:04X}&PID_{pid:04X}"
+        );
+        if let Ok(check) = std::process::Command::new("reg.exe")
+            .args(["query", &fallback])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if check.status.success() {
+                matched_keys.push(fallback);
+            }
+        }
+    }
+
+    let mut services = Vec::new();
+    for key in &matched_keys {
+        if let Ok(out) = std::process::Command::new("reg.exe")
+            .args(["query", key, "/s", "/v", "Service"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            for svc in parse_reg_service_values(&String::from_utf8_lossy(&out.stdout)) {
+                if !services.iter().any(|s: &String| s.eq_ignore_ascii_case(&svc)) {
+                    services.push(svc);
+                }
+            }
+        }
+    }
+
+    let has_winusb_inf = windows_inf_store_has_winusb(vid, pid);
+    (!matched_keys.is_empty(), services, has_winusb_inf)
+}
+
+/// 枚举 ZV-E10 核心 3 个 USB 身份（`054C:0D95` / `054C:0336` / `18D1:4EE0`）的在线状态与驱动安装状态，
+/// 同时补充当前插着的其他 Sony 模式（如 MTP `054C:0D96` / HID `054C:0994`）。
+pub fn inspect_camera_usb_drivers() -> Vec<CameraUsbDriverEntry> {
+    use std::collections::BTreeMap;
+
+    // 1. 先采集当前实时在线的 USB 设备（nusb）
+    let mut live_map: BTreeMap<(u16, u16), (String, String)> = BTreeMap::new();
+    if let Ok(devs) = nusb::list_devices() {
+        for dev in devs {
+            let vid = dev.vendor_id();
+            let pid = dev.product_id();
+            if vid != SONY_VID && !(vid == FASTBOOT_VID && pid == FASTBOOT_PID) {
+                continue;
+            }
+            #[cfg(target_os = "windows")]
+            let drv = dev.driver().unwrap_or("").to_string();
+            #[cfg(not(target_os = "windows"))]
+            let drv = "系统原生 USB".to_string();
+            let prod = dev.product_string().unwrap_or("").to_string();
+            live_map.insert((vid, pid), (drv, prod));
+        }
+    }
+
+    let core_targets: [(u16, u16, &str); 3] = [
+        (SONY_VID, MSC_PID, "Sony 大容量存储 (MSC)"),
+        (SONY_VID, SVC_PID, "Sony 服务模式 (Senser)"),
+        (FASTBOOT_VID, FASTBOOT_PID, "ZV-E10 Fastboot 刷写/救砖"),
+    ];
+
+    #[cfg(target_os = "windows")]
+    let all_enum_keys = list_windows_usb_enum_keys();
+
+    let mut out = Vec::new();
+    for (vid, pid, role) in core_targets {
+        let vid_pid = format!("{vid:04X}:{pid:04X}");
+        let live = live_map.remove(&(vid, pid));
+        let online = live.is_some();
 
         #[cfg(target_os = "windows")]
-        let raw_drv = dev.driver().unwrap_or("未绑定").to_string();
-        #[cfg(not(target_os = "windows"))]
-        let raw_drv = "系统原生 USB".to_string();
+        let (driver_name, status, hint) = {
+            let live_drv = live
+                .as_ref()
+                .map(|(d, _)| d.trim().to_string())
+                .filter(|d| !d.is_empty());
+            let (reg_seen, reg_svcs, has_winusb_inf) =
+                query_windows_installed_usb_services(&all_enum_keys, vid, pid);
 
-        let (status, hint) = if vid == SONY_VID && pid == MTP_PID {
-            (
-                DriverStatusKind::WrongCameraMode,
-                "请在相机菜单将「USB连接」改为「大容量存储」后重插数据线".to_string(),
-            )
-        } else if vid == SONY_VID && pid == HID_PID {
-            (
-                DriverStatusKind::WrongCameraMode,
-                "相机处于 HID 模式：若刚切过服务模式说明 054C:0336 缺少 WinUSB 驱动".to_string(),
-            )
-        } else {
-            #[cfg(target_os = "windows")]
-            {
-                if raw_drv.eq_ignore_ascii_case("winusb") {
+            let reg_has_winusb = reg_svcs.iter().any(|s| s.eq_ignore_ascii_case("winusb"));
+            let live_is_winusb = live_drv
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("winusb"));
+            let live_is_composite = live_drv
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("usbccgp"));
+
+            // 若在线驱动明确为 USBSTOR/libusb0/libusbK，以实时在线驱动为准（说明需要切回 WinUSB）；
+            // 若在线为 WinUSB、或复合设备 usbccgp 且子接口已装 WinUSB、或离线但注册表/DriverStore 已装 WinUSB，均判为已安装就绪。
+            if live_is_winusb || (live_is_composite && (reg_has_winusb || has_winusb_inf)) {
+                (
+                    if live_is_composite {
+                        "WinUSB (复合接口)".to_string()
+                    } else {
+                        "WinUSB".to_string()
+                    },
+                    DriverStatusKind::Ready,
+                    "已在线且已安装 WinUSB 驱动，可直接连接（无需重复安装）".to_string(),
+                )
+            } else if let Some(d) = live_drv.as_deref().filter(|d| !d.eq_ignore_ascii_case("usbccgp")) {
+                if d.eq_ignore_ascii_case("usbstor") {
                     (
-                        DriverStatusKind::Ready,
-                        "已绑定 WinUSB，可直接连接操作".to_string(),
-                    )
-                } else if raw_drv.eq_ignore_ascii_case("usbstor") {
-                    (
+                        "USBSTOR".to_string(),
                         DriverStatusKind::NeedWinUsb,
-                        "当前为 Windows 存储驱动 USBSTOR，需用 Zadig 替换为 WinUSB（刷完可一键恢复原厂存储驱动）"
-                            .to_string(),
+                        "已在线，当前为系统存储驱动 USBSTOR，需用 Zadig 切换为 WinUSB".to_string(),
                     )
-                } else if raw_drv.to_ascii_lowercase().contains("libusb") {
+                } else if d.to_ascii_lowercase().contains("libusb") {
                     (
+                        d.to_string(),
                         DriverStatusKind::NeedWinUsb,
-                        format!(
-                            "当前为 {raw_drv}；Astra Flasher 使用 WinUSB，请用 Zadig 切换为 WinUSB"
-                        ),
+                        format!("当前为 {d}，Astra Flasher 需要 WinUSB，请用 Zadig 切换为 WinUSB"),
                     )
                 } else {
                     (
+                        d.to_string(),
                         DriverStatusKind::NeedWinUsb,
-                        format!("当前驱动为 {raw_drv}，请用 Zadig 安装 WinUSB 驱动"),
+                        format!("当前驱动为 {d}，请用 Zadig 切换为 WinUSB 驱动"),
                     )
                 }
-            }
-            #[cfg(target_os = "macos")]
-            {
+            } else if reg_has_winusb || has_winusb_inf {
                 (
-                    DriverStatusKind::InfoOnly,
-                    "macOS 免装驱动；软件会自动 unmountDisk（严禁手动 eject），独占 USB 如报权限不足请用 sudo 启动"
+                    "WinUSB".to_string(),
+                    DriverStatusKind::Ready,
+                    if online {
+                        "已在线且系统已安装 WinUSB 驱动，可直接连接".to_string()
+                    } else {
+                        "系统已安装 WinUSB 驱动（下次插线直接打开即可，无需再次安装）".to_string()
+                    },
+                )
+            } else if let Some(d) = reg_svcs.first() {
+                if d.eq_ignore_ascii_case("usbstor") {
+                    (
+                        "USBSTOR".to_string(),
+                        DriverStatusKind::NeedWinUsb,
+                        "上次为系统存储驱动 USBSTOR（插上相机后用 Zadig 切换为 WinUSB）".to_string(),
+                    )
+                } else {
+                    (
+                        d.clone(),
+                        DriverStatusKind::NeedWinUsb,
+                        format!("历史绑定驱动为 {d}，请用 Zadig 切换为 WinUSB"),
+                    )
+                }
+            } else if reg_seen || online {
+                (
+                    "未绑定驱动".to_string(),
+                    DriverStatusKind::NeedWinUsb,
+                    "检测到该设备记录但尚未绑定 WinUSB（设备管理器可能带黄色感叹号），请用 Zadig 安装 WinUSB"
+                        .to_string(),
+                )
+            } else {
+                (
+                    "未安装记录".to_string(),
+                    DriverStatusKind::NotInstalled,
+                    "本机尚未连接/安装过该模式的 WinUSB 驱动（首次进入该模式后用 Zadig 安装一次即可）"
                         .to_string(),
                 )
             }
-            #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-            {
-                (
-                    DriverStatusKind::InfoOnly,
-                    "Linux 免装驱动；请确保已安装 99-sony-zve10.rules udev 规则或以 sudo 运行"
-                        .to_string(),
-                )
-            }
+        };
+
+        #[cfg(target_os = "macos")]
+        let (driver_name, status, hint) = (
+            "macOS 原生 IOKit".to_string(),
+            if online {
+                DriverStatusKind::Ready
+            } else {
+                DriverStatusKind::InfoOnly
+            },
+            if online {
+                "已在线（macOS 免装驱动；如独占 USB 报权限不足请用 sudo 启动）".to_string()
+            } else {
+                "macOS 免装驱动（当前未连接该模式）".to_string()
+            },
+        );
+
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let (driver_name, status, hint) = {
+            let has_rules = Path::new("/etc/udev/rules.d/99-sony-zve10.rules").exists();
+            (
+                if has_rules {
+                    "udev 规则已装".to_string()
+                } else {
+                    "Linux 原生 USB".to_string()
+                },
+                if online && has_rules {
+                    DriverStatusKind::Ready
+                } else {
+                    DriverStatusKind::InfoOnly
+                },
+                if has_rules {
+                    if online {
+                        "已在线且已安装 99-sony-zve10.rules".to_string()
+                    } else {
+                        "已安装 99-sony-zve10.rules（当前未连接该模式）".to_string()
+                    }
+                } else {
+                    "未检测到 /etc/udev/rules.d/99-sony-zve10.rules，可点下方生成规则或使用 sudo"
+                        .to_string()
+                },
+            )
         };
 
         out.push(CameraUsbDriverEntry {
             vid_pid,
-            role,
-            driver_name: raw_drv,
+            role: role.to_string(),
+            online,
+            driver_name,
             status,
+            hint,
+        });
+    }
+
+    // 2. 补充其他当前在线的 Sony 异常模式（如 MTP 0D96、HID 0994、串流等）
+    for ((vid, pid), (drv, prod)) in live_map {
+        let vid_pid = format!("{vid:04X}:{pid:04X}");
+        let role = match pid {
+            MTP_PID => "Sony MTP/PTP 模式".to_string(),
+            HID_PID => "Sony HID 模式".to_string(),
+            _ => {
+                if prod.is_empty() {
+                    "Sony 其他模式".to_string()
+                } else {
+                    format!("Sony 设备 ({prod})")
+                }
+            }
+        };
+        let hint = match pid {
+            MTP_PID => "请在相机菜单将「USB连接」改为「大容量存储」后重插数据线".to_string(),
+            HID_PID => "相机处于 HID 模式：若刚切过服务模式说明 054C:0336 缺少 WinUSB 驱动".to_string(),
+            _ => "非大容量存储/服务模式：请在相机菜单将「USB连接」设为「大容量存储」".to_string(),
+        };
+        out.push(CameraUsbDriverEntry {
+            vid_pid,
+            role,
+            online: true,
+            driver_name: if drv.is_empty() { "未知".into() } else { drv },
+            status: DriverStatusKind::WrongCameraMode,
             hint,
         });
     }
@@ -279,31 +596,24 @@ pub fn download_and_launch_driver_tool(
         ));
 
         sink.update_phase("driver", "正在以管理员权限启动 Zadig...");
-        let escaped = target.to_string_lossy().replace('\'', "''");
-        let launch_cmd = format!("Start-Process -FilePath '{escaped}' -Verb RunAs");
-        let launch = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-Command", &launch_cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("启动 Zadig 失败: {e}"))?;
-        if !launch.status.success() {
-            let err_txt = String::from_utf8_lossy(&launch.stderr).trim().to_string();
-            return Err(format!(
-                "未能拉起 Zadig（可能取消了 UAC 提权，可手动双击 {}）：{err_txt}",
+        let target_str = target.to_string_lossy().to_string();
+        let dir_str = dir.to_string_lossy().to_string();
+        win32_shell_execute("runas", &target_str, None, Some(&dir_str)).map_err(|e| {
+            format!(
+                "未能拉起 Zadig（如取消了 UAC 提权，可手动双击 {}）：{e}",
                 target.display()
-            ));
-        }
+            )
+        })?;
 
         let detected = inspect_camera_usb_drivers();
-        let dev_hint = if detected.is_empty() {
-            "当前未检测到相机 USB，请先插好数据线并把相机设为「大容量存储」模式".to_string()
-        } else {
-            detected
-                .iter()
-                .map(|d| format!("{} ({} -> 当前 {})", d.vid_pid, d.role, d.driver_name))
-                .collect::<Vec<_>>()
-                .join("；")
-        };
+        let dev_hint = detected
+            .iter()
+            .map(|d| {
+                let state = if d.online { "在线" } else { "离线" };
+                format!("{} [{state}] {} ({})", d.vid_pid, d.driver_name, d.role)
+            })
+            .collect::<Vec<_>>()
+            .join("；");
 
         Ok(vec![
             format!("已启动官方 Zadig {ZADIG_VERSION} ({})", target.display()),
@@ -409,14 +719,8 @@ foreach ($d in $devs) {
 pub fn open_device_manager() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd.exe")
-            .args(["/C", "start", "", "devmgmt.msc"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("打开设备管理器失败: {e}"))?;
-        Ok(())
+        win32_shell_execute("open", "devmgmt.msc", None, None)
+            .map_err(|e| format!("打开设备管理器失败: {e}"))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -470,5 +774,36 @@ mod tests {
         assert!(LINUX_UDEV_RULES_CONTENT.contains("0336"));
         assert!(LINUX_UDEV_RULES_CONTENT.contains("18d1"));
         assert!(LINUX_UDEV_RULES_CONTENT.contains("4ee0"));
+    }
+
+    #[test]
+    fn parses_windows_registry_service_values() {
+        let sample = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_054C&PID_0D95\\0001\r\n    Service    REG_SZ    WinUSB\r\n\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Enum\\USB\\VID_054C&PID_0D95\\0002\r\n    Service    REG_SZ    USBSTOR\r\n";
+        let svcs = parse_reg_service_values(sample);
+        assert_eq!(svcs, vec!["WinUSB".to_string(), "USBSTOR".to_string()]);
+    }
+
+    #[test]
+    fn matches_composite_usb_keys_and_winusb_inf() {
+        assert!(usb_enum_key_matches(
+            r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\USB\VID_054C&PID_0D95",
+            0x054C,
+            0x0D95
+        ));
+        assert!(usb_enum_key_matches(
+            r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\USB\VID_054C&PID_0D95&MI_00",
+            0x054C,
+            0x0D95
+        ));
+        assert!(!usb_enum_key_matches(
+            r"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Enum\USB\VID_054C&PID_0D950",
+            0x054C,
+            0x0D95
+        ));
+        assert!(inf_declares_winusb_for(
+            "%DeviceName% = USB_Install, USB\\VID_054C&PID_0336\nAddService = WinUSB,0x00000002",
+            0x054C,
+            0x0336
+        ));
     }
 }

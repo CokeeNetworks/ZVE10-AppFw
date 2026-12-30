@@ -64,6 +64,10 @@ enum GuideTab {
 enum PendingModal {
     EnableHardware,
     ConfirmFlash,
+    PostFlashClearWbiReminder {
+        is_fastboot: bool,
+        is_restore_factory: bool,
+    },
     ConfirmRestoreFactory,
     ConfirmRestoreWbi,
     ConfirmClearWbi,
@@ -87,6 +91,11 @@ enum BgMessage {
         serials: Vec<SerialPortEntry>,
         backups: BackupOverview,
         drivers: Vec<CameraUsbDriverEntry>,
+    },
+    DriverRefreshDone {
+        usb: UsbPresence,
+        drivers: Vec<CameraUsbDriverEntry>,
+        checked_at: String,
     },
     BackupOnlyRefreshed(BackupOverview),
 }
@@ -136,6 +145,8 @@ pub struct AstraFlasherApp {
     pico_no_reset: bool,
     usb_presence: UsbPresence,
     usb_drivers: Vec<CameraUsbDriverEntry>,
+    usb_drivers_checked_at: Option<String>,
+    driver_refreshing: bool,
     backup_overview: BackupOverview,
     probe_loading: bool,
     probe_result: Option<DeviceProbeResult>,
@@ -176,6 +187,7 @@ pub struct AstraFlasherApp {
     help_modal_open: bool,
     guide_tab: GuideTab,
     modal: Option<PendingModal>,
+    last_wbi_reminder_job_id: Option<String>,
     ack: SafetyAck,
     toast_error: Option<String>,
     toast_info: Option<String>,
@@ -247,6 +259,8 @@ impl AstraFlasherApp {
             pico_no_reset: false,
             usb_presence: UsbPresence::default(),
             usb_drivers: Vec::new(),
+            usb_drivers_checked_at: None,
+            driver_refreshing: false,
             backup_overview,
             probe_loading: false,
             probe_result: None,
@@ -279,6 +293,7 @@ impl AstraFlasherApp {
             help_modal_open: false,
             guide_tab: GuideTab::Disclaimer,
             modal: None,
+            last_wbi_reminder_job_id: None,
             ack: SafetyAck::default(),
             toast_error: None,
             toast_info: None,
@@ -350,6 +365,9 @@ impl AstraFlasherApp {
                 } => {
                     self.usb_presence = usb;
                     self.usb_drivers = drivers;
+                    self.usb_drivers_checked_at =
+                        Some(chrono::Local::now().format("%H:%M:%S").to_string());
+                    self.driver_refreshing = false;
                     if self.selected_pico_port.is_empty() {
                         if let Some(pico) = serials
                             .iter()
@@ -361,6 +379,25 @@ impl AstraFlasherApp {
                     }
                     self.serial_ports = serials;
                     self.backup_overview = backups;
+                }
+                BgMessage::DriverRefreshDone {
+                    usb,
+                    drivers,
+                    checked_at,
+                } => {
+                    self.driver_refreshing = false;
+                    self.usb_presence = usb;
+                    let online_n = drivers.iter().filter(|d| d.online).count();
+                    let ready_n = drivers
+                        .iter()
+                        .filter(|d| d.status == DriverStatusKind::Ready)
+                        .count();
+                    self.usb_drivers = drivers;
+                    self.usb_drivers_checked_at = Some(checked_at.clone());
+                    self.toast_error = None;
+                    self.toast_info = Some(format!(
+                        "[{checked_at}] 驱动检测完成：当前在线 {online_n} 个设备，已安装 WinUSB {ready_n}/3 个核心身份"
+                    ));
                 }
                 BgMessage::BackupOnlyRefreshed(backups) => {
                     self.backup_overview = backups;
@@ -758,34 +795,109 @@ impl AstraFlasherApp {
         }
     }
 
+    fn trigger_driver_refresh(&mut self, ctx: &egui::Context) {
+        if self.driver_refreshing {
+            return;
+        }
+        self.driver_refreshing = true;
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let usb = probe_usb_presence();
+            let drivers = inspect_camera_usb_drivers();
+            let checked_at = chrono::Local::now().format("%H:%M:%S").to_string();
+            let _ = tx.send(BgMessage::DriverRefreshDone {
+                usb,
+                drivers,
+                checked_at,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn draw_usb_driver_panel(&mut self, ui: &mut Ui, p: &Palette, compact: bool) {
         let running = self.runner.is_running();
-        let hw = self.app_mode == AppMode::Hardware;
-        let need_winusb = self
+        // 首次展示驱动面板时自动做一次只读系统驱动检测（不打开相机）
+        if self.usb_drivers_checked_at.is_none() && !self.driver_refreshing {
+            self.trigger_driver_refresh(ui.ctx());
+        }
+
+        // 判断当前通道对应的核心驱动是否已安装就绪
+        let current_mode_ready = if !self.usb_drivers.is_empty() {
+            match self.transport {
+                TransportKind::Fastboot => self
+                    .usb_drivers
+                    .iter()
+                    .any(|d| d.vid_pid == "18D1:4EE0" && d.status == DriverStatusKind::Ready),
+                TransportKind::UsbJiritsu => {
+                    let msc_ok = self
+                        .usb_drivers
+                        .iter()
+                        .any(|d| d.vid_pid == "054C:0D95" && d.status == DriverStatusKind::Ready);
+                    let svc_ok = self
+                        .usb_drivers
+                        .iter()
+                        .any(|d| d.vid_pid == "054C:0336" && d.status == DriverStatusKind::Ready);
+                    msc_ok && svc_ok
+                }
+                TransportKind::Wifi => true,
+            }
+        } else {
+            false
+        };
+        let has_wrong_mode = self
             .usb_drivers
             .iter()
-            .any(|d| d.status == DriverStatusKind::NeedWinUsb);
+            .any(|d| d.status == DriverStatusKind::WrongCameraMode);
+        let need_winusb = !current_mode_ready
+            && self
+                .usb_drivers
+                .iter()
+                .any(|d| d.status == DriverStatusKind::NeedWinUsb);
+
+        let (frame_fill, frame_stroke, title_col) = if has_wrong_mode {
+            (p.danger_tint, p.danger, p.danger)
+        } else if need_winusb {
+            (p.warn_tint, p.warn, p.warn)
+        } else if current_mode_ready {
+            (p.success_tint, p.success, p.success)
+        } else {
+            (p.surface_muted, p.line, p.text)
+        };
 
         egui::Frame::new()
-            .fill(if need_winusb { p.warn_tint } else { p.surface_muted })
-            .stroke(Stroke::new(
-                1.0_f32,
-                if need_winusb { p.warn } else { p.line },
-            ))
+            .fill(frame_fill)
+            .stroke(Stroke::new(1.0_f32, frame_stroke))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
+                    let header = if current_mode_ready && !has_wrong_mode {
+                        "✓ WinUSB 驱动已安装就绪（下次直接打开即可使用，无需重复安装）"
+                    } else {
+                        "USB 驱动快速安装与切换助手（WinUSB / 原厂存储）"
+                    };
                     ui.label(
-                        RichText::new("USB 驱动快速安装与切换助手（WinUSB / 原厂存储）")
+                        RichText::new(header)
                             .size(12.5)
                             .strong()
-                            .color(if need_winusb { p.warn } else { p.text }),
+                            .color(title_col),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(hw && !running, ghost_btn("刷新驱动状态", p)).clicked() {
-                            self.trigger_refresh_system();
+                        let btn_lbl = if self.driver_refreshing {
+                            "检测中..."
+                        } else {
+                            "刷新驱动状态"
+                        };
+                        if ui
+                            .add_enabled(!self.driver_refreshing, ghost_btn(btn_lbl, p))
+                            .clicked()
+                        {
+                            self.trigger_driver_refresh(ui.ctx());
+                        }
+                        if self.driver_refreshing {
+                            ui.spinner();
                         }
                     });
                 });
@@ -797,59 +909,122 @@ impl AstraFlasherApp {
                             DriverStatusKind::Ready => p.success,
                             DriverStatusKind::NeedWinUsb => p.warn,
                             DriverStatusKind::WrongCameraMode => p.danger,
-                            DriverStatusKind::InfoOnly => p.text_sub,
+                            DriverStatusKind::InfoOnly | DriverStatusKind::NotInstalled => {
+                                p.text_muted
+                            }
                         };
+                        let online_tag = if d.online { "在线" } else { "离线" };
                         status_dot(
                             ui,
                             col,
-                            &format!("{} · {} · 当前驱动: {} — {}", d.vid_pid, d.role, d.driver_name, d.hint),
+                            &format!(
+                                "{} [{}] · {} · 驱动: {} — {}",
+                                d.vid_pid, online_tag, d.role, d.driver_name, d.hint
+                            ),
                             col,
+                        );
+                    }
+                    if let Some(ts) = &self.usb_drivers_checked_at {
+                        ui.label(
+                            RichText::new(format!(
+                                "最近检测时间：{ts}（包含实时在线、Windows 注册表与 Driver Store 驱动包）"
+                            ))
+                            .size(11.0)
+                            .color(p.text_muted),
                         );
                     }
                 } else if !compact {
                     ui.label(
-                        RichText::new("插入 ZV-E10（大容量存储模式或 Fastboot）后可实时检测当前绑定的 USB 驱动。")
+                        RichText::new("正在检测本机已安装的 ZV-E10 / Fastboot USB 驱动...")
                             .size(11.5)
                             .color(p.text_muted),
                     );
                 }
 
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    let install_lbl = if cfg!(target_os = "windows") {
-                        "一键下载并启动 Zadig (安装 WinUSB)"
-                    } else if cfg!(target_os = "linux") {
-                        "生成 Linux udev 权限规则"
-                    } else {
-                        "查看 macOS USB 权限指引"
-                    };
-                    if ui
-                        .add_enabled(!running, primary_btn(install_lbl, p))
-                        .clicked()
-                    {
-                        self.start_driver_install_job(false);
-                    }
-                    #[cfg(target_os = "windows")]
-                    {
-                        if ui
-                            .add_enabled(!running, ghost_btn("更新 Zadig", p))
-                            .clicked()
-                        {
-                            self.start_driver_install_job(true);
+                let mut trigger_install: Option<bool> = None;
+                let mut trigger_restore = false;
+                let mut trigger_devmgmt = false;
+
+                let draw_actions = |ui: &mut Ui,
+                                    trigger_install: &mut Option<bool>,
+                                    trigger_restore: &mut bool,
+                                    trigger_devmgmt: &mut bool| {
+                    ui.horizontal_wrapped(|ui| {
+                        let install_lbl = if cfg!(target_os = "windows") {
+                            "一键下载并启动 Zadig (安装 WinUSB)"
+                        } else if cfg!(target_os = "linux") {
+                            "生成 Linux udev 权限规则"
+                        } else {
+                            "查看 macOS USB 权限指引"
+                        };
+                        let btn = if current_mode_ready {
+                            ghost_btn(install_lbl, p)
+                        } else {
+                            primary_btn(install_lbl, p)
+                        };
+                        if ui.add_enabled(!running, btn).clicked() {
+                            *trigger_install = Some(false);
                         }
-                        if ui
-                            .add_enabled(!running, ghost_btn("恢复原厂存储驱动 (USBSTOR)", p))
-                            .clicked()
+                        #[cfg(target_os = "windows")]
                         {
-                            self.start_restore_usbstor_job();
-                        }
-                        if ui.add(ghost_btn("打开设备管理器", p)).clicked() {
-                            if let Err(e) = open_device_manager() {
-                                self.toast_error = Some(e);
+                            if ui.add_enabled(!running, ghost_btn("更新 Zadig", p)).clicked() {
+                                *trigger_install = Some(true);
+                            }
+                            if ui
+                                .add_enabled(!running, ghost_btn("恢复原厂存储驱动 (USBSTOR)", p))
+                                .clicked()
+                            {
+                                *trigger_restore = true;
+                            }
+                            if ui.add(ghost_btn("打开设备管理器", p)).clicked() {
+                                *trigger_devmgmt = true;
                             }
                         }
+                    });
+                };
+
+                ui.add_space(6.0);
+                if compact && current_mode_ready && !has_wrong_mode {
+                    egui::CollapsingHeader::new(
+                        RichText::new("驱动维护（重新打开 Zadig / 更新 / 恢复原厂存储驱动）")
+                            .size(11.5)
+                            .color(p.text_sub),
+                    )
+                    .id_salt("driver_maint_compact")
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        draw_actions(
+                            ui,
+                            &mut trigger_install,
+                            &mut trigger_restore,
+                            &mut trigger_devmgmt,
+                        );
+                    });
+                } else {
+                    draw_actions(
+                        ui,
+                        &mut trigger_install,
+                        &mut trigger_restore,
+                        &mut trigger_devmgmt,
+                    );
+                }
+
+                if let Some(force) = trigger_install {
+                    self.start_driver_install_job(force);
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    if trigger_restore {
+                        self.start_restore_usbstor_job();
                     }
-                });
+                    if trigger_devmgmt {
+                        if let Err(e) = open_device_manager() {
+                            self.toast_error = Some(e);
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = (trigger_restore, trigger_devmgmt);
 
                 let snap = self.runner.snapshot();
                 if matches!(snap.kind.as_str(), "driver_install" | "driver_restore")
@@ -2271,6 +2446,72 @@ impl AstraFlasherApp {
                 }
             }
 
+            if !snap.dry_run && snap.state == JobState::Succeeded && snap.kind == "flash" {
+                ui.add_space(14.0);
+                egui::Frame::new()
+                    .fill(p.warn_tint)
+                    .stroke(Stroke::new(1.0_f32, p.warn))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("⚠ 刷机完成后的重要提醒：请清除 WBI1（nflasha5）分区头前 512 字节")
+                                .size(13.5)
+                                .strong()
+                                .color(p.warn),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("为避免相机原有暖启动快照（WBI1）与刚刷入的 /usr 固件不匹配导致无法冷启动或系统异常，请在重启进入新固件前清除 nflasha5 分区头前 512 字节（清零后下次开机将走冷启动，后续可随时用原厂备份恢复）。")
+                                .size(12.0)
+                                .color(p.text),
+                        );
+                        ui.add_space(10.0);
+                        let fastboot_ready =
+                            snap.transport == "fastboot" || self.transport == TransportKind::Fastboot;
+                        ui.horizontal_wrapped(|ui| {
+                            if fastboot_ready {
+                                if ui
+                                    .add_enabled(
+                                        self.app_mode == AppMode::Hardware && !running,
+                                        primary_btn("立即清除 WBI1 前 512 字节（推荐）", p),
+                                    )
+                                    .clicked()
+                                {
+                                    self.ack = SafetyAck::default();
+                                    self.modal = Some(PendingModal::ConfirmClearWbi);
+                                }
+                                if ui.add(ghost_btn("前往「备份与救砖」", p)).clicked() {
+                                    self.nav = NavPage::BackupRescue;
+                                }
+                            } else {
+                                if ui
+                                    .add(primary_btn("前往「备份与救砖」清除 WBI1", p))
+                                    .clicked()
+                                {
+                                    self.nav = NavPage::BackupRescue;
+                                }
+                                ui.label(
+                                    RichText::new("（清除 WBI1 需进入有线 Fastboot 18D1:4EE0 后执行）")
+                                        .size(11.5)
+                                        .color(p.text_sub),
+                                );
+                            }
+                        });
+                    });
+            } else if !snap.dry_run
+                && snap.state == JobState::Succeeded
+                && snap.kind == "clear_wbi"
+            {
+                ui.add_space(12.0);
+                soft_notice(
+                    ui,
+                    "✓ 已完成 WBI1（nflasha5）分区头前 512 字节清零并回读校验，现在可以安全重启相机进入新固件。",
+                    p.success,
+                    p.success_tint,
+                );
+            }
+
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 if ui.add_enabled(!running, ghost_btn("上一步", p)).clicked() {
@@ -3574,6 +3815,7 @@ impl AstraFlasherApp {
         let title = match modal {
             PendingModal::EnableHardware => "切换至硬件连接模式",
             PendingModal::ConfirmFlash => "正式刷写二次确认",
+            PendingModal::PostFlashClearWbiReminder { .. } => "刷机完成 · 请清除 WBI1 分区头前 512 字节",
             PendingModal::ConfirmRestoreFactory => "原厂 /usr 恢复确认",
             PendingModal::ConfirmRestoreWbi => "高风险 WBI1 修复双重确认",
             PendingModal::ConfirmClearWbi => "高风险：清除 WBI1 前 512 字节双重确认",
@@ -3654,6 +3896,62 @@ impl AstraFlasherApp {
                                 if ui.add_enabled(ready, primary_btn("确认开始刷入", p)).clicked() {
                                     self.modal = None;
                                     self.start_flash_job(false);
+                                }
+                            });
+                        });
+                    }
+                    PendingModal::PostFlashClearWbiReminder {
+                        is_fastboot,
+                        is_restore_factory,
+                    } => {
+                        let done_label = if is_restore_factory {
+                            "原厂 /usr（nflasha15）恢复与回读校验已完成！"
+                        } else {
+                            "固件 nflasha15（/usr）刷写与回读校验已完成！"
+                        };
+                        soft_notice(ui, done_label, p.success, p.success_tint);
+                        ui.add_space(10.0);
+                        soft_notice(
+                            ui,
+                            "请务必清除 WBI1（nflasha5）分区头前 512 字节！\n清除后可避免旧版暖启动快照与新固件不匹配导致无法冷启动或系统异常；清零仅影响偏移 0x0 的 512 字节头，后续可随时用原厂 nflasha5 备份恢复。",
+                            p.warn,
+                            p.warn_tint,
+                        );
+                        if !is_fastboot {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("提示：当前为 Wi-Fi 刷写，清除 WBI1 需进入有线 Fastboot（18D1:4EE0）后在「备份与救砖 → 清除 WBI1 前 512 字节」执行。")
+                                    .size(12.0)
+                                    .color(p.text_sub),
+                            );
+                        } else if is_restore_factory {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("提示：原厂恢复已尝试发送重启指令；如相机已退出 Fastboot，可重新进入 Fastboot 后在「备份与救砖」执行清除。")
+                                    .size(12.0)
+                                    .color(p.text_sub),
+                            );
+                        }
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(ghost_btn("稍后自行处理", p)).clicked() {
+                                self.modal = None;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if is_fastboot && !is_restore_factory {
+                                    if ui
+                                        .add(primary_btn("立即清除 WBI1 前 512 字节（推荐）", p))
+                                        .clicked()
+                                    {
+                                        self.ack = SafetyAck::default();
+                                        self.modal = Some(PendingModal::ConfirmClearWbi);
+                                    }
+                                } else if ui
+                                    .add(primary_btn("前往「备份与救砖」", p))
+                                    .clicked()
+                                {
+                                    self.modal = None;
+                                    self.nav = NavPage::BackupRescue;
                                 }
                             });
                         });
@@ -3915,7 +4213,7 @@ impl AstraFlasherApp {
                     for (title, body) in [
                         (
                             "一、标准 4 步刷机流程",
-                            "① 连接相机：在顶部或首屏切换至「硬件模式」，选择有线 Fastboot 或 Wi-Fi 无线（支持自动扫描局域网发现相机 IP），点击「连接并探测」确认相机在线。若只想离线检查镜像，可直接跳过连接。\n② 选择镜像：点击虚线区或将 .bin / 发布 .zip 拖入窗口，等待离线体检通过（自动校验 300 MiB 尺寸、SHA256SUMS、ext2 超级块及 5 项内部 ELF）。日常迭代推荐选择「差量写入」并指定旧版基准镜像。\n③ 预演核对：点击「运行零写入预演」，核对变更分片数、写入量、参考耗时与原厂备份状态。\n④ 执行刷写：点击「开始正式刷入 nflasha15」，完成二次安全确认，等待写入及回读校验 100% 通过后重启相机。",
+                            "① 连接相机：在顶部或首屏切换至「硬件模式」，选择有线 Fastboot 或 Wi-Fi 无线（支持自动扫描局域网发现相机 IP），点击「连接并探测」确认相机在线。若只想离线检查镜像，可直接跳过连接。\n② 选择镜像：点击虚线区或将 .bin / 发布 .zip 拖入窗口，等待离线体检通过（自动校验 300 MiB 尺寸、SHA256SUMS、ext2 超级块及 5 项内部 ELF）。日常迭代推荐选择「差量写入」并指定旧版基准镜像。\n③ 预演核对：点击「运行零写入预演」，核对变更分片数、写入量、参考耗时与原厂备份状态。\n④ 执行刷写：点击「开始正式刷入 nflasha15」，完成二次安全确认，等待写入及回读校验 100% 通过后，请按界面提示清除 WBI1（nflasha5）分区头前 512 字节（避免旧暖启动快照与新固件冲突），再重启相机。",
                         ),
                         (
                             "二、免 Pico 起步：首次部署 Wi-Fi 无线刷机（兼容 2.02 / 2.03）",
@@ -4072,6 +4370,23 @@ impl eframe::App for AstraFlasherApp {
             return;
         }
 
+        // 真实刷机或原厂恢复成功后自动弹出一次 WBI1 前 512 字节清除提醒
+        if self.modal.is_none() {
+            let snap = self.runner.snapshot();
+            if !snap.dry_run
+                && snap.state == JobState::Succeeded
+                && (snap.kind == "flash" || snap.kind == "restore_factory")
+                && !snap.job_id.is_empty()
+                && self.last_wbi_reminder_job_id.as_deref() != Some(snap.job_id.as_str())
+            {
+                self.last_wbi_reminder_job_id = Some(snap.job_id.clone());
+                self.modal = Some(PendingModal::PostFlashClearWbiReminder {
+                    is_fastboot: snap.transport == "fastboot",
+                    is_restore_factory: snap.kind == "restore_factory",
+                });
+            }
+        }
+
         self.tick_auto_wifi_scan();
         self.handle_dropped_files(ctx);
 
@@ -4082,6 +4397,7 @@ impl eframe::App for AstraFlasherApp {
             || self.wifi_scanning
             || self.tool_env_loading
             || self.repo_checking
+            || self.driver_refreshing
         {
             ctx.request_repaint_after(Duration::from_millis(80));
         } else if self.app_mode == AppMode::Hardware && self.wifi_auto_scan && self.wifi_candidates.is_empty() {

@@ -572,7 +572,7 @@ impl SenserSession {
 
         #[cfg(target_os = "windows")]
         if let Some(drv) = info.driver() {
-            if !drv.eq_ignore_ascii_case("winusb") {
+            if !(drv.eq_ignore_ascii_case("winusb") || drv.eq_ignore_ascii_case("usbccgp")) {
                 return Err(format!(
                     "054C:{pid:04X}（{role}）当前绑定的是系统驱动 \"{drv}\"，而非 WinUSB。请点击下方「一键下载并启动 Zadig」将其切换为 WinUSB 驱动"
                 ));
@@ -627,23 +627,27 @@ impl SenserSession {
             device
         };
 
-        let mut ep_in = 0x81u8;
-        let mut ep_out = 0x02u8;
+        let mut ep_in: Option<u8> = None;
+        let mut ep_out: Option<u8> = None;
         if let Ok(cfg) = device.active_configuration() {
             if let Some(intf) = cfg.interfaces().next() {
                 if let Some(alt) = intf.alt_settings().next() {
                     for ep in alt.endpoints() {
                         if ep.transfer_type() == nusb::transfer::EndpointType::Bulk {
-                            if ep.direction() == nusb::transfer::Direction::In {
-                                ep_in = ep.address();
-                            } else {
-                                ep_out = ep.address();
+                            if ep.direction() == nusb::transfer::Direction::In && ep_in.is_none() {
+                                ep_in = Some(ep.address());
+                            } else if ep.direction() == nusb::transfer::Direction::Out
+                                && ep_out.is_none()
+                            {
+                                ep_out = Some(ep.address());
                             }
                         }
                     }
                 }
             }
         }
+        let ep_in = ep_in.unwrap_or(0x81);
+        let ep_out = ep_out.unwrap_or(0x02);
 
         // Linux / macOS MSC 需要 detach 内核 usb-storage 驱动；macOS 0336 不重复 detach
         #[cfg(target_os = "macos")]
@@ -660,6 +664,10 @@ impl SenserSession {
         let interface = device
             .detach_and_claim_interface(0)
             .map_err(|e| format!("占用 054C:{pid:04X} 接口 0 失败: {e}"))?;
+
+        // 清除可能残留的端点 STALL 状态（如上次异常中断遗留）
+        let _ = interface.clear_halt(ep_out);
+        let _ = interface.clear_halt(ep_in);
 
         #[cfg(target_os = "macos")]
         if mac_scsi_inquiry && pid == MSC_PID {
@@ -679,11 +687,13 @@ impl SenserSession {
         })
     }
 
+    /// Sony Senser 启停控制请求必须使用 `bmRequestType = 0x43` (`CTRL_OUT | VENDOR | RECIPIENT_OTHER`)，
+    /// 与 Sony-PMCA-RE `vendorRequestOut` 一致；误用 `Recipient::Device (0x40)` 会被相机忽略并导致 MSC 端点 STALL。
     fn vendor_out(&self, request: u8, value: u16, index: u16) -> Result<(), String> {
         let comp = block_on_timeout(
             self.interface.control_out(ControlOut {
                 control_type: ControlType::Vendor,
-                recipient: Recipient::Device,
+                recipient: Recipient::Other,
                 request,
                 value,
                 index,
