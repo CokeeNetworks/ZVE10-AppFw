@@ -97,6 +97,14 @@
 
 ## Astra Flasher 刷机软件版本记录
 
+### `flasher-v1.0.0-dev.5`（`dev` · `c8bb430` · 2026-12-30）— 修复 USB Senser STALL/超时、复合设备 WinUSB 检测与免重装折叠、新增刷机后清除 WBI1 前 512 字节提醒
+- **修复 USB 开机模式 `endpoint STALL` 与 10 秒超时**：修正 `usb_jiritsu.rs` 控制传输 `vendor_out` 接收者由 `Recipient::Device (0x40)` 改为 `Recipient::Other (0x43)`（对齐 Sony `StartSenser`/`StopSenser` 协议）；修正 `054C:0336` 端点选择保留首个 Bulk IN/OUT 对（Senser 端点）而非覆盖为末端端点，并在占用接口后自动 `clear_halt` 清除端点停滞状态。
+- **修复驱动检测误报「未安装」并支持已安装免重复引导**：升级 `driver_helper.rs` 遍历 `HKLM\SYSTEM\CurrentControlSet\Enum\USB\*` 全键（兼容复合设备 `&MI_00`/`&REV_*`）并扫描 `C:\Windows\INF\oem*.inf` 驱动库记录；对 `usbccgp` 复合父设备下已安装 `WinUSB` 的接口正确识别为「已就绪」（同步在 `usb_jiritsu.rs` 放行 `usbccgp`）；已安装驱动时驱动面板自动折叠为绿色就绪横幅，下次打开无需再次安装。
+- **修复「刷新驱动状态」离线灰显/点击无反馈 & 原生 UAC 启动 Zadig**：解除离线模式对只读驱动状态刷新的按钮禁用，修复 `ui.horizontal` 布局冲突并加入异步刷新动画、立即重绘与时间戳提示；Windows 下改用原生 Win32 `ShellExecuteW(..., "runas", ...)` 前台拉起 Zadig（修复中文路径编码与后台隐藏 UAC 窗口问题），替换失效的 404 备用下载源为 GitHub Releases。
+- **新增刷机完成后清除 WBI1（`nflasha5`）分区头前 512 字节提醒**：真实刷写或原厂恢复成功后自动弹出一次醒目提醒，并在第 4 步保留提醒卡片及一键入口（Fastboot 通道直达三重确认清除弹窗并执行全零回读校验；Wi-Fi 通道引导前往「备份与救砖」）；同步写入 Fastboot/Wi-Fi 刷写摘要与内置使用说明。
+- **验证状态**：`cargo test --offline` **26/26 PASS**（0 告警）；Release MSVC 单文件编译、`--self-check` 及实机 `--driver-status`（离线识别 `18D1:4EE0` 为 `WinUSB / Ready`）均通过；`flasher-v1.0.0-dev.5` 由 GitHub Actions 自动构建三平台发布包（Pre-release）。
+- **查看提交**：[c8bb430](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/c8bb430) · **Release**：[flasher-v1.0.0-dev.5](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/flasher-v1.0.0-dev.5)
+
 ### `flasher-v1.0.0-dev.4`（`dev` · `59589bc` · 2026-12-30）— USB Senser 32 KiB/超时/2.03 Jiritsu 全兼容、WinUSB 驱动一键助手与上游致谢
 - **全 USB 传输硬超时与取消感知**：在 `transports/mod.rs` 引入 `block_on_timeout` 替代无限阻塞执行器，覆盖 Fastboot 与 Senser 全部读写控制传输，支持 UI「中止」即时取消底层 URB。
 - **修复 Windows USB Senser 32 KiB 阻塞 & 流式重读校验备份**：移除 `usb_jiritsu.rs` 512 B 倍数块多余读取，严格按响应头声明长度读取、跳过 ZLP 空包并同时校验 `sequence` 与 `pFunc`；分区备份改为 `.part` 流式写入 + `fsync` + 磁盘独立重读 SHA-256 核验后原子重命名。
