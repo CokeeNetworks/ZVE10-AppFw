@@ -11,6 +11,8 @@
 #include <stddef.h>
 #include <time.h>
 #include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/mman.h>
 #include "g4host_bridge_custom_menu.h"
 #include "g4host_bridge_custom_menu_render.h"
@@ -73,6 +75,25 @@ static uint32_t g_g4cm_gl_install_tries = 0u;
 static int g_g4cm_gl_sd_checked = 0;
 static int g_g4cm_gl_sd_ok = 0;
 static uint32_t g_g4cm_gl_sd_wait_frames = 0u;
+
+/* 非阻塞 SD 介质存在检测：优先看只读挂载；否则读 sysfs 块设备容量（>0 表示卡在）。
+ * 卡物理拔出时 sysfs 设备/容量消失，不会像 /dev 节点那样残留。 */
+static inline int g4cm_sd_boot_safe(void)
+{
+    if (g4astra_sd_is_mounted_raw()) return 1;
+    int fd = open("/sys/block/mmca10/size", O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    unsigned long long sectors = 0ULL;
+    for (ssize_t i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; ++i) {
+        sectors = sectors * 10ULL + (unsigned long long)(buf[i] - '0');
+    }
+    return sectors > 0ULL;
+}
 static int g_g4cm_gl_ready = 0;
 static int g_g4cm_gl_failed = 0;
 static int g_g4cm_gl_logged_first = 0;
@@ -368,7 +389,7 @@ static void g4custommenu_gl_try_install(void)
 {
     if (g_g4cm_gl_installed || g_g4cm_gl_pending_base == 0u) return;
     if (!g_g4cm_gl_sd_checked) {
-        if (!g4astra_sd_is_mounted_raw()) {
+        if (!g4cm_sd_boot_safe()) {
             if (g_g4cm_gl_sd_wait_frames < 300u) {
                 g_g4cm_gl_sd_wait_frames++;
                 return;
