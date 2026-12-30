@@ -1546,43 +1546,63 @@ static inline int g4menu_hide_nd(uintptr_t app_base)
     return changed;
 }
 
-/* #15: 彻底清理 Fn 菜单出厂默认/选择器/Model DB 中的 ND 滤镜 (0x016e) 残留入口 */
+/* #15/#19: 彻底清理 Fn 菜单出厂默认/选择器/Model DB 中的 ND 滤镜 (0x016e) 与麦克风指向性 (0x011a) 残留入口 */
 static inline int g4menu_hide_nd_fn_entries(uintptr_t app_base)
 {
     if (!app_base) return 0;
     int changed = 0;
-    /* 1. .rodata Fn 菜单可选列表 ds_menu_fn_menu_setting_function ND 项 (0x02ddfcf4) */
-    uint8_t *fn_nd = (uint8_t *)(app_base + 0x02ddfcf4u);
-    if (*(const uint32_t *)fn_nd == 0x0000016eu) {
-        if ((fn_nd[0x0au] == 1u || fn_nd[0x0bu] == 1u) &&
-            g4menu_minss_unprot((uintptr_t)(fn_nd + 0x0au), 2u)) {
-            if (fn_nd[0x0au] == 1u) { fn_nd[0x0au] = 0u; ++changed; }
-            if (fn_nd[0x0bu] == 1u) { fn_nd[0x0bu] = 0u; ++changed; }
+    /* 1. .rodata Fn 菜单可选列表 ds_menu_fn_menu_setting_function: ND (0x02ddfcf4) 与麦克风指向性 (0x02dde95c) */
+    static const struct {
+        uint32_t off;
+        uint32_t exp_id;
+    } k_fn_hide[2] = {
+        { 0x02ddfcf4u, 0x0000016eu },
+        { 0x02dde95cu, 0x0000011au },
+    };
+    for (unsigned k = 0u; k < 2u; ++k) {
+        uint8_t *fn_ent = (uint8_t *)(app_base + k_fn_hide[k].off);
+        if (*(const uint32_t *)fn_ent == k_fn_hide[k].exp_id) {
+            if ((fn_ent[0x0au] == 1u || fn_ent[0x0bu] == 1u) &&
+                g4menu_minss_unprot((uintptr_t)(fn_ent + 0x0au), 2u)) {
+                if (fn_ent[0x0au] == 1u) { fn_ent[0x0au] = 0u; ++changed; }
+                if (fn_ent[0x0bu] == 1u) { fn_ent[0x0bu] = 0u; ++changed; }
+            }
         }
     }
-    /* 2. 出厂默认初始化指令 (0x0257b408): mov.w r3, #0x16e (4ff4b773) -> movw r3, #0x4bf (40f2bf43) */
-    uint8_t *init_insn = (uint8_t *)(app_base + 0x0257b408u);
-    if (init_insn[0] == 0x4fu && init_insn[1] == 0xf4u &&
-        init_insn[2] == 0xb7u && init_insn[3] == 0x73u) {
-        uintptr_t pg = (uintptr_t)init_insn & ~(uintptr_t)4095u;
-        if (mprotect((void *)pg, 4096u, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-            init_insn[0] = 0x40u;
-            init_insn[1] = 0xf2u;
-            init_insn[2] = 0xbfu;
-            init_insn[3] = 0x43u;
+    /* 2. 出厂默认初始化指令:
+     *    - Movie Fn 槽 7 (0x0257b3b2): mov.w r3, #0x11a (4ff48d73) -> movw r3, #0x4bf (40f2bf43)
+     *    - Movie Fn 槽 8 (0x0257b408): mov.w r3, #0x16e (4ff4b773) -> movw r3, #0x4bf (40f2bf43) */
+    static const struct {
+        uint32_t off;
+        uint8_t  exp2;
+    } k_fn_init[2] = {
+        { 0x0257b3b2u, 0x8du },
+        { 0x0257b408u, 0xb7u },
+    };
+    for (unsigned k = 0u; k < 2u; ++k) {
+        uint8_t *init_insn = (uint8_t *)(app_base + k_fn_init[k].off);
+        if (init_insn[0] == 0x4fu && init_insn[1] == 0xf4u &&
+            init_insn[2] == k_fn_init[k].exp2 && init_insn[3] == 0x73u) {
+            uintptr_t pg = (uintptr_t)init_insn & ~(uintptr_t)4095u;
+            if (mprotect((void *)pg, 4096u, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+                init_insn[0] = 0x40u;
+                init_insn[1] = 0xf2u;
+                init_insn[2] = 0xbfu;
+                init_insn[3] = 0x43u;
 #if defined(__arm__) && (UINTPTR_MAX == 0xffffffffu)
-            __builtin___clear_cache((char *)init_insn, (char *)(init_insn + 4));
+                __builtin___clear_cache((char *)init_insn, (char *)(init_insn + 4));
 #endif
-            (void)mprotect((void *)pg, 4096u, PROT_READ | PROT_EXEC);
-            ++changed;
+                (void)mprotect((void *)pg, 4096u, PROT_READ | PROT_EXEC);
+                ++changed;
+            }
         }
     }
-    /* 3. 清洗运行态 Model DB Still/Movie Fn 槽位数组 (0x07437438 / 0x074374c8, 各 12 槽) 中残留的 0x016e */
+    /* 3. 清洗运行态 Model DB Still/Movie Fn 槽位数组 (0x07437438 / 0x074374c8, 各 12 槽) 中残留的 0x016e / 0x011a */
     uint32_t *still_fn = (uint32_t *)(app_base + 0x07437438u);
     uint32_t *movie_fn = (uint32_t *)(app_base + 0x074374c8u);
     for (unsigned i = 0u; i < 12u; ++i) {
-        if (still_fn[i] == 0x0000016eu) { still_fn[i] = 0x000004bfu; ++changed; }
-        if (movie_fn[i] == 0x0000016eu) { movie_fn[i] = 0x000004bfu; ++changed; }
+        if (still_fn[i] == 0x0000016eu || still_fn[i] == 0x0000011au) { still_fn[i] = 0x000004bfu; ++changed; }
+        if (movie_fn[i] == 0x0000016eu || movie_fn[i] == 0x0000011au) { movie_fn[i] = 0x000004bfu; ++changed; }
     }
     return changed;
 }
@@ -1792,8 +1812,9 @@ static inline int g4menu_hw_target_vis(uint32_t parent_sub, uint32_t id)
         return (g4menu_cloned_desc_liro[0] != 0u || g4menu_cloned_desc_hiplus[0] != 0u) ? 1 : -1;
     }
     /* 0x010c 与 0x010d 同标题重复，隐藏旧 2 态 0x010c；0x03b6/0x03b7 像素映射触发四代 UPM 死机，强制隐藏 */
-    /* 0x016e -> descriptor 0x038aeb64, setting_nd_filter (0x050f). */
-    if (id == 0x016eu || id == 0x010cu || id == 0x02bcu || id == 0x02ddu || id == 0x0399u || id == 0x03bau ||
+    /* 0x016e -> setting_nd_filter (0x050f); 0x011a/0x011b -> setting_microphone_directivity (0x04ca, ZV-E10 一代无硬件支持). */
+    if (id == 0x016eu || id == 0x011au || id == 0x011bu || id == 0x010cu ||
+        id == 0x02bcu || id == 0x02ddu || id == 0x0399u || id == 0x03bau ||
         id == 0x03b6u || id == 0x03b7u) {
         return 0;
     }
@@ -2082,8 +2103,8 @@ static inline int g4menu_hw_apply_all(uintptr_t app_base, int query_maps)
                 total += g4menu_hw_patch_m4(m4p, 1u, 0);
             }
         }
-        static const uint32_t k_extra_hide_ids[1] = { 0x016eu };
-        for (size_t k = 0u; k < 1u; k++) {
+        static const uint32_t k_extra_hide_ids[3] = { 0x016eu, 0x011au, 0x011bu };
+        for (size_t k = 0u; k < 3u; k++) {
             uint32_t hid = k_extra_hide_ids[k];
             uintptr_t mfp = (uintptr_t)gf(NULL, hid);
             if (mfp && mfp != f_sent) {

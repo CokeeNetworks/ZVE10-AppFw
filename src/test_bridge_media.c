@@ -296,6 +296,23 @@ static int mock_g4_fsys_stat(const char *path, void *out_stat)
     return (path && strstr(path, "DCIM") != NULL) ? 0 : 2;
 }
 
+static int g_mock_db_dir_created = 0;
+static int g_mock_mkdir_calls = 0;
+static char g_mock_last_mkdir[128];
+
+static int mock_g4_fsys_mkdir(const char *path)
+{
+    if (!g_mock_sd_inserted || !g_mock_sd_mounted || !path) {
+        return (int)0x80010002u;
+    }
+    g_mock_mkdir_calls++;
+    snprintf(g_mock_last_mkdir, sizeof(g_mock_last_mkdir), "%s", path);
+    if (strcmp(path, "A:/PRIVATE/DATABASE") == 0) {
+        g_mock_db_dir_created = 1;
+    }
+    return 0;
+}
+
 static int mock_g4_fsys_open(const char *path, uint32_t *out_fd, uint32_t mode)
 {
     if (!g_mock_sd_inserted || !g_mock_sd_mounted) {
@@ -304,11 +321,11 @@ static int mock_g4_fsys_open(const char *path, uint32_t *out_fd, uint32_t mode)
     if (!path || !out_fd) {
         return (int)0x80000030u; /* NULL 参数错误（不得伪转为 0x80000051） */
     }
-    if ((mode & 0x4u) != 0u && strstr(path, "DATABASE.BIN") != NULL) {
+    if ((mode & 0x4u) != 0u && strstr(path, "DATABASE.BIN") != NULL && !g_mock_db_dir_created) {
         *out_fd = 0u;
         return (int)0x80000030u; /* 模拟四代路径缺父目录返回 0x80000030 */
     }
-    *out_fd = 0x101u;
+    *out_fd = strstr(path, "DATABASE.BIN") ? 0x202u : 0x101u;
     return 0;
 }
 
@@ -6618,6 +6635,49 @@ static void t82_mock_set(int start)
     else g4input_tp_cal_cancel();
 }
 
+static int      g_mock_addchar_cnt_87 = 0;
+static uint16_t g_mock_addchar_uuid_87[8];
+static uint16_t g_mock_addchar_perm_87[8];
+static uint8_t  g_mock_addchar_prop_87[8];
+static int mock_ble_se_add_char_87(void *p_req)
+{
+    if (p_req && g_mock_addchar_cnt_87 < 8) {
+        const uint8_t *r = (const uint8_t *)p_req;
+        int idx = g_mock_addchar_cnt_87++;
+        memcpy(&g_mock_addchar_uuid_87[idx], r + 0x08u, 2u);
+        memcpy(&g_mock_addchar_perm_87[idx], r + 0x18u, 2u);
+        g_mock_addchar_prop_87[idx] = r[0x1au];
+    }
+    return 0;
+}
+static int mock_ble_se_start_svc_87(void *p_req) { (void)p_req; return 0; }
+
+static int      g_mock_sendind_cnt_87  = 0;
+static uint16_t g_mock_sendind_conn_87 = 0u;
+static uint16_t g_mock_sendind_attr_87 = 0u;
+static uint16_t g_mock_sendind_len_87  = 0u;
+static uint8_t  g_mock_sendind_data_87[8];
+static uint8_t  g_mock_sendind_cfm_87  = 0u;
+static int mock_ble_se_send_ind_87(void *p_req)
+{
+    if (p_req) {
+        const uint8_t *r = (const uint8_t *)p_req;
+        g_mock_sendind_cnt_87++;
+        memcpy(&g_mock_sendind_conn_87, r + 0x00u, 2u);
+        memcpy(&g_mock_sendind_attr_87, r + 0x02u, 2u);
+        memcpy(&g_mock_sendind_len_87,  r + 0x04u, 2u);
+        memcpy(g_mock_sendind_data_87,  r + 0x06u, sizeof(g_mock_sendind_data_87));
+        g_mock_sendind_cfm_87 = r[0x25eu];
+    }
+    return 0;
+}
+static int mock_ble_sync_err4_87(uint32_t qid, void *msg)
+{
+    (void)qid;
+    if (msg) ((uint32_t *)msg)[1] = 4u;
+    return 0;
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -9470,7 +9530,7 @@ int main(void)
         int32_t hv = -1; int hlive = -1;
         TEST_ASSERT(g4usb_panel_hall_lookup(0x01bcu, &hv, &hlive) == 1 && hv == 1 && hlive == 0);
         TEST_ASSERT(g4usb_panel_hall_lookup(0x70ffu, &hv, &hlive) == 1 && hv == 1 && hlive == 0);
-        TEST_ASSERT(g4usb_panel_hall_lookup(0x01bdu, &hv, &hlive) == 1 && hv == 1 && hlive == 0);
+        TEST_ASSERT(g4usb_panel_hall_lookup(0x01bdu, &hv, &hlive) == 1 && hv == 0 && hlive == 0);
         TEST_ASSERT(g4usb_panel_hall_note_edge(0x70ffu, 2) == 1);
         TEST_ASSERT(g4usb_panel_hall_lookup(0x01b4u, &hv, &hlive) == 1 && hv == 2 && hlive == 1);
         g4disp_osd_rot_state_t rot_st;
@@ -9818,7 +9878,7 @@ int main(void)
         TEST_ASSERT(g4usb_panel_hall_is_closed() == 1 && g4usb_panel_hall_is_selfie() == 0);
 
         g4usb_panel_hall_reset_for_test();
-        int32_t hw_selfie[G4USB_PANEL_HALL_SLOTS] = { 2, 0, 0, 0, 0, 0, 0, 1 };
+        int32_t hw_selfie[G4USB_PANEL_HALL_SLOTS] = { 2, 0, 0, 1, 0, 0, 0, 1 };
         uint8_t hv_selfie[G4USB_PANEL_HALL_SLOTS] = { 1, 1, 1, 1, 0, 0, 0, 1 };
         TEST_ASSERT(g4usb_panel_hall_init_from_hw_levels(hw_selfie, hv_selfie, 1, 1) == 5);
         TEST_ASSERT(g4usb_panel_hall_is_closed() == 0 && g4usb_panel_hall_is_selfie() == 1);
@@ -9892,23 +9952,23 @@ int main(void)
         (void)unlink(tp84_bin);
         (void)unlink(tp84_tmp);
 
-        /* (2) ZV-E10 真机霍尔真值表 & 0x7100 模式键隔离 & 合盖仅息屏不关机补丁 */
+        /* (2) ZV-E10 真机四霍尔 3-bit 真值表 (70ff = (7104<<2)|(7102<<1)|7103) & 0x7100 模式键隔离 */
         g4usb_panel_hall_reset_for_test();
         TEST_ASSERT(g4usb_panel_hall_slot_from_code(0x7100u) == -1 &&
                     g4usb_panel_hall_slot_from_code(0x01c0u) == -1);
-        /* 贴合机背正向: 7103=1, 7102=1 -> posture=1, selfie=0, closed=0 */
-        int32_t hw_rear[G4USB_PANEL_HALL_SLOTS] = { 0, 0, 1, 1, 0, 0, 0, 0 };
-        uint8_t hv_pair[G4USB_PANEL_HALL_SLOTS] = { 0, 0, 1, 1, 0, 0, 0, 0 };
-        TEST_ASSERT(g4usb_panel_hall_init_from_hw_levels(hw_rear, hv_pair, 1, 1) == 2);
+        /* 贴合机背正向: 7104=0, 7103=1, 7102=0 -> posture=1, selfie=0, closed=0 */
+        int32_t hw_rear[G4USB_PANEL_HALL_SLOTS] = { 0, 0, 1, 0, 0, 0, 0, 0 };
+        uint8_t hv_pair[G4USB_PANEL_HALL_SLOTS] = { 0, 1, 1, 1, 0, 0, 0, 0 };
+        TEST_ASSERT(g4usb_panel_hall_init_from_hw_levels(hw_rear, hv_pair, 1, 1) == 3);
         TEST_ASSERT(g4usb_panel_hall_is_selfie() == 0 && g4usb_panel_hall_is_closed() == 0);
-        /* 侧翻展开正向: 7102: 1->0 -> posture=3, selfie=0, closed=0 */
-        TEST_ASSERT(g4usb_panel_hall_note_edge(0x7102u, 0) == 1);
-        TEST_ASSERT(g4usb_panel_hall_is_selfie() == 0 && g4usb_panel_hall_is_closed() == 0);
-        /* 侧翻自拍 180°: 7103: 1->0 (7102=0) -> posture=2, selfie=1, closed=0 */
+        /* 侧翻展开正向朝向摄影师: 7103: 1->0 (7102=0, 7104=0) -> posture=0, selfie=0, closed=0 */
         TEST_ASSERT(g4usb_panel_hall_note_edge(0x7103u, 0) == 1);
-        TEST_ASSERT(g4usb_panel_hall_is_selfie() == 1 && g4usb_panel_hall_is_closed() == 0);
-        /* 扣合面朝内: 7102: 0->1 (7103=0) -> posture=4, closed=1, selfie=0 */
+        TEST_ASSERT(g4usb_panel_hall_is_selfie() == 0 && g4usb_panel_hall_is_closed() == 0);
+        /* 侧翻自拍 180°: 7102: 0->1 (7103=0, 7104=0) -> posture=2, selfie=1, closed=0 (绝不误判为 closed!) */
         TEST_ASSERT(g4usb_panel_hall_note_edge(0x7102u, 1) == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_selfie() == 1 && g4usb_panel_hall_is_closed() == 0);
+        /* 扣合面朝内: 7104: 0->1 -> posture=6/4, closed=1, selfie=0 */
+        TEST_ASSERT(g4usb_panel_hall_note_edge(0x7104u, 1) == 1);
         TEST_ASSERT(g4usb_panel_hall_is_closed() == 1 && g4usb_panel_hall_is_selfie() == 0);
         /* get_input_status 绝不覆盖原厂合法 0 电平，仅校准 0x7fffffff/err!=0 */
         uint32_t gis_ok0[2] = { 0u, 0u };
@@ -10006,7 +10066,7 @@ int main(void)
         g_g4ble_g5_handles[0].valid = 1u; g_g4ble_g5_handles[0].attr_id = 111u; g_g4ble_g5_handles[0].uuid_tag = 0xee39u;
         g_g4ble_g5_handles[1].valid = 1u; g_g4ble_g5_handles[1].attr_id = 113u; g_g4ble_g5_handles[1].uuid_tag = 0xee04u;
 
-        /* 写入 EE39 CCCD=0x0002 (Indicate) + need_rsp(+0x26d)=1 -> 必须立即触发 SendRsp */
+        /* 写入 EE39 CCCD=0x0002 (Indicate) + need_rsp(+0x26c)=1, is_prep(+0x26d)=0 (BSA_BLE_SE_WRITE_EVT=17) -> 必须立即触发 SendRsp */
         uint8_t wr_msg[0x270];
         memset(wr_msg, 0, sizeof(wr_msg));
         uint32_t tr1 = 1u; uint16_t cid7 = 7u, a111 = 111u, wl2 = 2u;
@@ -10015,22 +10075,35 @@ int main(void)
         memcpy(wr_msg + 14u, &a111, 2u);
         memcpy(wr_msg + 18u, &wl2, 2u);
         wr_msg[20u] = 0x02u; wr_msg[21u] = 0x00u;
-        wr_msg[0x26du] = 1u;
+        wr_msg[0x26cu] = 1u;
+        wr_msg[0x26du] = 0u;
         g_mock_ble_se_rsp_calls = 0;
-        g4usb_hook_ble_se_cback(18, wr_msg);
+        g4usb_hook_ble_se_cback(G4USB_BLE_SE_WRITE_EVT, wr_msg);
         TEST_ASSERT(g_mock_ble_se_rsp_calls == 1 && g_g4ble_cccd_ee03[0] == 0x02u);
 
-        /* 写入 EE04 (attr=113, is_prep=0, need_rsp=1) -> 立即回执 SendRsp 且转发给原厂 EE01 */
-        uint32_t tr2 = 2u; uint16_t a113 = 113u, wl6 = 6u;
+        /* 读取 EE04 (attr=113, 24B tBSA_BLE_SE_READ_MSG, BSA_BLE_SE_READ_EVT=18) -> 立即回执 5B 配对状态 */
+        uint8_t rd_msg[0x18];
+        memset(rd_msg, 0, sizeof(rd_msg));
+        uint32_t tr_rd = 9u; uint16_t a113 = 113u;
+        memcpy(rd_msg + 8u, &tr_rd, 4u);
+        memcpy(rd_msg + 12u, &cid7, 2u);
+        memcpy(rd_msg + 14u, &a113, 2u);
+        g_mock_ble_se_rsp_calls = 0;
+        g4usb_hook_ble_se_cback(G4USB_BLE_SE_READ_EVT, rd_msg);
+        TEST_ASSERT(g_mock_ble_se_rsp_calls == 1);
+
+        /* 写入 EE04 (attr=113, need_rsp(+0x26c)=1, is_prep(+0x26d)=0, BSA_BLE_SE_WRITE_EVT=17) -> 立即回执 SendRsp 且转发给原厂 EE01 */
+        uint32_t tr2 = 2u; uint16_t wl6 = 6u;
         memcpy(wr_msg + 8u, &tr2, 4u);
         memcpy(wr_msg + 14u, &a113, 2u);
         memcpy(wr_msg + 18u, &wl6, 2u);
-        wr_msg[0x26cu] = 0u;
-        wr_msg[0x26du] = 1u;
+        wr_msg[0x26cu] = 1u;
+        wr_msg[0x26du] = 0u;
         g_mock_ble_se_rsp_calls = 0;
         g_mock_ble_se_evt_calls = 0;
-        g4usb_hook_ble_se_cback(18, wr_msg);
-        TEST_ASSERT(g_mock_ble_se_rsp_calls == 1 && g_mock_ble_se_evt_calls == 1 && g_mock_ble_se_evt_last == 18);
+        g4usb_hook_ble_se_cback(G4USB_BLE_SE_WRITE_EVT, wr_msg);
+        TEST_ASSERT(g_mock_ble_se_rsp_calls == 1 && g_mock_ble_se_evt_calls == 1 &&
+                    g_mock_ble_se_evt_last == G4USB_BLE_SE_WRITE_EVT);
 
         /* 原厂在 EE01 (108) 发送 SendInd 时自动重定向到 EE03 (110) */
         uint8_t ind_req[0x260];
@@ -10045,7 +10118,523 @@ int main(void)
     }
     printf("[PASS 84] eac97a3 真机 7 项回归修复单元测试通过\n");
 
+    /* 85. 20261229 真机 8 项反馈回归单测：
+     *     (1) BLE WRITE(17)/READ(18) 区分与 0x2b0 缓冲；
+     *     (2) 复合霍尔 0x70ff st=6 位掩码、运行期合盖免关机与 off_factor=0x31/0x15 防关机死锁；
+     *     (3) GetPhyKeyStatus 未命中拒绝假 0 电平（修复冷启动倒置）与 WBI 实时霍尔保持；
+     *     (4) 视频模式屏幕亮度模式/手动档位/菜单禁能位完全解锁；
+     *     (5) 首声对焦音 0x0103 零延迟桩返。 */
+    {
+        TEST_ASSERT(g4usb_ble_se_classify_evt(17) == G4USB_BLE_SE_OP_WRITE);
+        TEST_ASSERT(g4usb_ble_se_classify_evt(18) == G4USB_BLE_SE_OP_READ);
+        TEST_ASSERT(g4usb_ble_se_classify_evt(15) == G4USB_BLE_SE_OP_OTHER);
+        TEST_ASSERT(G4USB_BLE_SE_FWD_BUF_BYTES == 0x2b0u);
+
+        g4disp_osd_rot_state_t rot85;
+        g4disp_osd_rot_reset(&rot85);
+        TEST_ASSERT(g4disp_update_panel_flip_flags(&rot85, 0x70ffu, 6) == 1);
+        TEST_ASSERT((rot85.flip_flags & G4DISP_PANEL_FLAG_CLOSE) == G4DISP_PANEL_FLAG_CLOSE &&
+                    (rot85.flip_flags & G4DISP_PANEL_FLAG_FLIP_H) == 0u);
+        TEST_ASSERT(g4disp_update_panel_flip_flags(&rot85, 0x70ffu, 3) == 1);
+        TEST_ASSERT((rot85.flip_flags & (G4DISP_PANEL_FLAG_CLOSE | G4DISP_PANEL_FLAG_FLIP_H)) == 0u);
+
+        g4usb_panel_hall_reset_for_test();
+        TEST_ASSERT(g4usb_panel_hall_note_edge(0x70ffu, 6) == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_closed() == 1 && g4usb_panel_hall_is_selfie() == 0);
+        /* 0x70ff 3-bit 快照同步刷新 7104/7103/7102，且 STR 唤醒铰链打开 0x7105=1 立即解除 closed=1 */
+        TEST_ASSERT(g4usb_panel_hall_note_edge(0x7105u, 1) == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_closed() == 0 && g4usb_panel_hall_is_selfie() == 1);
+        TEST_ASSERT(g4usb_panel_hall_note_edge(0x70ffu, 0) == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_closed() == 0 && g4usb_panel_hall_is_selfie() == 0);
+        g4usb_panel_hall_reset_for_test();
+
+        static const uint8_t lid_orig85[8] = { 0x6fu, 0xf0u, 0x00u, 0x43u, 0x9du, 0x42u, 0x05u, 0xd0u };
+        static const uint8_t rt_orig85[8]  = { 0xffu, 0xf7u, 0xbbu, 0xffu, 0x00u, 0x2du, 0x37u, 0xd0u };
+        static const uint8_t rt_pat85[8]   = { 0xffu, 0xf7u, 0xbbu, 0xffu, 0x00u, 0xbfu, 0x37u, 0xe0u };
+        static const uint8_t bt_orig85[8]  = { 0x45u, 0xf8u, 0x3cu, 0x3cu, 0x7au, 0xf6u, 0x6bu, 0xdcu };
+        static const uint8_t bt_pat85[8]   = { 0x45u, 0xf8u, 0x3cu, 0x3cu, 0x00u, 0xbfu, 0x00u, 0xbfu };
+        memcpy(fake_app + G4PWR_APPFW_OFF_LID_CLOSE_POLICY, lid_orig85, 8u);
+        memcpy(fake_app + G4PWR_APPFW_OFF_LID_CLOSE_RUNTIME, rt_orig85, 8u);
+        memcpy(fake_app + G4PWR_APPFW_OFF_BT_ERR_POST_NOTIFY, bt_orig85, 8u);
+        TEST_ASSERT(g4pwr_patch_lid_close_no_shutdown(base) == 1);
+        TEST_ASSERT(memcmp(fake_app + G4PWR_APPFW_OFF_LID_CLOSE_RUNTIME, rt_pat85, 8u) == 0);
+        TEST_ASSERT(memcmp(fake_app + G4PWR_APPFW_OFF_BT_ERR_POST_NOTIFY, bt_pat85, 8u) == 0);
+        (void)mprotect((void *)((base + G4PWR_APPFW_OFF_LID_CLOSE_POLICY) & ~(uintptr_t)4095u),
+                       8192u, PROT_READ | PROT_WRITE | PROT_EXEC);
+        (void)mprotect((void *)((base + G4PWR_APPFW_OFF_LID_CLOSE_RUNTIME) & ~(uintptr_t)4095u),
+                       8192u, PROT_READ | PROT_WRITE | PROT_EXEC);
+        (void)mprotect((void *)((base + G4PWR_APPFW_OFF_BT_ERR_POST_NOTIFY) & ~(uintptr_t)4095u),
+                       8192u, PROT_READ | PROT_WRITE | PROT_EXEC);
+
+        uint32_t f_31[3]  = { 0x31u, 2u, 2u };
+        uint32_t f_15[3]  = { 0x15u, 3u, 2u };
+        uint32_t f_bis[3] = { 0x21u, 3u, 1u };
+        uint32_t f_out[3] = { 0u, 0u, 0u };
+        int drop85 = 0;
+        TEST_ASSERT(g4pwr_sanitize_off_factor(f_31, 0, 0, f_out, &drop85) == 1 && drop85 == 1);
+        TEST_ASSERT(g4pwr_sanitize_off_factor(f_15, 0, 0, f_out, &drop85) == 1 && drop85 == 1);
+        TEST_ASSERT(g4pwr_sanitize_off_factor(f_15, 0, 1, f_out, &drop85) == 1 && drop85 == 0 &&
+                    f_out[0] == 0x0eu && f_out[1] == 0u && f_out[2] == 2u);
+        TEST_ASSERT(g4pwr_sanitize_off_factor(f_bis, 0, 1, f_out, &drop85) == 0 && drop85 == 0);
+
+        /* GetPhyKeyStatus 未命中时 (phy_data[0] != code 且 rc==0) 严禁误判为 0 电平 */
+        int32_t phy_lvl = -1;
+        uint32_t phy_miss_zero[4] = { 0u, 0u, 0u, 0u };
+        uint32_t phy_miss_sent[4] = { 0xffffffffu, 0u, 0xffffffffu, 0u };
+        uint32_t phy_hit_7103[4]  = { 0x7103u, 12u, 1u, 0u };
+        TEST_ASSERT(g4usb_parse_phy_key_query(0x7103u, 0, phy_miss_zero, &phy_lvl) == 0);
+        TEST_ASSERT(g4usb_parse_phy_key_query(0x7103u, 0, phy_miss_sent, &phy_lvl) == 0);
+        TEST_ASSERT(g4usb_parse_phy_key_query(0x7103u, 0, phy_hit_7103, &phy_lvl) == 1 && phy_lvl == 1);
+
+        /* 冷启动全未命中回退 tp_dir=(1,1) 必为正向 0°，且 WBI 唤醒不覆盖已知实时自拍态 */
+        g4usb_panel_hall_reset_for_test();
+        int32_t empty_v[G4USB_PANEL_HALL_SLOTS] = { 0 };
+        uint8_t empty_ok[G4USB_PANEL_HALL_SLOTS] = { 0 };
+        TEST_ASSERT(g4usb_panel_hall_init_from_hw_levels(empty_v, empty_ok, 1, 1) == 0);
+        TEST_ASSERT(g4usb_panel_hall_is_selfie() == 0 && g4usb_panel_hall_is_closed() == 0);
+        TEST_ASSERT(g4usb_panel_hall_note_edge(0x70ffu, 2) == 1 && g4usb_panel_hall_is_selfie() == 1);
+        TEST_ASSERT(g4usb_panel_hall_init_from_hw_levels(empty_v, empty_ok, 1, 1) == 0);
+        TEST_ASSERT(g4usb_panel_hall_is_selfie() == 1);
+        g4usb_panel_hall_reset_for_test();
+
+        /* 视频模式亮度模式 (0x0680) / 手动档位 (0x0740) / 限幅键 (0x037f/0x02c1) 与禁能位解锁 */
+        TEST_ASSERT(g4optics_resolve_excl_active_brightness(0x0680u, 1u, 2u, 3u, 1) == 2u);
+        TEST_ASSERT(g4optics_resolve_excl_active_brightness(0x0740u, 0u, 1u, 3u, 1) == 3u);
+        TEST_ASSERT(g4optics_resolve_excl_active_brightness(0x0740u, 0u, 1u, 0u, 1) == 0u);
+        TEST_ASSERT(g4optics_resolve_excl_active_brightness(0x037fu, 1u, 1u, 3u, 1) == 0u);
+        TEST_ASSERT(g4optics_resolve_excl_active_brightness(0x02c1u, 1u, 1u, 3u, 1) == 0u);
+        TEST_ASSERT(g4optics_resolve_excl_active_brightness(0x0740u, 0u, 1u, 3u, 0) == 0u);
+        TEST_ASSERT(g4optics_should_block_excl_brightness_inhibit(0x0680u, 1) == 1);
+        TEST_ASSERT(g4optics_should_block_excl_brightness_inhibit(0x0740u, 1) == 1);
+        TEST_ASSERT(g4optics_should_block_excl_brightness_inhibit(0x0502u, 1) == 0);
+        TEST_ASSERT(g4optics_should_block_excl_brightness_inhibit(0x0680u, 0) == 0);
+
+        g4optics_saved_app_base = base;
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_BRIGHT_MODE_USER_OFF)   = 2u;
+        *(uint32_t *)(fake_app + G4OPTICS_APPFW_BRIGHT_MANUAL_USER_OFF) = 4u;
+        uint8_t seq_br85[0x120];
+        memset(seq_br85, 0, sizeof(seq_br85));
+        *(uint32_t *)(seq_br85 + 0xfcu)  = 1u;
+        *(uint32_t *)(seq_br85 + 0x100u) = 0u;
+        seq_br85[0x104u] = 1u;
+        TEST_ASSERT(g4optics_sanitize_seq_monitor_brightness(seq_br85, 1) == 1);
+        TEST_ASSERT(*(uint32_t *)(seq_br85 + 0xfcu) == 2u &&
+                    *(uint32_t *)(seq_br85 + 0x100u) == 4u &&
+                    seq_br85[0x104u] == 0u);
+        g4optics_saved_app_base = 0u;
+
+        TEST_ASSERT(g4isp_is_adf_0103_circuit_open() == 1);
+        g4isp_reset_adf_wake_state();
+        TEST_ASSERT(g4isp_is_adf_0103_circuit_open() == 1);
+    }
+    printf("[PASS 85] 20261229 真机 8 项反馈回归单元测试通过\n");
+
+    /* 86. 20261229-230809 真机 6 项问题根因修复全覆盖单测：
+     *     (1) BLE WRITE_EVT(17) +0x26c=need_rsp / +0x26d=is_prep 偏移校正与 0xEE04 转发去重；
+     *     (2) Fsys_Open(mode=0x7) 遇 0x80000030 自动逐级补建 A:/PRIVATE/DATABASE 父目录并重试建库（排除 MR CAMPR）；
+     *     (3) 四霍尔 3-bit 真值表 (0x70ff=(7104<<2)|(7102<<1)|7103)，自拍态 70ff=2 绝不误锁触屏 closed=0；
+     *     (4) DG7 指腹半径补偿 (raw 20,20,37,29 -> eff 13,13,15,15) + 历史 dg2tp.bin 自动修复 + 未校准全屏触控边缘可达；
+     *     (5) 关闭 UI 60Hz 时只要全屏触控开启，依然保持 touch_corner_bypass 与 slot_xy 释放复位生效。 */
+    {
+        /* (1) BLE WRITE_EVT(17) 实机帧: +0x26c=1(need_rsp), +0x26d=0(is_prep) 必发 SendRsp；+0x26c=0,+0x26d=1 不误发 */
+        g4usb_reset_ptp_spoof_for_test();
+        g4usb_orig_ble_se_cback    = mock_orig_ble_se_cback;
+        g4usb_orig_ble_se_send_rsp = mock_orig_ble_se_send_rsp;
+        g_g4ble_ee01_native_attr = 108u;
+        g_g4ble_g5_handles[0].valid = 1u; g_g4ble_g5_handles[0].attr_id = 111u; g_g4ble_g5_handles[0].uuid_tag = 0xee39u;
+        g_g4ble_g5_handles[1].valid = 1u; g_g4ble_g5_handles[1].attr_id = 113u; g_g4ble_g5_handles[1].uuid_tag = 0xee04u;
+        uint8_t wr86[0x270];
+        memset(wr86, 0, sizeof(wr86));
+        uint32_t tr86 = 1u; uint16_t cid86 = 7u, a111_86 = 111u, wl2_86 = 2u;
+        memcpy(wr86 + 8u, &tr86, 4u);
+        memcpy(wr86 + 12u, &cid86, 2u);
+        memcpy(wr86 + 14u, &a111_86, 2u);
+        memcpy(wr86 + 18u, &wl2_86, 2u);
+        wr86[20u] = 0x01u; wr86[21u] = 0x00u;
+        wr86[0x26cu] = 1u; /* need_rsp = 1 */
+        wr86[0x26du] = 0u; /* is_prep  = 0 */
+        g_mock_ble_se_rsp_calls = 0;
+        g4usb_hook_ble_se_cback(G4USB_BLE_SE_WRITE_EVT, wr86);
+        TEST_ASSERT(g_mock_ble_se_rsp_calls == 1 && g_g4ble_cccd_ee03[0] == 0x01u);
+
+        wr86[0x26cu] = 0u; /* Write Command (no rsp) */
+        wr86[0x26du] = 0u;
+        g_mock_ble_se_rsp_calls = 0;
+        g4usb_hook_ble_se_cback(G4USB_BLE_SE_WRITE_EVT, wr86);
+        TEST_ASSERT(g_mock_ble_se_rsp_calls == 0);
+        g4usb_reset_ptp_spoof_for_test();
+
+        /* (2) SD 卡缺 PRIVATE/DATABASE 父目录时 Fsys_Open(DATABASE.BIN, mode=0x7) 自动补建目录并成功打开 */
+        g4media_fsys_api_t saved_fsys86 = g4media_g4_fsys;
+        g_mock_sd_inserted = 1;
+        g_mock_sd_mounted  = 1;
+        g_mock_db_dir_created = 0;
+        g_mock_mkdir_calls = 0;
+        g4media_g4_fsys.resolved = 1;
+        g4media_g4_fsys.f_open   = mock_g4_fsys_open;
+        g4media_g4_fsys.f_mkdir  = mock_g4_fsys_mkdir;
+        uint32_t db_fd = 0u;
+        TEST_ASSERT(g4media_c_fsys_open("A:/PRIVATE/DATABASE/DATABASE.BIN", &db_fd, 0x7u) == 0);
+        TEST_ASSERT(db_fd == 0x202u && g_mock_db_dir_created == 1 && g_mock_mkdir_calls == 2 &&
+                    strcmp(g_mock_last_mkdir, "A:/PRIVATE/DATABASE") == 0);
+        /* MR CAMPR 探测路径严禁自动建目录 */
+        g_mock_mkdir_calls = 0;
+        g_mock_db_dir_created = 0;
+        TEST_ASSERT(g4media_fsys_ensure_parent_dirs(&g4media_g4_fsys, "A:/SONY/SETTING/ZV-1M2/CAMPR1.DAT") == 0 &&
+                    g_mock_mkdir_calls == 0);
+        g4media_g4_fsys = saved_fsys86;
+        g_mock_db_dir_created = 0;
+
+        /* (3) 四霍尔 3-bit 真值表: 贴机背(1) -> 展开正向(0) -> 自拍(2) -> 扣合(4) -> 展开正向(0) */
+        g4usb_panel_hall_reset_for_test();
+        g4usb_panel_hall_init_from_g4_tp_dir(1, 1);
+        TEST_ASSERT(g4usb_panel_hall_any_live() == 0 &&
+                    g4usb_panel_hall_is_selfie() == 0 && g4usb_panel_hall_is_closed() == 0);
+        TEST_ASSERT(g4usb_panel_hall_note_edge(0x70ffu, 0) == 1 && g4usb_panel_hall_any_live() == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_selfie() == 0 && g4usb_panel_hall_is_closed() == 0);
+        TEST_ASSERT(g4usb_panel_hall_note_edge(0x70ffu, 2) == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_selfie() == 1 && g4usb_panel_hall_is_closed() == 0);
+        TEST_ASSERT(g4usb_panel_hall_note_edge(0x70ffu, 4) == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_closed() == 1 && g4usb_panel_hall_is_selfie() == 0);
+        TEST_ASSERT(g4usb_panel_hall_note_edge(0x70ffu, 1) == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_closed() == 0 && g4usb_panel_hall_is_selfie() == 0);
+        g4usb_panel_hall_reset_for_test();
+
+        /* (4) DG7 历史过度压扁校准文件 (L=20,R=20,T=37,B=29) 自动治愈 + 顶栏视频取消跟踪按钮不再压扁为 Y=0 + 默认全屏边缘伸展 */
+        const char *tp86_bin = "/tmp/test_dg2tp_86.bin";
+        const char *tp86_tmp = "/tmp/test_dg2tp_86.tmp";
+        (void)unlink(tp86_bin);
+        (void)unlink(tp86_tmp);
+        g4input_tp_cal_reset_state_for_test(tp86_bin, tp86_tmp);
+        /* 先测未校准全屏触控默认边缘伸展: RTOS st=1 边缘单击 raw_x=15 -> 0 (0px), raw_x=240 -> 255 (639px) */
+        uint32_t pkt_fs_l[4] = { 0x01000000u, (15u << 16u) | 128u, 1u, 0u };
+        uint32_t pkt_fs_r[4] = { 0x01000000u, (240u << 16u) | 128u, 1u, 0u };
+        TEST_ASSERT(g4input_tp_cal_process_pkt_fs(pkt_fs_l, 1u, 1u, 0, 1, 1000ULL, NULL, NULL) == 1);
+        TEST_ASSERT((pkt_fs_l[1] >> 16u) == 0u && (pkt_fs_l[1] & 0xffu) == 128u);
+        TEST_ASSERT(g4input_tp_cal_process_pkt_fs(pkt_fs_r, 1u, 1u, 0, 1, 1000ULL, NULL, NULL) == 1);
+        TEST_ASSERT((pkt_fs_r[1] >> 16u) == 255u && (pkt_fs_r[1] & 0xffu) == 128u);
+
+        /* 写入旧版实机大指腹中心记录 (20, 20, 37, 29)，验证加载自动分轴治愈至 (15, 15, 14, 14) */
+        uint32_t old_raw_p = 20u | (20u << 8u) | (37u << 16u) | (29u << 24u);
+        TEST_ASSERT(g4input_tp_cal_save_atomic(old_raw_p) == 1);
+        g4input_tp_cal_reset_state_for_test(tp86_bin, tp86_tmp);
+        uint32_t healed_p = g4input_tp_cal_get_packed();
+        TEST_ASSERT(healed_p == (15u | (15u << 8u) | (14u << 16u) | (14u << 24u)));
+        /* 实机视频取消跟踪按钮点击 raw_y=30 (原 T=37 时被压死为 0)，现应映射至 ~21 (OSD Y≈39px 命中按钮中心!) */
+        uint32_t pkt_cancel_trk[4] = { 0x01000000u, (190u << 16u) | 30u, 1u, 0u };
+        TEST_ASSERT(g4input_tp_cal_process_pkt_fs(pkt_cancel_trk, 1u, 1u, 0, 1, 2000ULL, NULL, NULL) == 1);
+        uint32_t ny_cancel = pkt_cancel_trk[1] & 0xffu;
+        TEST_ASSERT(ny_cancel >= 18u && ny_cancel <= 26u);
+        g4input_tp_cal_reset_default();
+        (void)unlink(tp86_bin);
+        (void)unlink(tp86_tmp);
+
+        /* (5) 关闭 UI 60Hz 时，只要全屏触控开启，touch_corner_bypass 与 slot_xy 哨兵依然保持生效 */
+        static const uint8_t crn_fac86[8] = { 0xb9u, 0xf1u, 0x02u, 0x0fu, 0x00u, 0xf0u, 0xbeu, 0x80u };
+        static const uint8_t crn_pat86[8] = { 0x2au, 0xe0u, 0x00u, 0xbfu, 0x00u, 0xbfu, 0x00u, 0xbfu };
+        (void)mprotect((void *)((base + G4UI60_TOUCH_CORNER_OFF) & ~(uintptr_t)4095u),
+                       8192u, PROT_READ | PROT_WRITE | PROT_EXEC);
+        memcpy(fake_app + G4UI60_TOUCH_CORNER_OFF, crn_fac86, 8u);
+        g4ui60_app_base = base;
+        g4ui60_set_touch_fullscreen(1);
+        (void)g4ui60_set_enabled_live(0, NULL);
+        TEST_ASSERT(memcmp(fake_app + G4UI60_TOUCH_CORNER_OFF, crn_pat86, 8u) == 0);
+        g4ui60_set_touch_fullscreen(0);
+        TEST_ASSERT(memcmp(fake_app + G4UI60_TOUCH_CORNER_OFF, crn_fac86, 8u) == 0);
+        g4ui60_set_touch_fullscreen(1);
+        g4ui60_app_base = 0u;
+
+        uint32_t ws86[0x600u / 4u];
+        memset(ws86, 0, sizeof(ws86));
+        g4ui60_clear_ws_slot_xy(ws86, 0u);
+        TEST_ASSERT(*(int16_t *)((uint8_t *)ws86 + 0x4dcu) == (int16_t)0x7fff &&
+                    *(int16_t *)((uint8_t *)ws86 + 0x4deu) == (int16_t)0x7fff);
+    }
+    printf("[PASS 86] 20261229-230809 真机 6 项问题根因修复单元测试通过\n");
+
+    /* 87. 二阶段深度审计修复单测：
+     *     (1) 0xEE04 以加密权限 perm=0x22 注册（触发 iOS/Android BLE SMP 配对握手）；
+     *     (2) OPEN(20)/CLOSE(21) conn_id 与 CCCD 生命周期管理；
+     *     (3) ct=3 info=14 (pair_handle_judge_info 8B) 同步写入 0xEE04 读取载荷；
+     *     (4) ct=0x00030000 (DIPS PAIRING_STATE/PAIRING_RESULT) 桥接至 0xEE03 SendInd([0x03,0x01,info,val])；
+     *     (5) ct=0x10005 info=3..20 与 ct=4 info=5/7 四代兼容回填；
+     *     (6) Fsys 父目录补建兼容反斜杠分隔符。 */
+    {
+        g4usb_reset_ptp_spoof_for_test();
+        g4usb_set_ble_spoof_u0(1);
+        g4usb_orig_ble_se_add_char  = mock_ble_se_add_char_87;
+        g4usb_orig_ble_se_start_svc = mock_ble_se_start_svc_87;
+        g4usb_orig_ble_se_send_ind  = mock_ble_se_send_ind_87;
+        g_mock_addchar_cnt_87 = 0;
+        g_mock_sendind_cnt_87 = 0;
+
+        g_g4ble_g5_svcs[1].server_if  = 7u;
+        g_g4ble_g5_svcs[1].service_id = 106u;
+        g_g4ble_g5_svcs[1].kind       = 0xee00u;
+        g_g4ble_g5_svcs[1].injected   = 0u;
+        uint8_t start_req[8] = { 106u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+        TEST_ASSERT(g4usb_hook_ble_se_start_service(start_req) == 0);
+        TEST_ASSERT(g_mock_addchar_cnt_87 == 3);
+        /* 第 3 项 (0xEE04) 必须为 perm=0x0022 (READ_ENCRYPTED | WRITE_ENCRYPTED), prop=0x0a */
+        TEST_ASSERT(g_mock_addchar_uuid_87[2] == 0xee04u &&
+                    g_mock_addchar_perm_87[2] == 0x0022u &&
+                    g_mock_addchar_prop_87[2] == 0x0au);
+
+        /* 模拟 ADDCHAR 回调建立 EE03(110)/EE39(111)/EE04(113) 句柄 */
+        uint8_t ac0[8] = { 7u, 0u, 106u, 0u, 110u, 0u, 0u, 0u };
+        uint8_t ac1[8] = { 7u, 0u, 106u, 0u, 111u, 0u, 0u, 0u };
+        uint8_t ac2[8] = { 7u, 0u, 106u, 0u, 113u, 0u, 0u, 0u };
+        g4usb_hook_ble_se_cback(15, ac0);
+        g4usb_hook_ble_se_cback(15, ac1);
+        g4usb_hook_ble_se_cback(15, ac2);
+        TEST_ASSERT(g_g4ble_ee03_attr == 110u);
+
+        /* 模拟 BSA_BLE_SE_OPEN_EVT(20): server_if=7, conn_id=7, status=0 */
+        uint8_t open_ev[16];
+        memset(open_ev, 0, sizeof(open_ev));
+        open_ev[0] = 7u;
+        uint16_t cid7_87 = 7u;
+        memcpy(open_ev + 8u, &cid7_87, 2u);
+        g4usb_hook_ble_se_cback(20, open_ev);
+        TEST_ASSERT(g_g4ble_ee00_conn_id == 7u);
+        g_g4ble_cccd_ee03[0] = 0x01u; /* Notify enabled */
+
+        /* ct=3 info=14 (pair_handle_judge_info) 写入 8 字节句柄并从 0xEE04 读回 */
+        uint32_t msg_ph[32];
+        memset(msg_ph, 0, sizeof(msg_ph));
+        msg_ph[0] = 3u;
+        msg_ph[1] = 0xffffffffu;
+        msg_ph[3] = 14u;
+        const uint8_t exp_ph[8] = { 0xa1u, 0xb2u, 0xc3u, 0xd4u, 0x11u, 0x22u, 0x33u, 0x44u };
+        memcpy(((uint8_t *)msg_ph) + 0x50u, exp_ph, 8u);
+        TEST_ASSERT(g4wls_process_ble_01a00581(msg_ph, mock_ble_sync_err4_87) == 0 && msg_ph[1] == 0u);
+        uint8_t rd_ee04[16];
+        TEST_ASSERT(g4usb_ble_g5_build_read_payload(0xee04u, rd_ee04, sizeof(rd_ee04)) == 8u &&
+                    memcmp(rd_ee04, exp_ph, 8u) == 0);
+
+        /* ct=0x00030000 info=1 (PAIRING_STATE=2) 与 info=2 (PAIRING_RESULT=1) -> 0xEE03 SendInd */
+        uint32_t msg_dips[8] = { 0x00030000u, 0xffffffffu, 1u, 1u, 2u, 0u, 0u, 0u };
+        TEST_ASSERT(g4wls_process_ble_01a00581(msg_dips, mock_ble_sync_err4_87) == 0 && msg_dips[1] == 0u);
+        TEST_ASSERT(g_mock_sendind_cnt_87 == 1 &&
+                    g_mock_sendind_conn_87 == 7u &&
+                    g_mock_sendind_attr_87 == 110u &&
+                    g_mock_sendind_len_87 == 4u &&
+                    g_mock_sendind_data_87[0] == 0x03u &&
+                    g_mock_sendind_data_87[1] == 0x01u &&
+                    g_mock_sendind_data_87[2] == 0x01u &&
+                    g_mock_sendind_data_87[3] == 0x02u &&
+                    g_mock_sendind_cfm_87 == 0u);
+
+        g_g4ble_cccd_ee03[0] = 0x02u; /* Indicate */
+        msg_dips[1] = 0xffffffffu;
+        msg_dips[3] = 2u;
+        msg_dips[4] = 1u;
+        TEST_ASSERT(g4wls_process_ble_01a00581(msg_dips, mock_ble_sync_err4_87) == 0 && msg_dips[1] == 0u);
+        TEST_ASSERT(g_mock_sendind_cnt_87 == 2 &&
+                    g_mock_sendind_data_87[2] == 0x02u &&
+                    g_mock_sendind_data_87[3] == 0x01u &&
+                    g_mock_sendind_cfm_87 == 1u);
+
+        /* BSA_BLE_SE_CLOSE_EVT(21): 断连后自动清理 conn_id 与 CCCD */
+        g4usb_hook_ble_se_cback(21, open_ev);
+        TEST_ASSERT(g_g4ble_ee00_conn_id == 0u && g_g4ble_cccd_ee03[0] == 0u);
+        g4usb_reset_ptp_spoof_for_test();
+
+        /* ct=0x10005 info=10..20 及 ct=4 info=5/7 兼容测试 */
+        TEST_ASSERT(g4wls_ble_compat_error(0x10005u, 10u, 4u) == 1 &&
+                    g4wls_ble_compat_error(0x10005u, 18u, 4u) == 1 &&
+                    g4wls_ble_compat_error(0x10005u, 20u, 4u) == 1 &&
+                    g4wls_ble_compat_error(0x10005u, 18u, 2u) == 0);
+        uint32_t msg_get5[16];
+        memset(msg_get5, 0, sizeof(msg_get5));
+        msg_get5[0] = 4u; msg_get5[3] = 5u;
+        TEST_ASSERT(g4wls_process_ble_01a00581(msg_get5, mock_ble_sync_err4_87) == 0 &&
+                    msg_get5[1] == 0u && msg_get5[8] == 1u);
+        memset(msg_get5, 0, sizeof(msg_get5));
+        msg_get5[0] = 4u; msg_get5[3] = 7u;
+        TEST_ASSERT(g4wls_process_ble_01a00581(msg_get5, mock_ble_sync_err4_87) == 0 &&
+                    msg_get5[1] == 0u && msg_get5[10] == 1u);
+
+        /* Fsys 反斜杠父目录补建与 CAMPR 保护 */
+        g4media_fsys_api_t saved_fsys87 = g4media_g4_fsys;
+        g4media_g4_fsys.resolved = 1;
+        g4media_g4_fsys.f_mkdir  = mock_g4_fsys_mkdir;
+        g_mock_mkdir_calls = 0;
+        TEST_ASSERT(g4media_fsys_ensure_parent_dirs(&g4media_g4_fsys, "A:\\PRIVATE\\DATABASE\\DATABASE.BIN") == 2 &&
+                    g_mock_mkdir_calls == 2);
+        g_mock_mkdir_calls = 0;
+        TEST_ASSERT(g4media_fsys_ensure_parent_dirs(&g4media_g4_fsys, "A:\\SONY\\SETTING\\ZV-1M2\\CAMPR1.DAT") == 0 &&
+                    g_mock_mkdir_calls == 0);
+        g4media_g4_fsys = saved_fsys87;
+    }
+    printf("[PASS 87] 二阶段深度审计 BLE 配对协议链与边缘补偿单元测试通过\n");
+
+    /* 88. Issues #11/#14/#19/#21/#23 专项回归:
+     *   a) normal_iso_range_min (0x01f4b3fc) 拦截: PP=0 下 125(6)->100(5) 消除 ISO 100 扩展标记，PP!=0 与写回点直通；
+     *   b) g4optics_sync_iso_bounds_block 拍照<->视频切换混合态 (30/30 5/5 5/6 30/30 与 30/30 5/5 4/4 30/30) 零 SKIP 归正；
+     *   c) g4input_alloc_cb_slot 32 槽位扩容与多次暖启动溢出复用保护；
+     *   d) ZV-1M2 专属麦克风指向性 (0x011a/0x011b) 与自定义键表 ND 滤镜 (0x016e) 全入口隐藏与备份清洗。 */
+    {
+        /* a) normal_iso_range_min (0x01f4b3fc) */
+        uintptr_t saved_base88 = g4optics_saved_app_base;
+        int saved_em88 = g4optics_unlock_emount_enabled;
+        uintptr_t app88 = (uintptr_t)fake_app;
+        g4optics_saved_app_base = app88;
+        g4optics_unlock_emount_enabled = 1;
+        uint32_t *pp88 = (uint32_t *)(app88 + G4OPTICS_APPFW_PP_MODE_OFF);
+        uint32_t *nmin0 = (uint32_t *)(app88 + G4OPTICS_APPFW_NORMAL_ISO_MIN_BSS_OFF);
+        uint32_t *nmin1 = (uint32_t *)(app88 + G4OPTICS_APPFW_NORMAL_ISO_MIN2_BSS_OFF);
+        *pp88 = 0u;
+        *nmin0 = G4OPTICS_ISO_ENUM_125;
+        *nmin1 = G4OPTICS_ISO_ENUM_125;
+        /* 写回点直通 */
+        TEST_ASSERT(g4optics_resolve_normal_iso_min_slot(nmin0, app88 + G4OPTICS_APPFW_NORMAL_ISO_MIN_WRITER_RET) == nmin0);
+        /* PP!=0 直通，绝不干扰 S-Log/PP 原生下限 */
+        *pp88 = 1u;
+        TEST_ASSERT(g4optics_resolve_normal_iso_min_slot(nmin0, app88 + 0x0124b240u) == nmin0);
+        /* PP=0 读取自动返回 ISO 100(5) 影子槽 */
+        *pp88 = 0u;
+        uint32_t *res_min = g4optics_resolve_normal_iso_min_slot(nmin0, app88 + 0x0124b240u);
+        TEST_ASSERT(res_min == &g4optics_normal_iso_min_shadow && *res_min == G4OPTICS_ISO_ENUM_100);
+        g4optics_promote_iso_floor(nmin0);
+        g4optics_promote_iso_floor(nmin1);
+        TEST_ASSERT(*nmin0 == G4OPTICS_ISO_ENUM_100 && *nmin1 == G4OPTICS_ISO_ENUM_100);
+
+        /* b) g4optics_sync_iso_bounds_block 拍照<->视频切换真机日志复现态 */
+        uint32_t blk88[72];
+        memset(blk88, 0, sizeof(blk88));
+        /* 视频切换态: 30/30 5/5 5/6 30/30 -> fam=1 升级为 30/30 5/5 5/5 30/30 */
+        blk88[0] = 30u; blk88[1] = 30u;
+        blk88[14] = 5u; blk88[15] = 5u;
+        blk88[56] = 5u; blk88[57] = 6u;
+        blk88[70] = 30u; blk88[71] = 30u;
+        TEST_ASSERT(g4optics_sync_iso_bounds_block(blk88, 1u) == 1 &&
+                    g4optics_iso_bounds_are_promoted(blk88, 1u) == 1);
+        /* 切回拍照态: 30/30 5/5 4/4 30/30 -> fam=0 升级为 30/30 5/5 2/2 32/32 */
+        blk88[56] = 4u; blk88[57] = 4u;
+        TEST_ASSERT(g4optics_sync_iso_bounds_block(blk88, 0u) == 1 &&
+                    g4optics_iso_bounds_are_promoted(blk88, 0u) == 1 &&
+                    blk88[56] == G4OPTICS_ISO_ENUM_50 && blk88[70] == G4OPTICS_ISO_ENUM_51200);
+        /* S-Log 下限 (13=ISO 640) 必须原样保持不改写 */
+        blk88[14] = 13u; blk88[15] = 13u;
+        blk88[56] = 11u; blk88[57] = 11u;
+        TEST_ASSERT(g4optics_sync_iso_bounds_block(blk88, 1u) == 0 && blk88[14] == 13u);
+
+        /* c) g4input_alloc_cb_slot 32 槽扩容与暖启动溢出复用 */
+        uintptr_t cbs88[G4INPUT_APPFW_IN_MAX_SLOTS];
+        memset(cbs88, 0, sizeof(cbs88));
+        volatile uint32_t scnt88 = 0u;
+        int reused88 = 0;
+        for (unsigned i = 0u; i < G4INPUT_APPFW_IN_MAX_SLOTS; ++i) {
+            uintptr_t fn_va = (i % 2u == 0u) ? 0x18d6d789u : 0x1b391acdu;
+            unsigned s = g4input_alloc_cb_slot(cbs88, &scnt88, G4INPUT_APPFW_IN_MAX_SLOTS, fn_va, &reused88);
+            TEST_ASSERT(s == i && reused88 == 0 && cbs88[s] == fn_va);
+        }
+        unsigned rs0 = g4input_alloc_cb_slot(cbs88, &scnt88, G4INPUT_APPFW_IN_MAX_SLOTS, 0x18d6d789u, &reused88);
+        TEST_ASSERT(rs0 == 30u && reused88 == 1);
+        unsigned rs1 = g4input_alloc_cb_slot(cbs88, &scnt88, G4INPUT_APPFW_IN_MAX_SLOTS, 0x1b391acdu, &reused88);
+        TEST_ASSERT(rs1 == 31u && reused88 == 1);
+
+        /* d) Issue #19: 0x011a/0x011b/0x016e 菜单+Fn+自定义键+备份全链路隐藏 */
+        TEST_ASSERT(g4menu_hw_target_vis(0u, 0x011au) == 0 &&
+                    g4menu_hw_target_vis(0u, 0x011bu) == 0 &&
+                    g4menu_hw_target_vis(0u, 0x016eu) == 0);
+        TEST_ASSERT(g4backup_is_unsupported_fn_runtime_id(0x011au) == 1 &&
+                    g4backup_is_unsupported_fn_runtime_id(0x016eu) == 1 &&
+                    g4backup_is_unsupported_fn_backup_id(0x046du) == 1 &&
+                    g4backup_is_unsupported_fn_backup_id(0x00feu) == 1);
+        uint8_t vdef7[4] = {0};
+        uint16_t vsz7 = 0u;
+        TEST_ASSERT(g4backup_get_virtual_default_locked(G4BACKUP_BKID_FN_MOVIE_SLOT7, vdef7, &vsz7) == 1 &&
+                    vsz7 == 4u &&
+                    (vdef7[0] | ((uint32_t)vdef7[1] << 8) | ((uint32_t)vdef7[2] << 16) | ((uint32_t)vdef7[3] << 24)) ==
+                        G4BACKUP_MENU_BACKUP_ID_NOT_SET);
+
+        /* Fn 选择器 0x02dde95c + 默认指令 0x0257b3b2 + 运行态 movie_fn 0x011a 清洗 */
+        uint8_t *fn_mic88 = (uint8_t *)(app88 + 0x02dde95cu);
+        memset(fn_mic88, 0, 0x24u);
+        uint32_t id_11a = 0x011au;
+        memcpy(fn_mic88, &id_11a, 4u);
+        fn_mic88[0x0bu] = 1u;
+        uint8_t *insn_11a = (uint8_t *)(app88 + 0x0257b3b2u);
+        insn_11a[0] = 0x4fu; insn_11a[1] = 0xf4u; insn_11a[2] = 0x8du; insn_11a[3] = 0x73u;
+        uint32_t *mv_fn88 = (uint32_t *)(app88 + 0x074374c8u);
+        mv_fn88[6] = 0x011au;
+        TEST_ASSERT(g4menu_hide_nd_fn_entries(app88) >= 3 &&
+                    fn_mic88[0x0bu] == 0u &&
+                    insn_11a[0] == 0x40u && insn_11a[1] == 0xf2u && insn_11a[2] == 0xbfu && insn_11a[3] == 0x43u &&
+                    mv_fn88[6] == 0x04bfu);
+        /* 恢复 fake_app 保护页为读写，避免影响后续 munmap */
+        (void)mprotect((void *)((uintptr_t)insn_11a & ~(uintptr_t)4095u), 4096u, PROT_READ | PROT_WRITE);
+
+        /* 自定义键表 0x016e / 0x011a 清洗校验 */
+        uint8_t ck_buf88[0x1c + 2 * 0x90];
+        memset(ck_buf88, 0, sizeof(ck_buf88));
+        uint32_t top1 = 1u, gcnt1 = 1u, icnt2 = 2u;
+        memcpy(ck_buf88 + 0u, &top1, 4u);
+        memcpy(ck_buf88 + 4u + 8u, &gcnt1, 4u);
+        memcpy(ck_buf88 + 4u + 0x14u, &icnt2, 4u);
+        uint32_t fid_nd = 0x016eu, fid_mic = 0x011au;
+        memcpy(ck_buf88 + 0x1cu, &fid_nd, 4u);
+        memset(ck_buf88 + 0x1cu + 32u, 1, 12u);
+        memcpy(ck_buf88 + 0x1cu + 0x90u, &fid_mic, 4u);
+        memset(ck_buf88 + 0x1cu + 0x90u + 32u, 1, 12u);
+        int kd88 = 0, kk88 = 0;
+        g4optics_copy_keydial_assign_table(ck_buf88, g4optics_want_zve1_key_fid, 0, &kd88, &kk88);
+        for (unsigned c = 0u; c < 14u; ++c) {
+            TEST_ASSERT(ck_buf88[0x1cu + 32u + c] == 0u &&
+                        ck_buf88[0x1cu + 0x90u + 32u + c] == 0u);
+        }
+
+        g4optics_saved_app_base = saved_base88;
+        g4optics_unlock_emount_enabled = saved_em88;
+    }
+    printf("[PASS 88] Issues #11/#14/#19/#21/#23 专项回归单元测试通过\n");
+
+    /* =========================================================================
+     * [PASS 89] WBI / STR 冷热启动与蓝牙关机抢占回归测试:
+     *   a) bsa_server 已退出时 BLE 幂等关停/清理 (ct=1, ct=3/info=7, ct=0x10005/info=1,3)
+     *      返回 err=2 兼容为成功，不弹出 0x2bf "系统出错" 抢占关机页；而 ct=0/err=2 与 info=18/err=2 仍保持原错误码；
+     *   b) STR 热启动唤醒 (WBI_WAKE, allow_ev_status_fallback=0 -> hw_valid 全 0)
+     *      保留休眠前贴合机背朝外实时霍尔态 (7103=1, 70ff=1, selfie=0)，绝不因 GetEventStatus 清零误翻转为 selfie=1；
+     *   c) 扣合休眠后拉开侧翻屏唤醒 (0x7105 st=1) 立即清除残留 closed=1 (7104=0, 70ff bit2=0)，且 WBI_WAKE 重同步后保持 closed=0。
+     * ========================================================================= */
+    {
+        TEST_ASSERT(g4wls_ble_compat_error(1u, 0u, 2u) == 1 &&
+                    g4wls_ble_compat_error(0u, 0u, 2u) == 0 &&
+                    g4wls_ble_compat_error(3u, 7u, 2u) == 1 &&
+                    g4wls_ble_compat_error(0x10005u, 1u, 2u) == 1 &&
+                    g4wls_ble_compat_error(0x10005u, 3u, 2u) == 1 &&
+                    g4wls_ble_compat_error(0x10005u, 18u, 2u) == 0);
+
+        /* b) 休眠前贴合机背朝外 (0x70ff=1 -> 7104=0, 7103=1, 7102=0, live=1)，WBI_WAKE 无 PhyKey 读数时必须原样保留 */
+        g4usb_panel_hall_reset_for_test();
+        TEST_ASSERT(g4usb_panel_hall_note_edge(G4INPUT_PHY_PANEL_POSTURE, 1) == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_selfie() == 0 && g4usb_panel_hall_is_closed() == 0);
+        int32_t empty_vals[G4USB_PANEL_HALL_SLOTS] = { 0 };
+        uint8_t empty_valid[G4USB_PANEL_HALL_SLOTS] = { 0 };
+        /* 即使 fallback_dir=(0,0) 也不能覆盖已建立的 live 贴合机背态 */
+        TEST_ASSERT(g4usb_panel_hall_init_from_hw_levels(empty_vals, empty_valid, 0, 0) == 0);
+        int32_t v70ff = -1, v7103 = -1;
+        int live70ff = 0, live7103 = 0;
+        TEST_ASSERT(g4usb_panel_hall_lookup(G4INPUT_PHY_PANEL_POSTURE, &v70ff, &live70ff) == 1 &&
+                    v70ff == 1 && live70ff == 1);
+        TEST_ASSERT(g4usb_panel_hall_lookup(G4INPUT_PHY_PANEL_NORMAL_REAR, &v7103, &live7103) == 1 &&
+                    v7103 == 1 && live7103 == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_selfie() == 0 && g4usb_panel_hall_is_closed() == 0);
+
+        /* c) 扣合朝内休眠 (0x70ff=4 -> closed=1)，唤醒时收到 0x7105=1 拉开屏幕边沿，立即解除 closed=1 且 WBI_WAKE 不回退 */
+        TEST_ASSERT(g4usb_panel_hall_note_edge(G4INPUT_PHY_PANEL_POSTURE, 4) == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_closed() == 1);
+        TEST_ASSERT(g4usb_panel_hall_note_edge(G4INPUT_PHY_PANEL_HINGE_OPEN, 1) == 1);
+        TEST_ASSERT(g4usb_panel_hall_is_closed() == 0);
+        TEST_ASSERT(g4usb_panel_hall_init_from_hw_levels(empty_vals, empty_valid, 1, 1) == 0);
+        TEST_ASSERT(g4usb_panel_hall_is_closed() == 0);
+        g4usb_panel_hall_reset_for_test();
+    }
+    printf("[PASS 89] WBI/STR 冷热启动霍尔保真与蓝牙关机防 0x2bf 抢占单元测试通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 84 项单元测试全部通过！===\n");
+    printf("=== 全部 89 项单元测试全部通过！===\n");
     return 0;
 }

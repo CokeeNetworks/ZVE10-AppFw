@@ -432,19 +432,20 @@ static inline void g4usb_set_hdmi_connected(int connected)
     }
 }
 
-/* #9: ZV-E10 侧翻屏霍尔传感器真值校准器 (实机日志 + appFw 0x01d1c1ce 严格验证):
- *   slot 0: phys 0x70ff <-> log 0x01b4 (436) 复合姿态 (1=贴机背正向, 3=侧翻展开正向, 2=侧翻自拍180°, 4=扣合朝内)
- *   slot 1: phys 0x7104 <-> log 0x01bb (443) 独立扣合霍尔 (ZV-E10 恒为 0，四霍尔机型合盖=1)
- *   slot 2: phys 0x7103 <-> log 0x01bc (444) 屏幕正反磁铁 (正向=1, 自拍180°或扣合朝内=0)
- *   slot 3: phys 0x7102 <-> log 0x01bd (445) 贴合机身磁铁 (贴合机背/扣合=1, 侧翻展开=0)
- *   slot 4: phys 0x7101 <-> log 0x01be (446) 扩展姿态霍尔 (正常=0)
- *   slot 5: phys 0x7106 <-> log 0x01bf (447) 扩展姿态霍尔 (正常=0)
+/* #9: ZV-E10 侧翻屏四霍尔传感器真值校准器 (实机 230809 日志 + libObj 0x144eb10 + appFw 0x01d1c1ce 严格验证):
+ *   slot 0: phys 0x70ff <-> log 0x01b4 (436) 硬件 3-bit 复合快照 = (0x7104<<2) | (0x7102<<1) | 0x7103
+ *           (1=贴机背正向[r4=0], 0=侧翻展开朝向摄影师[r4=2], 2=侧翻自拍180°[r4=2+镜像], 4/6=扣合面朝内)
+ *   slot 1: phys 0x7104 <-> log 0x01bb (443) KEY_PANEL_VALI_ANGLE_POS_CLOSE (扣合面朝内=1, 其余=0)
+ *   slot 2: phys 0x7103 <-> log 0x01bc (444) KEY_PANEL_VALI_ANGLE_FLIP_VERTICAL (贴合机背朝外=1, 侧翻展开/扣合=0)
+ *   slot 3: phys 0x7102 <-> log 0x01bd (445) KEY_PANEL_VALI_ANGLE_FLIP_HORIZONTAL (侧翻自拍180°=1, 正向展开/贴机背=0)
+ *   slot 4: phys 0x7101 <-> log 0x01be (446) 扩展姿态霍尔 (ZV-E10 恒为 0)
+ *   slot 5: phys 0x7106 <-> log 0x01bf (447) 扩展姿态霍尔 (ZV-E10 恒为 0)
  *   slot 6: 保留空槽 (注意: 0x7100 / 0x01c0 (448) 是 ZV-E10 机顶照片/视频/S&Q实体模式键，绝非霍尔!)
- *   slot 7: phys 0x7105 <-> log 0x01c1 (449) 扩展铰链槽
+ *   slot 7: phys 0x7105 <-> log 0x01c1 (449) KEY_PANEL_PWR_ON_CHECK (贴合机身/扣合=0, 侧翻铰链打开=1)
  */
 #define G4USB_PANEL_HALL_SLOTS 8u
 static volatile int     g_g4usb_panel_hall_armed = 0;
-static volatile int32_t g_g4usb_panel_hall_val[G4USB_PANEL_HALL_SLOTS] = { 1, 0, 1, 1, 0, 0, 0, 0 };
+static volatile int32_t g_g4usb_panel_hall_val[G4USB_PANEL_HALL_SLOTS] = { 1, 0, 1, 0, 0, 0, 0, 0 };
 static volatile int     g_g4usb_panel_hall_live[G4USB_PANEL_HALL_SLOTS] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 
 static inline int g4usb_panel_hall_slot_from_code(uint32_t code)
@@ -464,11 +465,20 @@ static inline int g4usb_panel_hall_slot_from_code(uint32_t code)
 static inline void g4usb_panel_hall_reset_for_test(void)
 {
     __atomic_store_n(&g_g4usb_panel_hall_armed, 0, __ATOMIC_RELEASE);
-    const int32_t defs[G4USB_PANEL_HALL_SLOTS] = { 1, 0, 1, 1, 0, 0, 0, 0 };
+    const int32_t defs[G4USB_PANEL_HALL_SLOTS] = { 1, 0, 1, 0, 0, 0, 0, 0 };
     for (unsigned i = 0u; i < G4USB_PANEL_HALL_SLOTS; i++) {
         __atomic_store_n(&g_g4usb_panel_hall_val[i], defs[i], __ATOMIC_RELEASE);
         __atomic_store_n(&g_g4usb_panel_hall_live[i], 0, __ATOMIC_RELEASE);
     }
+}
+
+static inline int g4usb_panel_hall_any_live(void)
+{
+    return (__atomic_load_n(&g_g4usb_panel_hall_live[0], __ATOMIC_ACQUIRE) != 0 ||
+            __atomic_load_n(&g_g4usb_panel_hall_live[1], __ATOMIC_ACQUIRE) != 0 ||
+            __atomic_load_n(&g_g4usb_panel_hall_live[2], __ATOMIC_ACQUIRE) != 0 ||
+            __atomic_load_n(&g_g4usb_panel_hall_live[3], __ATOMIC_ACQUIRE) != 0 ||
+            __atomic_load_n(&g_g4usb_panel_hall_live[7], __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
 }
 
 static inline uint32_t g4usb_panel_hall_code_from_slot(unsigned slot)
@@ -486,13 +496,9 @@ static inline int g4usb_panel_hall_is_closed(void)
     }
     int32_t posture = __atomic_load_n(&g_g4usb_panel_hall_val[0], __ATOMIC_ACQUIRE);
     int32_t close4  = __atomic_load_n(&g_g4usb_panel_hall_val[1], __ATOMIC_ACQUIRE);
-    int32_t upright = __atomic_load_n(&g_g4usb_panel_hall_val[2], __ATOMIC_ACQUIRE);
-    int32_t folded  = __atomic_load_n(&g_g4usb_panel_hall_val[3], __ATOMIC_ACQUIRE);
-    if (close4 == 1 || posture == 4) {
-        return 1;
-    }
-    /* ZV-E10 双霍尔扣合朝内真值: 444(0x7103)==0 && 445(0x7102)==1 (且复合态非 2 自拍) */
-    if (upright == 0 && folded == 1 && posture != 2) {
+    /* ZV-E10 真机配备独立扣合霍尔 0x7104 (bit2 of 0x70ff)：仅 7104!=0 或 70ff bit2!=0 为真扣合朝内；
+     * (7104=0, 7103=0, 7102=1, 70ff=2) 是侧翻自拍态，绝不可判为 closed 否则会彻底切断触屏收包! */
+    if (close4 != 0 || (posture >= 0 && ((uint32_t)posture & 4u) != 0u)) {
         return 1;
     }
     return 0;
@@ -509,17 +515,36 @@ static inline int g4usb_panel_hall_is_selfie(void)
     int32_t posture = __atomic_load_n(&g_g4usb_panel_hall_val[0], __ATOMIC_ACQUIRE);
     int32_t upright = __atomic_load_n(&g_g4usb_panel_hall_val[2], __ATOMIC_ACQUIRE);
     int32_t folded  = __atomic_load_n(&g_g4usb_panel_hall_val[3], __ATOMIC_ACQUIRE);
-    return (posture == 2 || (upright == 0 && folded == 0)) ? 1 : 0;
+    return (posture == 2 || (upright == 0 && folded != 0)) ? 1 : 0;
 }
 
-/* 根据四代/五代硬件 GetPhyKeyStatus 实测霍尔电平初始化基线（未读到的派生槽位按 ZV-E10 真值表补齐） */
+/* 校验 libObj/libOb5 InfraInput::GetPhyKeyStatus 输出：
+ * 反汇编 libOb5+0x00207724 证实仅当键存在于物理表且 IPC 命中时才将 phy_data[0] 写成 code、phy_data[2] 写成电平；
+ * 未命中时保持缓冲区原值并返回 rc=0，绝不能将 rc==0 回退当作有效 0 电平（否则 7103=0/7104=0 会误推导为侧翻 180° 颠倒）。 */
+static inline int g4usb_parse_phy_key_query(
+    uint32_t expected_code, int rc, const uint32_t phy_data[4], int32_t *out_level)
+{
+    if (expected_code == 0u || phy_data == NULL || rc < 0 || (uint32_t)rc >= 0x7ffffff0u) {
+        return 0;
+    }
+    if (phy_data[0] != expected_code || phy_data[2] >= 0x100u) {
+        return 0;
+    }
+    if (out_level != NULL) {
+        *out_level = (int32_t)phy_data[2];
+    }
+    return 1;
+}
+
+/* 根据四代/五代硬件 GetPhyKeyStatus 实测霍尔电平初始化基线（按 ZV-E10 四霍尔 3-bit 真值表补齐） */
 static inline int g4usb_panel_hall_init_from_hw_levels(
     const int32_t hw_vals[G4USB_PANEL_HALL_SLOTS],
     const uint8_t hw_valid[G4USB_PANEL_HALL_SLOTS],
     int fallback_dir0, int fallback_dir1)
 {
     int valid_cnt = 0;
-    int32_t vals[G4USB_PANEL_HALL_SLOTS] = { 1, 0, 1, 1, 0, 0, 0, 0 };
+    /* 冷启动贴合机背朝外基线: 0x70ff=1, 0x7104=0, 0x7103=1, 0x7102=0 -> appFw State 1 (r4=0, tp_dir=(1,1) 正向) */
+    int32_t vals[G4USB_PANEL_HALL_SLOTS] = { 1, 0, 1, 0, 0, 0, 0, 0 };
     if (hw_vals && hw_valid) {
         for (unsigned i = 0u; i < G4USB_PANEL_HALL_SLOTS; i++) {
             if (i == 6u) {
@@ -532,38 +557,35 @@ static inline int g4usb_panel_hall_init_from_hw_levels(
         }
     }
     if (valid_cnt == 0) {
-        int is_selfie = (fallback_dir0 == 0 && fallback_dir1 == 0) ? 1 : 0;
-        if (is_selfie) {
-            vals[0] = 2; vals[1] = 0; vals[2] = 0; vals[3] = 0;
+        /* 若此前已收到过实机实时霍尔边沿事件 (live==1)，保留既有实时姿态，避免 WBI 唤醒无读数时被冷启动基线覆盖 */
+        if (g4usb_panel_hall_any_live()) {
+            __atomic_store_n(&g_g4usb_panel_hall_armed, 1, __ATOMIC_RELEASE);
+            return 0;
+        }
+        int is_side_open = (fallback_dir0 == 0 && fallback_dir1 == 0) ? 1 : 0;
+        if (is_side_open) {
+            /* 侧翻屏展开朝向摄影师开机: 7104=0, 7103=0, 7102=0, 70ff=0, 7105=1 -> appFw State 7 (r4=2, tp_dir=(0,0)) */
+            vals[0] = 0; vals[1] = 0; vals[2] = 0; vals[3] = 0;
             vals[4] = 0; vals[5] = 0; vals[6] = 0; vals[7] = 1;
         }
     } else {
-        /* 仅对硬件未读出的派生槽位按 ZV-E10 真值表补全，完整保留已读硬件真值 */
-        if (!hw_valid[0]) {
-            if ((hw_valid[1] && vals[1] != 0) ||
-                (hw_valid[2] && hw_valid[3] && vals[2] == 0 && vals[3] != 0)) {
-                vals[0] = 4; /* 扣合面朝内 */
-            } else if (hw_valid[2] && vals[2] == 0) {
-                vals[0] = 2; /* 侧翻自拍 180° */
-            } else if (hw_valid[3] && vals[3] == 0) {
-                vals[0] = 3; /* 侧翻展开正向 */
-            } else {
-                vals[0] = 1; /* 贴合机背正向 */
-            }
+        if (hw_valid[0] && vals[0] >= 0 && vals[0] <= 7) {
+            if (!hw_valid[1]) vals[1] = (vals[0] >> 2) & 1;
+            if (!hw_valid[2]) vals[2] = vals[0] & 1;
+            if (!hw_valid[3]) vals[3] = (vals[0] >> 1) & 1;
         }
-        if (vals[0] == 4) {
-            if (!hw_valid[2]) vals[2] = 0;
-            if (!hw_valid[3]) vals[3] = 1;
-        } else if (vals[0] == 2) {
-            if (!hw_valid[2]) vals[2] = 0;
-            if (!hw_valid[3]) vals[3] = 0;
-            if (!hw_valid[7]) vals[7] = 1;
-        } else if (vals[0] == 3) {
-            if (!hw_valid[2]) vals[2] = 1;
-            if (!hw_valid[3]) vals[3] = 0;
-        } else {
-            if (!hw_valid[2]) vals[2] = 1;
-            if (!hw_valid[3]) vals[3] = 1;
+        if (hw_valid[7] && vals[7] != 0 && !hw_valid[1]) {
+            vals[1] = 0; /* 铰链打开时不可能处于扣合朝内态 */
+        }
+        if (!hw_valid[0] || (hw_valid[1] && hw_valid[2] && hw_valid[3])) {
+            vals[0] = ((vals[1] != 0) ? 4 : 0) |
+                      ((vals[3] != 0) ? 2 : 0) |
+                      ((vals[2] != 0) ? 1 : 0);
+        } else if (hw_valid[7] && vals[7] != 0) {
+            vals[0] &= ~4;
+        }
+        if (!hw_valid[7]) {
+            vals[7] = (vals[1] == 0 && vals[2] == 0) ? 1 : 0;
         }
     }
     for (unsigned i = 0u; i < G4USB_PANEL_HALL_SLOTS; i++) {
@@ -576,13 +598,13 @@ static inline int g4usb_panel_hall_init_from_hw_levels(
         }
     }
     __atomic_store_n(&g_g4usb_panel_hall_armed, 1, __ATOMIC_RELEASE);
-    g4usb_log("G4PANEL_HALL_INIT: hw_valid=%d tp_dir=(%d,%d) -> 0x70ff=%d 0x7104=%d 0x7103(up)=%d 0x7102(body)=%d 0x7105=%d",
+    g4usb_log("G4PANEL_HALL_INIT: hw_valid=%d tp_dir=(%d,%d) -> 0x70ff=%d 0x7104=%d 0x7103(v)=%d 0x7102(h)=%d 0x7105=%d",
               valid_cnt, fallback_dir0, fallback_dir1,
               (int)vals[0], (int)vals[1], (int)vals[2], (int)vals[3], (int)vals[7]);
     return valid_cnt;
 }
 
-/* 依据四代 pInfraTp 交接前捕获的真实触摸方向 (dir=(1,1)=正常朝后, dir=(0,0)=自拍180°) 初始化霍尔基线 */
+/* 依据四代 pInfraTp 交接前捕获的真实触摸方向 (dir=(1,1)=贴机背正向, dir=(0,0)=侧翻展开) 初始化霍尔基线 */
 static inline void g4usb_panel_hall_init_from_g4_tp_dir(int dir0, int dir1)
 {
     int32_t dummy_v[G4USB_PANEL_HALL_SLOTS] = { 0 };
@@ -590,22 +612,46 @@ static inline void g4usb_panel_hall_init_from_g4_tp_dir(int dir0, int dir1)
     (void)g4usb_panel_hall_init_from_hw_levels(dummy_v, dummy_ok, dir0, dir1);
 }
 
-/* 真机收到真实霍尔边沿事件后立即接管为实时硬件电平，后续完全尊重实机翻转 */
+/* 真机收到真实霍尔边沿事件后立即接管为实时硬件电平，0x70ff 3-bit 复合快照同步刷新 7104/7103/7102 */
 static inline int g4usb_panel_hall_note_edge(uint32_t code, int32_t status)
 {
     int slot = g4usb_panel_hall_slot_from_code(code);
     if (slot < 0 || status < 0 || (uint32_t)status >= 0x7ffffff0u) {
         return 0;
     }
-    __atomic_store_n(&g_g4usb_panel_hall_val[slot], status, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_g4usb_panel_hall_live[slot], 1, __ATOMIC_RELEASE);
-    if (slot == 2 || slot == 3) {
-        int32_t up = __atomic_load_n(&g_g4usb_panel_hall_val[2], __ATOMIC_ACQUIRE);
-        int32_t bd = __atomic_load_n(&g_g4usb_panel_hall_val[3], __ATOMIC_ACQUIRE);
-        int32_t derived = (up == 0 && bd != 0) ? 4 :
-                          (up == 0 && bd == 0) ? 2 :
-                          (up != 0 && bd == 0) ? 3 : 1;
+    if (slot == 0) {
+        int32_t p = status & 7;
+        __atomic_store_n(&g_g4usb_panel_hall_val[0], p, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_panel_hall_live[0], 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_panel_hall_val[1], (p >> 2) & 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_panel_hall_val[2], p & 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_panel_hall_val[3], (p >> 1) & 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_panel_hall_live[1], 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_panel_hall_live[2], 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_panel_hall_live[3], 1, __ATOMIC_RELEASE);
+    } else if (slot >= 1 && slot <= 3) {
+        int32_t b = (status != 0) ? 1 : 0;
+        __atomic_store_n(&g_g4usb_panel_hall_val[slot], b, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_panel_hall_live[slot], 1, __ATOMIC_RELEASE);
+        int32_t c4 = __atomic_load_n(&g_g4usb_panel_hall_val[1], __ATOMIC_ACQUIRE);
+        int32_t v3 = __atomic_load_n(&g_g4usb_panel_hall_val[2], __ATOMIC_ACQUIRE);
+        int32_t h2 = __atomic_load_n(&g_g4usb_panel_hall_val[3], __ATOMIC_ACQUIRE);
+        int32_t derived = ((c4 != 0) ? 4 : 0) | ((h2 != 0) ? 2 : 0) | ((v3 != 0) ? 1 : 0);
         __atomic_store_n(&g_g4usb_panel_hall_val[0], derived, __ATOMIC_RELEASE);
+    } else {
+        int32_t b = (status != 0) ? 1 : 0;
+        __atomic_store_n(&g_g4usb_panel_hall_val[slot], b, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_g4usb_panel_hall_live[slot], 1, __ATOMIC_RELEASE);
+        if (slot == 7 && b != 0) {
+            /* STR 休眠期间拉开侧翻屏唤醒时，0x7105=1 到达即证明已脱离扣合朝内态，立即清除残留 closed=1 */
+            __atomic_store_n(&g_g4usb_panel_hall_val[1], 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_g4usb_panel_hall_live[1], 1, __ATOMIC_RELEASE);
+            int32_t old_p = __atomic_load_n(&g_g4usb_panel_hall_val[0], __ATOMIC_ACQUIRE);
+            if (old_p >= 0 && (old_p & 4) != 0) {
+                __atomic_store_n(&g_g4usb_panel_hall_val[0], old_p & ~4, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_g4usb_panel_hall_live[0], 1, __ATOMIC_RELEASE);
+            }
+        }
     }
     __atomic_store_n(&g_g4usb_panel_hall_armed, 1, __ATOMIC_RELEASE);
     return 1;
@@ -1113,6 +1159,10 @@ static uint8_t           g_g4ble_cccd_cc09[2] = { 0u, 0u };
 static uint8_t           g_g4ble_cccd_ee03[2] = { 0u, 0u };
 static uint16_t          g_g4ble_ee01_native_attr = 0u;
 static uint16_t          g_g4ble_ee03_attr        = 0u;
+static uint16_t          g_g4ble_cc00_conn_id     = 0u;
+static uint16_t          g_g4ble_ee00_conn_id     = 0u;
+static uint8_t           g_g4ble_pair_handle[8]   = { 0u };
+static uint8_t           g_g4ble_pair_handle_valid = 0u;
 static g4usb_bt_start_proc_im_fn_t g4usb_orig_bt_start_proc_im = NULL;
 static g4usb_bt_stop_proc_fn_t     g4usb_orig_bt_stop_proc     = NULL;
 static g4usb_bsa_mgt_close_fn_t    g4usb_orig_bsa_mgt_close    = NULL;
@@ -1196,6 +1246,10 @@ static inline void g4usb_reset_ptp_spoof_for_test(void)
     g_g4ble_cccd_ee03[0] = 0u; g_g4ble_cccd_ee03[1] = 0u;
     g_g4ble_ee01_native_attr = 0u;
     g_g4ble_ee03_attr = 0u;
+    g_g4ble_cc00_conn_id = 0u;
+    g_g4ble_ee00_conn_id = 0u;
+    memset(g_g4ble_pair_handle, 0, sizeof(g_g4ble_pair_handle));
+    g_g4ble_pair_handle_valid = 0u;
     pthread_mutex_unlock(&g_g4ble_g5_mu);
     g4usb_orig_bt_start_proc_im = NULL;
     g4usb_orig_bt_stop_proc = NULL;
@@ -1540,6 +1594,17 @@ static inline uint16_t g4usb_ble_g5_match_svc_uuid(const uint8_t *uu, uint16_t l
     return 0u;
 }
 
+static inline void g4usb_ble_g5_set_pair_handle_judge_info(const uint8_t *h8)
+{
+    if (!h8) {
+        return;
+    }
+    pthread_mutex_lock(&g_g4ble_g5_mu);
+    memcpy(g_g4ble_pair_handle, h8, 8u);
+    g_g4ble_pair_handle_valid = 1u;
+    pthread_mutex_unlock(&g_g4ble_g5_mu);
+}
+
 static inline uint16_t g4usb_ble_g5_build_read_payload(uint16_t uuid_tag, uint8_t *out, uint16_t max_len)
 {
     static const uint8_t k_cc0a[] = { '2', '.', '0', '0' };
@@ -1556,6 +1621,21 @@ static inline uint16_t g4usb_ble_g5_build_read_payload(uint16_t uuid_tag, uint8_
 
     if (!out || max_len == 0u) {
         return 0u;
+    }
+    if (uuid_tag == 0xee04u) {
+        uint8_t h_copy[8];
+        uint8_t h_valid = 0u;
+        pthread_mutex_lock(&g_g4ble_g5_mu);
+        h_valid = g_g4ble_pair_handle_valid;
+        if (h_valid != 0u) {
+            memcpy(h_copy, g_g4ble_pair_handle, sizeof(h_copy));
+        }
+        pthread_mutex_unlock(&g_g4ble_g5_mu);
+        if (h_valid != 0u) {
+            uint16_t hn = (max_len < 8u) ? max_len : 8u;
+            memcpy(out, h_copy, hn);
+            return hn;
+        }
     }
     const uint8_t *src = NULL;
     uint16_t n = 0u;
@@ -1733,13 +1813,38 @@ static int g4usb_hook_ble_se_start_service(void *p_req)
             g4usb_ble_g5_add_one(service_id, 0u, 0xcca7u, 0xcca7u, 0x01u, 0x02u);
             g4usb_ble_g5_add_one(service_id, 0u, 0xccabu, 0xccabu, 0x01u, 0x02u);
         } else if (kind == 0xee00u) {
-            logf_("G4BLE_G5_INJECT: svc=%u kind=0xEE00 (EE03+CCCD/EE04)", (unsigned)service_id);
+            logf_("G4BLE_G5_INJECT: svc=%u kind=0xEE00 (EE03+CCCD/EE04[enc=0x22])", (unsigned)service_id);
             g4usb_ble_g5_add_one(service_id, 0u, 0xee03u, 0xee03u, 0x01u, 0x12u);
             g4usb_ble_g5_add_one(service_id, 1u, 0x2902u, 0xee39u, 0x11u, 0x00u);
-            g4usb_ble_g5_add_one(service_id, 0u, 0xee04u, 0xee04u, 0x11u, 0x0au);
+            /* 0xEE04 必须以加密权限 (0x22 = BTA_GATT_PERM_READ_ENCRYPTED | BTA_GATT_PERM_WRITE_ENCRYPTED) 注册：
+             * iOS CoreBluetooth 订阅 0xEE03 后立即读取 0xEE04，依赖 bsa_server 返回 INSUFFICIENT_AUTHENTICATION
+             * 触发 BLE SMP 配对握手，从而弹出相机 [确定] 配对确认框与手机系统蓝牙配对弹窗。 */
+            g4usb_ble_g5_add_one(service_id, 0u, 0xee04u, 0xee04u, 0x22u, 0x0au);
         }
     }
     return g4usb_orig_ble_se_start_svc ? g4usb_orig_ble_se_start_svc(p_req) : 0;
+}
+
+/* 四代 bsa_server (0x000a53c0) + libInfraBluetoothCore (0x0001c016) + libInfraBluetoothLowEnergy (0x00028ac6) 实证:
+ *   UIPC 0x46d0 -> event 17 (0x11) = BSA_BLE_SE_WRITE_EVT (sizeof = 0x270; core_cb_ble 拷贝 0x2b0B)
+ *   UIPC 0x46cf -> event 18 (0x12) = BSA_BLE_SE_READ_EVT  (sizeof = 0x18) */
+#define G4USB_BLE_SE_WRITE_EVT      17
+#define G4USB_BLE_SE_READ_EVT       18
+#define G4USB_BLE_SE_WRITE_MSG_SZ   0x270u
+#define G4USB_BLE_SE_FWD_BUF_BYTES  0x2b0u
+#define G4USB_BLE_SE_OP_OTHER       0
+#define G4USB_BLE_SE_OP_WRITE       1
+#define G4USB_BLE_SE_OP_READ        2
+
+static inline int g4usb_ble_se_classify_evt(int event)
+{
+    if (event == G4USB_BLE_SE_WRITE_EVT) {
+        return G4USB_BLE_SE_OP_WRITE;
+    }
+    if (event == G4USB_BLE_SE_READ_EVT) {
+        return G4USB_BLE_SE_OP_READ;
+    }
+    return G4USB_BLE_SE_OP_OTHER;
 }
 
 static void g4usb_hook_ble_se_cback(int event, void *p_data)
@@ -1758,6 +1863,14 @@ static void g4usb_hook_ble_se_cback(int event, void *p_data)
                     if (g_g4ble_g5_svcs[i].kind == 0xee00u) {
                         g_g4ble_ee01_native_attr = 0u;
                         g_g4ble_ee03_attr = 0u;
+                        g_g4ble_ee00_conn_id = 0u;
+                        g_g4ble_cccd_ee03[0] = 0u;
+                        g_g4ble_cccd_ee03[1] = 0u;
+                        g_g4ble_pair_handle_valid = 0u;
+                    } else if (g_g4ble_g5_svcs[i].kind == 0xcc00u) {
+                        g_g4ble_cc00_conn_id = 0u;
+                        g_g4ble_cccd_cc09[0] = 0u;
+                        g_g4ble_cccd_cc09[1] = 0u;
                     }
                     memset(&g_g4ble_g5_svcs[i], 0, sizeof(g_g4ble_g5_svcs[i]));
                 }
@@ -1766,6 +1879,38 @@ static void g4usb_hook_ble_se_cback(int event, void *p_data)
                 if (g_g4ble_g5_handles[i].valid && g_g4ble_g5_handles[i].server_if == sif) {
                     memset(&g_g4ble_g5_handles[i], 0, sizeof(g_g4ble_g5_handles[i]));
                 }
+            }
+            pthread_mutex_unlock(&g_g4ble_g5_mu);
+        } else if (event == 20) { /* BSA_BLE_SE_OPEN_EVT: +0=server_if, +8=conn_id(u16), +10=status(u16) */
+            uint8_t sif = p[0];
+            uint16_t conn_id = 0u, st = 0u;
+            memcpy(&conn_id, p + 8u, sizeof(conn_id));
+            memcpy(&st, p + 10u, sizeof(st));
+            if (st == 0u && conn_id != 0u) {
+                pthread_mutex_lock(&g_g4ble_g5_mu);
+                if (g_g4ble_g5_svcs[1].kind == 0xee00u && g_g4ble_g5_svcs[1].server_if == sif) {
+                    g_g4ble_ee00_conn_id = conn_id;
+                } else if (g_g4ble_g5_svcs[0].kind == 0xcc00u && g_g4ble_g5_svcs[0].server_if == sif) {
+                    g_g4ble_cc00_conn_id = conn_id;
+                }
+                pthread_mutex_unlock(&g_g4ble_g5_mu);
+            }
+        } else if (event == 21) { /* BSA_BLE_SE_CLOSE_EVT: +0=server_if, +8=conn_id(u16), +10=reason(u16) */
+            uint8_t sif = p[0];
+            uint16_t conn_id = 0u;
+            memcpy(&conn_id, p + 8u, sizeof(conn_id));
+            pthread_mutex_lock(&g_g4ble_g5_mu);
+            if ((g_g4ble_g5_svcs[1].kind == 0xee00u && g_g4ble_g5_svcs[1].server_if == sif) ||
+                (conn_id != 0u && conn_id == g_g4ble_ee00_conn_id)) {
+                g_g4ble_ee00_conn_id = 0u;
+                g_g4ble_cccd_ee03[0] = 0u;
+                g_g4ble_cccd_ee03[1] = 0u;
+            }
+            if ((g_g4ble_g5_svcs[0].kind == 0xcc00u && g_g4ble_g5_svcs[0].server_if == sif) ||
+                (conn_id != 0u && conn_id == g_g4ble_cc00_conn_id)) {
+                g_g4ble_cc00_conn_id = 0u;
+                g_g4ble_cccd_cc09[0] = 0u;
+                g_g4ble_cccd_cc09[1] = 0u;
             }
             pthread_mutex_unlock(&g_g4ble_g5_mu);
         } else if (event == 14) { /* CREATE */
@@ -1839,7 +1984,7 @@ static void g4usb_hook_ble_se_cback(int event, void *p_data)
                       (unsigned)sid, (unsigned)tag, (unsigned)is_descr, (unsigned)attr_id, (unsigned)status);
                 return;
             }
-        } else if (event == 17) { /* READ */
+        } else if (g4usb_ble_se_classify_evt(event) == G4USB_BLE_SE_OP_READ) { /* BSA_BLE_SE_READ_EVT (18) */
             uint32_t trans_id = 0u;
             uint16_t conn_id = 0u, attr_id = 0u, offset = 0u;
             memcpy(&trans_id, p + 8u, sizeof(trans_id));
@@ -1853,6 +1998,9 @@ static void g4usb_hook_ble_se_cback(int event, void *p_data)
                     tag = g_g4ble_g5_handles[i].uuid_tag;
                     break;
                 }
+            }
+            if ((tag == 0xee03u || tag == 0xee39u || tag == 0xee04u) && conn_id != 0u) {
+                g_g4ble_ee00_conn_id = conn_id;
             }
             pthread_mutex_unlock(&g_g4ble_g5_mu);
             if (tag != 0u) {
@@ -1875,12 +2023,13 @@ static void g4usb_hook_ble_se_cback(int event, void *p_data)
                       (unsigned)offset, (unsigned)vlen);
                 return;
             }
-        } else if (event == 18) { /* WRITE */
+        } else if (g4usb_ble_se_classify_evt(event) == G4USB_BLE_SE_OP_WRITE) { /* BSA_BLE_SE_WRITE_EVT (17) */
             uint32_t trans_id = 0u;
             uint16_t conn_id = 0u, attr_id = 0u, offset = 0u, wlen = 0u;
-            /* tBSA_BLE_SE_WRITE_MSG: +0x10=offset, +0x12=len, +0x14=value[0x258], +0x26c=is_prep, +0x26d=need_rsp */
-            uint8_t is_prep  = p[0x26cu];
-            uint8_t need_rsp = p[0x26du];
+            /* libInfraBluetoothLowEnergy+0x2545c 反汇编实证 tBSA_BLE_SE_WRITE_MSG:
+             * +0x10=offset, +0x12=len, +0x14=value[0x258], +0x26c=need_rsp, +0x26d=is_prep */
+            uint8_t need_rsp = p[0x26cu];
+            uint8_t is_prep  = p[0x26du];
             memcpy(&trans_id, p + 8u, sizeof(trans_id));
             memcpy(&conn_id, p + 12u, sizeof(conn_id));
             memcpy(&attr_id, p + 14u, sizeof(attr_id));
@@ -1899,9 +2048,13 @@ static void g4usb_hook_ble_se_cback(int event, void *p_data)
             if (tag == 0xcc99u && safe_len >= 2u) {
                 g_g4ble_cccd_cc09[0] = p[20u];
                 g_g4ble_cccd_cc09[1] = p[21u];
+                if (conn_id != 0u) g_g4ble_cc00_conn_id = conn_id;
             } else if (tag == 0xee39u && safe_len >= 2u) {
                 g_g4ble_cccd_ee03[0] = p[20u];
                 g_g4ble_cccd_ee03[1] = p[21u];
+                if (conn_id != 0u) g_g4ble_ee00_conn_id = conn_id;
+            } else if (tag == 0xee04u && conn_id != 0u) {
+                g_g4ble_ee00_conn_id = conn_id;
             }
             ee01_attr = g_g4ble_ee01_native_attr;
             pthread_mutex_unlock(&g_g4ble_g5_mu);
@@ -1918,10 +2071,11 @@ static void g4usb_hook_ble_se_cback(int event, void *p_data)
                 if (tag == 0xee04u && ee01_attr != 0u) {
                     g4usb_ble_se_cback_fn_t orig_cb_ee = __atomic_load_n(&g4usb_orig_ble_se_cback, __ATOMIC_ACQUIRE);
                     if (orig_cb_ee != NULL) {
-                        uint8_t fwd[0x270];
-                        memcpy(fwd, p, sizeof(fwd));
+                        uint8_t fwd[G4USB_BLE_SE_FWD_BUF_BYTES];
+                        memset(fwd, 0, sizeof(fwd));
+                        memcpy(fwd, p, G4USB_BLE_SE_WRITE_MSG_SZ);
                         memcpy(fwd + 14u, &ee01_attr, sizeof(ee01_attr));
-                        fwd[0x26du] = 0u; /* 已按真实 0xEE04 句柄回执 ATT Write Rsp，禁止原厂重复回执 */
+                        fwd[0x26cu] = 0u; /* 已按真实 0xEE04 句柄回执 ATT Write Rsp (+0x26c=need_rsp)，禁止原厂重复回执 */
                         orig_cb_ee(event, fwd);
                     }
                 }
@@ -1994,6 +2148,45 @@ static int g4usb_hook_ble_se_send_ind(void *p_req)
         }
     }
     return g4usb_orig_ble_se_send_ind ? g4usb_orig_ble_se_send_ind(p_req) : 0;
+}
+
+/* 桥接五代 appFw 专属 DIPS 通知 (ct_id=0x00030000: info=1 PAIRING_STATE, info=2 PAIRING_RESULT) -> 0xEE03 SendInd:
+ * 按 Sony DI BLE pvtEncodePacketData (0x030fa8) 协议帧格式封装 4 字节: [0x03, 0x01, info_type, (uint8_t)val] */
+static inline int g4usb_ble_g5_notify_dips(uint32_t info_type, uint32_t val)
+{
+    if (info_type != 1u && info_type != 2u) {
+        return 0;
+    }
+    uint16_t conn_id = 0u, ee03_attr = 0u;
+    uint8_t cccd0 = 0u;
+    pthread_mutex_lock(&g_g4ble_g5_mu);
+    conn_id   = g_g4ble_ee00_conn_id;
+    ee03_attr = g_g4ble_ee03_attr;
+    cccd0     = g_g4ble_cccd_ee03[0];
+    pthread_mutex_unlock(&g_g4ble_g5_mu);
+
+    int sent = 0, ret = 0;
+    if (g4usb_get_ble_spoof_u0() != 0 && g4usb_orig_ble_se_send_ind != NULL &&
+        conn_id != 0u && ee03_attr != 0u && (cccd0 & 0x03u) != 0u) {
+        uint8_t ind_req[0x260];
+        if (g4usb_orig_ble_se_send_ind_init) {
+            (void)g4usb_orig_ble_se_send_ind_init(ind_req);
+        } else {
+            memset(ind_req, 0, sizeof(ind_req));
+        }
+        uint16_t dlen = 4u;
+        uint8_t pkt[4] = { 0x03u, 0x01u, (uint8_t)info_type, (uint8_t)val };
+        memcpy(ind_req + 0x00u, &conn_id, sizeof(conn_id));
+        memcpy(ind_req + 0x02u, &ee03_attr, sizeof(ee03_attr));
+        memcpy(ind_req + 0x04u, &dlen, sizeof(dlen));
+        memcpy(ind_req + 0x06u, pkt, sizeof(pkt));
+        ind_req[0x25eu] = (cccd0 & 0x02u) ? 1u : 0u;
+        ret = g4usb_orig_ble_se_send_ind(ind_req);
+        sent = 1;
+    }
+    logf_("G4BLE_G5_DIPS_NOTIFY: info=%u val=%u conn=%u attr=%u cccd=0x%02x sent=%d ret=%d",
+          info_type, val, (unsigned)conn_id, (unsigned)ee03_attr, (unsigned)cccd0, sent, ret);
+    return 0;
 }
 
 static int g4usb_hook_ble_se_send_rsp(void *p_req)

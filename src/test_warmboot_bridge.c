@@ -284,10 +284,10 @@ static void test_bug3_audio_020e_stub_and_0103_circuit_breaker(void)
     TEST_ASSERT(s_mock_isp_orig_calls == 0u);
     TEST_ASSERT(resp[2] == 0u);
 
-    /* 3.2 cmd=0x0103 (adf_set_audio_outpin_mute) 连续 4 次 AF 合焦提示音请求：
-     *     第 1 次探测命中 r2=-31 后立即触发熔断；第 2..4 次直接短路为 0ms 桩，不再每次卡死 3000ms */
+    /* 3.2 cmd=0x0103 (adf_set_audio_outpin_mute) 四代 ZV-E10 DSP 不支持，开机及 WBI 唤醒后均常开熔断直返 0ms 桩，
+     *     消除冷启动与每次暖唤醒第一声合焦提示音固定阻塞 3000ms 的延迟 */
     uint16_t req_0103[8] = { G4ISP_SUBSYS_ADF, G4ISP_CMD_ADF_OUTPIN_MUTE, 0u, 0u, 0u, 3u, 0u, 0u };
-    TEST_ASSERT(g4isp_is_adf_0103_circuit_open() == 0);
+    TEST_ASSERT(g4isp_is_adf_0103_circuit_open() == 1);
     for (int i = 0; i < 4; ++i) {
         memset(resp, 0xff, sizeof(resp));
         rc = g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, req_0103, sizeof(req_0103), resp, sizeof(resp));
@@ -295,19 +295,19 @@ static void test_bug3_audio_020e_stub_and_0103_circuit_breaker(void)
         TEST_ASSERT(resp[2] == 0u);
         TEST_ASSERT(g4isp_is_adf_0103_circuit_open() == 1);
     }
-    TEST_ASSERT(s_mock_isp_orig_calls == 1u); /* 4 次请求仅第 1 次下发底层，阻断后续 3x3000ms 超时 */
+    TEST_ASSERT(s_mock_isp_orig_calls == 0u);
 
-    /* 3.3 WBI 唤醒复位后重新允许 1 次干净探测；若唤醒后 DSP 正常响应则保持闭合不误熔断 */
+    /* 3.3 WBI 唤醒复位后仍保持 0x0103 常开熔断直返，不回退触发 3000ms 首声合焦超时 */
     g4isp_reset_adf_wake_state();
-    TEST_ASSERT(g4isp_is_adf_0103_circuit_open() == 0);
+    TEST_ASSERT(g4isp_is_adf_0103_circuit_open() == 1);
     s_mock_0103_fail_mode = 0;
     rc = g4isp_hook_send_and_wait_cmp(G4ISP_QUEUE_ADF_DN, req_0103, sizeof(req_0103), resp, sizeof(resp));
     TEST_ASSERT(rc == 0 && resp[2] == 0u);
-    TEST_ASSERT(s_mock_isp_orig_calls == 2u);
-    TEST_ASSERT(g4isp_is_adf_0103_circuit_open() == 0);
+    TEST_ASSERT(s_mock_isp_orig_calls == 0u);
+    TEST_ASSERT(g4isp_is_adf_0103_circuit_open() == 1);
 
     g_orig_g4isp_send_and_wait_cmp = saved_orig;
-    printf("[PASS 3] 音频 0x020e 即时桩与 0x0103 超时动态熔断/WBI 唤醒复位测试通过\n");
+    printf("[PASS 3] 音频 0x020e/0x0103 零延迟即时桩与 WBI 唤醒无阻塞测试通过\n");
 }
 
 /* =========================================================================

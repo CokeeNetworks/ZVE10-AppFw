@@ -1366,10 +1366,7 @@ static void *g5_af_beep_worker_thread(void *unused)
                 uint32_t vol_in[2] = { 4u, target_vol };
                 ((g5_audio_ipc_fn_t)(base + 0x02b28735u))(vol_in, &vol_rc);
             }
-            if ((act >= 2 || wake_vol_reinit) && !g4isp_is_adf_0103_circuit_open()) {
-                uint32_t route_in[4] = { 0u, 3u, 0u, 0u };
-                ((g5_audio_ipc_fn_t)(base + 0x02b27f99u))(route_in, &route_rc);
-            }
+            /* 四代 ZV-E10 DSP 不支持五代 ADF cmd=0x0103 (0x02b27f99)，下发必触发 3000ms 超时导致开机首声合焦音延迟 3 秒 */
             {
                 uint32_t play_in[4] = { 4u, 1u, 0u, 0u };
                 ((g5_audio_ipc_fn_t)(base + 0x02b2ca59u))(play_in, &out_rc);
@@ -1869,13 +1866,34 @@ static int g5_cokee_get_tp_cal_armed(void)
 
 static void g5_request_screen_switch(int target_code, const char *reason);
 
+static void g5_cokee_on_tp_cal_finished(int completed)
+{
+    if (completed) {
+        /* 四角校准采满落盘后自动联动开启并持久化「全屏触控」(TpMode=0)，消除日常边缘/回放返回按钮硬件死区 */
+        g5_cokee_set_touch_fs(1);
+        g4menu_cokee_notify_dirty(0x0073u);
+    } else {
+        int fs = g4astra_cfg_get_touch_fullscreen();
+        g4ui60_set_touch_fullscreen(fs);
+#ifdef ZVE10_REAL_DEVICE
+        g5_real_sync_tp_mode_for_fullscreen(fs, "tp_cal_restore");
+#endif
+    }
+}
+
 static void g5_cokee_set_tp_cal_action(int start)
 {
     if (start) {
         g4input_tp_cal_arm(g5_msec_now());
+        g4ui60_set_touch_fullscreen(1);
+#ifdef ZVE10_REAL_DEVICE
+        /* 立即切入 SetResourceTpMode(0) 解除 LIRO 触摸 IC 硬件四角死区滤波 (X<37/X>601/Y<46/Y>443) */
+        g5_real_sync_tp_mode_for_fullscreen(1, "tp_cal_start");
+#endif
         g5_request_screen_switch(2, "tp_cal_start");
     } else {
         g4input_tp_cal_cancel();
+        g5_cokee_on_tp_cal_finished(0);
     }
 }
 
@@ -4751,7 +4769,8 @@ static g5_touch_area_fn_t g5_orig_touch_area;
 static int32_t *g5_get_touch_area(int32_t *rect)
 {
     int32_t *out = g5_orig_touch_area(rect);
-    if (!rect || out != rect || !g_appfw_base || !g4astra_cfg_get_touch_fullscreen()) return out;
+    if (!rect || out != rect || !g_appfw_base ||
+        (!g4astra_cfg_get_touch_fullscreen() && !g4input_tp_cal_is_armed())) return out;
     uint32_t area = *(const volatile uint32_t *)(g_appfw_base + 0x03d53c28u);
     int32_t prev[4];
     memcpy(prev, rect, sizeof(prev));
@@ -4770,7 +4789,8 @@ static void g5_hook_af_enable_area(uint32_t mode, int32_t *x0, int32_t *x1, int3
     if (g5_orig_af_enable_area) {
         g5_orig_af_enable_area(mode, x0, x1, y0, y1);
     }
-    if (!x0 || !x1 || !y0 || !y1 || !g4astra_cfg_get_touch_fullscreen()) {
+    if (!x0 || !x1 || !y0 || !y1 ||
+        (!g4astra_cfg_get_touch_fullscreen() && !g4input_tp_cal_is_armed())) {
         return;
     }
     int32_t ox0 = *x0, ox1 = *x1, oy0 = *y0, oy1 = *y1;
@@ -5149,6 +5169,7 @@ static void g5_real_wake_touch_panel_post_wbi(const char *tag);
 #if !defined(ZVE10_USB_SANDBOX)
 static void g5_real_try_sync_sd_once(const char *stage);
 static void g5_real_request_sd_sync_async(const char *stage);
+static void g5_real_reset_sd_wake_flags(void);
 #endif
 #endif
 static void g5_read_upm_bootmode(char *out, size_t out_sz);
@@ -5168,6 +5189,10 @@ static void g5_on_wbi_wake_apply(const char *stage, uint32_t epoch, int first_fo
         __atomic_store_n(&g_g5_af_beep_wake_reinit, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_wbi_shutter_resync_pending, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g4astra_sd_synced, 0, __ATOMIC_RELEASE);
+#if defined(ZVE10_REAL_DEVICE) && !defined(ZVE10_USB_SANDBOX)
+        g5_real_reset_sd_wake_flags();
+        __atomic_store_n(&g_g5tp_hb_retried, 0, __ATOMIC_RELEASE);
+#endif
         g4isp_reset_adf_wake_state();
         g4media_note_wbi_wake(g5_msec_now());
         g4media_request_slot1_recheck();
@@ -5220,7 +5245,7 @@ static void g5_finish_seq_power_on_wake(const char *stage)
         g5_real_wake_touch_panel_post_wbi("WBI_POWER_ON_EXIT");
 #ifndef ZVE10_USB_SANDBOX
         if (!g4astra_is_safe_mode()) {
-            g5_real_resync_panel_hall_from_ob5("WBI_WAKE", 1);
+            g5_real_resync_panel_hall_from_ob5("WBI_WAKE", 1, 0);
         }
         g5_real_request_sd_sync_async("WBI_POWER_ON_EXIT");
 #endif
@@ -5854,6 +5879,13 @@ static int g5_hook_pcm_open_screen(void *pcm_obj, const uint32_t *cur_scr, const
     uint32_t o = opt_scr ? *opt_scr : ASTRA_SCR_INVALID;
     if (!next_scr || n >= ASTRA_SCR_INVALID) {
         logf_("PCM_OPEN_GUARD_DROP: next_scr=%p n=0x%x cur=0x%x", (const void *)next_scr, n, c);
+        return 0;
+    }
+    if (n == 0x2bcu) {
+        g4wls_set_poweroff_quiesce(1);
+        g4pwr_set_poweroff_active(1, g5_msec_now());
+    } else if (c == 0x2bcu && n == 0x2bfu) {
+        logf_("PCM_OPEN_POWEROFF_GUARD: 关机页 cur=0x2bc 期间拦截异常错误页 next=0x2bf 抢占，保障正常 STR 断电休眠");
         return 0;
     }
     uint32_t prev_n = __atomic_load_n(&g_last_next_scr, __ATOMIC_RELAXED);

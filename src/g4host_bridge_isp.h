@@ -306,11 +306,13 @@ static inline void g4isp_diag_peak_detect_shm(uint32_t phys_addr) {
 }
 #endif /* ASTRA_ENABLE_IPC_PROBE */
 
-static volatile uint32_t g_g4isp_adf_0103_circuit_open = 0u;
+/* 四代 ZV-E10 音频 DSP 不支持五代 ADF cmd=0x0103 (adf_set_audio_outpin_mute)，实机每次下发必卡满 3000ms (r2=-31)，
+ * 导致冷启动与每次 WBI 暖唤醒后的第一声合焦提示音固定延迟 3 秒；开机起默认常开熔断直返 0ms 成功回执。 */
+static volatile uint32_t g_g4isp_adf_0103_circuit_open = 1u;
 
 static inline void g4isp_reset_adf_wake_state(void)
 {
-    __atomic_store_n(&g_g4isp_adf_0103_circuit_open, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_g4isp_adf_0103_circuit_open, 1u, __ATOMIC_RELEASE);
 }
 
 static inline int g4isp_is_adf_0103_circuit_open(void)
@@ -1377,7 +1379,7 @@ static int g4isp_hook_send_and_wait_cmp(uint32_t queue_id, const void *req, uint
             (cmd == G4ISP_CMD_ADF_SET_MIC_DIR ||
              cmd == G4ISP_CMD_ADF_0456 ||
              cmd == G4ISP_CMD_ADF_SET_TTS_OUT ||
-             (cmd == G4ISP_CMD_ADF_OUTPIN_MUTE && g4isp_is_adf_0103_circuit_open()))) {
+             cmd == G4ISP_CMD_ADF_OUTPIN_MUTE)) {
             uint32_t ac = __sync_add_and_fetch(&g_g4isp_ctx.adf_stub_count, 1u);
             g4isp_fill_vdf_fake_ack(resp, resp_len);
             if (ac <= 20u || (ac % 50u) == 0u) {

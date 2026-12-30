@@ -113,11 +113,26 @@ static inline void g4backup_set_nvram_overlay_cbs(
 #define G4BACKUP_BKID_CREATIVE_LOOK_OPT_MOVIE_15 0x02cf0fd3u /* BKID_APP_creative_look_option_look_movie15 (1B) */
 #define G4BACKUP_CREATIVE_LOOK_VAL_FL2           10u         /* FL2 内层枚举值 */
 #define G4BACKUP_CREATIVE_LOOK_VAL_FL3           11u         /* FL3 内层枚举值 */
+#define G4BACKUP_BKID_FN_MOVIE_SLOT7             0x02cf0456u /* BKID_APP_fn_menu_item_ids_for_movie7 (ZV-1M2 默认麦克风指向性 0x011a) */
 #define G4BACKUP_BKID_FN_MOVIE_SLOT8             0x02cf0457u /* BKID_APP_fn_menu_item_ids_for_movie8 (ZV-1M2 默认 ND 0x016e) */
+#define G4BACKUP_MENU_RUNTIME_ID_MIC_DIRECTIVITY 0x0000011au /* Microphone Directivity runtime menu_item_id */
+#define G4BACKUP_MENU_BACKUP_ID_MIC_DIRECTIVITY  0x0000046du /* Microphone Directivity persistent backup_menu_id (map[0x11a]) */
 #define G4BACKUP_MENU_RUNTIME_ID_ND_FILTER       0x0000016eu /* ND Filter runtime menu_item_id */
 #define G4BACKUP_MENU_BACKUP_ID_ND_FILTER        0x000000feu /* ND Filter persistent backup_menu_id (map[0x16e]) */
 #define G4BACKUP_MENU_RUNTIME_ID_NOT_SET         0x000004bfu /* Not Set runtime menu_item_id */
 #define G4BACKUP_MENU_BACKUP_ID_NOT_SET          0x00000373u /* Not Set persistent backup_menu_id (map[0x4bf]) */
+
+static inline int g4backup_is_unsupported_fn_runtime_id(uint32_t rt_id)
+{
+    return (rt_id == G4BACKUP_MENU_RUNTIME_ID_ND_FILTER ||
+            rt_id == G4BACKUP_MENU_RUNTIME_ID_MIC_DIRECTIVITY) ? 1 : 0;
+}
+
+static inline int g4backup_is_unsupported_fn_backup_id(uint32_t bk_id)
+{
+    return (bk_id == G4BACKUP_MENU_BACKUP_ID_ND_FILTER ||
+            bk_id == G4BACKUP_MENU_BACKUP_ID_MIC_DIRECTIVITY) ? 1 : 0;
+}
 #define G4BACKUP_APPFW_OFF_MENU_ID_MAP           0x02f2363cu /* uint32_t[2056]: runtime_menu_id -> backup_menu_id */
 #define G4BACKUP_APPFW_MENU_ID_COUNT             2056u
 #define G4BACKUP_APPFW_MENU_ID_INVALID           0x00000807u
@@ -566,8 +581,8 @@ static inline int g4backup_get_virtual_default_locked(uint32_t id, uint8_t out_v
         if (out_sz)  *out_sz = 1u;
         return 1;
     }
-    if (id == G4BACKUP_BKID_FN_MOVIE_SLOT8) {
-        /* ZV-1M2 视频 Fn 第 8 槽出厂默认 0x016e (ND 滤镜) 在 ZV-E10 上无硬件，默认覆写为 Not Set (backup=0x0373 / runtime=0x04bf) */
+    if (id == G4BACKUP_BKID_FN_MOVIE_SLOT7 || id == G4BACKUP_BKID_FN_MOVIE_SLOT8) {
+        /* ZV-1M2 视频 Fn 第 7/8 槽出厂默认 0x011a (麦克风指向性) / 0x016e (ND 滤镜) 在 ZV-E10 上无硬件，默认覆写为 Not Set (backup=0x0373 / runtime=0x04bf) */
         if (out_val) g4backup_put_le32(out_val, G4BACKUP_MENU_BACKUP_ID_NOT_SET);
         if (out_sz)  *out_sz = 4u;
         return 1;
@@ -1517,7 +1532,7 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                                   it->id, raw_bk);
                             continue;
                         }
-                        if (g4backup_is_fn_slot_bkid(it->id) && rt_id == G4BACKUP_MENU_RUNTIME_ID_ND_FILTER) {
+                        if (g4backup_is_fn_slot_bkid(it->id) && g4backup_is_unsupported_fn_runtime_id(rt_id)) {
                             rt_id = G4BACKUP_MENU_RUNTIME_ID_NOT_SET;
                             nd_sanitized++;
                         }
@@ -1568,7 +1583,8 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                     uint8_t def_buf[4] = {0, 0, 0, 0};
                     uint16_t def_sz = 0u;
                     if (g4backup_get_virtual_default_locked(it->id, def_buf, &def_sz)) {
-                        if (it->id == G4BACKUP_BKID_FN_MOVIE_SLOT8 && it->size >= 4u) {
+                        if ((it->id == G4BACKUP_BKID_FN_MOVIE_SLOT7 ||
+                             it->id == G4BACKUP_BKID_FN_MOVIE_SLOT8) && it->size >= 4u) {
                             /* 延迟覆写路径下直接写入 runtime_menu_id (0x04bf Not Set) */
                             g4backup_put_le32(def_buf, G4BACKUP_MENU_RUNTIME_ID_NOT_SET);
                             def_sz = 4u;
@@ -1584,6 +1600,7 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                                  it->id == G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID) vname = "hide_iem_nag";
                         else if (it->id == G4BACKUP_BKID_DATE_TIME_SET_STATUS) vname = "oobe_date_time_not_set";
                         else if (it->id == G4BACKUP_BKID_NTSC_PAL_SELECTOR_DST) vname = "ntsc_pal_selector_dst";
+                        else if (it->id == G4BACKUP_BKID_FN_MOVIE_SLOT7) vname = "fn_movie7_drop_mic_dir";
                         else if (it->id == G4BACKUP_BKID_FN_MOVIE_SLOT8) vname = "fn_movie8_drop_nd";
                         else if (it->id >= G4BACKUP_BKID_MYMENU_G1_SLOT0 &&
                                  it->id <= G4BACKUP_BKID_MYMENU_G1_SLOT6) vname = "cokee_mymenu";
@@ -1639,7 +1656,7 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                 if (g4backup_is_fn_slot_bkid(ids[i]) && sizes[i] >= 4u && cpy >= 4u) {
                     uint32_t bk_v = 0u;
                     memcpy(&bk_v, bufs[i], 4u);
-                    if (bk_v == G4BACKUP_MENU_BACKUP_ID_ND_FILTER) {
+                    if (g4backup_is_unsupported_fn_backup_id(bk_v)) {
                         uint32_t ns_bk = G4BACKUP_MENU_BACKUP_ID_NOT_SET;
                         memcpy(bufs[i], &ns_bk, 4u);
                     }
@@ -1739,7 +1756,7 @@ static int g4backup_hook_nread(uint32_t id, void *buf, uint32_t size)
         if (g4backup_is_fn_slot_bkid(id) && size >= 4u && cpy >= 4u) {
             uint32_t bk_v = 0u;
             memcpy(&bk_v, buf, 4u);
-            if (bk_v == G4BACKUP_MENU_BACKUP_ID_ND_FILTER) {
+            if (g4backup_is_unsupported_fn_backup_id(bk_v)) {
                 uint32_t ns_bk = G4BACKUP_MENU_BACKUP_ID_NOT_SET;
                 memcpy(buf, &ns_bk, 4u);
             }

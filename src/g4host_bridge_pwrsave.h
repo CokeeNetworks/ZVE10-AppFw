@@ -1216,12 +1216,91 @@ static void g4pwr_mic_dir_noop(void *self)
     }
 }
 
-/* 合盖仅息屏不关机策略 (appFw+0x01cff80c, keycode 0x02f6 扣合屏电源决策):
- * 原厂 ZV-1M2 在屏幕扣合朝内 (r4==1) 时若开启自动关机策略会置 r5=1 触发 0x01db7234 自动关机，
- * 不仅导致扣合开机在启动中途撞上 upm.ko 关机使 WBI 暖启动退化为冷启动，也违背 ZV-E10 物理二段拨片电源逻辑。
- * 将 0x01cff80c..0x01cff813 替换为 `movs r4, #0; nop; nop; b #0x1cff820` (0x1cff820 处为 `movs r5, #0`)，
- * 使合盖朝内严格仅关闭 LCD 显示与背光 (r4=0)，绝不触发整机自动关机 (r5=0)；开盖后原厂自动恢复 r4=1 亮屏。 */
-#define G4PWR_APPFW_OFF_LID_CLOSE_POLICY 0x01cff80cu
+/* 合盖仅息屏不关机与蓝牙报错防死锁策略:
+ * 1) appFw+0x01cff80c (0x02f6 启动/省电合盖决策): 将 `mvn r3,#0x80000000; cmp r5,r3; beq #0x1cff820`
+ *    替换为 `movs r4, #0; nop; nop; b #0x1cff820`，合盖仅熄灭 LCD，不触发 0x01db7234 关机。
+ * 2) appFw+0x01d1cb46 (action 0x2121 运行期翻屏/合盖 `0x70ff st=4/6` 关机决策):
+ *    在 `bl #0x1d1cac0` (Enable/Update LCD) 后将 `cmp r5, #0; beq #0x1d1cbbe` 替换为 `nop; b #0x1d1cbbe`，
+ *    彻底阻断运行期合盖设置 `factor:0x31` 误杀 `bsa_server`。
+ * 3) appFw+0x025a0eb8 (`INFRA_NOTIFY_BLUETOOTH_ERROR` 投递 `0x01000108`):
+ *    将 `0x025a0ebc: bl #0x1c1b796` 替换为 `nop; nop`，保留日志但阻止弹出 `0x2bf`「系统出错」及关机中途抢回 `0x2bf`。
+ * 4) appFw+0x01d1aa7c (`set_off_factor` 兜底净化):
+ *    拦截漏网的 `factor=0x31` (合盖关机) 与 `factor=0x15` (非休眠态系统错误因子，在关机态自动归正为合法休眠因子 `0x0e`)，
+ *    根治 `[ftp_transfer]off factor is not suspend` 导致的拨片无法关机死锁。 */
+#define G4PWR_APPFW_OFF_LID_CLOSE_POLICY     0x01cff80cu
+#define G4PWR_APPFW_OFF_LID_CLOSE_RUNTIME    0x01d1cb46u
+#define G4PWR_APPFW_OFF_BT_ERR_POST_NOTIFY   0x025a0eb8u
+#define G4PWR_APPFW_OFF_SET_OFF_FACTOR       0x01d1aa7cu
+
+typedef void (*g4pwr_set_off_factor_fn_t)(void *self, const uint32_t *factor3);
+static g4pwr_set_off_factor_fn_t g4pwr_orig_set_off_factor = NULL;
+
+static inline int g4pwr_patch_rx_region(uintptr_t va, const void *pat, size_t len_pat)
+{
+    uintptr_t page = va & ~(uintptr_t)4095u;
+    size_t len = ((va + len_pat) > (page + 4096u)) ? 8192u : 4096u;
+    if (mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return 0;
+    }
+    memcpy((void *)va, pat, len_pat);
+    __builtin___clear_cache((char *)va, (char *)(va + len_pat));
+    (void)mprotect((void *)page, len, PROT_READ | PROT_EXEC);
+    return 1;
+}
+
+static inline int g4pwr_sanitize_off_factor(
+    const uint32_t in_f[3], int safe_mode, int in_poweroff, uint32_t out_f[3], int *out_drop)
+{
+    if (out_drop != NULL) *out_drop = 0;
+    if (in_f == NULL || out_f == NULL) {
+        return 0;
+    }
+    out_f[0] = in_f[0];
+    out_f[1] = in_f[1];
+    out_f[2] = in_f[2];
+    if (safe_mode) {
+        return 0;
+    }
+    if (in_f[0] == 0x31u) {
+        if (out_drop != NULL) *out_drop = 1;
+        return 1;
+    }
+    if (in_f[0] == 0x15u) {
+        if (in_poweroff != 0) {
+            out_f[0] = 0x0eu;
+            out_f[1] = 0u;
+            out_f[2] = 2u;
+        } else if (out_drop != NULL) {
+            *out_drop = 1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void g4pwr_hook_set_off_factor(void *self, const uint32_t *factor3)
+{
+    if (!g4pwr_orig_set_off_factor || !factor3) {
+        if (g4pwr_orig_set_off_factor) g4pwr_orig_set_off_factor(self, factor3);
+        return;
+    }
+    uint32_t adj[3];
+    int drop = 0;
+    int in_poff = g4pwr_is_poweroff_active_at(g4pwr_mono_ms());
+    int changed = g4pwr_sanitize_off_factor(factor3, g4astra_is_safe_mode(), in_poff, adj, &drop);
+    if (changed) {
+        if (drop) {
+            logf_("G4PWR_OFF_FACTOR_DROP: 拦截非预期关机因子 factor=0x%x type=0x%x next=0x%x (poff=%d)",
+                  factor3[0], factor3[1], factor3[2], in_poff);
+            return;
+        }
+        logf_("G4PWR_OFF_FACTOR_FIX: 关机态归正非法因子 0x%x(type=%u) -> 0x%x(type=%u) 防无法关机",
+              factor3[0], factor3[1], adj[0], adj[1]);
+        g4pwr_orig_set_off_factor(self, adj);
+        return;
+    }
+    g4pwr_orig_set_off_factor(self, factor3);
+}
 
 static inline int g4pwr_patch_lid_close_no_shutdown(uintptr_t app_base)
 {
@@ -1231,21 +1310,32 @@ static inline int g4pwr_patch_lid_close_no_shutdown(uintptr_t app_base)
     static const uint8_t exp_b[8] = { 0x6fu, 0xf0u, 0x00u, 0x43u, 0x9du, 0x42u, 0x05u, 0xd0u };
     static const uint8_t pat_b[8] = { 0x00u, 0x24u, 0x00u, 0xbfu, 0x00u, 0xbfu, 0x05u, 0xe0u };
     uintptr_t va = app_base + G4PWR_APPFW_OFF_LID_CLOSE_POLICY;
+    int ok1 = 0;
     if (memcmp((const void *)va, pat_b, sizeof(pat_b)) == 0) {
-        return 1;
+        ok1 = 1;
+    } else if (memcmp((const void *)va, exp_b, sizeof(exp_b)) == 0) {
+        ok1 = g4pwr_patch_rx_region(va, pat_b, sizeof(pat_b));
     }
-    if (memcmp((const void *)va, exp_b, sizeof(exp_b)) != 0) {
-        return 0;
+
+    /* 运行期 action 0x2121 合盖免关机: 0x01d1cb46 = bl #0x1d1cac0 (ff f7 bb ff); cmp r5,#0 (00 2d); beq (37 d0) */
+    static const uint8_t exp_rt[8] = { 0xffu, 0xf7u, 0xbbu, 0xffu, 0x00u, 0x2du, 0x37u, 0xd0u };
+    static const uint8_t pat_rt[8] = { 0xffu, 0xf7u, 0xbbu, 0xffu, 0x00u, 0xbfu, 0x37u, 0xe0u };
+    uintptr_t va_rt = app_base + G4PWR_APPFW_OFF_LID_CLOSE_RUNTIME;
+    int ok2 = 0;
+    if (memcmp((const void *)va_rt, pat_rt, sizeof(pat_rt)) == 0) {
+        ok2 = 1;
+    } else if (memcmp((const void *)va_rt, exp_rt, sizeof(exp_rt)) == 0) {
+        ok2 = g4pwr_patch_rx_region(va_rt, pat_rt, sizeof(pat_rt));
     }
-    uintptr_t page = va & ~(uintptr_t)4095u;
-    size_t len = ((va + sizeof(pat_b)) > (page + 4096u)) ? 8192u : 4096u;
-    if (mprotect((void *)page, len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        return 0;
+
+    /* 免疫 INFRA_NOTIFY_BLUETOOTH_ERROR 投递 0x01000108 (0x2bf 系统出错弹窗 + off_factor=0x15 污染) */
+    static const uint8_t exp_bt[8] = { 0x45u, 0xf8u, 0x3cu, 0x3cu, 0x7au, 0xf6u, 0x6bu, 0xdcu };
+    static const uint8_t pat_bt[8] = { 0x45u, 0xf8u, 0x3cu, 0x3cu, 0x00u, 0xbfu, 0x00u, 0xbfu };
+    uintptr_t va_bt = app_base + G4PWR_APPFW_OFF_BT_ERR_POST_NOTIFY;
+    if (memcmp((const void *)va_bt, exp_bt, sizeof(exp_bt)) == 0) {
+        (void)g4pwr_patch_rx_region(va_bt, pat_bt, sizeof(pat_bt));
     }
-    memcpy((void *)va, pat_b, sizeof(pat_b));
-    __builtin___clear_cache((char *)va, (char *)(va + sizeof(pat_b)));
-    (void)mprotect((void *)page, len, PROT_READ | PROT_EXEC);
-    return 1;
+    return (ok1 && ok2) ? 1 : ok1;
 }
 
 static inline void g4pwr_install_appfw_pwrsave_hooks(uintptr_t app_base, uintptr_t ob5_base)
@@ -1261,11 +1351,20 @@ static inline void g4pwr_install_appfw_pwrsave_hooks(uintptr_t app_base, uintptr
 
     if (app_base != 0u) {
         if (g4pwr_patch_lid_close_no_shutdown(app_base)) {
-            logf_("G4PWR_LID_POLICY: appFw+0x%x 合盖仅息屏不关机策略已启用",
-                  (unsigned)G4PWR_APPFW_OFF_LID_CLOSE_POLICY);
+            logf_("G4PWR_LID_POLICY: appFw+0x%x/+0x%x 合盖仅息屏不关机与 BT 错误防死锁策略已启用",
+                  (unsigned)G4PWR_APPFW_OFF_LID_CLOSE_POLICY,
+                  (unsigned)G4PWR_APPFW_OFF_LID_CLOSE_RUNTIME);
         } else {
             logf_("G4PWR_LID_POLICY_WARN: appFw+0x%x 签名不匹配，跳过合盖策略补丁",
                   (unsigned)G4PWR_APPFW_OFF_LID_CLOSE_POLICY);
+        }
+        {
+            static const uint8_t sig_of8[8] = { 0x2du, 0xe9u, 0xf0u, 0x41u, 0x8eu, 0xb0u, 0x00u, 0xafu };
+            if (!g4pwr_orig_set_off_factor) {
+                g4pwr_orig_set_off_factor = (g4pwr_set_off_factor_fn_t)g4pwr_install_tramp8_checked(
+                    app_base, G4PWR_APPFW_OFF_SET_OFF_FACTOR, sig_of8,
+                    (void *)g4pwr_hook_set_off_factor, "appFw:set_off_factor");
+            }
         }
         g4pwr_orig_pwrsave   = (g4pwr_g5_pwrsave_cb_fn_t)g4pwr_install_tramp8_checked(
             app_base, G4PWR_APPFW_OFF_CB_PWRSAVE, sig_ps8, (void *)g4pwr_hook_g5_cb_pwrsave, "appFw:callback_power_save");

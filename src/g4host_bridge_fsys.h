@@ -631,6 +631,39 @@ static int g4media_c_fsys_stat(const char *path, void *out_stat)
     return rc;
 }
 
+/* 五代 libmp5::sidb 打开 A:/PRIVATE/DATABASE/DATABASE.BIN (mode=0x7) 时，
+ * 若 SD 卡仅有四代目录 (DCIM / PRIVATE/M4ROOT) 而缺 PRIVATE/DATABASE 父目录，
+ * 四代 libInfraFsys::Fsys_Open 返回 0x80000030 导致 sidb_err[0x409]、剩余张数/时长恒为 0。
+ * 对带创建标志 (mode & 0x04) 的合法盘符路径逐级补建缺失父目录后重试一次（排除原厂 MR CAMPR 探测路径）。 */
+static int g4media_fsys_ensure_parent_dirs(const g4media_fsys_api_t *api, const char *path)
+{
+    if (!api || !api->f_mkdir || !g4media_is_plausible_cstr(path)) {
+        return 0;
+    }
+    char d0 = path[0];
+    if (!((d0 >= 'A' && d0 <= 'Z') || (d0 >= 'a' && d0 <= 'z')) ||
+        path[1] != ':' || (path[2] != '/' && path[2] != '\\')) {
+        return 0;
+    }
+    if ((strncmp(path + 2, "/SONY/SETTING/", 14u) == 0 ||
+         strncmp(path + 2, "\\SONY\\SETTING\\", 14u) == 0) &&
+        (strstr(path + 16, "/CAMPR") != NULL || strstr(path + 16, "\\CAMPR") != NULL)) {
+        return 0;
+    }
+    int attempted = 0;
+    char dir_buf[128];
+    for (size_t i = 3u; i < sizeof(dir_buf) - 1u && path[i] != '\0'; i++) {
+        if ((path[i] == '/' || path[i] == '\\') &&
+            path[i - 1u] != '/' && path[i - 1u] != '\\') {
+            memcpy(dir_buf, path, i);
+            dir_buf[i] = '\0';
+            (void)api->f_mkdir(dir_buf);
+            attempted++;
+        }
+    }
+    return attempted;
+}
+
 static int g4media_c_fsys_open(const char *path, uint32_t *out_fd, uint32_t mode)
 {
     if (g4media_is_plausible_cstr(path) && path[0] == '_' && path[1] == ':') {
@@ -638,6 +671,16 @@ static int g4media_c_fsys_open(const char *path, uint32_t *out_fd, uint32_t mode
     }
     const g4media_fsys_api_t *api = g4media_resolve_g4_fsys();
     int rc = api->f_open ? api->f_open(path, out_fd, mode) : (int)0x80010002u;
+    if ((uint32_t)rc == 0x80000030u && path != NULL && out_fd != NULL &&
+        (mode & 0x04u) != 0u && api->f_mkdir != NULL && api->f_open != NULL) {
+        if (g4media_fsys_ensure_parent_dirs(api, path) > 0) {
+            int retry_rc = api->f_open(path, out_fd, mode);
+            logf_("G4_MEDIA_CFYS: Open auto-mkdir retry('%s', mode=0x%x) -> rc=0x%x fd=0x%x",
+                  g4media_is_plausible_cstr(path) ? path : "", mode, (unsigned)retry_rc,
+                  (retry_rc == 0) ? *out_fd : 0u);
+            rc = retry_rc;
+        }
+    }
     int mapped_rc = rc;
     /* 四代缺父目录创建/打开失败返回 0x80000030，而五代 sidb/mpr 判定对应五代错误码 0x80000051 */
     if ((uint32_t)rc == 0x80000030u && path != NULL && out_fd != NULL) {

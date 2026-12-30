@@ -1131,14 +1131,29 @@ static inline int g4wls_handle_netservice_013e8402(
     return rc;
 }
 
-/* 仅兼容已记录的 (ct, info, error) 组合，不能将未知错误一律报告为成功。 */
+/* 仅兼容已记录的 (ct, info, error) 组合，不能将未知错误一律报告为成功：
+ * 1) 四代 jobDICamServerNotifyInfo (0x170dc) 仅实现 info=1/2，对五代扩展 info=3..20 均返回 raw_err=4；
+ * 2) 当 bsa_server 已退出时，幂等关闭/清理指令 (ct=1 关停 BLE、ct=3 info=7、ct=0x10005 info=1/3)
+ *    返回 raw_err=2 (BSA_ERROR_CLI_NOT_CONNECTED)，必须兼容为成功以防弹出 0x2bf "系统出错" 阻断关机。 */
 static inline int g4wls_ble_compat_error(uint32_t ct, uint32_t info, uint32_t err)
 {
-    if (ct == 3u) {
-        return (info == 2u && err == 0x80040001u) || (info == 6u && err == 0x11u);
+    if (ct == 1u) {
+        return err == 2u;
     }
-    return ct == 0x10005u && err == 4u &&
-           (info == 1u || info == 3u || info == 8u || info == 9u);
+    if (ct == 3u) {
+        return (info == 2u && err == 0x80040001u) ||
+               (info == 6u && err == 0x11u) ||
+               (info == 7u && err == 2u);
+    }
+    if (ct == 0x10005u) {
+        if (err == 4u) {
+            return (info == 1u || (info >= 3u && info <= 20u)) ? 1 : 0;
+        }
+        if (err == 2u) {
+            return (info == 1u || info == 3u) ? 1 : 0;
+        }
+    }
+    return 0;
 }
 
 static inline int g4wls_process_ble_01a00581(uint32_t *u32, g4wls_osal_sync_fn_t orig_sync)
@@ -1156,8 +1171,25 @@ static inline int g4wls_process_ble_01a00581(uint32_t *u32, g4wls_osal_sync_fn_t
         }
         return 0;
     }
+    if (ct_id == 0x00030000u) {
+        u32[1] = 0u;
+#ifdef G4HOST_BRIDGE_USB_H
+        (void)g4usb_ble_g5_notify_dips(info_type, u32[4]);
+#endif
+        uint32_t n = __sync_add_and_fetch(&g4wls_ble_cnt, 1u);
+        if (n <= 48u) {
+            logf_("G4WLS_BLE_DIPS #%u: ct=0x30000 info=%u val=%u -> 0", n, info_type, u32[4]);
+        }
+        return 0;
+    }
     if (g4wls_should_bypass_ble_01a00581(ct_id, info_type) != 0) {
         u32[1] = 0u;
+#ifdef G4HOST_BRIDGE_USB_H
+        if (ct_id == 3u && info_type == 14u) {
+            /* appFw+0x02b31190: set_server_info_pair_handle_judge_info 将 8B 随机配对句柄置于 msg+0x50 */
+            g4usb_ble_g5_set_pair_handle_judge_info(((const uint8_t *)u32) + 0x50u);
+        }
+#endif
         if (ct_id == 0x1000000cu) {
             g4wls_set_virt_async(0x01a0u);
         }
@@ -1171,6 +1203,16 @@ static inline int g4wls_process_ble_01a00581(uint32_t *u32, g4wls_osal_sync_fn_t
     int rc = orig_sync ? orig_sync(0x01a00581u, (void *)u32) : -1;
     uint32_t raw_err = u32[1];
     int compat = rc == 0 && g4wls_ble_compat_error(ct_id, info_type, raw_err);
+    /* 四代 jobServerGetInfo (0x1cac6) 未实现五代 info=5 (u32[8]) 与 info=7 (u32[10]) 并返回 raw_err=4 */
+    if (rc == 0 && ct_id == 4u && raw_err == 4u) {
+        if (info_type == 5u) {
+            u32[8] = 1u;
+            compat = 1;
+        } else if (info_type == 7u) {
+            u32[10] = 1u;
+            compat = 1;
+        }
+    }
     if (compat) u32[1] = 0u;
     uint32_t n = __sync_add_and_fetch(&g4wls_ble_cnt, 1u);
     /* 调用接口不含长度，诊断只读四字头，不假设 info=6 后还有三个参数。 */

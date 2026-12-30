@@ -445,11 +445,11 @@ static void g4_handoff_real_device(void)
                     if (code == 0u) {
                         continue;
                     }
-                    uint32_t phy_data[4] = { 0u, 0u, 0u, 0u };
+                    uint32_t phy_data[4] = { 0xffffffffu, 0u, 0xffffffffu, 0u };
                     int hrc = fn_in_phy(pG4In, (int)code, phy_data);
-                    uint32_t st = (phy_data[0] == code && phy_data[2] < 0x100u) ? phy_data[2] : (uint32_t)hrc;
-                    if (hrc >= 0 && (uint32_t)hrc < 0x100u && st < 0x100u) {
-                        hw_vals[hi] = (int32_t)st;
+                    int32_t lvl = 0;
+                    if (g4usb_parse_phy_key_query(code, hrc, phy_data, &lvl)) {
+                        hw_vals[hi] = lvl;
                         hw_valid[hi] = 1u;
                     }
                 }
@@ -517,7 +517,7 @@ static void g5_trigger_poweroff_bridge(uint32_t prev_st, const char *reason);
 
 #ifndef ZVE10_USB_SANDBOX
 static void g5_real_poll_s1_and_power_switch(uint32_t frame_done);
-static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_events);
+static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_events, int allow_ev_status_fallback);
 #endif
 
 static void real_ob5_draw_framebuffer(void *ge)
@@ -556,7 +556,7 @@ static void real_ob5_draw_framebuffer(void *ge)
             int off_rc = g4pwr_get_ev_status(g_real_g5_in_obj, ev_cb_id, 0x01d2, off_buf);
             int on_rc  = g4pwr_get_ev_status(g_real_g5_in_obj, ev_cb_id, 0x01d1, on_buf);
             if (!g4astra_is_safe_mode()) {
-                g5_real_resync_panel_hall_from_ob5("BOOT_MAIN", 1);
+                g5_real_resync_panel_hall_from_ob5("BOOT_MAIN", 1, 1);
             }
             const g4pwr_infra_ev_layout_t *off_ev = (const g4pwr_infra_ev_layout_t *)off_buf;
             const g4pwr_infra_ev_layout_t *on_ev  = (const g4pwr_infra_ev_layout_t *)on_buf;
@@ -668,26 +668,55 @@ typedef int (*g5_tp_vt4_fn_t)(void *self, uint32_t msg0);
 static g5_tp_vt4_fn_t      g_g5tp_orig_vt4 = NULL;
 typedef int (*g5_ob5_send_msg_fn_t)(void *pThis, uint32_t qid, void *buf, uint32_t size, uint32_t flags, uint32_t magic_hdr);
 static g5_ob5_send_msg_fn_t g_g5tp_ob5_send_msg = NULL;
-typedef int (*g5_tp_mode_fn_t)(void *self, uint32_t mode);
+typedef int  (*g5_tp_mode_fn_t)(void *self, uint32_t mode);
+typedef void (*g5_tp_sw_fn_t)(void *self, uint32_t enable);
 static g5_tp_mode_fn_t      g_real_g5_tp_mode_fn = NULL;
+static g5_tp_sw_fn_t        g_real_g5_tp_sw_fn   = NULL;
 static volatile int         g_g5tp_hb_retried = 0;
 static volatile uint32_t    g_g5tp_ui_ready_woken = 0u;
 static volatile uint32_t    g_g5tp_wake_epoch_vt4 = 0u;
+static volatile uint32_t    g_g5tp_need_sw_rearm  = 0u;
+static volatile uint64_t    g_g5tp_last_sw_heal_ms = 0ULL;
+static volatile uint32_t    g_g5tp_cal_swallowed_mask = 0u;
+
+static void g5_cokee_on_tp_cal_finished(int completed);
+
+static void g5_real_rearm_tp_event_sw(const char *tag, int force_cycle)
+{
+    void *tp = g_real_g5_tp_obj;
+    g5_tp_sw_fn_t sw_fn = g_real_g5_tp_sw_fn;
+    if (!tp || !sw_fn) {
+        return;
+    }
+    uint8_t sus_b = *(const volatile uint8_t *)((uintptr_t)tp + 0x20u);
+    uint8_t sw_b  = *(const volatile uint8_t *)((uintptr_t)tp + 0x32u);
+    if (!force_cycle && sw_b != 0u) {
+        return;
+    }
+    sw_fn(tp, 0u);
+    sw_fn(tp, 1u);
+    uint8_t new_sw = *(const volatile uint8_t *)((uintptr_t)tp + 0x32u);
+    uint32_t mode  = *(const volatile uint32_t *)((uintptr_t)tp + 0x44u);
+    logf_("REAL_TP_SW_REARM[%s]: sus=%u ev_sw=%u->%u mode=%u (force=%d)",
+          tag ? tag : "?", (unsigned)sus_b, (unsigned)sw_b, (unsigned)new_sw, mode, force_cycle);
+}
 
 static void g5_real_sync_tp_mode_for_fullscreen(int touch_fs, const char *tag)
 {
     void *tp = g_real_g5_tp_obj;
     g5_tp_mode_fn_t mode_fn = g_real_g5_tp_mode_fn;
-    uint32_t target_mode = g4input_target_tp_mode(touch_fs, g_g4_tp_saved_valid, g_g4_tp_saved_mode);
+    int eff_fs = (touch_fs != 0 || g4input_tp_cal_is_armed() != 0) ? 1 : 0;
+    g4ui60_set_touch_fullscreen(eff_fs);
+    uint32_t target_mode = g4input_target_tp_mode(eff_fs, g_g4_tp_saved_valid, g_g4_tp_saved_mode);
     if (!tp || !mode_fn) {
-        logf_("REAL_INPUT: SetResourceTpMode[%s](%u) touch_fs=%d 跳过 (tp=%p fn=%p)",
-              tag ? tag : "?", target_mode, touch_fs, tp, (void *)mode_fn);
+        logf_("REAL_INPUT: SetResourceTpMode[%s](%u) touch_fs=%d(eff=%d) 跳过 (tp=%p fn=%p)",
+              tag ? tag : "?", target_mode, touch_fs, eff_fs, tp, (void *)mode_fn);
         return;
     }
     int rc = mode_fn(tp, target_mode);
     uint32_t cur_mode = *(const volatile uint32_t *)((uintptr_t)tp + 0x44u);
-    logf_("REAL_INPUT: SetResourceTpMode[%s](%u) touch_fs=%d -> rc=%d (new mode=%u)",
-          tag ? tag : "?", target_mode, touch_fs, rc, cur_mode);
+    logf_("REAL_INPUT: SetResourceTpMode[%s](%u) touch_fs=%d(eff=%d) -> rc=%d (new mode=%u)",
+          tag ? tag : "?", target_mode, touch_fs, eff_fs, rc, cur_mode);
 }
 
 static void g5_real_ensure_touch_panel_awake(const char *tag, int only_if_idle)
@@ -695,6 +724,7 @@ static void g5_real_ensure_touch_panel_awake(const char *tag, int only_if_idle)
     void *tp = g_real_g5_tp_obj;
     g5_ob5_send_msg_fn_t send_fn = g_g5tp_ob5_send_msg;
     if (!tp || !send_fn) return;
+    g5_real_rearm_tp_event_sw(tag, 0);
     uint32_t cur_vt4 = __atomic_load_n(&g_g5tp_vt4_cnt, __ATOMIC_ACQUIRE);
     uint32_t base_vt4 = __atomic_load_n(&g_g5tp_wake_epoch_vt4, __ATOMIC_ACQUIRE);
     if (only_if_idle && cur_vt4 > base_vt4) return;
@@ -717,13 +747,15 @@ static void g5_real_wake_touch_panel_post_wbi(const char *tag)
     logf_("REAL_TP_WAKE[%s]: WBI 唤醒恢复 LIRO 0x01010227 cmd=4(1)->rc=%d, cmd=3(1)->rc=%d",
           tag ? tag : "?", rc4, rc3);
     g5_real_sync_tp_mode_for_fullscreen(g4astra_cfg_get_touch_fullscreen(), "wbi_wake");
+    /* WBI 休眠前 sequence_power_off 会将 InfraTp::ev_sw (+0x32) 置 0；唤醒必须强制 0->1 重置并刷新 0x7a0020 */
+    g5_real_rearm_tp_event_sw(tag ? tag : "wbi_wake", 1);
 }
 
 #ifndef ZVE10_USB_SANDBOX
 static int __attribute__((used, noinline)) real_g5tp_vt4_hook_impl(
     void *self, uint32_t msg0, uint32_t *pkt, uintptr_t caller_lr)
 {
-    if (!g4astra_is_safe_mode() && g4usb_panel_hall_is_closed()) {
+    if (!g4astra_is_safe_mode() && g4input_tp_cal_is_armed() == 0 && g4usb_panel_hall_is_closed()) {
         return -1;
     }
     int idx = g_g5tp_orig_vt4 ? g_g5tp_orig_vt4(self, msg0) : -1;
@@ -733,20 +765,32 @@ static int __attribute__((used, noinline)) real_g5tp_vt4_hook_impl(
         pkt != NULL && (((uintptr_t)pkt & 3u) == 0u) && pkt[0] == msg0) {
         uint8_t sus_b = *(const volatile uint8_t *)((uintptr_t)self + 0x20u);
         uint8_t sw_b  = *(const volatile uint8_t *)((uintptr_t)self + 0x32u);
+        if (sus_b == 0u && sw_b == 0u &&
+            g_real_handoff_stage != NULL && strcmp(g_real_handoff_stage, "g5_main_loop") == 0 &&
+            !g4pwr_is_poweroff_active_at(g5_msec_now())) {
+            /* SetTpEventSw 内部获取 OSAL 信号量，不在 I-TpRecv 回调内同步调用以防重入死锁，交由帧轮询线程自愈 */
+            __atomic_store_n(&g_g5tp_need_sw_rearm, 1u, __ATOMIC_RELEASE);
+        }
         if (sus_b == 0u && sw_b == 1u) {
             uint8_t dir0 = *(const volatile uint8_t *)((uintptr_t)self + 0x30u);
             uint8_t dir1 = *(const volatile uint8_t *)((uintptr_t)self + 0x31u);
+            int was_armed = g4input_tp_cal_is_armed();
             int dirty = 0;
             int cal_ev = 0;
-            (void)g4input_tp_cal_process_pkt_ex(
-                pkt, dir0, dir1, g4astra_is_safe_mode(), g5_msec_now(), &dirty, &cal_ev);
+            (void)g4input_tp_cal_process_pkt_fs(
+                pkt, dir0, dir1, g4astra_is_safe_mode(),
+                g4astra_cfg_get_touch_fullscreen(), g5_msec_now(), &dirty, &cal_ev);
+            int now_armed = g4input_tp_cal_is_armed();
             if (dirty != 0) {
                 g4menu_cokee_notify_dirty(0x0566u);
             }
             if (cal_ev == 1) {
                 g5_enqueue_af_beep_async(2, 3u, 0);
             } else if (cal_ev == 2) {
+                g5_cokee_on_tp_cal_finished(1);
                 g5_enqueue_af_beep_async(3, 3u, 0);
+            } else if (was_armed && !now_armed) {
+                g5_cokee_on_tp_cal_finished(0);
             }
         }
     }
@@ -796,8 +840,16 @@ static void real_appfw_post_mouse_press(void *ws, uint8_t id, uint8_t btn, const
         logf_("G5_APPFW_TOUCH #%u: postMousePress(ws=%p, id=%u, btn=%u) screen=0x%x last_xy=(%d,%d)",
               cnt, ws, (unsigned)id, (unsigned)btn, g4ui60_get_cur_scr(), (int)xy[0], (int)xy[1]);
     }
+    uint32_t cur_scr = g4ui60_get_cur_scr();
+    if (!g4astra_is_safe_mode() && g4input_tp_cal_is_armed() != 0 &&
+        (cur_scr == 0u || cur_scr == 0x2ecu || cur_scr == 0x1b3u)) {
+        if (id < 32u) {
+            (void)__atomic_or_fetch(&g_g5tp_cal_swallowed_mask, (1u << id), __ATOMIC_ACQ_REL);
+        }
+        return;
+    }
     if (g4astra_cfg_get_ui60_touch_opt() != 0) {
-        g4ui60_prep_ws_touch(ws, id, g4ui60_get_cur_scr(), 1);
+        g4ui60_prep_ws_touch(ws, id, cur_scr, 1);
     }
     if (g_pPress) g_pPress(ws, id, btn, tm);
 }
@@ -811,10 +863,20 @@ static void real_appfw_post_mouse_release(void *ws, uint8_t id, uint8_t btn, con
         logf_("G5_APPFW_TOUCH #%u: postMouseRelease(ws=%p, id=%u, btn=%u) screen=0x%x last_xy=(%d,%d)",
               cnt, ws, (unsigned)id, (unsigned)btn, g4ui60_get_cur_scr(), (int)xy[0], (int)xy[1]);
     }
+    if (id < 32u && (__atomic_fetch_and(&g_g5tp_cal_swallowed_mask, ~(1u << id), __ATOMIC_ACQ_REL) & (1u << id)) != 0u) {
+        return;
+    }
+    uint32_t cur_scr = g4ui60_get_cur_scr();
+    if (!g4astra_is_safe_mode() && g4input_tp_cal_is_armed() != 0 &&
+        (cur_scr == 0u || cur_scr == 0x2ecu || cur_scr == 0x1b3u)) {
+        return;
+    }
     /* 先放行原厂抬手分发（确保命中检测读到真实抬手坐标），完成后再将 last_xy 置 0x7fff 哨兵防下次同点去重 */
     if (g_pRel) g_pRel(ws, id, btn, tm);
     if (g4astra_cfg_get_ui60_touch_opt() != 0) {
-        g4ui60_prep_ws_touch(ws, id, g4ui60_get_cur_scr(), 0);
+        g4ui60_prep_ws_touch(ws, id, cur_scr, 0);
+    } else if (!g4astra_is_safe_mode()) {
+        g4ui60_clear_ws_slot_xy(ws, id);
     }
 }
 
@@ -832,7 +894,7 @@ static g5_infra_set_keylist_fn_t     g_orig_g5_in_set_keylist = NULL;
 static g5_infra_set_keylist_all_fn_t g_g5_in_set_keylist_all = NULL;
 static volatile uint32_t             g_g5_in_raw_cnt = 0;
 
-#define G5_APPFW_IN_MAX_SLOTS 8
+#define G5_APPFW_IN_MAX_SLOTS G4INPUT_APPFW_IN_MAX_SLOTS
 static g5_in_user_cb_t               g_g5_appfw_in_orig_cbs[G5_APPFW_IN_MAX_SLOTS];
 static int                           g_g5_appfw_in_cb_ids[G5_APPFW_IN_MAX_SLOTS];
 static volatile uint32_t             g_g5_appfw_in_slot_cnt = 0;
@@ -922,7 +984,11 @@ static int g5_real_query_diag_ev_level(uint32_t ev_code, int32_t *out_status)
     }
     union { g4pwr_infra_ev_layout_t ev; uint8_t buf[64]; } u = {0};
     int rc = g4pwr_get_ev_status(g_real_g5_in_obj, g_real_g5_diag_cb_id, (int)ev_code, u.buf);
-    if ((rc == 0 || rc == 1) && u.ev.event_code == ev_code && (uint32_t)u.ev.status < 0x7ffffff0u) {
+    /* libOb5::InfraInput::GetEventStatus (+0x208790) 对尚未触发过真实边沿的 SetEventKeyListAll 槽位返回
+     * status=0, prev_status=0x7ffffffe；必须同时拒绝 prev_status>=0x7ffffff0 的未初始化哨兵，
+     * 严禁将未初始化 0x7103=0 误判为侧翻展开态导致冷启动贴合机背画面 180° 颠倒! */
+    if ((rc == 0 || rc == 1) && u.ev.event_code == ev_code &&
+        (uint32_t)u.ev.status < 0x7ffffff0u && (uint32_t)u.ev.prev_status < 0x7ffffff0u) {
         if (out_status) *out_status = u.ev.status;
         return 0;
     }
@@ -945,7 +1011,7 @@ static void g5_real_try_reconcile_s1_release(uint64_t now_ms, uint64_t min_hold_
     }
 }
 
-static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_events)
+static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_events, int allow_ev_status_fallback)
 {
     int32_t hw_vals[G4USB_PANEL_HALL_SLOTS] = { 0 };
     uint8_t hw_valid[G4USB_PANEL_HALL_SLOTS] = { 0 };
@@ -956,19 +1022,23 @@ static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_event
             continue;
         }
         if (in_obj != NULL && g4usb_orig_ob5_GetPhyKeyStatus != NULL) {
-            uint32_t phy_data[4] = { 0u, 0u, 0u, 0u };
+            uint32_t phy_data[4] = { 0xffffffffu, 0u, 0xffffffffu, 0u };
             int rc = g4usb_orig_ob5_GetPhyKeyStatus(in_obj, (int)code, phy_data);
-            uint32_t st = (phy_data[0] == code && phy_data[2] < 0x100u) ? phy_data[2] : (uint32_t)rc;
-            if (rc >= 0 && (uint32_t)rc < 0x100u && st < 0x100u) {
-                hw_vals[hi] = (int32_t)st;
+            int32_t lvl = 0;
+            if (g4usb_parse_phy_key_query(code, rc, phy_data, &lvl)) {
+                hw_vals[hi] = lvl;
                 hw_valid[hi] = 1u;
                 continue;
             }
         }
-        int32_t ev_st = -1;
-        if (g5_real_query_diag_ev_level(code, &ev_st) == 0 && ev_st >= 0 && ev_st < 0x100) {
-            hw_vals[hi] = ev_st;
-            hw_valid[hi] = 1u;
+        /* WBI/STR 唤醒时 libOb5::infra_input_rfR 会将 GetEventStatus 槽位重置为 (status=0, prev_status=0)，
+         * 此时绝不能把清零的 0 当作真实硬件电平覆盖休眠前已建立的 7103=1/70ff=1 或唤醒期 7105=1 实时霍尔态！ */
+        if (allow_ev_status_fallback) {
+            int32_t ev_st = -1;
+            if (g5_real_query_diag_ev_level(code, &ev_st) == 0 && ev_st >= 0 && ev_st < 0x100) {
+                hw_vals[hi] = ev_st;
+                hw_valid[hi] = 1u;
+            }
         }
     }
     int valid_cnt = g4usb_panel_hall_init_from_hw_levels(
@@ -985,7 +1055,7 @@ static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_event
         G4INPUT_PHY_PANEL_HINGE_OPEN,
         G4INPUT_PHY_PANEL_POSTURE
     };
-    int32_t cur_vals[5] = { 0, 1, 1, 0, 1 };
+    int32_t cur_vals[5] = { 0, 1, 0, 0, 1 };
     for (unsigned i = 0u; i < 5u; i++) {
         int32_t v = 0;
         int live = 0;
@@ -1001,7 +1071,8 @@ static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_event
         g_real_osd_rot.baseline_valid = 0;
         g_real_osd_rot.baseline_rot = 0u;
     }
-    if (inject_events != 0) {
+    int do_inject = (inject_events != 0 && (valid_cnt > 0 || g4usb_panel_hall_any_live())) ? 1 : 0;
+    if (do_inject) {
         for (unsigned i = 0u; i < 5u; i++) {
             uint32_t prev_st = (cur_vals[i] == 0) ? 1u :
                 ((k_sync_codes[i] == G4INPUT_PHY_PANEL_POSTURE && cur_vals[i] == 1) ? 2u : 0u);
@@ -1011,12 +1082,40 @@ static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_event
     logf_("G5_PANEL_HALL_RESYNC[%s]: valid=%d/7 [70ff=%d 7104=%d 7103=%d 7102=%d 7105=%d] selfie=%d closed=%d base_rot=%u inj=%d",
           tag ? tag : "?", valid_cnt,
           (int)cur_vals[4], (int)cur_vals[0], (int)cur_vals[1], (int)cur_vals[2], (int)cur_vals[3],
-          is_selfie, is_closed, g_real_osd_rot.baseline_rot, inject_events);
+          is_selfie, is_closed, g_real_osd_rot.baseline_rot, do_inject);
 }
 
 static void g5_real_poll_s1_and_power_switch(uint32_t frame_done)
 {
     uint64_t now_ms = g5_msec_now();
+    if (!g4astra_is_safe_mode() &&
+        !g4pwr_is_poweroff_active_at(now_ms) &&
+        !g4usb_panel_hall_is_closed() &&
+        g_real_g5_tp_obj != NULL && g_real_g5_tp_sw_fn != NULL) {
+        int want_rearm = (__atomic_exchange_n(&g_g5tp_need_sw_rearm, 0u, __ATOMIC_ACQ_REL) != 0u);
+        if (!want_rearm && (frame_done % 30u) == 0u) {
+            uint8_t sus_b = *(const volatile uint8_t *)((uintptr_t)g_real_g5_tp_obj + 0x20u);
+            uint8_t sw_b  = *(const volatile uint8_t *)((uintptr_t)g_real_g5_tp_obj + 0x32u);
+            if (sus_b == 0u && sw_b == 0u) {
+                want_rearm = 1;
+            }
+            if (sus_b == 0u && g_real_g5_tp_mode_fn != NULL) {
+                int eff_fs = (g4astra_cfg_get_touch_fullscreen() != 0 || g4input_tp_cal_is_armed() != 0) ? 1 : 0;
+                uint32_t exp_mode = g4input_target_tp_mode(eff_fs, g_g4_tp_saved_valid, g_g4_tp_saved_mode);
+                uint32_t cur_mode = *(const volatile uint32_t *)((uintptr_t)g_real_g5_tp_obj + 0x44u);
+                if (cur_mode != exp_mode) {
+                    g5_real_sync_tp_mode_for_fullscreen(g4astra_cfg_get_touch_fullscreen(), "poll_mode_heal");
+                }
+            }
+        }
+        if (want_rearm) {
+            uint64_t prev_heal = __atomic_load_n(&g_g5tp_last_sw_heal_ms, __ATOMIC_ACQUIRE);
+            if (prev_heal == 0ULL || now_ms < prev_heal || (now_ms - prev_heal) >= 500ULL) {
+                __atomic_store_n(&g_g5tp_last_sw_heal_ms, now_ms, __ATOMIC_RELEASE);
+                g5_real_rearm_tp_event_sw("poll_self_heal", 1);
+            }
+        }
+    }
     if ((frame_done % 30u) == 0u && g4pwr_is_s1_marked_down()) {
         g5_real_try_reconcile_s1_release(now_ms, 800ULL, "frame_tick");
     }
@@ -1073,6 +1172,12 @@ static void g5_appfw_in_dispatch(unsigned slot, int ch, void *ev_ptr)
 #endif
             }
         }
+        if (ev->event_code == 0x0002u && ev->status == 1) {
+            /* 真机 upm.ko 直接派发 KEY_TACT_POWER (0x0002 st=1) 时必须立即静音 BLE 关机链，
+             * 防止 mpr::PowerOff 前 400ms 窗口内 sequence_power_off_bluetooth 弹出 0x2bf 抢占关机页 */
+            g4wls_set_poweroff_quiesce(1);
+            g4pwr_set_poweroff_active(1, now_ms);
+        }
         if (ev->event_code == 0x00a7u && ev->status == 1 && !ev->repeat) {
             static volatile uint64_t s_last_s2_note_ms = 0ULL;
             uint64_t now_mpr = g4media_mpr_mono_ms();
@@ -1082,37 +1187,51 @@ static void g5_appfw_in_dispatch(unsigned slot, int ch, void *ev_ptr)
                 g4media_note_s2(now_mpr);
             }
         }
-        /* 屏蔽 10Hz 传感器事件 (0x18000001)、高频拨轮与触摸移动 (0x06000001/0x80000001)，保留全部低频物理键与电源开关追踪 */
+        /* 屏蔽 10Hz 传感器事件 (0x18000001)、高频拨轮与触摸移动 (0x06000001/0x80000001)，保留全部低频物理键与电源开关追踪。
+         * 先无延迟转发 orig(ch, ev_ptr) 消除快门 S1/S2 热路径上的日志锁/写盘开销，再异步输出按键追踪。 */
         int is_sensor = (ev->event_code == 0x18000001u);
         int is_dial = g5_is_high_freq_dial_code(ev->event_code);
         int is_tp_move = (ev->event_code == 0x06000001u && (uint32_t)ev->status == 0x80000001u);
-        if (!is_sensor && !is_dial && !is_tp_move) {
+        int do_trace = (!is_sensor && !is_dial && !is_tp_move);
+        g5_infra_input_ev_t trace_ev;
+        if (do_trace) {
+            trace_ev = *ev;
+        }
+        if (orig) orig(ch, ev_ptr);
+        if (do_trace) {
             uint32_t cnt = __sync_add_and_fetch(&g_g5_appfw_in_ev_cnt, 1u);
             logf_("G5_KEY_TRACE[cb=%d ch=%d #%u slot=%u]: code=0x%08x st=%d prev=0x%x ex=0x%x rep=%u tp=(%d,%d)",
                   (slot < G5_APPFW_IN_MAX_SLOTS) ? g_g5_appfw_in_cb_ids[slot] : -1,
                   ch, cnt, slot,
-                  ev->event_code, ev->status, ev->prev_status, ev->ex_info, ev->repeat,
-                  (int)ev->tp_x, (int)ev->tp_y);
+                  trace_ev.event_code, trace_ev.status, trace_ev.prev_status, trace_ev.ex_info, trace_ev.repeat,
+                  (int)trace_ev.tp_x, (int)trace_ev.tp_y);
         }
+        return;
     }
     if (orig) orig(ch, ev_ptr);
 }
 
 #define G5_DEFINE_APPFW_IN_WRAP(N) \
     static void g5_appfw_in_wrap_##N(int ch, void *ev_ptr) { g5_appfw_in_dispatch(N##u, ch, ev_ptr); }
-G5_DEFINE_APPFW_IN_WRAP(0)
-G5_DEFINE_APPFW_IN_WRAP(1)
-G5_DEFINE_APPFW_IN_WRAP(2)
-G5_DEFINE_APPFW_IN_WRAP(3)
-G5_DEFINE_APPFW_IN_WRAP(4)
-G5_DEFINE_APPFW_IN_WRAP(5)
-G5_DEFINE_APPFW_IN_WRAP(6)
-G5_DEFINE_APPFW_IN_WRAP(7)
+G5_DEFINE_APPFW_IN_WRAP(0)  G5_DEFINE_APPFW_IN_WRAP(1)  G5_DEFINE_APPFW_IN_WRAP(2)  G5_DEFINE_APPFW_IN_WRAP(3)
+G5_DEFINE_APPFW_IN_WRAP(4)  G5_DEFINE_APPFW_IN_WRAP(5)  G5_DEFINE_APPFW_IN_WRAP(6)  G5_DEFINE_APPFW_IN_WRAP(7)
+G5_DEFINE_APPFW_IN_WRAP(8)  G5_DEFINE_APPFW_IN_WRAP(9)  G5_DEFINE_APPFW_IN_WRAP(10) G5_DEFINE_APPFW_IN_WRAP(11)
+G5_DEFINE_APPFW_IN_WRAP(12) G5_DEFINE_APPFW_IN_WRAP(13) G5_DEFINE_APPFW_IN_WRAP(14) G5_DEFINE_APPFW_IN_WRAP(15)
+G5_DEFINE_APPFW_IN_WRAP(16) G5_DEFINE_APPFW_IN_WRAP(17) G5_DEFINE_APPFW_IN_WRAP(18) G5_DEFINE_APPFW_IN_WRAP(19)
+G5_DEFINE_APPFW_IN_WRAP(20) G5_DEFINE_APPFW_IN_WRAP(21) G5_DEFINE_APPFW_IN_WRAP(22) G5_DEFINE_APPFW_IN_WRAP(23)
+G5_DEFINE_APPFW_IN_WRAP(24) G5_DEFINE_APPFW_IN_WRAP(25) G5_DEFINE_APPFW_IN_WRAP(26) G5_DEFINE_APPFW_IN_WRAP(27)
+G5_DEFINE_APPFW_IN_WRAP(28) G5_DEFINE_APPFW_IN_WRAP(29) G5_DEFINE_APPFW_IN_WRAP(30) G5_DEFINE_APPFW_IN_WRAP(31)
 #undef G5_DEFINE_APPFW_IN_WRAP
 
 static const g5_in_user_cb_t g_g5_appfw_in_wrappers[G5_APPFW_IN_MAX_SLOTS] = {
-    g5_appfw_in_wrap_0, g5_appfw_in_wrap_1, g5_appfw_in_wrap_2, g5_appfw_in_wrap_3,
-    g5_appfw_in_wrap_4, g5_appfw_in_wrap_5, g5_appfw_in_wrap_6, g5_appfw_in_wrap_7,
+    g5_appfw_in_wrap_0,  g5_appfw_in_wrap_1,  g5_appfw_in_wrap_2,  g5_appfw_in_wrap_3,
+    g5_appfw_in_wrap_4,  g5_appfw_in_wrap_5,  g5_appfw_in_wrap_6,  g5_appfw_in_wrap_7,
+    g5_appfw_in_wrap_8,  g5_appfw_in_wrap_9,  g5_appfw_in_wrap_10, g5_appfw_in_wrap_11,
+    g5_appfw_in_wrap_12, g5_appfw_in_wrap_13, g5_appfw_in_wrap_14, g5_appfw_in_wrap_15,
+    g5_appfw_in_wrap_16, g5_appfw_in_wrap_17, g5_appfw_in_wrap_18, g5_appfw_in_wrap_19,
+    g5_appfw_in_wrap_20, g5_appfw_in_wrap_21, g5_appfw_in_wrap_22, g5_appfw_in_wrap_23,
+    g5_appfw_in_wrap_24, g5_appfw_in_wrap_25, g5_appfw_in_wrap_26, g5_appfw_in_wrap_27,
+    g5_appfw_in_wrap_28, g5_appfw_in_wrap_29, g5_appfw_in_wrap_30, g5_appfw_in_wrap_31,
 };
 
 #ifndef ZVE10_USB_SANDBOX
@@ -1123,12 +1242,11 @@ static int g5_hook_appfw_in_set_cb(void *self, int *out_id, g5_in_user_cb_t cb)
         if (out_id) *out_id = -1;
         return 0;
     }
-    unsigned slot = __sync_fetch_and_add(&g_g5_appfw_in_slot_cnt, 1u);
-    g5_in_user_cb_t reg_cb = cb;
-    if (slot < G5_APPFW_IN_MAX_SLOTS && cb) {
-        g_g5_appfw_in_orig_cbs[slot] = cb;
-        reg_cb = g_g5_appfw_in_wrappers[slot];
-    }
+    int reused = 0;
+    unsigned slot = g4input_alloc_cb_slot(
+        (uintptr_t *)g_g5_appfw_in_orig_cbs, &g_g5_appfw_in_slot_cnt,
+        G5_APPFW_IN_MAX_SLOTS, (uintptr_t)cb, &reused);
+    g5_in_user_cb_t reg_cb = (slot < G5_APPFW_IN_MAX_SLOTS && cb) ? g_g5_appfw_in_wrappers[slot] : cb;
     int rc = g_orig_g5_in_set_cb(self, out_id, reg_cb);
     int cb_id = out_id ? *out_id : -1;
     if (slot < G5_APPFW_IN_MAX_SLOTS) {
@@ -1138,8 +1256,8 @@ static int g5_hook_appfw_in_set_cb(void *self, int *out_id, g5_in_user_cb_t cb)
     dladdr((void *)cb, &dli);
     uintptr_t off = (dli.dli_fbase && (uintptr_t)cb >= (uintptr_t)dli.dli_fbase)
         ? ((uintptr_t)cb - (uintptr_t)dli.dli_fbase) : (uintptr_t)cb;
-    logf_("G5_IN_SETCALLBACK[slot=%u]: self=%p rc=%d cb_id=%d orig_cb=%p (%s+0x%lx)",
-          slot, self, rc, cb_id, (void *)cb,
+    logf_("G5_IN_SETCALLBACK[slot=%u%s]: self=%p rc=%d cb_id=%d orig_cb=%p (%s+0x%lx)",
+          slot, reused ? "/reuse" : "", self, rc, cb_id, (void *)cb,
           dli.dli_fname ? dli.dli_fname : "?", (unsigned long)off);
     return rc;
 }
@@ -1245,8 +1363,34 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
 
     {
         int was_closed = g4usb_panel_hall_is_closed();
+        int32_t prev_pins[3] = { 0, 1, 0 };
+        (void)g4usb_panel_hall_lookup(G4INPUT_PHY_PANEL_CLOSE_IN, &prev_pins[0], NULL);
+        (void)g4usb_panel_hall_lookup(G4INPUT_PHY_PANEL_NORMAL_REAR, &prev_pins[1], NULL);
+        (void)g4usb_panel_hall_lookup(G4INPUT_PHY_PANEL_SELFIE_180, &prev_pins[2], NULL);
         int hall_noted = g4usb_panel_hall_note_edge(ev->event_code, ev->status);
-        int flag_noted = g4disp_update_panel_flip_flags(&g_real_osd_rot, ev->event_code, ev->status);
+        int32_t eff_hall_st = ev->status;
+        if (ev->event_code == G4INPUT_PHY_PANEL_POSTURE) {
+            (void)g4usb_panel_hall_lookup(G4INPUT_PHY_PANEL_POSTURE, &eff_hall_st, NULL);
+        }
+#ifndef ZVE10_USB_SANDBOX
+        if (hall_noted &&
+            (ev->event_code == G4INPUT_PHY_PANEL_POSTURE ||
+             (ev->event_code == G4INPUT_PHY_PANEL_HINGE_OPEN && ev->status != 0)) &&
+            g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
+            static const uint32_t k_pin_codes[3] = {
+                G4INPUT_PHY_PANEL_CLOSE_IN,
+                G4INPUT_PHY_PANEL_NORMAL_REAR,
+                G4INPUT_PHY_PANEL_SELFIE_180
+            };
+            for (unsigned pi = 0u; pi < 3u; pi++) {
+                int32_t cur_pin = prev_pins[pi];
+                if (g4usb_panel_hall_lookup(k_pin_codes[pi], &cur_pin, NULL) && cur_pin != prev_pins[pi]) {
+                    (void)g5_inject_raw_infra_event(k_pin_codes[pi], cur_pin, (cur_pin == 0) ? 1u : 0u);
+                }
+            }
+        }
+#endif
+        int flag_noted = g4disp_update_panel_flip_flags(&g_real_osd_rot, ev->event_code, eff_hall_st);
         if (hall_noted || flag_noted) {
             int now_closed = g4usb_panel_hall_is_closed();
             if ((was_closed && !now_closed) ||
@@ -1287,7 +1431,22 @@ static void g5_real_diag_input_cb(int ch, void *ev_ptr)
         }
     }
 
-    /* ZV-E10 二段电源拨片 OFF (0x01d2): 异步交由工作线程刷盘 KV 并发送 0x0002 st=1->0，避免在输入回调内阻塞休眠 */
+    /* 触控四角校准期间若用户按 MENU/回放/Fn 离开实时取景，自动取消校准并恢复原厂触控区，防止误吞或误采菜单点击 */
+    if (!g4astra_is_safe_mode() && g4input_tp_cal_is_armed() != 0 &&
+        ev->status == 1 && ev->prev_status != 1u &&
+        (ev->event_code == 0x01abu || ev->event_code == 0x01f7u || ev->event_code == 0x7095u)) {
+        g4input_tp_cal_cancel();
+        g5_cokee_on_tp_cal_finished(0);
+        g4menu_cokee_notify_dirty(0x0566u);
+        logf_("DG7_AUTO_CANCEL: key=0x%04x 退出取景页四角校准", ev->event_code);
+    }
+
+    /* ZV-E10 二段电源拨片 OFF (0x01d2) 及直接派发的 KEY_TACT_POWER (0x0002):
+     * 第一时间进入 BLE 关机静默保护态，避免异步线程在 mpr::PowerOff 前误报蓝牙错误抢占 scr_power_off */
+    if (ev->event_code == 0x0002u && ev->status == 1 && ev->prev_status != 1u) {
+        g4wls_set_poweroff_quiesce(1);
+        g4pwr_set_poweroff_active(1, g5_msec_now());
+    }
     if (ev->event_code == 0x01d1u && ev->status == 1 && ev->prev_status != 1u) {
         __atomic_store_n(&g_poweroff_pending_before_main, 0, __ATOMIC_RELEASE);
         g4wls_set_poweroff_quiesce(0);
@@ -1362,8 +1521,8 @@ static void g5_init_real_g5_input_probe(uintptr_t ob5_base)
             logf_("REAL_INPUT: libOb5 InfraInput 全键诊断探针已注册 pIn=%p cb_id=%d rc=%d all_rc=%d",
                   pG5In, g_real_g5_diag_cb_id, rc, all_rc);
 #ifndef ZVE10_USB_SANDBOX
-            if (all_rc == 0 && !g4astra_is_safe_mode()) {
-                g5_real_resync_panel_hall_from_ob5("COLD_PROBE", 0);
+            if (all_rc > 0 && !g4astra_is_safe_mode()) {
+                g5_real_resync_panel_hall_from_ob5("COLD_PROBE", 0, 1);
             }
 #endif
         } else {
@@ -1419,7 +1578,6 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
         uintptr_t set_va  = ob5_base + 0x001fefb0u;
         if (memcmp((const void *)get_va, exp_get, sizeof(exp_get)) == 0) {
             typedef void *(*g5_tp_get_fn_t)(void);
-            typedef void  (*g5_tp_sw_fn_t)(void *self, uint32_t enable);
             typedef int   (*g5_tp_set_fn_t)(void *self, uint32_t a, uint32_t b, uint32_t c);
             void *pG5Tp = ((g5_tp_get_fn_t)(get_va | 1u))();
             if (pG5Tp) {
@@ -1463,8 +1621,9 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
 
                 /* 先置 0 再置 1，强制穿透 SetTpEventSw 的 old==new 短路检查并向 0x7a0020 发送刷新包 */
                 if (memcmp((const void *)sw_va, exp_sw, sizeof(exp_sw)) == 0) {
-                    ((g5_tp_sw_fn_t)(sw_va | 1u))(pG5Tp, 0u);
-                    ((g5_tp_sw_fn_t)(sw_va | 1u))(pG5Tp, 1u);
+                    g_real_g5_tp_sw_fn = (g5_tp_sw_fn_t)(sw_va | 1u);
+                    g_real_g5_tp_sw_fn(pG5Tp, 0u);
+                    g_real_g5_tp_sw_fn(pG5Tp, 1u);
                 }
                 /* 关闭冗余 raw 包 (0x06000002)，避免 I-TpRecv -> I-InputRecv -> appFw 队列吞吐翻倍 */
                 if (memcmp((const void *)raw_va, exp_raw, sizeof(exp_raw)) == 0) {
@@ -1517,7 +1676,9 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
                         int rc4 = g_g5tp_ob5_send_msg(pG5Tp, 0x01010227u, cmd4, (uint32_t)sizeof(cmd4), 2u, 0u);
                         usleep(50000);
                         int rc3 = g_g5tp_ob5_send_msg(pG5Tp, 0x01010227u, cmd3, (uint32_t)sizeof(cmd3), 2u, 0u);
-                        logf_("REAL_INPUT: LIRO 0x01010227 硬件唤醒 cmd=4(1)->rc=%d, cmd=3(1)->rc=%d", rc4, rc3);
+                        int post_mode_rc = g_real_g5_tp_mode_fn ? g_real_g5_tp_mode_fn(pG5Tp, target_mode) : -1;
+                        logf_("REAL_INPUT: LIRO 0x01010227 硬件唤醒 cmd=4(1)->rc=%d, cmd=3(1)->rc=%d, mode(%u)->rc=%d",
+                              rc4, rc3, target_mode, post_mode_rc);
                     } else {
                         logf_("REAL_INPUT_WARN: libOb5 ob5_send_msg (+0x20d094) 12B 前言不匹配，跳过 0x01010227 硬件唤醒");
                     }
@@ -1552,6 +1713,11 @@ static void g5_start_real_input_services(uintptr_t ob5_base)
 static pthread_mutex_t g_real_sd_sync_mu = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint32_t g_real_sd_sync_async_inflight = 0u;
 static volatile int g_real_pf2_lut_scanned = 0;
+
+static void g5_real_reset_sd_wake_flags(void)
+{
+    __atomic_store_n(&g_real_pf2_lut_scanned, 0, __ATOMIC_RELEASE);
+}
 
 static void g5_real_try_scan_pf2_luts_once(const char *stage)
 {
@@ -1738,6 +1904,7 @@ static void g5_real_try_sync_sd_once(const char *stage)
     g4wls_set_wifi5g_enabled(g4astra_cfg_get_wifi_5ghz_unlock());
     g4pwr_set_wake_orient_enabled(g4astra_cfg_get_wake_orient_fix());
     g4batt_set_enabled(g4astra_cfg_get_battery_pct());
+    g5_real_sync_tp_mode_for_fullscreen(g4astra_cfg_get_touch_fullscreen(), "sd_sync");
     g4cal_set_config((uint32_t)g4astra_cfg_get_lcd_cal_preset(), g4astra_cfg_get_lcd_cal_temp());
     (void)g4cal_apply_now(g5_msec_now());
     if (!using_pf2_stage) {
@@ -1878,7 +2045,95 @@ static __attribute__((unused)) int g5_real_try_trigger_bis_solidify(unsigned ela
     return 1;
 }
 
-/* 真机监控线程：低开销稀疏心跳（仅在 10s/20s/40s 采样，禁止扫描 /proc 发 SIGUSR2 干扰实时渲染） */
+/* 脱离 drawFramebuffer 帧驱动的 1Hz 后台自愈：
+ * 1) 解决 WBI 唤醒后 ~300ms appFw 切屏将 InfraTp ev_sw 置 0 / mode 置 1，而静态画面 0 FPS 不进 drawFramebuffer 导致的永久触控死锁；
+ * 2) 唤醒稳定 2s 后复核 LIRO 触控通道并在需要时重发 cmd=3(1) 及补扫刚挂载完成的 SD 卡 LUT；
+ * 3) 在 0 FPS 阻塞/静态页下兜底轮询物理电源拨片 OFF (0x01d2) 与悬空 S1 释放。 */
+static void g5_real_bg_tp_and_power_tick(uint32_t *io_last_wake_epoch, uint32_t *io_wake_settle_ticks)
+{
+    uint64_t now_ms = g5_msec_now();
+    if (g_appfw_base != 0u) {
+        g5_check_poweroff_01000082_watchdog(g_appfw_base, (uint32_t)now_ms);
+    }
+    if (!g_real_handoff_stage || strcmp(g_real_handoff_stage, "g5_main_loop") != 0) {
+        return;
+    }
+    uint32_t cur_epoch = __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE);
+    if (io_last_wake_epoch && io_wake_settle_ticks) {
+        if (cur_epoch != *io_last_wake_epoch) {
+            *io_last_wake_epoch = cur_epoch;
+            *io_wake_settle_ticks = 2u;
+        } else if (*io_wake_settle_ticks > 0u) {
+            *io_wake_settle_ticks -= 1u;
+            if (*io_wake_settle_ticks == 0u) {
+                g5_real_try_sync_sd_once("BG_WAKE");
+                g5_real_try_scan_pf2_luts_once("BG_WAKE");
+                if (!g4astra_is_safe_mode() &&
+                    !g4pwr_is_poweroff_active_at(now_ms) &&
+                    !g4usb_panel_hall_is_closed() &&
+                    g_real_g5_tp_obj != NULL &&
+                    g_g5tp_ob5_send_msg != NULL &&
+                    __atomic_load_n(&g_g5tp_vt4_cnt, __ATOMIC_ACQUIRE) <=
+                        __atomic_load_n(&g_g5tp_wake_epoch_vt4, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&g_g5tp_hb_retried, __ATOMIC_ACQUIRE) == 0) {
+                    __atomic_store_n(&g_g5tp_hb_retried, 1, __ATOMIC_RELEASE);
+                    g5_real_ensure_touch_panel_awake("WBI_BG_2S", 1);
+                }
+            }
+        }
+    }
+
+    if (!g4astra_is_safe_mode() &&
+        !g4pwr_is_poweroff_active_at(now_ms) &&
+        !g4usb_panel_hall_is_closed() &&
+        g_real_g5_tp_obj != NULL) {
+        uint8_t sus_b = *(const volatile uint8_t *)((uintptr_t)g_real_g5_tp_obj + 0x20u);
+        uint8_t sw_b  = *(const volatile uint8_t *)((uintptr_t)g_real_g5_tp_obj + 0x32u);
+        int want_rearm = (__atomic_exchange_n(&g_g5tp_need_sw_rearm, 0u, __ATOMIC_ACQ_REL) != 0u);
+        if (sus_b == 0u && sw_b == 0u) {
+            want_rearm = 1;
+        }
+        if (sus_b == 0u && g_real_g5_tp_mode_fn != NULL) {
+            int eff_fs = (g4astra_cfg_get_touch_fullscreen() != 0 || g4input_tp_cal_is_armed() != 0) ? 1 : 0;
+            uint32_t exp_mode = g4input_target_tp_mode(eff_fs, g_g4_tp_saved_valid, g_g4_tp_saved_mode);
+            uint32_t cur_mode = *(const volatile uint32_t *)((uintptr_t)g_real_g5_tp_obj + 0x44u);
+            if (cur_mode != exp_mode) {
+                g5_real_sync_tp_mode_for_fullscreen(g4astra_cfg_get_touch_fullscreen(), "bg_mode_heal");
+            }
+        }
+        if (want_rearm && g_real_g5_tp_sw_fn != NULL) {
+            uint64_t prev_heal = __atomic_load_n(&g_g5tp_last_sw_heal_ms, __ATOMIC_ACQUIRE);
+            if (prev_heal == 0ULL || now_ms < prev_heal || (now_ms - prev_heal) >= 500ULL) {
+                __atomic_store_n(&g_g5tp_last_sw_heal_ms, now_ms, __ATOMIC_RELEASE);
+                g5_real_rearm_tp_event_sw("bg_self_heal", 1);
+            }
+        }
+    }
+
+    if (g4pwr_is_s1_marked_down()) {
+        g5_real_try_reconcile_s1_release(now_ms, 800ULL, "bg_1hz");
+    }
+    if (!g4pwr_is_poweroff_active_at(now_ms)) {
+        static volatile uint32_t s_bg_off_hits = 0u;
+        int32_t off_st = -1, on_st = -1;
+        if (g5_real_query_diag_ev_level(0x01d2u, &off_st) == 0 &&
+            g5_real_query_diag_ev_level(0x01d1u, &on_st) == 0 &&
+            off_st == 1 && on_st == 0) {
+            if (__sync_add_and_fetch(&s_bg_off_hits, 1u) >= 2u) {
+                __atomic_store_n(&s_bg_off_hits, 0u, __ATOMIC_RELEASE);
+                g5_trigger_poweroff_bridge(1u, "bg_poll_01d2");
+            }
+        } else {
+            __atomic_store_n(&s_bg_off_hits, 0u, __ATOMIC_RELEASE);
+        }
+    }
+    if (__atomic_load_n(&g_real_pf2_lut_scanned, __ATOMIC_ACQUIRE) == 0 &&
+        g4media_is_drive_mounted_in_g4((uint8_t)'A')) {
+        g5_real_try_scan_pf2_luts_once("BG_1HZ");
+    }
+}
+
+/* 真机监控线程：低开销稀疏心跳日志（10s/20s/40s）+ 1Hz 帧无关触控/关机后台自愈（绝不扫描 /proc 发 SIGUSR2） */
 static void *real_heartbeat_thread(void *unused)
 {
     (void)unused;
@@ -1891,8 +2146,14 @@ static void *real_heartbeat_thread(void *unused)
         { 20u, 40u },
     };
     int dumped_stuck = 0;
+    uint32_t bg_wake_epoch = __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE);
+    uint32_t bg_wake_ticks = 0u;
     for (unsigned i = 0; i < 3; i++) {
-        sleep(points[i].wait_s);
+        for (unsigned s = 0u; s < points[i].wait_s && g_astra_running; ++s) {
+            sleep(1);
+            if (!g_astra_running) break;
+            g5_real_bg_tp_and_power_tick(&bg_wake_epoch, &bg_wake_ticks);
+        }
         if (!g_astra_running) break;
         if (g_astra_menu_app_base != 0u && !g4astra_is_safe_mode()) {
             g5_trace_iso_options(g_astra_menu_app_base);
@@ -1938,13 +2199,11 @@ static void *real_heartbeat_thread(void *unused)
             dump_all_threads_status();
         }
     }
-    /* #10: 40s 启动心跳后继续保留低频后台看门狗（脱离 tid=401），防止主线程回放阻塞时关机兜底同步瘫痪 */
+    /* #10 & WBI 触控防死锁：40s 启动心跳后继续保留 1Hz 低开销看门狗与 InfraTp/电源拨片自愈 */
     while (g_astra_running) {
         sleep(1);
         if (!g_astra_running) break;
-        if (g_appfw_base != 0u) {
-            g5_check_poweroff_01000082_watchdog(g_appfw_base, (uint32_t)g5_msec_now());
-        }
+        g5_real_bg_tp_and_power_tick(&bg_wake_epoch, &bg_wake_ticks);
     }
     return NULL;
 }

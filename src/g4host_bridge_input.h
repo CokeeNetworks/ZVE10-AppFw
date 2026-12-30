@@ -119,11 +119,14 @@ static inline int g4disp_update_panel_flip_flags(g4disp_osd_rot_state_t *st, uin
 {
     if (!st) return 0;
     if (raw_code == G4INPUT_PHY_PANEL_POSTURE) {
-        /* 0x70ff 复合姿态: 1=正常朝后, 2=自拍180°, 4=合盖 */
+        /* ZV-E10 0x70ff 3-bit 硬件快照 = (0x7104<<2) | (0x7102<<1) | 0x7103:
+         * 1=贴机背正向, 0=侧翻展开正向, 2=侧翻自拍180°, 4/6=扣合朝内 */
         if (status == 2) st->flip_flags |= G4DISP_PANEL_FLAG_FLIP_H;
         else             st->flip_flags &= ~G4DISP_PANEL_FLAG_FLIP_H;
-        if (status == 4) st->flip_flags |= G4DISP_PANEL_FLAG_CLOSE;
-        else             st->flip_flags &= ~G4DISP_PANEL_FLAG_CLOSE;
+        if (status >= 0 && ((uint32_t)status & 4u) != 0u) st->flip_flags |= G4DISP_PANEL_FLAG_CLOSE;
+        else                                              st->flip_flags &= ~G4DISP_PANEL_FLAG_CLOSE;
+        if (status >= 0 && ((uint32_t)status & 1u) != 0u) st->flip_flags |= G4DISP_PANEL_FLAG_FLIP_V;
+        else                                              st->flip_flags &= ~G4DISP_PANEL_FLAG_FLIP_V;
         return 1;
     }
     uint32_t bit = 0u;
@@ -717,16 +720,61 @@ static inline uint32_t g4input_remap_shoot_dial_item(
     return dial_type == 1u ? 0x452u : 0x453u;
 }
 
+/* 五代 InfraInput::SetCallback 包装槽位上限 (32 槽位匹配 g4pwr_swallow_s1/s2 32-bit 位图，
+ * 并在多次 WBI 暖启动溢出 32 次注册后自动复用相同回调地址槽位，彻底杜绝回调脱壳失效) */
+#define G4INPUT_APPFW_IN_MAX_SLOTS 32u
+
+static inline unsigned g4input_alloc_cb_slot(
+    uintptr_t *orig_cbs,
+    volatile uint32_t *slot_cnt,
+    unsigned max_slots,
+    uintptr_t cb_addr,
+    int *out_reused)
+{
+    if (out_reused) {
+        *out_reused = 0;
+    }
+    if (!orig_cbs || !slot_cnt || max_slots == 0u || cb_addr == 0u) {
+        return max_slots;
+    }
+    for (;;) {
+        uint32_t cur = __atomic_load_n(slot_cnt, __ATOMIC_ACQUIRE);
+        if (cur < max_slots) {
+            if (__atomic_compare_exchange_n(slot_cnt, &cur, cur + 1u, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                orig_cbs[cur] = cb_addr;
+                return (unsigned)cur;
+            }
+            continue;
+        }
+        for (unsigned k = max_slots; k > 0u; --k) {
+            unsigned idx = k - 1u;
+            if (orig_cbs[idx] == cb_addr) {
+                if (out_reused) {
+                    *out_reused = 1;
+                }
+                return idx;
+            }
+        }
+        return max_slots;
+    }
+}
+
 /* =========================================================================
  * DG7-TP: 四点触摸边缘线性拉伸校准 (零中心漂移, 原子持久化 /setting/astra/dg2tp.bin)
  *   - 默认未校准状态严格为恒等映射 (0,0,0,0)，避免与 SetResourceTpMode(0) 叠加过拉伸。
  *   - 45 秒顺序无关四角采点，支持自拍翻转姿态映射，采满四角自动计算并原子落盘。
  * ========================================================================= */
-#define G4INPUT_TP_CAL_MAGIC        0x32504744u /* "DGP2" */
-#define G4INPUT_TP_CAL_MAX_INSET    56u         /* 0x38 (~22% 角点感应区: <56 / >=200) */
-#define G4INPUT_TP_CAL_ARM_MS       45000ULL
-#define G4INPUT_TP_CAL_TAP_MAX_MS   1908ULL     /* 0x774 */
-#define G4INPUT_TP_CAL_DRIFT_MAX    24u         /* 放宽手指按压滚动漂移容差 */
+#define G4INPUT_TP_CAL_MAGIC            0x32504744u /* "DGP2" */
+#define G4INPUT_TP_CAL_MAX_INSET        56u         /* 0x38 (~22% 角点感应区: <56 / >=200) */
+#define G4INPUT_TP_CAL_X_PASSTHRU_MAX   16u         /* ZV-E10 RTOS st=1 左右点击物理边界为 raw_x=[15..240] (~38px) */
+#define G4INPUT_TP_CAL_X_EFF_MAX_INSET  17u         /* X 轴补偿上限 (~43px)，确保左右边缘单击直达 0..16px / 623..639px */
+#define G4INPUT_TP_CAL_Y_PASSTHRU_MAX   13u         /* Y 轴 <=13 (~24px) 直通 */
+#define G4INPUT_TP_CAL_Y_EFF_MAX_INSET  14u         /* Y 轴补偿上限 (~26px)，保证顶栏 raw_y=24..37 落在 24..53px 不压扁取消跟踪按钮 */
+#define G4INPUT_TP_FS_DEFAULT_PACKED    (15u | (15u << 8u) | (12u << 16u) | (12u << 24u))
+#define G4INPUT_TP_CAL_ARM_MS           45000ULL
+#define G4INPUT_TP_CAL_TAP_MAX_MS       1908ULL     /* 0x774 */
+#define G4INPUT_TP_CAL_DRIFT_MAX        24u         /* 放宽手指按压滚动漂移容差 */
 
 #define G4INPUT_TPCAL_IDLE_UNSET    0
 #define G4INPUT_TPCAL_SAVED         1
@@ -817,6 +865,42 @@ static inline uint32_t g4input_tp_cal_remap_axis(uint32_t raw, uint8_t lo_inset,
     return hi ? (255u - m) : m;
 }
 
+/* 指腹中心半径分轴补偿（实机 230809 日志验证）：
+ *   - X 轴 (L/R): ZV-E10 RTOS LIRO 固件在 mode=0 下将初始单击 (st=1) 限制在 raw_x=[15..240] (~38..602px)，
+ *     保持 15..16 原值并将 >16 大指腹采点收敛至 [15..17]，使边缘单击直接命中 X=0 / 639px；
+ *   - Y 轴 (T/B): RTOS st=1 顶边约 raw_y=24..37，将 >13 大指腹采点收敛至 [12..14]，
+ *     防止 T=37 将顶栏 ~70px 全部压扁为 Y=0 而导致视频取消跟踪按钮 (Y≈20..48px) 漏点。 */
+static inline uint32_t g4input_tp_cal_compensate_inset_x(uint32_t raw_inset)
+{
+    if (raw_inset <= G4INPUT_TP_CAL_X_PASSTHRU_MAX ||
+        raw_inset >= G4INPUT_TP_CAL_MAX_INSET) {
+        return raw_inset;
+    }
+    uint32_t eff = 15u + ((raw_inset - G4INPUT_TP_CAL_X_PASSTHRU_MAX) >> 3u);
+    return (eff > G4INPUT_TP_CAL_X_EFF_MAX_INSET) ? G4INPUT_TP_CAL_X_EFF_MAX_INSET : eff;
+}
+
+static inline uint32_t g4input_tp_cal_compensate_inset_y(uint32_t raw_inset)
+{
+    if (raw_inset <= G4INPUT_TP_CAL_Y_PASSTHRU_MAX ||
+        raw_inset >= G4INPUT_TP_CAL_MAX_INSET) {
+        return raw_inset;
+    }
+    uint32_t eff = 12u + ((raw_inset - G4INPUT_TP_CAL_Y_PASSTHRU_MAX) >> 3u);
+    return (eff > G4INPUT_TP_CAL_Y_EFF_MAX_INSET) ? G4INPUT_TP_CAL_Y_EFF_MAX_INSET : eff;
+}
+
+static inline uint32_t g4input_tp_cal_compensate_packed(uint32_t packed)
+{
+    uint32_t l = g4input_tp_cal_compensate_inset_x(packed & 0xffu);
+    uint32_t r = g4input_tp_cal_compensate_inset_x((packed >> 8u) & 0xffu);
+    uint32_t t = g4input_tp_cal_compensate_inset_y((packed >> 16u) & 0xffu);
+    uint32_t b = g4input_tp_cal_compensate_inset_y((packed >> 24u) & 0xffu);
+    return (l & 0xffu) | ((r & 0xffu) << 8u) | ((t & 0xffu) << 16u) | ((b & 0xffu) << 24u);
+}
+
+static inline int g4input_tp_cal_save_atomic(uint32_t packed);
+
 static inline void g4input_tp_cal_load_once(void)
 {
     if (__atomic_load_n(&g_g4input_tp_cal.loaded, __ATOMIC_ACQUIRE) != 0) {
@@ -839,9 +923,15 @@ static inline void g4input_tp_cal_load_once(void)
         rec.magic == G4INPUT_TP_CAL_MAGIC &&
         (rec.packed_lrtb ^ rec.inv_lrtb) == 0xffffffffu &&
         g4input_tp_cal_valid_packed(rec.packed_lrtb)) {
-        __atomic_store_n(&g_g4input_tp_cal.packed_lrtb, rec.packed_lrtb, __ATOMIC_RELEASE);
+        uint32_t healed = g4input_tp_cal_compensate_packed(rec.packed_lrtb);
+        __atomic_store_n(&g_g4input_tp_cal.packed_lrtb, healed, __ATOMIC_RELEASE);
         __atomic_store_n(&g_g4input_tp_cal.status, G4INPUT_TPCAL_SAVED, __ATOMIC_RELEASE);
-        logf_("DG7_LOAD %08x", rec.packed_lrtb);
+        if (healed != rec.packed_lrtb) {
+            (void)g4input_tp_cal_save_atomic(healed);
+            logf_("DG7_LOAD %08x -> healed %08x", rec.packed_lrtb, healed);
+        } else {
+            logf_("DG7_LOAD %08x", healed);
+        }
     } else {
         __atomic_store_n(&g_g4input_tp_cal.packed_lrtb, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_g4input_tp_cal.status, G4INPUT_TPCAL_IDLE_UNSET, __ATOMIC_RELEASE);
@@ -1027,11 +1117,12 @@ static inline int g4input_tp_cal_process_pkt_ex(
                                 uint32_t raw_r = (g_g4input_tp_cal.track_dir & 1u) ? r_log : l_log;
                                 uint32_t raw_t = (g_g4input_tp_cal.track_dir & 2u) ? t_log : b_log;
                                 uint32_t raw_b = (g_g4input_tp_cal.track_dir & 2u) ? b_log : t_log;
-                                uint32_t packed = (raw_l & 0xffu) |
-                                                  ((raw_r & 0xffu) << 8u) |
-                                                  ((raw_t & 0xffu) << 16u) |
-                                                  ((raw_b & 0xffu) << 24u);
-                                if (g4input_tp_cal_valid_packed(packed)) {
+                                uint32_t raw_packed = (raw_l & 0xffu) |
+                                                      ((raw_r & 0xffu) << 8u) |
+                                                      ((raw_t & 0xffu) << 16u) |
+                                                      ((raw_b & 0xffu) << 24u);
+                                if (g4input_tp_cal_valid_packed(raw_packed)) {
+                                    uint32_t packed = g4input_tp_cal_compensate_packed(raw_packed);
                                     __atomic_store_n(&g_g4input_tp_cal.armed, 0, __ATOMIC_RELEASE);
                                     g_g4input_tp_cal.corner_mask = 0u;
                                     int saved = g4input_tp_cal_save_atomic(packed);
@@ -1040,12 +1131,14 @@ static inline int g4input_tp_cal_process_pkt_ex(
                                                      saved ? G4INPUT_TPCAL_SAVED : G4INPUT_TPCAL_TEMP,
                                                      __ATOMIC_RELEASE);
                                     if (out_cal_event) *out_cal_event = 2;
-                                    logf_("DG7_CAL L=%u R=%u T=%u B=%u saved=%d",
-                                          raw_l, raw_r, raw_t, raw_b, saved);
+                                    logf_("DG7_CAL raw=(%u,%u,%u,%u) eff=(%u,%u,%u,%u) saved=%d",
+                                          raw_l, raw_r, raw_t, raw_b,
+                                          packed & 0xffu, (packed >> 8u) & 0xffu,
+                                          (packed >> 16u) & 0xffu, (packed >> 24u) & 0xffu, saved);
                                 } else {
                                     g_g4input_tp_cal.corner_mask = 0u;
                                     if (out_cal_event) *out_cal_event = -1;
-                                    logf_("DG7_REJECT inset=%08x retry=1", packed);
+                                    logf_("DG7_REJECT inset=%08x retry=1", raw_packed);
                                 }
                             }
                         }
@@ -1074,6 +1167,10 @@ static inline int g4input_tp_cal_process_pkt_ex(
                 }
             }
         }
+        /* 处于四角校准采点态时不叠加旧校准拉伸，保持原始物理采样不受历史残值干扰 */
+        if (__atomic_load_n(&g_g4input_tp_cal.armed, __ATOMIC_ACQUIRE) != 0) {
+            return 0;
+        }
     }
 
     uint32_t packed = __atomic_load_n(&g_g4input_tp_cal.packed_lrtb, __ATOMIC_ACQUIRE);
@@ -1085,6 +1182,36 @@ static inline int g4input_tp_cal_process_pkt_ex(
             pkt[1] = new_xy;
             return 1;
         }
+    }
+    return 0;
+}
+
+/* 全屏触控边缘补偿封装：当开启全屏触控且尚未校准 (packed==0) 时，
+ * 使用温和默认边框补偿 (12,12,10,10) 将 RTOS st=1 物理边缘单击 [15..240] 伸展至 [10..629]px，消除左右最边缘单击无响应 */
+static inline int g4input_tp_cal_process_pkt_fs(
+    uint32_t *pkt, uint8_t dir0, uint8_t dir1,
+    int safe_mode, int touch_fs, uint64_t now_ms, int *out_dirty_notify, int *out_cal_event)
+{
+    int rc = g4input_tp_cal_process_pkt_ex(
+        pkt, dir0, dir1, safe_mode, now_ms, out_dirty_notify, out_cal_event);
+    if (rc != 0 || safe_mode || !touch_fs || pkt == NULL || pkt[0] != 0x01000000u ||
+        __atomic_load_n(&g_g4input_tp_cal.armed, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(&g_g4input_tp_cal.packed_lrtb, __ATOMIC_ACQUIRE) != 0u) {
+        return rc;
+    }
+    uint32_t xy = pkt[1];
+    if (xy == 0xffffffffu || (xy >> 16u) > 255u || (xy & 0xffffu) > 255u) {
+        return 0;
+    }
+    uint32_t raw_x = (xy >> 16u) & 0xffu;
+    uint32_t raw_y = xy & 0xffu;
+    uint32_t def_p = G4INPUT_TP_FS_DEFAULT_PACKED;
+    uint32_t nx = g4input_tp_cal_remap_axis(raw_x, (uint8_t)(def_p & 0xffu), (uint8_t)((def_p >> 8u) & 0xffu));
+    uint32_t ny = g4input_tp_cal_remap_axis(raw_y, (uint8_t)((def_p >> 16u) & 0xffu), (uint8_t)((def_p >> 24u) & 0xffu));
+    uint32_t new_xy = (nx << 16u) | ny;
+    if (new_xy != xy) {
+        pkt[1] = new_xy;
+        return 1;
     }
     return 0;
 }

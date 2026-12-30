@@ -197,6 +197,21 @@ static inline int g4ui60_recover_stuck_ws_slot(
 }
 
 /* 优化 WidgetSystem 手势参数，并于抬手时清零 last_x/y 坐标槽 (+0x4dc/+0x4de)，严禁覆写 +0x4e0 按键掩码 */
+static inline void g4ui60_clear_ws_slot_xy(void *ws, uint8_t id)
+{
+    uintptr_t wp = (uintptr_t)ws;
+#if UINTPTR_MAX == 0xffffffffu
+    if (wp < 0x10000u || wp >= 0xc0000000u || (wp & 3u) != 0u) return;
+#else
+    if (ws == NULL || (wp & 3u) != 0u) return;
+#endif
+    if (id < 4u) {
+        volatile int16_t *slot_xy = (volatile int16_t *)(wp + (uintptr_t)id * 0x14u + 0x4dcu);
+        slot_xy[0] = (int16_t)0x7fff;
+        slot_xy[1] = (int16_t)0x7fff;
+    }
+}
+
 static inline void g4ui60_prep_ws_touch(void *ws, uint8_t id, uint32_t scr, int is_down)
 {
     uintptr_t wp = (uintptr_t)ws;
@@ -297,11 +312,16 @@ static inline void g4ui60_sync_touch_rect_live(const char *tag)
     }
 }
 
+static inline int g4ui60_sync_touch_corner_live(uintptr_t app_base);
+
 static inline void g4ui60_set_touch_fullscreen(int enabled)
 {
     __atomic_store_n(&g4ui60_touch_fs_enabled, enabled ? 1 : 0, __ATOMIC_RELEASE);
-    if (g4ui60_app_base && __atomic_load_n(&g4ui60_orig_touch_rect_saved, __ATOMIC_ACQUIRE) != 0) {
-        g4ui60_sync_touch_rect_live("cfg");
+    if (g4ui60_app_base) {
+        if (__atomic_load_n(&g4ui60_orig_touch_rect_saved, __ATOMIC_ACQUIRE) != 0) {
+            g4ui60_sync_touch_rect_live("cfg");
+        }
+        (void)g4ui60_sync_touch_corner_live(g4ui60_app_base);
     }
 }
 
@@ -435,6 +455,19 @@ static inline int g4ui60_patch_touch_and_mtab_mode(uintptr_t app_base, int enabl
     return cnt;
 }
 
+/* 全屏触控或 UI 60Hz 任一开启时，均保持 appFw+0x0054dd30 四角死区旁路生效，防止关闭 60Hz 后四角/边缘点击被原厂死区拦截 */
+static inline int g4ui60_sync_touch_corner_live(uintptr_t app_base)
+{
+    static const uint8_t sig_crn[8] = { 0xb9u, 0xf1u, 0x02u, 0x0fu, 0x00u, 0xf0u, 0xbeu, 0x80u };
+    static const uint8_t pat_crn[8] = { 0x2au, 0xe0u, 0x00u, 0xbfu, 0x00u, 0xbfu, 0x00u, 0xbfu };
+    if (!app_base) {
+        return 0;
+    }
+    int want_crn = (__atomic_load_n(&g4ui60_enabled, __ATOMIC_ACQUIRE) != 0 ||
+                    __atomic_load_n(&g4ui60_touch_fs_enabled, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+    return g4ui60_patch_bytes_bi(app_base + G4UI60_TOUCH_CORNER_OFF, sig_crn, pat_crn, 8u, want_crn, "touch_corner_fs");
+}
+
 static inline int g4ui60_patch_tick_9900(uintptr_t app_base)
 {
     return g4ui60_patch_tick_mode(app_base, 1);
@@ -450,8 +483,10 @@ static inline int g4ui60_set_enabled_live(int enabled, void *ws)
     if (g4ui60_app_base != 0u) {
         ok_tick = g4ui60_patch_tick_mode(g4ui60_app_base, en);
         sub_cnt = g4ui60_patch_touch_and_mtab_mode(g4ui60_app_base, en);
+        (void)g4ui60_sync_touch_corner_live(g4ui60_app_base);
         __atomic_store_n(&g4ui60_tick_ok, en ? ok_tick : 0, __ATOMIC_RELEASE);
-        logf_("G4UI60_LIVE: en=%d tick=%d sub=%d/6 ws=%p", en, ok_tick, sub_cnt, ws);
+        logf_("G4UI60_LIVE: en=%d tick=%d sub=%d/6 touch_fs=%d ws=%p",
+              en, ok_tick, sub_cnt, __atomic_load_n(&g4ui60_touch_fs_enabled, __ATOMIC_ACQUIRE), ws);
     }
     if (ws != NULL) {
         (void)g4ui60_apply_ws_frame_step(ws, en);
@@ -480,8 +515,9 @@ static inline void g4ui60_install(uintptr_t app_base, int enabled)
         ok_tdown = 1;
     }
     if (!enabled) {
-        logf_("G4UI60_INIT: disabled (app=%p en=0 tdown=%d touch_fs=%d)",
-              (void *)app_base, ok_tdown, __atomic_load_n(&g4ui60_touch_fs_enabled, __ATOMIC_ACQUIRE));
+        int crn_ok = g4ui60_sync_touch_corner_live(app_base);
+        logf_("G4UI60_INIT: disabled (app=%p en=0 tdown=%d touch_fs=%d crn=%d)",
+              (void *)app_base, ok_tdown, __atomic_load_n(&g4ui60_touch_fs_enabled, __ATOMIC_ACQUIRE), crn_ok);
         return;
     }
 
