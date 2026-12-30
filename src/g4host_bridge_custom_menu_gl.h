@@ -305,7 +305,9 @@ static void g4custommenu_gl_try_install(void)
     g_g4cm_gl_orig_slot3c = (int (*)(int, int, int, int))old_fn;
     *slot = (uintptr_t)&g4cm_gl_slot3c;
     __builtin___clear_cache((char *)slot, (char *)slot + 4);
-    (void)mprotect((void *)page, 4096u, PROT_READ);
+    /* 该渲染表页位于 libOb5 的 RW BSS/data 段（同页还有其他可写全局）；
+     * 绝不能恢复为只读，否则后续写入同页其他变量会 SIGSEGV。 */
+    (void)mprotect((void *)page, 4096u, PROT_READ | PROT_WRITE);
     __atomic_store_n(&g_g4cm_gl_installed, 1, __ATOMIC_RELEASE);
     logf_("G4CM_GL: installed slot3c overlay wrapper after %u tries (old=0x%lx new=%p)",
           g_g4cm_gl_install_tries, (unsigned long)old_fn, (void *)&g4cm_gl_slot3c);

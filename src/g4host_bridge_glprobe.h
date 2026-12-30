@@ -78,8 +78,8 @@ static void g4glprobe_install(uintptr_t ob5_base)
     __atomic_store_n(&g4glprobe_active, 1, __ATOMIC_RELEASE);
     *slot = (uintptr_t)&g4glprobe_slot3c;
     __builtin___clear_cache((char *)slot, (char *)slot + 4);
-    /* 表格页通常在只读段；保留可写也无害（单页），但优先恢复为 R。 */
-    (void)mprotect((void *)page, 4096u, PROT_READ);
+    /* 该表页在 libOb5 的 RW BSS/data 段；必须保留可写，不能降为只读。 */
+    (void)mprotect((void *)page, 4096u, PROT_READ | PROT_WRITE);
     logf_("G4GLPROBE: installed slot3c hook -> %p", (void *)&g4glprobe_slot3c);
 }
 
