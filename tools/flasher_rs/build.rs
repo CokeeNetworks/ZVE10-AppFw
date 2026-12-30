@@ -66,8 +66,63 @@ fn build_ico_bytes() -> Vec<u8> {
     ico
 }
 
+fn resolve_app_version() -> String {
+    if let Ok(v) = env::var("ASTRA_FLASHER_VERSION") {
+        let trimmed = v.trim().trim_start_matches('v').to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    let version_file = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default())
+        .join("..")
+        .join("FLASHER_VERSION");
+    if let Ok(text) = fs::read_to_string(&version_file) {
+        let trimmed = text.trim().trim_start_matches('v').to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0".into())
+}
+
+#[cfg(target_os = "windows")]
+fn parse_pe_version_quad(ver: &str) -> (u16, u16, u16, u16) {
+    let (core, pre) = ver.split_once('-').map_or((ver, None), |(a, b)| (a, Some(b)));
+    let mut nums = core.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
+    let major = nums.next().unwrap_or(1);
+    let minor = nums.next().unwrap_or(0);
+    let patch = nums.next().unwrap_or(0);
+    let rev = match pre {
+        None => 999,
+        Some(tag) => {
+            let lower = tag.to_ascii_lowercase();
+            let n = lower
+                .split('.')
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if lower.starts_with("rc") {
+                700 + n.min(199)
+            } else if lower.starts_with("beta") {
+                500 + n.min(199)
+            } else if lower.starts_with("alpha") {
+                300 + n.min(199)
+            } else {
+                n.min(299)
+            }
+        }
+    };
+    (major, minor, patch, rev)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../FLASHER_VERSION");
+    println!("cargo:rerun-if-env-changed=ASTRA_FLASHER_VERSION");
+
+    let app_version = resolve_app_version();
+    println!("cargo:rustc-env=ASTRA_APP_VERSION={app_version}");
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -90,9 +145,18 @@ fn main() {
         } else {
             "AstraFlasher-Dev.exe"
         };
+        let (maj, min, pat, rev) = parse_pe_version_quad(&app_version);
+        let packed = ((maj as u64) << 48)
+            | ((min as u64) << 32)
+            | ((pat as u64) << 16)
+            | (rev as u64);
 
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ico_path.to_str().expect("ico path"));
+        res.set_version_info(winresource::VersionInfo::FILEVERSION, packed);
+        res.set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed);
+        res.set("FileVersion", &format!("{maj}.{min}.{pat}.{rev}"));
+        res.set("ProductVersion", &app_version);
         res.set("ProductName", "ZV-E10 Astra Flasher");
         res.set("FileDescription", desc);
         res.set("CompanyName", "CokeeNetworks / ZVE10-AppFw (GPLv3)");

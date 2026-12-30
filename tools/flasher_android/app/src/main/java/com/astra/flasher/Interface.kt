@@ -701,7 +701,12 @@ internal fun AstraApp(action: Action) {
                 Row(full, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Column(Modifier.weight(1f)) {
                         Text("Astra Flasher", fontSize = 23.sp, fontWeight = FontWeight.Bold, letterSpacing = (-.6).sp)
-                        Text("ANDROID   /   0.3 DEV", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = palette.primary)
+                        Text(
+                            "ANDROID   /   v${BuildConfig.VERSION_NAME}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = palette.primary,
+                        )
                     }
                     IconButton({ action("manual") }) {
                         Icon(Icons.Filled.Info, contentDescription = "使用手册")

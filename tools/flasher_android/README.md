@@ -1,6 +1,6 @@
 # Astra Flasher Android
 
-Android 10 及以上，ARM64，Material 3。开发测试版（`0.3.0-dev`）与桌面版共享 Rust 镜像体检、差量计算、预演、分区限制、纯 Rust `ext2` 注入、Fastboot stage2 接管、Sony Senser/Jiritsu（2.02/2.03）与 Pico `stage1` 注入核心代码。未在真实手机和相机上完成全流程验证，首次测试建议只做离线体检和只读操作。
+Android 10 及以上，ARM64，Material 3。与桌面版共享统一版本号（由 `tools/FLASHER_VERSION` 与发版标签 `flasher-v*` 驱动，`versionCode` 自动按 semver 单调递增）及同一套 Rust 镜像体检、差量计算、预演、分区限制、纯 Rust `ext2` 注入、Fastboot stage2 接管、Sony Senser/Jiritsu（2.02/2.03）与 Pico `stage1` 注入核心代码。未在真实手机和相机上完成全流程验证，首次测试建议只做离线体检和只读操作。
 
 ## 使用范围
 

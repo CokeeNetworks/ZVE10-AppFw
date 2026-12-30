@@ -297,7 +297,9 @@ internal object Files {
 
             val manifest = JSONObject()
                 .put("app", "Astra Flasher Android")
-                .put("version", "0.3.0-dev")
+                .put("version", BuildConfig.VERSION_NAME)
+                .put("versionCode", BuildConfig.VERSION_CODE)
+                .put("channel", BuildConfig.BUILD_CHANNEL)
                 .put("exportedAtUtc", isoFmt.format(Date()))
                 .put("device", "${Build.MANUFACTURER} ${Build.MODEL}")
                 .put("androidSdk", Build.VERSION.SDK_INT)

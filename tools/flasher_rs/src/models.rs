@@ -4,8 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// 当前编译的发布通道标识（编译期决定，区分正式版与开发版）。
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 当前编译的统一版本号（优先由 CI Tag / `tools/FLASHER_VERSION` 注入，回退至 `CARGO_PKG_VERSION`）。
+pub const APP_VERSION: &str = match option_env!("ASTRA_APP_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
 pub const PROJECT_URL: &str = "https://github.com/CokeeNetworks/ZVE10-AppFw";
 
 #[cfg(feature = "release-channel")]

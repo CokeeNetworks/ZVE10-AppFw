@@ -7,7 +7,11 @@ case "$(uname -s)" in
     Linux) host=linux-x86_64 ;;
     *) exit 1 ;;
 esac
-cargo build --locked --manifest-path native/Cargo.toml --release --target aarch64-linux-android
+extra_flags=()
+if [ "${ASTRA_CHANNEL:-}" = "release" ]; then
+    extra_flags+=(--features release-channel)
+fi
+cargo build --locked --manifest-path native/Cargo.toml --release --target aarch64-linux-android "${extra_flags[@]}"
 out=app/build/native/arm64-v8a
 mkdir -p "$out"
 "$ndk/toolchains/llvm/prebuilt/$host/bin/clang" --target=aarch64-linux-android29 -shared -fPIC -O2 -Wall -Werror native/bridge.c \

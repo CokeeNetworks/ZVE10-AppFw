@@ -1,4 +1,8 @@
-param([string]$Ndk = "$env:ANDROID_HOME\ndk\28.2.13676358", [switch]$Offline)
+param(
+    [string]$Ndk = "$env:ANDROID_HOME\ndk\28.2.13676358",
+    [switch]$Offline,
+    [switch]$Release
+)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -6,6 +10,7 @@ try {
     $out = 'app\build\native\arm64-v8a'
     New-Item -ItemType Directory -Force $out | Out-Null
     $flags = @('build','--manifest-path','native/Cargo.toml','--release','--target','aarch64-linux-android')
+    if ($Release -or $env:ASTRA_CHANNEL -eq 'release') { $flags += @('--features','release-channel') }
     if ($Offline) { $flags += '--offline' }
     if (Test-Path -LiteralPath 'native/Cargo.lock') { $flags += '--locked' }
     cargo @flags

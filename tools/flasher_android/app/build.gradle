@@ -4,6 +4,46 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose' version '2.4.21'
 }
 
+def resolveAppVersionName = {
+    def propVer = project.findProperty('appVersionName')?.toString()?.trim()
+    if (propVer) return propVer.replaceFirst(/^v/, '')
+    def envVer = System.getenv('ASTRA_FLASHER_VERSION')?.trim()
+    if (envVer) return envVer.replaceFirst(/^v/, '')
+    def verFile = file('../../FLASHER_VERSION')
+    if (verFile.isFile()) {
+        def text = verFile.getText('UTF-8').trim().replaceFirst(/^v/, '')
+        if (text) return text
+    }
+    return '1.0.0-dev.0'
+}
+
+def computeAppVersionCode = { String ver ->
+    def propCode = project.findProperty('appVersionCode')?.toString()?.trim()
+    if (propCode?.isInteger()) return propCode.toInteger()
+    def parts = ver.split('-', 2)
+    def core = parts[0].split('\\.')
+    int major = core.length > 0 && core[0].isInteger() ? core[0].toInteger() : 1
+    int minor = core.length > 1 && core[1].isInteger() ? core[1].toInteger() : 0
+    int patch = core.length > 2 && core[2].isInteger() ? core[2].toInteger() : 0
+    int suffix = 999
+    if (parts.length > 1) {
+        def pre = parts[1].toLowerCase(Locale.ROOT)
+        def m = (pre =~ /(\d+)/)
+        int num = m.find() ? m.group(1).toInteger() : 0
+        if (pre.startsWith('rc')) suffix = 700 + Math.min(num, 199)
+        else if (pre.startsWith('beta')) suffix = 500 + Math.min(num, 199)
+        else if (pre.startsWith('alpha')) suffix = 300 + Math.min(num, 199)
+        else suffix = Math.min(num, 299)
+    }
+    return major * 10_000_000 + minor * 100_000 + patch * 1_000 + suffix
+}
+
+def resolvedVersionName = resolveAppVersionName()
+def resolvedVersionCode = computeAppVersionCode(resolvedVersionName)
+def resolvedChannel = (project.findProperty('appChannel')?.toString()?.trim()
+    ?: System.getenv('ASTRA_CHANNEL')?.trim()
+    ?: (resolvedVersionName.contains('-') ? 'dev' : 'release')).toUpperCase(Locale.ROOT)
+
 android {
     namespace 'com.astra.flasher'
     compileSdk 36
@@ -11,11 +51,15 @@ android {
         applicationId 'com.astra.flasher'
         minSdk 29
         targetSdk 35
-        versionCode 3
-        versionName '0.3.0-dev'
+        versionCode resolvedVersionCode
+        versionName resolvedVersionName
+        buildConfigField 'String', 'BUILD_CHANNEL', "\"${resolvedChannel}\""
         ndk { abiFilters 'arm64-v8a' }
     }
-    buildFeatures { compose true }
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
