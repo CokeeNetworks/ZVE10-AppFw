@@ -44,6 +44,7 @@ typedef struct {
     g4cm_gl_int_t (*get_attrib_location)(g4cm_gl_uint_t, const char *);
     g4cm_gl_int_t (*get_uniform_location)(g4cm_gl_uint_t, const char *);
     void (*uniform2f)(g4cm_gl_int_t, float, float);
+    void (*uniform1i)(g4cm_gl_int_t, g4cm_gl_int_t);
     void (*vertex_attrib_pointer)(g4cm_gl_uint_t, g4cm_gl_int_t, g4cm_gl_enum_t, g4cm_gl_bool_t, g4cm_gl_size_t, const void *);
     void (*enable_vertex_attrib_array)(g4cm_gl_uint_t);
     void (*gen_textures)(g4cm_gl_size_t, g4cm_gl_uint_t *);
@@ -141,6 +142,7 @@ static void g4cm_gl_load_api(void)
     G4CM_GL_API_LOAD(get_attrib_location, 0x16afa0u);
     G4CM_GL_API_LOAD(get_uniform_location, 0x169ca0u);
     G4CM_GL_API_LOAD(uniform2f, 0x167fc0u);
+    G4CM_GL_API_LOAD(uniform1i, 0x168120u);
     G4CM_GL_API_LOAD(vertex_attrib_pointer, 0x166f80u);
     G4CM_GL_API_LOAD(enable_vertex_attrib_array, 0x16be00u);
     G4CM_GL_API_LOAD(gen_textures, 0x16b3b0u);
@@ -275,6 +277,38 @@ static int g4cm_gl_init_resources(void)
     return 1;
 }
 
+/* DMP 运行时 GLSL 编译器在本机返回 "Compile failed. Cause unknown"。
+ * 复用 libOb5 当前已链接好的原生 sprite program（属性/统一变量名与其内嵌源码一致），
+ * 只替换纹理/顶点数据，不再调用编译接口。 */
+static int g4cm_gl_init_from_current_program(g4cm_gl_uint_t prog)
+{
+    if (!prog) return 0;
+    g4cm_gl_int_t pos = g_g4cm_gl.get_attrib_location(prog, "inPosition");
+    g4cm_gl_int_t color = g_g4cm_gl.get_attrib_location(prog, "inColor");
+    g4cm_gl_int_t uv = g_g4cm_gl.get_attrib_location(prog, "inUV");
+    g4cm_gl_int_t m0 = g_g4cm_gl.get_attrib_location(prog, "mtxL2W_0");
+    g4cm_gl_int_t m1 = g_g4cm_gl.get_attrib_location(prog, "mtxL2W_1");
+    g4cm_gl_int_t inv = g_g4cm_gl.get_uniform_location(prog, "invScreenSize");
+    g4cm_gl_int_t texloc = g_g4cm_gl.get_uniform_location(prog, "tex");
+    if (texloc < 0) texloc = g_g4cm_gl.get_uniform_location(prog, "tex_0");
+    logf_("G4CM_GL: reuse native program=%u pos=%d color=%d uv=%d m0=%d m1=%d inv=%d tex=%d",
+          prog, pos, color, uv, m0, m1, inv, texloc);
+    if (pos < 0 || uv < 0 || m0 < 0 || m1 < 0 || inv < 0) return 0;
+    g_g4cm_gl_program = prog;
+    g_g4cm_gl_a_pos = pos;
+    g_g4cm_gl_a_color = color;
+    g_g4cm_gl_a_uv = uv;
+    g_g4cm_gl_a_m0 = m0;
+    g_g4cm_gl_a_m1 = m1;
+    g_g4cm_gl_u_inv_screen = inv;
+    g_g4cm_gl_u_tex = texloc;
+    g_g4cm_gl.gen_textures(1, &g_g4cm_gl_texture);
+    if (!g_g4cm_gl_texture) { logf_("G4CM_GL: gen_textures failed (native program reuse)"); return 0; }
+    g_g4cm_gl_tex_uploaded = 0;
+    logf_("G4CM_GL: reusing native sprite program OK tex=%u", g_g4cm_gl_texture);
+    return 1;
+}
+
 static void g4cm_gl_draw_overlay(void)
 {
     /* 与 libOb5 内置 sprite shader 相同的属性布局：
@@ -288,7 +322,12 @@ static void g4cm_gl_draw_overlay(void)
     if (g_g4cm_gl_failed) return;
     if (!g_g4cm_gl_ready) {
         g4cm_gl_load_api();
-        if (!g4cm_gl_init_resources()) { g_g4cm_gl_failed = 1; return; }
+        g4cm_gl_int_t cur_prog = 0;
+        g_g4cm_gl.get_integerv(0x8B8Du, &cur_prog); /* GL_CURRENT_PROGRAM */
+        if (!g4cm_gl_init_from_current_program((g4cm_gl_uint_t)cur_prog)) {
+            logf_("G4CM_GL: current native program not reusable; trying own shader compile");
+            if (!g4cm_gl_init_resources()) { g_g4cm_gl_failed = 1; return; }
+        }
         g_g4cm_gl_ready = 1;
     }
     g4cm_gl_int_t prev_prog = 0, prev_active = 0x84C0, prev_buf = 0;
@@ -328,16 +367,16 @@ static void g4cm_gl_draw_overlay(void)
     g_g4cm_gl.disable(0x0C11u); /* GL_SCISSOR_TEST */
     g_g4cm_gl.enable(0x0BE2u);  /* GL_BLEND */
     g_g4cm_gl.blend_func(0x0302u, 0x0303u); /* SRC_ALPHA, ONE_MINUS_SRC_ALPHA */
-    if (g_g4cm_gl_u_tex >= 0) {
-        /* 只画一个纹理，sampler 默认0；无需 glUniform1i（texture unit 0） */
-    }
+    if (g_g4cm_gl_u_tex >= 0) g_g4cm_gl.uniform1i(g_g4cm_gl_u_tex, 0);
     g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_pos, 3, 0x1406u, 0, 60, &verts[0]);
-    g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_color, 4, 0x1406u, 0, 60, &verts[3]);
+    if (g_g4cm_gl_a_color >= 0) {
+        g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_color, 4, 0x1406u, 0, 60, &verts[3]);
+        g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_color);
+    }
     g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_uv, 2, 0x1406u, 0, 60, &verts[7]);
     g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_m0, 3, 0x1406u, 0, 60, &verts[9]);
     g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_m1, 3, 0x1406u, 0, 60, &verts[12]);
     g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_pos);
-    g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_color);
     g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_uv);
     g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_m0);
     g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_m1);
