@@ -141,15 +141,18 @@ static int g4cm_gl_init_resources(void)
 
     vs = g_g4cm_gl.create_shader(0x8B31u); /* GL_VERTEX_SHADER */
     fs = g_g4cm_gl.create_shader(0x8B30u); /* GL_FRAGMENT_SHADER */
+    logf_("G4CM_GL: create_shader vs=%u fs=%u err=0x%x", vs, fs, g_g4cm_gl.get_error());
     if (!vs || !fs) { logf_("G4CM_GL: create_shader failed vs=%u fs=%u", vs, fs); return 0; }
     g_g4cm_gl.shader_source(vs, 1, &vsrc, NULL);
     g_g4cm_gl.shader_source(fs, 1, &fsrc, NULL);
+    logf_("G4CM_GL: shader_source done err=0x%x", g_g4cm_gl.get_error());
     g_g4cm_gl.compile_shader(vs);
     g_g4cm_gl.compile_shader(fs);
+    logf_("G4CM_GL: compile_shader done err=0x%x", g_g4cm_gl.get_error());
     ok = 0; g_g4cm_gl.get_shaderiv(vs, 0x8B81u, &ok); /* GL_COMPILE_STATUS */
-    if (!ok) { logf_("G4CM_GL: vertex shader compile failed"); return 0; }
+    if (!ok) { logf_("G4CM_GL: vertex shader compile failed ok=%d err=0x%x", ok, g_g4cm_gl.get_error()); return 0; }
     ok = 0; g_g4cm_gl.get_shaderiv(fs, 0x8B81u, &ok);
-    if (!ok) { logf_("G4CM_GL: fragment shader compile failed"); return 0; }
+    if (!ok) { logf_("G4CM_GL: fragment shader compile failed ok=%d err=0x%x", ok, g_g4cm_gl.get_error()); return 0; }
     prog = g_g4cm_gl.create_program();
     if (!prog) { logf_("G4CM_GL: create_program failed"); return 0; }
     g_g4cm_gl.attach_shader(prog, vs);
