@@ -1097,6 +1097,7 @@ static uintptr_t get_module_base_maps(const char *name)
 #include "g4host_bridge_pwrsave.h"
 #include "g4host_bridge_ui60.h"
 #include "g4host_bridge_extras.h"
+#include "g4host_bridge_glprobe.h"
 
 static uintptr_t g_astra_menu_app_base = 0u;
 
@@ -4036,7 +4037,8 @@ static void *astra_thread(void *unused)
             hook_got_slot(ob5_base, 0x00354f80u, (void *)hook_pthread_create_tracker, "libOb5.so GOT[pthread_create]");
             uintptr_t fsys_base = get_module_base_maps("libFsys5.so");
             if (fsys_base) hook_got_slot(fsys_base, 0x0008d02cu, (void *)hook_pthread_create_tracker, "libFsys5.so GOT[pthread_create]");
-            install_real_ob5_observers(ob5_base, hMwf);
+        install_real_ob5_observers(ob5_base, hMwf);
+        g4glprobe_install(ob5_base);
 #ifndef ZVE10_USB_SANDBOX
             g5_start_real_input_services(ob5_base);
 #endif
