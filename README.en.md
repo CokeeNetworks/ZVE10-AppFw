@@ -341,6 +341,21 @@ If this project helps your research in Sony camera reverse engineering or cross-
 
 ---
 
+## Acknowledgements & Upstream References
+
+This project and **Astra Flasher** build upon and reference the following open-source projects and Sony camera reverse-engineering research:
+
+- **[nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public)** (GPLv3): Original Gen 5 ASTRA on Gen 4 ZV-E10 boot/shim architecture, symbol isolation, and flashing safety guardrails.
+- **[dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit)** (MIT): BootROM Fastboot `stage1.bin` / `stage2-flash.bin`, Pico serial injection protocol & timing, Windows length-delimited Senser framing (fixing the 32 KiB hang), and ZV-E10 2.03 Jiritsu `GET_FILE` / `MOUNT` / 440-byte MIT temporary loader (`launch.S` / `launch.so`) & workspace reset protocol.
+- **[nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool)**: ZV-E10 USB service-mode (Senser / Jiritsu) protocol observations, macOS handshake sequence, and Windows USB/driver diagnostics reference.
+- **[ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE)** (MIT): Sony Senser USB authentication and transport protocol.
+- **[hgong0505-cpu/zve-10](https://github.com/hgong0505-cpu/zve-10)** (MIT) & **[dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods)**: Cross-generation hardware menu, wireless, optics, and filter-pack research.
+- **[pbatard/libwdi (Zadig)](https://github.com/pbatard/libwdi)** (GPLv3, [zadig.akeo.ie](https://zadig.akeo.ie/)): Official open-source Windows WinUSB driver installer launched by Astra Flasher's built-in driver helper.
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete license and attribution table.
+
+---
+
 ## License & Attribution
 
 All source code, build scripts, and original documentation in this repository are licensed under the **[GNU General Public License v3.0 (GPLv3)](LICENSE)**. Any derivative work, modification, or redistribution must preserve upstream attribution ([nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) and [CITATION.cff](CITATION.cff)) and release modifications under GPLv3. Third-party notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -21,10 +21,15 @@ repository.
    - Upstream: https://github.com/nolan2628/Sony-ZVE-10-Camtool
    - Usage: ZV-E10 USB Jiritsu/MSC online debugging, shell, and patching suite.
 
-3. **zv-e10-toolkit (`tools/flash/toolkit_fastboot/`)**
+3. **zv-e10-toolkit (`tools/flash/toolkit_fastboot/`, `tools/flash/toolkit_jiritsu/`)**
    - Upstream: https://github.com/dino2048/zv-e10-toolkit
-   - Usage: Fastboot protocol, `stage1.bin` BootROM injection payload, `stage2-flash.bin` 1 MiB Sparse partition flashing engine, Darwin `0x16` watchdog immunity keepalive, and Python host session bootstrap.
-   - License: MIT License (Copyright (c) 2024 dino2048).
+   - Usage: Fastboot protocol, `stage1.bin` BootROM injection payload, `stage2-flash.bin` 1 MiB Sparse partition flashing engine, Darwin `0x16` watchdog immunity keepalive, Python host session bootstrap, and MIT-licensed 440-byte ARM Linux Jiritsu temporary loader (`launch.S`, `build.py`, `launch.so`) plus length-delimited Windows Senser framing research (`zve10_senser.py`, `zve10_jiritsu.py`).
+   - License: MIT License (Copyright (c) 2024-2026 dino2048).
+
+4. **libwdi / Zadig (On-demand Windows Driver Installer Helper)**
+   - Upstream: https://github.com/pbatard/libwdi (https://zadig.akeo.ie/)
+   - Usage: Not bundled in Git; downloaded on demand by Astra Flasher (`src/driver_helper.rs`) from official releases to help Windows users install WinUSB drivers for `054C:0D95`, `054C:0336`, and `18D1:4EE0`.
+   - License: GNU General Public License v3.0 (GPLv3).
 
 ## Community Reference & Ported Reverse-Engineering Research
 

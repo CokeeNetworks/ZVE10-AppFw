@@ -6,6 +6,12 @@ use crate::builder::{
     BuildMode, BuildOutcome, BuildParams, BuildSource, CheckLevel, InjectBackend, RepoStatus,
     ToolEnvStatus, DEFAULT_REPO_URL,
 };
+use crate::driver_helper::{
+    download_and_launch_driver_tool, inspect_camera_usb_drivers, CameraUsbDriverEntry,
+    DriverStatusKind,
+};
+#[cfg(target_os = "windows")]
+use crate::driver_helper::{open_device_manager, restore_stock_storage_driver};
 use crate::image_audit::{
     audit_image, compute_diff_preview, default_cache_dir, detect_work_root, inspect_local_backups,
     scan_local_images,
@@ -63,6 +69,7 @@ enum PendingModal {
     ConfirmClearWbi,
     ConfirmCancelWrite,
     ConfirmDeployPreload,
+    ConfirmResetJiritsuWorkspace,
 }
 
 enum BgMessage {
@@ -79,6 +86,7 @@ enum BgMessage {
         usb: UsbPresence,
         serials: Vec<SerialPortEntry>,
         backups: BackupOverview,
+        drivers: Vec<CameraUsbDriverEntry>,
     },
     BackupOnlyRefreshed(BackupOverview),
 }
@@ -127,6 +135,7 @@ pub struct AstraFlasherApp {
     pico_duration: u32,
     pico_no_reset: bool,
     usb_presence: UsbPresence,
+    usb_drivers: Vec<CameraUsbDriverEntry>,
     backup_overview: BackupOverview,
     probe_loading: bool,
     probe_result: Option<DeviceProbeResult>,
@@ -237,6 +246,7 @@ impl AstraFlasherApp {
             pico_duration: 15,
             pico_no_reset: false,
             usb_presence: UsbPresence::default(),
+            usb_drivers: Vec::new(),
             backup_overview,
             probe_loading: false,
             probe_result: None,
@@ -336,8 +346,10 @@ impl AstraFlasherApp {
                     usb,
                     serials,
                     backups,
+                    drivers,
                 } => {
                     self.usb_presence = usb;
+                    self.usb_drivers = drivers;
                     if self.selected_pico_port.is_empty() {
                         if let Some(pico) = serials
                             .iter()
@@ -703,15 +715,161 @@ impl AstraFlasherApp {
             if is_hw {
                 let usb = probe_usb_presence();
                 let serials = list_serial_ports();
+                let drivers = inspect_camera_usb_drivers();
                 let _ = tx.send(BgMessage::SystemRefreshed {
                     usb,
                     serials,
                     backups,
+                    drivers,
                 });
             } else {
                 let _ = tx.send(BgMessage::BackupOnlyRefreshed(backups));
             }
         });
+    }
+
+    fn start_driver_install_job(&mut self, force_redownload: bool) {
+        let root = self.work_root.clone();
+        match self.runner.start("driver_install", "local", true, move |sink| {
+            download_and_launch_driver_tool(&root, force_redownload, &sink)
+        }) {
+            Ok(()) => {
+                self.toast_error = None;
+                self.toast_info = Some(if force_redownload {
+                    "正在重新下载并更新官方 Zadig 驱动工具...".into()
+                } else {
+                    "正在准备并启动官方 Zadig (WinUSB) 驱动安装工具...".into()
+                });
+            }
+            Err(e) => self.toast_error = Some(e),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_restore_usbstor_job(&mut self) {
+        match self.runner.start("driver_restore", "local", false, move |sink| {
+            restore_stock_storage_driver(&sink)
+        }) {
+            Ok(()) => {
+                self.toast_error = None;
+                self.toast_info = Some("正在请求管理员权限恢复 054C:0D95 原厂存储驱动 (USBSTOR)...".into());
+            }
+            Err(e) => self.toast_error = Some(e),
+        }
+    }
+
+    fn draw_usb_driver_panel(&mut self, ui: &mut Ui, p: &Palette, compact: bool) {
+        let running = self.runner.is_running();
+        let hw = self.app_mode == AppMode::Hardware;
+        let need_winusb = self
+            .usb_drivers
+            .iter()
+            .any(|d| d.status == DriverStatusKind::NeedWinUsb);
+
+        egui::Frame::new()
+            .fill(if need_winusb { p.warn_tint } else { p.surface_muted })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if need_winusb { p.warn } else { p.line },
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("USB 驱动快速安装与切换助手（WinUSB / 原厂存储）")
+                            .size(12.5)
+                            .strong()
+                            .color(if need_winusb { p.warn } else { p.text }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(hw && !running, ghost_btn("刷新驱动状态", p)).clicked() {
+                            self.trigger_refresh_system();
+                        }
+                    });
+                });
+
+                if !self.usb_drivers.is_empty() {
+                    ui.add_space(4.0);
+                    for d in &self.usb_drivers {
+                        let col = match d.status {
+                            DriverStatusKind::Ready => p.success,
+                            DriverStatusKind::NeedWinUsb => p.warn,
+                            DriverStatusKind::WrongCameraMode => p.danger,
+                            DriverStatusKind::InfoOnly => p.text_sub,
+                        };
+                        status_dot(
+                            ui,
+                            col,
+                            &format!("{} · {} · 当前驱动: {} — {}", d.vid_pid, d.role, d.driver_name, d.hint),
+                            col,
+                        );
+                    }
+                } else if !compact {
+                    ui.label(
+                        RichText::new("插入 ZV-E10（大容量存储模式或 Fastboot）后可实时检测当前绑定的 USB 驱动。")
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let install_lbl = if cfg!(target_os = "windows") {
+                        "一键下载并启动 Zadig (安装 WinUSB)"
+                    } else if cfg!(target_os = "linux") {
+                        "生成 Linux udev 权限规则"
+                    } else {
+                        "查看 macOS USB 权限指引"
+                    };
+                    if ui
+                        .add_enabled(!running, primary_btn(install_lbl, p))
+                        .clicked()
+                    {
+                        self.start_driver_install_job(false);
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        if ui
+                            .add_enabled(!running, ghost_btn("更新 Zadig", p))
+                            .clicked()
+                        {
+                            self.start_driver_install_job(true);
+                        }
+                        if ui
+                            .add_enabled(!running, ghost_btn("恢复原厂存储驱动 (USBSTOR)", p))
+                            .clicked()
+                        {
+                            self.start_restore_usbstor_job();
+                        }
+                        if ui.add(ghost_btn("打开设备管理器", p)).clicked() {
+                            if let Err(e) = open_device_manager() {
+                                self.toast_error = Some(e);
+                            }
+                        }
+                    }
+                });
+
+                let snap = self.runner.snapshot();
+                if matches!(snap.kind.as_str(), "driver_install" | "driver_restore")
+                    && snap.state != JobState::Idle
+                {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if snap.state == JobState::Running {
+                            ui.spinner();
+                        }
+                        ui.label(RichText::new(&snap.message).size(11.5).color(p.text_sub));
+                    });
+                    if let Some(err) = &snap.error {
+                        ui.label(RichText::new(err).size(11.5).color(p.danger));
+                    }
+                    for line in &snap.summary_lines {
+                        ui.label(RichText::new(format!("· {line}")).size(11.5).color(p.text_sub));
+                    }
+                }
+            });
     }
 
     fn trigger_probe(&mut self) {
@@ -1473,11 +1631,19 @@ impl AstraFlasherApp {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("注：USB 开机模式用于备份、清熔断与推送 Wi-Fi Agent；刷写 /usr 请使用 Fastboot 或 Wi-Fi。")
+                        RichText::new("注：USB 开机模式已支持 2.02/2.03 探测、备份、清熔断与推送 Wi-Fi Agent；刷写 /usr 请使用 Fastboot 或 Wi-Fi。")
                             .size(11.5)
                             .color(p.text_muted),
                     );
                 }
+            }
+
+            if matches!(
+                self.transport,
+                TransportKind::Fastboot | TransportKind::UsbJiritsu
+            ) {
+                ui.add_space(10.0);
+                self.draw_usb_driver_panel(ui, p, true);
             }
 
             if let Some(probe) = self.probe_result.clone() {
@@ -2971,6 +3137,12 @@ impl AstraFlasherApp {
             subtle_divider(ui, p);
             ui.add_space(14.0);
 
+            self.draw_usb_driver_panel(ui, p, false);
+
+            ui.add_space(18.0);
+            subtle_divider(ui, p);
+            ui.add_space(14.0);
+
             ui.label(RichText::new("Pico 串口注入与相机维护").size(16.0).strong());
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -3040,6 +3212,16 @@ impl AstraFlasherApp {
                             UsbJiritsuTransport::new(root).deploy_wifi_agent(false, &sink)
                         });
                     }
+                }
+                if ui.add_enabled(hw && !running, ghost_btn("检查 Jiritsu 工作区", p)).clicked() {
+                    let root = self.work_root.clone();
+                    let _ = self.runner.start("workspace_inspect", "usb_jiritsu", true, move |sink| {
+                        UsbJiritsuTransport::new(root).inspect_or_reset_workspace(false, &sink)
+                    });
+                }
+                if ui.add_enabled(hw && !running, ghost_btn("清理残留 Jiritsu 工作区", p)).clicked() {
+                    self.ack = SafetyAck::default();
+                    self.modal = Some(PendingModal::ConfirmResetJiritsuWorkspace);
                 }
             });
             ui.add_space(4.0);
@@ -3397,6 +3579,7 @@ impl AstraFlasherApp {
             PendingModal::ConfirmClearWbi => "高风险：清除 WBI1 前 512 字节双重确认",
             PendingModal::ConfirmCancelWrite => "确认中止当前写入？",
             PendingModal::ConfirmDeployPreload => "确认写入 /etc/ld.so.preload？",
+            PendingModal::ConfirmResetJiritsuWorkspace => "清理残留 Jiritsu 临时工作区确认",
         };
 
         egui::Window::new(title)
@@ -3622,6 +3805,33 @@ impl AstraFlasherApp {
                             });
                         });
                     }
+                    PendingModal::ConfirmResetJiritsuWorkspace => {
+                        soft_notice(
+                            ui,
+                            "仅在 2.03 USB 操作中途异常中断导致 /tmp/jiritsu 残留 run.sh / libJit.so / out.txt 时使用。仅处理这三个固定路径，若 libJit.so 非内置 MIT 加载器将拒绝覆盖。",
+                            p.warn,
+                            p.warn_tint,
+                        );
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut self.ack.has_backup, "我已拔掉 USB 线并取下电池至少 5 秒后再重新开机连接");
+                        ui.checkbox(&mut self.ack.understands_risk, "清理确认完成后我将立即关机、拔 USB 并取下电池 5 秒");
+                        ui.add_space(14.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(ghost_btn("取消", p)).clicked() {
+                                self.modal = None;
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let ready = validate_safety_ack(&self.ack, false).is_ok();
+                                if ui.add_enabled(ready, primary_btn("确认清理工作区", p)).clicked() {
+                                    let root = self.work_root.clone();
+                                    self.modal = None;
+                                    let _ = self.runner.start("workspace_reset", "usb_jiritsu", false, move |sink| {
+                                        UsbJiritsuTransport::new(root).inspect_or_reset_workspace(true, &sink)
+                                    });
+                                }
+                            });
+                        });
+                    }
                 }
             });
     }
@@ -3708,8 +3918,8 @@ impl AstraFlasherApp {
                             "① 连接相机：在顶部或首屏切换至「硬件模式」，选择有线 Fastboot 或 Wi-Fi 无线（支持自动扫描局域网发现相机 IP），点击「连接并探测」确认相机在线。若只想离线检查镜像，可直接跳过连接。\n② 选择镜像：点击虚线区或将 .bin / 发布 .zip 拖入窗口，等待离线体检通过（自动校验 300 MiB 尺寸、SHA256SUMS、ext2 超级块及 5 项内部 ELF）。日常迭代推荐选择「差量写入」并指定旧版基准镜像。\n③ 预演核对：点击「运行零写入预演」，核对变更分片数、写入量、参考耗时与原厂备份状态。\n④ 执行刷写：点击「开始正式刷入 nflasha15」，完成二次安全确认，等待写入及回读校验 100% 通过后重启相机。",
                         ),
                         (
-                            "二、免 Pico 起步：首次部署 Wi-Fi 无线刷机",
-                            "1. 相机菜单将 USB 连接模式设为「大容量存储」，用普通 USB 数据线连接正常开机的相机（Windows 需用 Zadig 为 054C:0D95 / 0336 绑定 WinUSB 驱动）。\n2. 进入顶部「备份与救砖」页，先点「USB 开机模式备份」保存原厂 nflasha15 + nflasha5。\n3. 点击「USB 推送 Wi-Fi Agent」（如需开机自启可勾选写入 /etc/ld.so.preload，软件会先回读校验 SHA-256 并自动保留 /usr/tool/libefence.so）。\n4. 重启相机并连入同一局域网后，回到「刷写 → Wi-Fi 无线」，软件将自动扫描多网卡与 ARP 邻居并填入相机 IP，后续无需数据线即可极速差量刷写。",
+                            "二、免 Pico 起步：首次部署 Wi-Fi 无线刷机（兼容 2.02 / 2.03）",
+                            "1. 相机菜单将 USB 连接模式设为「大容量存储」，用普通 USB 数据线连接正常开机的相机。\n2. Windows 首次使用会在界面看到 054C:0D95 当前为系统驱动 USBSTOR：直接点击「一键下载并启动 Zadig (安装 WinUSB)」，勾选 Options → List All Devices，为 054C:0D95 安装 WinUSB（首次切换服务模式时 054C:0336 同样装一次 WinUSB）；刷完后可随时点「恢复原厂存储驱动 (USBSTOR)」还原普通读卡模式。\n3. 进入顶部「备份与救砖」页，先点「USB 开机模式备份」保存原厂 nflasha15 + nflasha5（软件自动识别 2.02 FileControl 或 2.03 Jiritsu 通道并执行双端/磁盘重读校验）。\n4. 点击「USB 推送 Wi-Fi Agent」（如需开机自启可勾选写入 /etc/ld.so.preload，软件会先回读校验 SHA-256 并自动保留 /usr/tool/libefence.so）。\n5. 若 2.03 操作异常中断导致 /tmp/jiritsu 残留临时文件，先拔 USB 取电池 5 秒后点「清理残留 Jiritsu 工作区」。重启并连入同一局域网后即可用 Wi-Fi 极速差量刷写。",
                         ),
                         (
                             "三、有线 Fastboot 与 Pico 串口注入",

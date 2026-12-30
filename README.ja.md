@@ -300,6 +300,21 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 
 ---
 
+## 謝辞・参照プロジェクト（Acknowledgements & References）
+
+本プロジェクトおよび **Astra Flasher** は、以下のオープンソースプロジェクトとリバースエンジニアリング研究の成果に基づいています：
+
+- **[nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public)**（GPLv3）：オリジナルの世代間ブート／シム設計・シンボル分離・安全ガードレール基盤。
+- **[dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit)**（MIT）：BootROM Fastboot `stage1.bin` / `stage2-flash.bin`、Pico シリアル注入プロトコル、Windows 長さ指定 Senser フレーミング（32 KiB 停止問題の修正）、ZV-E10 2.03 Jiritsu `GET_FILE` / `MOUNT` / 440 B 一時ローダー（`launch.S` / `launch.so`）およびワークスペース安全な初期化プロトコル。
+- **[nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool)**：ZV-E10 USB サービスモード（Senser / Jiritsu）のプロトコル解析、macOS ハンドシェイク手順、Windows ドライバ／USB 診断の参照。
+- **[ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE)**（MIT）：Sony Senser USB 認証・通信プロトコル基盤。
+- **[hgong0505-cpu/zve-10](https://github.com/hgong0505-cpu/zve-10)**（MIT）・**[dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods)**：メニュー・光学・無線・フィルターパック解析研究。
+- **[pbatard/libwdi (Zadig)](https://github.com/pbatard/libwdi)**（GPLv3、[zadig.akeo.ie](https://zadig.akeo.ie/)）：Astra Flasher の Windows WinUSB ドライバ簡易ダウンロード／導入アシスタントから起動する公式オープンソースツール。
+
+詳細なライセンス表記は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+
+---
+
 ## ライセンスと帰属（License）
 
 本リポジトリに含まれるすべてのソースコード、ビルドスクリプト、およびオリジナルドキュメントは **[GNU General Public License v3.0 (GPLv3)](LICENSE)** の下で公開されています。改変・二次配布・派生開発を行う場合は、上流リポジトリ（[nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) および [CITATION.cff](CITATION.cff)）の著作権・出典表記を保持した上で、同一の GPLv3 ライセンスにてソースコードを開示してください。サードパーティ製コンポーネントの権利表記は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) に記載しています。

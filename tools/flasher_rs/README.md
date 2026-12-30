@@ -17,9 +17,16 @@
 - **一键环境编译自检（`--env-check`）**：在「编译固件」页可一键实测本机 `git`、`uv`、工作区隔离缓存可写性、`uv + ziglang + pyelftools` ARMv7 Thumb-2 交叉编译烟雾测试、内置纯 Rust `ext2` 引擎与可选 `debugfs`，并按当前系统（Windows / macOS / Linux）给出缺失项安装命令。
 - **极简居中 4 步向导**：轻盈浅色默认主题 + 顶栏一键深色切换，按「① 连接相机 → ② 选择镜像 → ③ 预演核对 → ④ 执行刷写」推进，默认以**离线安全模式**启动（禁止任何 USB/串口/局域网访问）；支持原生文件选择器与拖放 `.bin` / `.zip`。
 - **全原生三通道**：
-  - **有线 Fastboot (`18D1:4EE0`)**：基于 `nusb` (WinUSB)，内嵌开源 `stage1.bin` / `stage2-flash.bin`、1 MiB `libsparse`、断点续传、跳过前回读校验、写后全分区 SHA-256 校验、FAT 日志提取、原厂 `/usr` 恢复、高风险独立 **修复 WBI1** 与 **清除 WBI1 前 512 字节**（均强制 3 项双重确认 + 写后 512 字节回读核验）；内置 Pico (`zve10_uart_od 15`) 串口注入。
+  - **有线 Fastboot (`18D1:4EE0`)**：基于 `nusb` (WinUSB)，全 USB 操作带硬超时与中止感知、自动校验 USB Configuration 与端点并输出 `stage2` eMMC/USB 诊断变量；内嵌开源 `stage1.bin` / `stage2-flash.bin`、1 MiB `libsparse`、断点续传、跳过前回读校验、写后全分区 SHA-256 校验、流式备份（`.part` + `fsync` + 磁盘独立重读校验）、FAT 日志提取、原厂 `/usr` 恢复、高风险独立 **修复 WBI1** 与 **清除 WBI1 前 512 字节**；内置 Pico (`zve10_uart_od 15`，含 `group_gap` 时序与长度防护) 串口注入。
   - **Wi-Fi (`TCP 7777`)**：多网卡 + ARP 并发自动发现相机 IP、差量/全量刷写、写前清熔断、SYNC + 逐块回读校验、分区备份、开机日志拉取与重启。
-  - **USB 开机模式 (`054C:0D95 / 0336`)**：Sony Senser 3 轮挑战认证、分区备份、清熔断与带 SHA-256 回读校验的 `zve10_agent.so` 部署（免 Pico 起步）。
+  - **USB 开机模式 (`054C:0D95 / 0336`)**：完整支持 **ZV-E10 2.02（FileControl `0xFF01`）与 2.03（Jiritsu `0x40`）**：
+    - 严格按响应头长度界定读取（彻底修复 Windows 32 KiB ZLP 处阻塞）、跳过空包并同步校验 `sequence` 与 `pFunc`；
+    - 跨平台握手：macOS 自动 `ioreg` + `diskutil unmountDisk`（严禁 `eject`）+ BBB SCSI `INQUIRY` + `0336` 稳定等待；Linux 自动 `detach_and_claim_interface(0)`；Windows 精准区分 `0D95`/`0336` 驱动缺失、回退 `0994` (HID) 与 USB 栈挂死；
+    - 2.03 兼容：只读探测自动降级至零写入 Jiritsu `GET_FILE (0x4008)` + AES-128-CTR 解密；2.03 备份/清熔断/推送 Wi-Fi Agent 自动发 `MOUNT (cmd 2)` 并启动 MIT 开源 440 B `launch.so` 临时 RAM 会话（含防覆盖检查、双端分块 SHA-256 校验、退出清理校验及独立的「检查/清理残留 Jiritsu 工作区」工具）。
+- **USB 驱动快速安装与切换助手（Windows / Linux / macOS）**：
+  - 实时读取当前已连接相机（`054C:0D95` / `054C:0336` / `18D1:4EE0`）绑定的实际驱动名（精准识别 `USBSTOR` / `libusb0` / `WinUSB`）；
+  - Windows 支持**一键下载/更新并提权启动官方 Zadig (`pbatard/libwdi`)** 安装 `WinUSB`，并支持**一键卸载自定义 WinUSB 恢复原厂存储驱动 (`USBSTOR`)** 与直达设备管理器；
+  - Linux 一键生成 `99-sony-zve10.rules` udev 规则；macOS 提供原生权限与免驱指引。
 - **本机一键拉取源码与编译固件（「编译固件」页）**：
   - 项目来源默认直填 GitHub 地址（`https://github.com/CokeeNetworks/ZVE10-AppFw`），也支持选择本地项目目录、本地源码压缩包 `.zip` 或本地已编译 `.so` 文件。
   - 自动对比本地源码、远端提交、相机当前运行的 Astra 版本（`/log/astra/version.txt`）、镜像内嵌版本戳与刷机软件新版本标签。
@@ -54,6 +61,10 @@ cargo build --release --target x86_64-pc-windows-msvc --no-default-features --fe
 .\AstraFlasher-Dev.exe --version
 .\AstraFlasher-Dev.exe --self-check
 .\AstraFlasher-Dev.exe --env-check
+.\AstraFlasher-Dev.exe --driver-status
+.\AstraFlasher-Dev.exe --install-driver [--update]
+.\AstraFlasher-Dev.exe --jiritsu-workspace inspect
+.\AstraFlasher-Dev.exe --jiritsu-workspace reset --confirm-cold-boot
 .\AstraFlasher-Dev.exe --pico-inject [COM7] [--duration 15] [--no-reset]
 .\AstraFlasher-Dev.exe --backup-all --transport fastboot [--output .\firmware\backup]
 .\AstraFlasher-Dev.exe --audit <path\to\nflasha15.bin|release.zip>
@@ -61,3 +72,17 @@ cargo build --release --target x86_64-pc-windows-msvc --no-default-features --fe
 .\AstraFlasher-Dev.exe --dry-run <new.bin> --base <base.bin> --transport fastboot
 .\AstraFlasher-Dev.exe --build-test <repo_dir_or_url> --base <base_nflasha15.bin>
 ```
+
+## 致谢与上游引用（Acknowledgements & References）
+
+Astra Flasher 的刷机通道、2.03 USB 服务模式兼容、BootROM Fastboot 与驱动安装方案参考或直接集成了以下开源研究与工具，谨此致谢：
+
+| 项目 | 作者 | 协议 | 用途与参考内容 |
+| :--- | :--- | :--- | :--- |
+| [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit) | dino2048 | MIT | 预编译开源 `stage1.bin` / `stage2-flash.bin`、Pico BootROM 注入协议与时序、Windows 长度界定 Senser 帧读取研究（`zve10_senser.py`）、ZV-E10 2.03 Jiritsu `GET_FILE` / `MOUNT` / 440 B 开源加载器 `launch.S`/`launch.so` 及工作区清理协议 |
+| [nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool) | nolan2628 | 见原仓库 | ZV-E10 USB 服务模式（Senser / Jiritsu）协议观测、macOS 握手顺序（`unmountDisk` + SCSI `INQUIRY` + `0336` 等待）与 Windows 驱动/USB 挂死诊断思路参考 |
+| [ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE) | ma1co | MIT | Sony Senser USB 三轮认证与底层协议文档 |
+| [pbatard/libwdi (Zadig)](https://github.com/pbatard/libwdi) | Pete Batard | GPLv3 | Windows 一键快速下载与拉起的官方开源 WinUSB 驱动安装工具（[zadig.akeo.ie](https://zadig.akeo.ie/)） |
+| [nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) | nolan2628 | GPLv3 | 原始跨代架构与刷机安全红线基线 |
+
+完整第三方许可声明详见仓库根目录 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)。

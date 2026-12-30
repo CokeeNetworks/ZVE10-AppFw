@@ -9,6 +9,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod builder;
+mod driver_helper;
 mod ext2;
 mod image_audit;
 mod job_runner;
@@ -269,6 +270,67 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 }
                 Err(e) => {
                     eprintln!("BACKUP_ALL_FAIL: {e}");
+                    Some(1)
+                }
+            }
+        }
+        "--driver-status" => {
+            let entries = crate::driver_helper::inspect_camera_usb_drivers();
+            println!("{}", serde_json::to_string_pretty(&entries).unwrap_or_default());
+            Some(0)
+        }
+        "--install-driver" => {
+            let force = args.iter().any(|a| a == "--update" || a == "--force");
+            let sink = ProgressSink::new(
+                Arc::new(Mutex::new(JobSnapshot::default())),
+                Arc::new(AtomicBool::new(false)),
+            );
+            match crate::driver_helper::download_and_launch_driver_tool(&work_root, force, &sink) {
+                Ok(lines) => {
+                    println!("DRIVER_TOOL_OK");
+                    for l in lines {
+                        println!("  {l}");
+                    }
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("DRIVER_TOOL_FAIL: {e}");
+                    Some(1)
+                }
+            }
+        }
+        "--jiritsu-workspace" => {
+            let mode = args.get(1).map(|s| s.as_str()).unwrap_or("inspect");
+            let do_reset = match mode {
+                "inspect" => false,
+                "reset" => {
+                    if !args.iter().any(|a| a == "--confirm-cold-boot") {
+                        eprintln!("拒绝清理：请先拔掉 USB 线并取下电池至少 5 秒，再加 --confirm-cold-boot 重试");
+                        return Some(2);
+                    }
+                    true
+                }
+                _ => {
+                    eprintln!("用法: astra-flasher --jiritsu-workspace inspect | reset --confirm-cold-boot");
+                    return Some(2);
+                }
+            };
+            let sink = ProgressSink::new(
+                Arc::new(Mutex::new(JobSnapshot::default())),
+                Arc::new(AtomicBool::new(false)),
+            );
+            match crate::transports::usb_jiritsu::UsbJiritsuTransport::new(work_root)
+                .inspect_or_reset_workspace(do_reset, &sink)
+            {
+                Ok(lines) => {
+                    println!("JIRITSU_WORKSPACE_OK");
+                    for l in lines {
+                        println!("  {l}");
+                    }
+                    Some(0)
+                }
+                Err(e) => {
+                    eprintln!("JIRITSU_WORKSPACE_FAIL: {e}");
                     Some(1)
                 }
             }

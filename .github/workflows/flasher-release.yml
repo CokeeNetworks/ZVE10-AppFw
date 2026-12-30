@@ -314,11 +314,15 @@ jobs:
 
           ### 核心特性
           - **全平台原生支持**：Windows x64 单文件 \`.exe\`、macOS Universal（M 系列 + Intel）\`.app\`、Linux x64（X11/Wayland）。
-          - **一键环境编译自检（\`--env-check\`）**：实测 \`git\`、\`uv\`、工作区隔离缓存与 \`uv + ziglang + pyelftools\` ARMv7 交叉编译烟雾测试，自动给出当前系统的缺失项安装指引。
-          - **纯本机一键编译固件**：支持直填 GitHub 地址或选本地目录 / 源码 \`.zip\` / 已编译 \`.so\`，内置纯 Rust \`ext2\` 注入引擎（全平台免 WSL）秒级生成通过 \`e2fsck -fn\` 校验的 300 MiB 镜像并自动体检。
-          - **先连相机再刷写 + Wi-Fi 全自动扫相机 IP**：Windows / macOS / Linux 三平台均原生支持多网卡 + ARP 并发扫描相机热点与局域网 IP（TCP 7777）。
-          - **全原生三通道与 WBI1 维护**：有线 Fastboot（含 Pico 注入）、Wi-Fi (7777)、USB 开机模式；支持原厂防覆盖备份、独立修复 WBI1 与**清除 WBI1 前 512 字节**（3 项双重确认 + 写后回读校验）。
+          - **USB 驱动快速安装与恢复助手**：实时识别已连接相机（\`054C:0D95\` / \`054C:0336\` / \`18D1:4EE0\`）当前驱动（精准提示 \`USBSTOR\` / \`libusb0\` / \`WinUSB\`），Windows 支持一键下载/更新并提权启动官方 Zadig 安装 \`WinUSB\`，亦支持一键恢复原厂存储驱动（\`USBSTOR\`）；Linux 可一键生成 \`99-sony-zve10.rules\`。
+          - **ZV-E10 2.02 & 2.03 USB 开机模式全兼容**：修复 Windows 32 KiB ZLP 处卡死（严格按头长界定读取 + 校验 \`sequence\`/\`pFunc\`），全 USB 传输带硬超时与中止感知；内置 2.03 Jiritsu \`GET_FILE (0x4008)\` + \`MOUNT\` + MIT 440 B \`launch.so\` 临时根会话（含防覆盖检测、双端分块 SHA-256 校验与独立工作区清理工具）；补齐 macOS \`unmountDisk\` + SCSI \`INQUIRY\` + \`0336\` 2s 稳定握手与 Linux \`detach_and_claim_interface\`。
+          - **一键环境编译自检（\`--env-check\`）与纯本机编译固件**：支持直填 GitHub 地址或选本地目录 / 源码 \`.zip\` / 已编译 \`.so\`，内置纯 Rust \`ext2\` 注入引擎（全平台免 WSL）秒级生成通过 \`e2fsck -fn\` 校验的 300 MiB 镜像并自动体检。
+          - **先连相机再刷写 + Wi-Fi 全自动扫相机 IP**：三平台原生支持多网卡 + ARP 并发扫描相机热点与局域网 IP（TCP 7777）。
+          - **全原生三通道与 WBI1 维护**：有线 Fastboot（含 Pico \`group_gap\` 加固注入与 \`stage2\` eMMC 诊断）、Wi-Fi (7777)、USB 开机模式；支持流式落盘重读校验备份、独立修复 WBI1 与**清除 WBI1 前 512 字节**（3 项双重确认 + 写后回读校验）。
           - **一键导出软件与相机日志 \`.zip\`**：归档全会话软件日志、诊断快照、相机日志目录及手选日志，并带 \`manifest.json\` 校验清单。
+
+          ### 致谢与上游引用
+          - 感谢 [dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit)（MIT）、[nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool)、[ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE)（MIT）与 [pbatard/libwdi (Zadig)](https://github.com/pbatard/libwdi)（GPLv3）的开源贡献与逆向研究（详见仓库 \`THIRD_PARTY_NOTICES.md\`）。
 
           ### Checksums (SHA-256)
           \`\`\`text

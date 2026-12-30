@@ -46,6 +46,7 @@ tools/flasher_rs/target/
 !tools/flash/hardware/fastboot_zve10.bin
 !tools/flash/hardware/stage1.bin
 !tools/flash/toolkit_fastboot/prebuilt/*.bin
+!tools/flash/toolkit_jiritsu/launch.so
 
 # Runtime capture & local camtool evidence
 tools/flash/camtool/data/

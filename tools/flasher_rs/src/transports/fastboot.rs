@@ -24,8 +24,9 @@ use crate::safety::{
     PARTITION_A15_START_LBA, SECTOR_SIZE, SPARSE_BLK, WBI_HEADER_SIZE, WBI_PARTITION,
 };
 use crate::transports::{
-    atomic_write_json, load_resume_offsets, read_slice_at, resolve_backup_target_dir,
-    verify_skipped_ranges, ProgressCheckpoint, ProgressSink,
+    atomic_write_json, block_on_timeout, load_resume_offsets, read_slice_at,
+    resolve_backup_target_dir, verify_file_sha256, verify_skipped_ranges, ProgressCheckpoint,
+    ProgressSink,
 };
 use nusb::transfer::RequestBuffer;
 use sha2::{Digest, Sha256};
@@ -33,12 +34,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const FASTBOOT_VID: u16 = 0x18D1;
 pub const FASTBOOT_PID: u16 = 0x4EE0;
 pub const STAGE1_LOAD_ADDR: u32 = 0xFE02_0000;
 pub const STAGE2_LOAD_ADDR: u32 = 0xFE30_0000;
+
+const FASTBOOT_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+const FASTBOOT_FLASH_TIMEOUT: Duration = Duration::from_secs(30);
+const FASTBOOT_XFER_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub const SPARSE_MAGIC: u32 = 0xED26_FF3A;
 pub const SPARSE_HDR_SIZE: u16 = 28;
@@ -54,6 +61,9 @@ const PICO_DEFAULT_VERSION: &str = "zve10_uart_od 15";
 const PICO_PROTOCOL_VERSION: u32 = 0x8CB1_02DC;
 const PICO_ENTRY_ADDR: u32 = 0xFE02_0001;
 const PICO_RECORD_CHUNK: usize = 4084;
+const PICO_RECORD_GAP_MS: u64 = 2;
+const PICO_GROUP_GAP_MS: u64 = 50;
+const PICO_MAX_REPLY_BYTES: usize = 4100;
 const PICO_CMD_VERSION: u8 = 1;
 const PICO_CMD_RESET: u8 = 2;
 const PICO_CMD_DRIVE: u8 = 3;
@@ -217,13 +227,24 @@ pub struct NusbFastbootClient {
     ep_in: u8,
     identity: String,
     max_download_size: usize,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl NusbFastbootClient {
-    pub fn connect(timeout: Duration, allow_writer: bool) -> Result<Self, String> {
+    pub fn connect(
+        timeout: Duration,
+        allow_writer: bool,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, String> {
         verify_embedded_payloads()?;
         let deadline = Instant::now() + timeout;
         let dev_info = loop {
+            if cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                return Err("CANCELLED: 等待 Fastboot 设备已中止".into());
+            }
             let found = nusb::list_devices()
                 .map_err(|e| format!("USB 枚举失败: {e}"))?
                 .find(|d| d.vendor_id() == FASTBOOT_VID && d.product_id() == FASTBOOT_PID);
@@ -239,16 +260,49 @@ impl NusbFastbootClient {
         let device = dev_info
             .open()
             .map_err(|e| format!("打开 Fastboot USB 设备失败（请用 Zadig 绑定 WinUSB 驱动）: {e}"))?;
+
+        // 对齐 zv-e10-toolkit/fastboot/host/bootstrap.py：确保 USB Configuration 为 1，并动态校验 Bulk 端点
+        let need_set_cfg = match device.active_configuration() {
+            Ok(cfg) => cfg.configuration_value() != 1,
+            Err(_) => true,
+        };
+        if need_set_cfg {
+            let _ = device.set_configuration(1);
+        }
+
+        let mut ep_out = None;
+        let mut ep_in = None;
+        if let Ok(cfg) = device.active_configuration() {
+            if let Some(intf) = cfg.interfaces().next() {
+                if let Some(alt) = intf.alt_settings().next() {
+                    for ep in alt.endpoints() {
+                        if ep.transfer_type() == nusb::transfer::EndpointType::Bulk {
+                            if ep.direction() == nusb::transfer::Direction::In && ep_in.is_none() {
+                                ep_in = Some(ep.address());
+                            } else if ep.direction() == nusb::transfer::Direction::Out
+                                && ep_out.is_none()
+                            {
+                                ep_out = Some(ep.address());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ep_out = ep_out.unwrap_or(0x01);
+        let ep_in = ep_in.unwrap_or(0x81);
+
         let interface = device
-            .claim_interface(0)
+            .detach_and_claim_interface(0)
             .map_err(|e| format!("占用 Fastboot 接口 0 失败: {e}"))?;
 
         let mut client = Self {
             interface,
-            ep_out: 0x01,
-            ep_in: 0x81,
+            ep_out,
+            ep_in,
             identity: STAGE2_IDENTITY.into(),
             max_download_size: DL_MAX,
+            cancel,
         };
 
         // 检查是否已运行 stage2-flash 长会话，否则执行 stage1 ABI 指纹校验并 handoff
@@ -269,8 +323,12 @@ impl NusbFastbootClient {
         Ok(client)
     }
 
-    fn bulk_out(&self, data: &[u8]) -> Result<(), String> {
-        let comp = futures_lite_block_on(self.interface.bulk_out(self.ep_out, data.to_vec()));
+    fn bulk_out_timeout(&self, data: &[u8], timeout: Duration) -> Result<(), String> {
+        let comp = block_on_timeout(
+            self.interface.bulk_out(self.ep_out, data.to_vec()),
+            timeout,
+            self.cancel.as_deref(),
+        )?;
         comp.status.map_err(|e| format!("Fastboot USB 写入失败: {e}"))?;
         if comp.data.actual_length() != data.len() {
             return Err(format!(
@@ -282,19 +340,29 @@ impl NusbFastbootClient {
         Ok(())
     }
 
-    fn bulk_in(&self, max_len: usize) -> Result<Vec<u8>, String> {
-        let comp = futures_lite_block_on(
+    fn bulk_out(&self, data: &[u8]) -> Result<(), String> {
+        self.bulk_out_timeout(data, FASTBOOT_XFER_TIMEOUT)
+    }
+
+    fn bulk_in_timeout(&self, max_len: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+        let comp = block_on_timeout(
             self.interface
                 .bulk_in(self.ep_in, RequestBuffer::new(max_len)),
-        );
+            timeout,
+            self.cancel.as_deref(),
+        )?;
         comp.status.map_err(|e| format!("Fastboot USB 读取失败: {e}"))?;
         Ok(comp.data)
     }
 
-    fn read_reply(&self) -> Result<([u8; 4], Vec<u8>, Vec<String>), String> {
+    fn bulk_in(&self, max_len: usize) -> Result<Vec<u8>, String> {
+        self.bulk_in_timeout(max_len, FASTBOOT_XFER_TIMEOUT)
+    }
+
+    fn read_reply_timeout(&self, timeout: Duration) -> Result<([u8; 4], Vec<u8>, Vec<String>), String> {
         let mut infos = Vec::new();
         for _ in 0..2048 {
-            let raw = self.bulk_in(64)?;
+            let raw = self.bulk_in_timeout(64, timeout)?;
             if raw.len() < 4 {
                 return Err("Fastboot 响应帧过短".into());
             }
@@ -312,13 +380,21 @@ impl NusbFastbootClient {
         Err("Fastboot INFO 响应数量超限".into())
     }
 
-    fn command(&self, cmd: &str) -> Result<([u8; 4], Vec<u8>, Vec<String>), String> {
-        self.bulk_out(cmd.as_bytes())?;
-        self.read_reply()
+    fn read_reply(&self) -> Result<([u8; 4], Vec<u8>, Vec<String>), String> {
+        self.read_reply_timeout(FASTBOOT_CMD_TIMEOUT)
     }
 
-    fn require(&self, cmd: &str) -> Result<(Vec<u8>, Vec<String>), String> {
-        let (tag, body, infos) = self.command(cmd)?;
+    fn command_timeout(&self, cmd: &str, timeout: Duration) -> Result<([u8; 4], Vec<u8>, Vec<String>), String> {
+        self.bulk_out_timeout(cmd.as_bytes(), FASTBOOT_CMD_TIMEOUT)?;
+        self.read_reply_timeout(timeout)
+    }
+
+    fn command(&self, cmd: &str) -> Result<([u8; 4], Vec<u8>, Vec<String>), String> {
+        self.command_timeout(cmd, FASTBOOT_CMD_TIMEOUT)
+    }
+
+    fn require_timeout(&self, cmd: &str, timeout: Duration) -> Result<(Vec<u8>, Vec<String>), String> {
+        let (tag, body, infos) = self.command_timeout(cmd, timeout)?;
         if &tag != b"OKAY" {
             return Err(format!(
                 "{cmd} 失败: {} {}",
@@ -327,6 +403,10 @@ impl NusbFastbootClient {
             ));
         }
         Ok((body, infos))
+    }
+
+    fn require(&self, cmd: &str) -> Result<(Vec<u8>, Vec<String>), String> {
+        self.require_timeout(cmd, FASTBOOT_CMD_TIMEOUT)
     }
 
     fn download(&self, blob: &[u8]) -> Result<(), String> {
@@ -481,7 +561,7 @@ impl FastbootLink for NusbFastbootClient {
 
     fn download_and_flash(&mut self, partition: &str, blob: &[u8]) -> Result<(), String> {
         self.download(blob)?;
-        self.require(&format!("flash:{partition}"))?;
+        self.require_timeout(&format!("flash:{partition}"), FASTBOOT_FLASH_TIMEOUT)?;
         Ok(())
     }
 
@@ -521,35 +601,8 @@ impl FastbootLink for NusbFastbootClient {
     }
 
     fn reboot(&mut self) -> Result<(), String> {
-        let _ = self.command("reboot");
+        let _ = self.command_timeout("reboot", Duration::from_secs(5));
         Ok(())
-    }
-}
-
-/// 极简同步阻塞单 Future 执行器（用于 `nusb` 同步 USB 调用，无需引入整个 tokio 运行时）。
-pub(crate) fn futures_lite_block_on<F: std::future::Future>(fut: F) -> F::Output {
-    use std::pin::Pin;
-    use std::task::{Context, Poll, Wake, Waker};
-    use std::thread::{self, Thread};
-
-    struct ThreadWaker(Thread);
-    impl Wake for ThreadWaker {
-        fn wake(self: std::sync::Arc<Self>) {
-            self.0.unpark();
-        }
-        fn wake_by_ref(self: &std::sync::Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let waker = Waker::from(std::sync::Arc::new(ThreadWaker(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = Box::pin(fut);
-    loop {
-        match Pin::as_mut(&mut fut).poll(&mut cx) {
-            Poll::Ready(val) => return val,
-            Poll::Pending => thread::park(),
-        }
     }
 }
 
@@ -598,6 +651,11 @@ fn pico_exchange(port: &mut dyn serialport::SerialPort, cmd: u8, data: &[u8]) ->
         .map_err(|e| format!("Pico 串口响应头超时: {e}"))?;
     let status = hdr[0];
     let size = u16::from_le_bytes([hdr[1], hdr[2]]) as usize;
+    if size > PICO_MAX_REPLY_BYTES {
+        return Err(format!(
+            "Pico 响应长度异常 ({size} > {PICO_MAX_REPLY_BYTES} B)，请检查固件版本或串口线"
+        ));
+    }
     let mut payload = vec![0u8; size];
     if size > 0 {
         port.read_exact(&mut payload)
@@ -678,7 +736,7 @@ pub fn run_pico_inject(
                 }
                 pico_exchange(&mut *port, PICO_CMD_RECORD, rec)?;
                 records_sent += 1;
-                std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(PICO_RECORD_GAP_MS));
             }
             passes += 1;
             let elapsed = started.elapsed().as_secs_f64();
@@ -688,6 +746,10 @@ pub fn run_pico_inject(
                 format!("注入中：{records_sent} 条记录 / {passes} 轮"),
                 pct,
             );
+            // 对齐 zv-e10-toolkit/fastboot/pico/inject_payload.py：每轮之间留 50ms group_gap
+            if Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(PICO_GROUP_GAP_MS));
+            }
         }
         Ok(())
     })();
@@ -704,8 +766,9 @@ pub fn run_pico_inject(
     run_res?;
     Ok(vec![
         format!("Pico 串口: {port_trim} ({fw_str})"),
-        format!("发送统计: {records_sent} 条记录 / {passes} 轮"),
+        format!("发送统计: {records_sent} 条记录 / {passes} 轮（record_gap={PICO_RECORD_GAP_MS}ms, group_gap={PICO_GROUP_GAP_MS}ms）"),
         format!("退出释放状态: drive_off={release_ok}, idle={after_idle}"),
+        "下一步: 请在 30 秒内将相机 USB 线从 Pico 改插到电脑，再点击「连接并探测」进入 Fastboot".into(),
     ])
 }
 
@@ -776,6 +839,27 @@ impl FastbootTransport {
             Err(e) => res.notes.push(format!("读取分区表失败: {e}")),
         }
 
+        // 采集 stage2 硬件 eMMC / USB 诊断变量（对齐 zv-e10-toolkit/fastboot/host/bootstrap.py）
+        let mut diag_parts = Vec::new();
+        for var in [
+            "emmc-status",
+            "emmc-init-rc",
+            "part-load-rc",
+            "part-count",
+            "mmc-last-error",
+            "usb-last-error",
+        ] {
+            if let Ok(v) = client.getvar(var) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    diag_parts.push(format!("{var}={t}"));
+                }
+            }
+        }
+        if !diag_parts.is_empty() {
+            res.notes.push(format!("stage2 诊断: {}", diag_parts.join(", ")));
+        }
+
         if let Ok(head) = client.fetch_exact(FLASH_PARTITION, 0, 4096) {
             let sb = parse_ext2_superblock(&head);
             if sb.valid_ext2 {
@@ -820,7 +904,7 @@ impl FastbootTransport {
     }
 
     pub fn probe(&self) -> DeviceProbeResult {
-        match NusbFastbootClient::connect(Duration::from_secs(12), true) {
+        match NusbFastbootClient::connect(Duration::from_secs(12), true, None) {
             Ok(mut c) => self.probe_with_client(&mut c),
             Err(e) => DeviceProbeResult {
                 transport: "fastboot".into(),
@@ -960,7 +1044,8 @@ impl FastbootTransport {
         let link: &mut dyn FastbootLink = match client.take() {
             Some(c) => c,
             None => {
-                owned_client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+                owned_client =
+                    NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
                 &mut owned_client
             }
         };
@@ -1151,7 +1236,8 @@ impl FastbootTransport {
     ) -> Result<Vec<String>, String> {
         let target_dir = resolve_backup_target_dir(output_base)
             .map_err(|e| format!("创建备份目录失败: {e}"))?;
-        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        let mut client =
+            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
         let parts = client.get_partitions()?;
 
         let mut want_parts = vec![FLASH_PARTITION];
@@ -1194,17 +1280,24 @@ impl FastbootTransport {
                 );
             }
             file.flush().map_err(|e| format!("刷新备份失败: {e}"))?;
+            let _ = file.sync_all();
             drop(file);
-            if out_path.exists() {
-                let _ = fs::remove_file(&out_path);
-            }
-            fs::rename(&tmp_path, &out_path).map_err(|e| format!("保存备份失败: {e}"))?;
             let digest = hasher
                 .finalize()
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
-            sink.log(format!("[+] {name} 备份完成: sha256={digest}"));
+            let reread = verify_file_sha256(&tmp_path)?;
+            if reread != digest {
+                return Err(format!(
+                    "{name}.bin 落盘后独立重读 SHA-256 不一致 ({reread} != {digest})，已保留 .part 未覆盖"
+                ));
+            }
+            if out_path.exists() {
+                let _ = fs::remove_file(&out_path);
+            }
+            fs::rename(&tmp_path, &out_path).map_err(|e| format!("保存备份失败: {e}"))?;
+            sink.log(format!("[+] {name} 备份完成并通过磁盘重读校验: sha256={digest}"));
             summary.push(format!("{name}.bin ({}) SHA-256: {digest}", human_size(total)));
             meta.insert(
                 name.into(),
@@ -1237,7 +1330,8 @@ impl FastbootTransport {
         fs::create_dir_all(&target_dir)
             .map_err(|e| format!("创建全分区备份目录 {} 失败: {e}", target_dir.display()))?;
 
-        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        let mut client =
+            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
         let parts = client.get_partitions()?;
 
         // 过滤掉 0 字节或整盘别名，按分区名自然排序（nflasha1, nflasha2, ..., nflasha15, ..., nflashaB0）
@@ -1319,18 +1413,25 @@ impl FastbootTransport {
                 );
             }
             file.flush().map_err(|e| format!("刷新 {name}.bin 失败: {e}"))?;
+            let _ = file.sync_all();
             drop(file);
-            if out_path.exists() {
-                let _ = fs::remove_file(&out_path);
-            }
-            fs::rename(&tmp_path, &out_path).map_err(|e| format!("保存 {name}.bin 失败: {e}"))?;
-            done_all_bytes += total;
             let digest = hasher
                 .finalize()
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
-            sink.log(format!("[+] {name}.bin 完成 ({}) sha256={digest}", human_size(total)));
+            let reread = verify_file_sha256(&tmp_path)?;
+            if reread != digest {
+                return Err(format!(
+                    "{name}.bin 落盘后独立重读 SHA-256 不一致 ({reread} != {digest})，已保留 .part"
+                ));
+            }
+            if out_path.exists() {
+                let _ = fs::remove_file(&out_path);
+            }
+            fs::rename(&tmp_path, &out_path).map_err(|e| format!("保存 {name}.bin 失败: {e}"))?;
+            done_all_bytes += total;
+            sink.log(format!("[+] {name}.bin 完成并重读校验通过 ({}) sha256={digest}", human_size(total)));
             summary.push(format!("{name}.bin ({}) SHA-256: {digest}", human_size(total)));
             sums_lines.push(format!("{digest}  {name}.bin"));
             meta.insert(
@@ -1376,7 +1477,8 @@ impl FastbootTransport {
             ))
             .to_string());
         }
-        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        let mut client =
+            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
         let params = FastbootFlashParams {
             image_path: factory_image.to_path_buf(),
             diff_from: None,
@@ -1408,7 +1510,8 @@ impl FastbootTransport {
             .map_err(|e| e.to_string())?;
 
         sink.check_cancel()?;
-        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        let mut client =
+            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
         sink.update_phase("restore_wbi", "正在写回 nflasha5 512 字节 WBI1 引导头...");
         client.download_and_flash(WBI_PARTITION, &head)?;
 
@@ -1434,7 +1537,8 @@ impl FastbootTransport {
             .map_err(|e| e.to_string())?;
         sink.check_cancel()?;
 
-        let mut client = NusbFastbootClient::connect(Duration::from_secs(30), true)?;
+        let mut client =
+            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
         let before = client.fetch_exact(WBI_PARTITION, 0, WBI_HEADER_SIZE)?;
         let before_magic = String::from_utf8_lossy(&before[..4.min(before.len())]).to_string();
         let before_nonzero = before.iter().filter(|&&b| b != 0).count();
@@ -1463,7 +1567,8 @@ impl FastbootTransport {
     /// Fastboot 只读 FAT12/16 日志提取（`nflasha11`/`nflasha2`/`nflasha10`）。
     pub fn extract_fat_logs(&self, output_dir: &Path, sink: &ProgressSink) -> Result<Vec<String>, String> {
         fs::create_dir_all(output_dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
-        let mut client = NusbFastbootClient::connect(Duration::from_secs(20), true)?;
+        let mut client =
+            NusbFastbootClient::connect(Duration::from_secs(20), true, Some(sink.cancel_arc()))?;
         let mut extracted = Vec::new();
         for (part, label) in [("nflasha11", "log"), ("nflasha2", "setting"), ("nflasha10", "tmp")] {
             sink.check_cancel()?;

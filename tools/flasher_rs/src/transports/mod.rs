@@ -52,6 +52,10 @@ impl ProgressSink {
         self.cancel.load(Ordering::SeqCst)
     }
 
+    pub fn cancel_arc(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
     pub fn check_cancel(&self) -> Result<(), String> {
         if self.is_cancelled() {
             return Err("CANCELLED: 任务已按请求中止".into());
@@ -369,6 +373,80 @@ pub fn read_slice_at(path: &Path, offset: u64, length: usize) -> io::Result<Vec<
     let mut buf = vec![0u8; length];
     file.read_exact(&mut buf)?;
     Ok(buf)
+}
+
+/// 从主机磁盘独立重读文件并计算 SHA-256（用于备份落盘后的二次完整性核验）。
+pub(crate) fn verify_file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut f = File::open(path)
+        .map_err(|e| format!("独立重读校验打开 {} 失败: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("独立重读校验读取 {} 失败: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// 带硬超时与取消感知的单 Future 阻塞执行器（用于 `nusb` 同步 USB 调用）。
+///
+/// 当超时或用户点击「中止」时，会主动 `drop(fut)` 取消底层未完成的 USB 传输，
+/// 彻底避免相机 USB 栈挂死或拔线后后台线程永久卡死的问题。
+pub(crate) fn block_on_timeout<F: std::future::Future>(
+    fut: F,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<F::Output, String> {
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Wake, Waker};
+    use std::thread::{self, Thread};
+
+    struct ThreadWaker(Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = Box::pin(fut);
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        match Pin::as_mut(&mut fut).poll(&mut cx) {
+            Poll::Ready(val) => return Ok(val),
+            Poll::Pending => {
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    drop(fut);
+                    return Err("CANCELLED: 任务已按请求中止（已取消当前 USB 传输）".into());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(fut);
+                    return Err(format!(
+                        "USB 传输超时（超过 {:.1} 秒无响应，请检查数据线或重插拔相机）",
+                        timeout.as_secs_f64()
+                    ));
+                }
+                let remain = deadline.saturating_duration_since(now);
+                thread::park_timeout(remain.min(Duration::from_millis(80)));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

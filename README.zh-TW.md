@@ -300,6 +300,21 @@ uv run --with pyusb --with libusb-package python tools/flash/flash_robust.py `
 
 ---
 
+## 致謝與上游引用（Acknowledgements & References）
+
+本專案與 **Astra Flasher** 桌面刷機工具建立並參考了以下開源專案與社群逆向研究，謹此致謝：
+
+- **[nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public)**（GPLv3）：原始跨代引導／墊片架構、符號隔離與刷機安全紅線基線。
+- **[dino2048/zv-e10-toolkit](https://github.com/dino2048/zv-e10-toolkit)**（MIT）：BootROM Fastboot `stage1.bin` / `stage2-flash.bin`、Pico 串列注入協議、Windows 長度界定 Senser 幀讀取（修復 32 KiB 阻塞）、ZV-E10 2.03 Jiritsu `GET_FILE` / `MOUNT` / 440 B 開源載入器（`launch.S` / `launch.so`）與工作區安全清理流程。
+- **[nolan2628/Sony-ZVE-10-Camtool](https://github.com/nolan2628/Sony-ZVE-10-Camtool)**：ZV-E10 USB 服務模式（Senser / Jiritsu）協議觀測、macOS 握手流程與 Windows 驅動／USB 掛死診斷參考。
+- **[ma1co/Sony-PMCA-RE](https://github.com/ma1co/Sony-PMCA-RE)**（MIT）：Sony Senser USB 認證與底層傳輸協議。
+- **[hgong0505-cpu/zve-10](https://github.com/hgong0505-cpu/zve-10)**（MIT）與 **[dino2048/ZV-E10-Mods](https://github.com/dino2048/ZV-E10-Mods)**：跨代硬體選單、無線與濾鏡逆向研究。
+- **[pbatard/libwdi (Zadig)](https://github.com/pbatard/libwdi)**（GPLv3，[zadig.akeo.ie](https://zadig.akeo.ie/)）：Astra Flasher 內建 Windows WinUSB 驅動快速下載與安裝助手所呼叫的官方開源工具。
+
+完整授權與第三方聲明詳見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+---
+
 ## 開源授權與署名（License）
 
 本儲存庫中的所有原始碼、建置腳本與原創文件皆以 **[GNU General Public License v3.0 (GPLv3)](LICENSE)** 授權開源。任何基於本專案的二次開發、修改或分發行為，均須保留原始版權與上游儲存庫出處署名（[nolan2628/ZVE10-Astra-Public](https://github.com/nolan2628/ZVE10-Astra-Public) 及 [CITATION.cff](CITATION.cff)），並以相同的 GPLv3 授權公開衍生作品原始碼；第三方元件版權詳見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
