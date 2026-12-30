@@ -113,6 +113,17 @@
 
 ## Astra Flasher 刷机软件版本记录
 
+### `flasher-v1.0.0-dev.6`（`dev` · `9dcd3f9` · 2026-12-30）— Android 版 `0.3.0-dev` 全功能移植（USB 开机模式 / Pico OTG / 离线 `.so` 注入 / 自定义端口）与 CI 自动构建 APK
+- **Android USB OTG 加固与 Fastboot `stage1 → stage2` 自动接管**：`otg.rs` 实现按 `16 KiB` 分块循环续写与读取钳位，适配 Android usbfs 16 KiB 限制并带超时/取消感知；`fastboot.rs` Android 端开启内嵌负载校验与 `stage1 → stage2` 自动 ABI 指纹核验接管，并新增 Fastboot 独立「重启相机」指令。
+- **Android USB 开机模式全通道（`054C:0D95` / `054C:0336`）**：扩展 JNI `bridge.c` 与 Kotlin `UsbPipe`（支持 `controlTransfer (0x43)`、`CLEAR_FEATURE(ENDPOINT_HALT)` 与 `0D95 → 0336` 自动重新授权续接），直接复用共享 `usb_jiritsu.rs` 完整兼容 ZV-E10 **2.02 FileControl & 2.03 Jiritsu**，实现手机 OTG 原厂分区/全分区备份、清熔断、一键部署 Wi-Fi Agent（可选写入 `/etc/ld.so.preload`）及 `/tmp/jiritsu` 工作区检查/清理。
+- **Android OTG Pico 串口注入 `stage1`（`2E8A:*` CDC-ACM）**：实现 USB CDC-ACM 115200 8N1 初始化与带缓冲 `BufferedCdcStream` 粘拆包处理，共享桌面端 `run_pico_inject_with_io` 注入逻辑，支持可调注入窗口（5~120 秒）与跳过 GP27 复位，实现免电脑「手机 + Pico」救砖闭环。
+- **Android 离线 `.so` 快速注入镜像（纯 Rust）**：新增 `injectSo`，对 32 位 ARM `appFwBoot_real.so` 做 ELF 与零 `PT_TLS` 红线拦截，调用共享 `ext2.rs` 同步替换 300 MiB 底包的 `/lib/appFwBoot.so` 与 `/tool/LeakTracer.so`（`0755`），自动离线体检并直接载入待刷槽位、支持导出新镜像。
+- **Wi-Fi 体验、详情面板与安全合规补齐**：修复双 Wi-Fi 加速机型 `singleOrNull` 网络绑定异常，新增自定义 TCP 端口（默认 `7777`）与局域网一键扫描相机 IP；同步桌面端刷写/恢复后 **清除 WBI1 前 512 字节提醒弹窗** 与常驻卡片；新增镜像内部文件体检明细、相机/镜像版本戳对比、大文件导入进度条、本机备份清单管理（一键填入 `nflasha5` SHA-256 及保留备份清缓存）、首次启动免责声明门禁、内置使用手册与含 `manifest.json` 的日志 ZIP 导出。
+- **Gradle Wrapper 与 GitHub Actions 自动构建 Android APK**：内置 Gradle `8.11.1` Wrapper（`gradlew` / `gradlew.bat`），在 `.github/workflows/flasher-release.yml` 新增 `build-android` 任务，随 `flasher-v*` 自动测试并产出 ARM64 测试预览版 APK 并计入 `SHA256SUMS.txt`。
+- **验证状态**：Android Native Rust 单测 **34/34 PASS**（0 告警）；桌面端 `flasher_rs` Rust 单测 **35/35 PASS**（0 告警）；ARM64 `libastra.so`（`1,998,720 B`）与 `app-debug.apk`（`23,978,289 B`）本机编译全绿。
+- **注意事项**：Android APK 当前为调试签名测试预览版，尚未完成全机型真机实测；首次使用建议先执行离线体检、只读探测与原厂 `nflasha15` + `nflasha5` 备份。
+- **查看提交**：[9dcd3f9](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/9dcd3f9) · **Release**：[flasher-v1.0.0-dev.6](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/flasher-v1.0.0-dev.6)
+
 ### `flasher-v1.0.0-dev.5`（`dev` · `c8bb430` · 2026-12-30）— 修复 USB Senser STALL/超时、复合设备 WinUSB 检测与免重装折叠、新增刷机后清除 WBI1 前 512 字节提醒
 - **修复 USB 开机模式 `endpoint STALL` 与 10 秒超时**：修正 `usb_jiritsu.rs` 控制传输 `vendor_out` 接收者由 `Recipient::Device (0x40)` 改为 `Recipient::Other (0x43)`（对齐 Sony `StartSenser`/`StopSenser` 协议）；修正 `054C:0336` 端点选择保留首个 Bulk IN/OUT 对（Senser 端点）而非覆盖为末端端点，并在占用接口后自动 `clear_halt` 清除端点停滞状态。
 - **修复驱动检测误报「未安装」并支持已安装免重复引导**：升级 `driver_helper.rs` 遍历 `HKLM\SYSTEM\CurrentControlSet\Enum\USB\*` 全键（兼容复合设备 `&MI_00`/`&REV_*`）并扫描 `C:\Windows\INF\oem*.inf` 驱动库记录；对 `usbccgp` 复合父设备下已安装 `WinUSB` 的接口正确识别为「已就绪」（同步在 `usb_jiritsu.rs` 放行 `usbccgp`）；已安装驱动时驱动面板自动折叠为绿色就绪横幅，下次打开无需再次安装。
