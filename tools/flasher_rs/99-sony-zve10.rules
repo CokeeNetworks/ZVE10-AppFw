@@ -1,0 +1,5 @@
+# Sony ZV-E10 and Raspberry Pi Pico SDK CDC
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="0d95", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="0336", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="4ee0", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", ATTRS{idProduct}=="000a", GROUP="dialout", MODE="0660", TAG+="uaccess"

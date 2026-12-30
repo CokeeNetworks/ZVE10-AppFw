@@ -1,0 +1,44 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+    id 'org.jetbrains.kotlin.android' version '2.4.21'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.4.21'
+}
+
+android {
+    namespace 'com.astra.flasher'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'com.astra.flasher'
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0-dev'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    buildFeatures { compose true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    sourceSets { main { jniLibs.srcDirs = ['build/native'] } }
+    packaging { jniLibs { useLegacyPackaging = true } }
+}
+tasks.register('verifyNative') {
+    doLast {
+        if (!file('build/native/arm64-v8a/libastra.so').isFile()) {
+            throw new GradleException('Run build-native.ps1 or build-native.sh first.')
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'verifyNative' }
+kotlin {
+    compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 }
+}
+dependencies {
+    implementation 'androidx.activity:activity-compose:1.9.3'
+    implementation platform('androidx.compose:compose-bom:2025.02.00')
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.material:material-icons-core'
+    implementation 'androidx.compose.ui:ui'
+    implementation 'androidx.compose.foundation:foundation'
+}

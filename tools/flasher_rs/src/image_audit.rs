@@ -36,7 +36,7 @@ pub const AUDIT_INTERNAL_PATHS: &[&str] = &[
 pub const REQUIRED_INTERNAL_PATHS: &[&str] = &["/lib/appFwBoot.so", "/lib/libObj.so"];
 
 const MAX_SUMS_BYTES: u64 = 1024 * 1024;
-const EXPECTED_A5_SIZE: u64 = 62_914_560; // 60 MiB
+pub const EXPECTED_A5_SIZE: u64 = 62_914_560; // 60 MiB
 
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;

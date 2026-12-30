@@ -1,0 +1,28 @@
+[package]
+name = "astra_mobile"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+release-channel = []
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+crc32fast = "1.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(not(target_os = "android"))'.dev-dependencies]
+chrono = { version = "0.4", features = ["clock"] }
+nusb = "0.1"
+serialport = { version = "4.6", default-features = false }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1

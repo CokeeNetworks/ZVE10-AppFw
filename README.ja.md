@@ -31,7 +31,7 @@
 > [!TIP]
 > **Astra Flasher クロスプラットフォーム書き込み＆ローカル一括ビルドツール（推奨）**
 > - **Windows / macOS / Linux ネイティブ版**（[tools/flasher_rs/](tools/flasher_rs/README.md) · [GitHub Releases](https://github.com/CokeeNetworks/ZVE10-AppFw/releases)）：Python 不要・純正ファーム非同梱の純 Rust ビルド（Windows `.exe` / macOS Universal `.app` / Linux x64 `.tar.gz`）。オフライン安全モード起動、免責同意・使用ガイド内蔵。**3 OS 対応 Wi-Fi カメラ IP 自動検出**・有線 Fastboot（Pico UART 注入内蔵）・USB 通常起動エージェント配備、**ビルド環境セルフチェック（`--env-check`、ARMv7 クロスコンパイル実測）**、**ローカル PC のみで GitHub URL（またはローカルフォルダ / `.zip` / `.so`）からファームをワンクリックビルド**（WSL 不要の純 Rust `ext2` 注入エンジン）、純正バックアップ、WBI1 個別修復・**先頭 512 バイト消去**（3 項目二重確認＋リードバック検証）、**アプリ＆カメラログ一括 `.zip` エクスポート**を搭載。
-> - **クロスプラットフォーム Web UI 版**（[ガイド（中国語）](docs/astra-flasher-guide.md)）：リポジトリルートで `python -IB tools/flasher/app.py`（Python 3.10+）を実行。
+> - [Android 開発版](tools/flasher_android/README.md) · Android 10+ ARM64。オフライン確認、Wi-Fi、準備済みの Fastboot セッションに対応。実機未検証。
 > - **ブランチ統一**：書き込みアプリとファームウェアは `dev` / `main` ブランチで一元管理され、`flasher-v*` タグのプッシュで GitHub Actions が Windows / macOS / Linux 版を一括公開します。
 
 ---
@@ -143,8 +143,7 @@ ZVE10-AppFw/
 │   ├── diag/                 # 実機 `boot.log` 自動診断（`analyze_boot_log.py`）＆ARM/Thumb-2 逆アセンブル解析プローブ（`re_probe.py`）
 │   ├── qemu/                 # QEMU (-M zve10) initramfs 生成、ソフトラスタライザ＆Web タッチコンソール
 │   ├── flash/                # camtool (Jiritsu/MSC)、toolkit_fastboot、WBI1 保護差分フラッシュ＆復旧ツール
-│   ├── flasher_rs/           # Astra Flasher ネイティブデスクトップ版（Rust 単一 EXE：3 経路書き込み・WSL 不要ビルド・WBI1 操作・ログ ZIP）
-│   └── flasher/              # Astra Flasher クロスプラットフォーム Web UI（Python 版）
+│   └── flasher_rs/           # Astra Flasher ネイティブデスクトップ版（Rust 単一 EXE：3 経路書き込み・WSL 不要ビルド・WBI1 操作・ログ ZIP）
 ├── tests/                    # Python 回帰・設定キー スモークチェック・ビルド/フラッシュ単体テスト
 ├── manifests/                # prod_image_manifest.json、rename_plan.json 等の確定マニフェスト
 ├── docs/                     # アーキテクチャ図、設計公理、抽出・QEMU・実機書き込みガイド

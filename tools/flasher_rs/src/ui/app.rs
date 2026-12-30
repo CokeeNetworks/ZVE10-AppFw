@@ -23,7 +23,7 @@ use crate::log_export::{
 };
 use crate::models::{
     format_duration, human_size, AppMode, AstraBuildStamp, BackupOverview, DeviceProbeResult,
-    DiffPreviewResult, FlashMode, ImageAuditResult, JobState, LocalImageEntry, SerialPortEntry,
+    DiffPreviewResult, FlashMode, ImageAuditResult, JobSnapshot, JobState, LocalImageEntry, SerialPortEntry,
     TransportKind, UsbPresence, WifiCandidate, APP_VERSION, BUILD_CHANNEL, BUILD_CHANNEL_LABEL,
     PROJECT_URL,
 };
@@ -124,7 +124,8 @@ pub struct AstraFlasherApp {
 
     // 专业参数（默认折叠）
     chunk_kb: u32,
-    verify_after_write: bool,
+    preview_settings: Option<String>,
+    confirmed_target: Option<String>,
     reset_progress: bool,
     wifi_auto_reset_fuse: bool,
 
@@ -155,6 +156,7 @@ pub struct AstraFlasherApp {
     backup_include_wbi: bool,
     factory_a15_path: String,
     factory_a5_path: String,
+    legacy_a5_digest: String,
     deploy_enable_preload: bool,
 
     // 一键拉取与编译固件
@@ -242,7 +244,8 @@ impl AstraFlasherApp {
             diff_result: None,
             diff_error: None,
             chunk_kb: 256,
-            verify_after_write: true,
+            preview_settings: None,
+            confirmed_target: None,
             reset_progress: false,
             wifi_auto_reset_fuse: true,
             wifi_ip: "192.168.122.1".into(),
@@ -267,6 +270,7 @@ impl AstraFlasherApp {
             backup_include_wbi: true,
             factory_a15_path: default_a15,
             factory_a5_path: default_a5,
+            legacy_a5_digest: String::new(),
             deploy_enable_preload: false,
             build_repo_dir: default_repo_dir,
             build_branch: "dev".into(),
@@ -350,7 +354,8 @@ impl AstraFlasherApp {
                     self.wifi_last_scan = Some(Instant::now());
                     if let Some(first) = cands.first() {
                         // 首次发现或用户未手动改写 IP 时自动填入发现到的相机 IP
-                        if !self.wifi_ip_edited_by_user || self.wifi_ip.trim().is_empty() {
+                        if cands.len() == 1 && self.modal.is_none() && !self.runner.is_running()
+                            && (!self.wifi_ip_edited_by_user || self.wifi_ip.trim().is_empty()) {
                             self.wifi_ip = first.ip.clone();
                             self.wifi_port = first.port;
                         }
@@ -747,6 +752,10 @@ impl AstraFlasherApp {
         let root = self.work_root.clone();
         let tx = self.bg_tx.clone();
         let is_hw = self.app_mode == AppMode::Hardware;
+        if is_hw {
+            if self.driver_refreshing { return; }
+            self.driver_refreshing = true;
+        }
         std::thread::spawn(move || {
             let backups = inspect_local_backups(&root);
             if is_hw {
@@ -796,7 +805,7 @@ impl AstraFlasherApp {
     }
 
     fn trigger_driver_refresh(&mut self, ctx: &egui::Context) {
-        if self.driver_refreshing {
+        if self.app_mode != AppMode::Hardware || self.driver_refreshing {
             return;
         }
         self.driver_refreshing = true;
@@ -816,6 +825,10 @@ impl AstraFlasherApp {
     }
 
     fn draw_usb_driver_panel(&mut self, ui: &mut Ui, p: &Palette, compact: bool) {
+        if self.app_mode != AppMode::Hardware {
+            ui.label("离线模式不枚举 USB 设备。请切换到硬件模式后查看驱动。");
+            return;
+        }
         let running = self.runner.is_running();
         // 首次展示驱动面板时自动做一次只读系统驱动检测（不打开相机）
         if self.usb_drivers_checked_at.is_none() && !self.driver_refreshing {
@@ -1090,6 +1103,36 @@ impl AstraFlasherApp {
         });
     }
 
+    fn flash_settings(&self) -> String {
+        format!("{:?}", (self.transport, self.flash_mode, &self.selected_image_path,
+            &self.base_image_path, self.chunk_kb, self.reset_progress, &self.wifi_ip,
+            self.wifi_port, self.wifi_auto_reset_fuse, self.audit_result.as_ref().map(|a| &a.sha256)))
+    }
+
+    fn preview_ready(&self, snap: &JobSnapshot) -> bool {
+        snap.kind == "flash" && snap.dry_run && snap.state == JobState::Succeeded
+            && snap.preview_plan.is_some() && self.preview_settings.as_ref() == Some(&self.flash_settings())
+    }
+
+    fn confirm_device(&mut self, modal: PendingModal) {
+        self.legacy_a5_digest.clear();
+        if self.app_mode != AppMode::Hardware || self.runner.is_running() || self.probe_loading {
+            self.toast_error = Some("请进入硬件模式并等待当前操作完成".into());
+            return;
+        }
+        self.confirmed_target = if matches!(modal, PendingModal::ConfirmFlash) && self.transport == TransportKind::Wifi {
+            Some(format!("{}:{}", self.wifi_ip, self.wifi_port))
+        } else {
+            let fastboot = !matches!(modal, PendingModal::ConfirmDeployPreload | PendingModal::ConfirmResetJiritsuWorkspace);
+            match crate::transports::usb_target(fastboot) {
+                Ok(Some(d)) => Some(crate::transports::usb_identity(&d)),
+                Ok(None) => { self.toast_error = Some("未找到目标相机，无法确认".into()); return; }
+                Err(e) => { self.toast_error = Some(e); return; }
+            }
+        };
+        self.modal = Some(modal);
+    }
+
     fn start_flash_job(&mut self, dry_run: bool) {
         if !dry_run && self.app_mode != AppMode::Hardware {
             self.toast_error = Some("离线模式下仅允许零写入预演".into());
@@ -1117,7 +1160,15 @@ impl AstraFlasherApp {
         let transport = self.transport;
         let image_path = PathBuf::from(self.selected_image_path.trim());
         let chunk_kb = self.chunk_kb;
-        let verify = self.verify_after_write;
+        let snap = self.runner.snapshot();
+        if !dry_run && (!self.preview_ready(&snap) || self.confirmed_target.is_none()
+            || validate_safety_ack(&self.ack, false).is_err() || self.probe_loading) {
+            self.toast_error = Some("请重新预演并确认当前设备".into());
+            return;
+        }
+        let target = self.confirmed_target.clone().unwrap_or_default();
+        let preview_plan = if dry_run { None } else { snap.preview_plan };
+        let settings = self.flash_settings();
         let reset_progress = self.reset_progress;
         let expected_sha256 = audit.sha256;
         let wifi_ip = self.wifi_ip.clone();
@@ -1131,12 +1182,12 @@ impl AstraFlasherApp {
                         image_path,
                         diff_from,
                         chunk_kb,
-                        verify,
+                        preview_plan,
                         dry_run,
                         reset_progress,
                         expected_sha256,
                     };
-                    FastbootTransport::new(root).flash_with_client(&params, None, &sink)
+                    FastbootTransport::bound(root, target).flash_with_client(&params, None, &sink)
                 }
                 TransportKind::Wifi => {
                     let params = WifiFlashParams {
@@ -1145,7 +1196,7 @@ impl AstraFlasherApp {
                         image_path,
                         diff_from,
                         chunk_kb,
-                        verify,
+                        preview_plan,
                         dry_run,
                         reset_progress,
                         expected_sha256,
@@ -1160,6 +1211,7 @@ impl AstraFlasherApp {
         match res {
             Ok(()) => {
                 self.toast_error = None;
+                self.preview_settings = dry_run.then_some(settings);
                 self.toast_info = Some(if dry_run {
                     "已运行零写入预演".into()
                 } else {
@@ -1254,8 +1306,11 @@ impl AstraFlasherApp {
                             .fill(if off { p.surface } else { Color32::TRANSPARENT })
                             .stroke(if off { Stroke::new(1.0_f32, p.line) } else { Stroke::NONE })
                             .corner_radius(CornerRadius::same(6));
-                            if ui.add_enabled(!running, off_btn).clicked() && !off {
+                            if ui.add_enabled(!running && !self.probe_loading && !self.driver_refreshing && !self.wifi_scanning, off_btn).clicked() && !off {
                                 self.app_mode = AppMode::Offline;
+                                self.modal = None;
+                                self.confirmed_target = None;
+                                self.ack = SafetyAck::default();
                                 self.probe_result = None;
                                 self.wifi_candidates.clear();
                                 self.wifi_last_scan = None;
@@ -1471,7 +1526,7 @@ impl AstraFlasherApp {
         let audit_ok = self.audit_result.as_ref().is_some_and(|a| a.ready_to_flash)
             && (self.flash_mode == FlashMode::Full || !self.base_image_path.trim().is_empty());
         let snap = self.runner.snapshot();
-        let preview_done = snap.dry_run && snap.state == JobState::Succeeded;
+        let preview_done = self.preview_ready(&snap);
         let flash_done = !snap.dry_run && snap.kind == "flash" && snap.state == JobState::Succeeded;
 
         if let Some(step) = draw_light_stepper(
@@ -2199,7 +2254,7 @@ impl AstraFlasherApp {
                         ui.selectable_value(&mut self.chunk_kb, kb, format!("{kb} KiB"));
                     }
                 });
-                ui.checkbox(&mut self.verify_after_write, "写后自动回读校验（强烈推荐保持开启）");
+                ui.label("正式刷写必须先预演，写后自动回读校验。");
                 ui.checkbox(&mut self.reset_progress, "忽略历史断点，重新规划写入");
                 if self.transport == TransportKind::Wifi {
                     ui.checkbox(&mut self.wifi_auto_reset_fuse, "Wi-Fi 写前自动清零 fail_v2 熔断计数");
@@ -2278,8 +2333,7 @@ impl AstraFlasherApp {
             kv_row(
                 ui,
                 "写后校验",
-                if self.verify_after_write { "开启（推荐）" } else { "已手动关闭" },
-                if self.verify_after_write { p.success } else { p.warn },
+                "强制开启", p.success,
                 false,
                 p,
             );
@@ -2313,7 +2367,7 @@ impl AstraFlasherApp {
                 }
             });
 
-            if snap.dry_run && !snap.summary_lines.is_empty() {
+            if self.preview_ready(&snap) && !snap.summary_lines.is_empty() {
                 ui.add_space(16.0);
                 subtle_divider(ui, p);
                 ui.add_space(12.0);
@@ -2364,7 +2418,7 @@ impl AstraFlasherApp {
         let snap = self.runner.snapshot();
         let running = snap.state == JobState::Running;
         let can_real = self.app_mode == AppMode::Hardware
-            && !running
+            && !running && !self.probe_loading && self.preview_ready(&snap)
             && self.audit_result.as_ref().is_some_and(|a| a.ready_to_flash);
 
         surface_card(p).show(ui, |ui| {
@@ -2479,7 +2533,7 @@ impl AstraFlasherApp {
                                     .clicked()
                                 {
                                     self.ack = SafetyAck::default();
-                                    self.modal = Some(PendingModal::ConfirmClearWbi);
+                                    self.confirm_device(PendingModal::ConfirmClearWbi);
                                 }
                                 if ui.add(ghost_btn("前往「备份与救砖」", p)).clicked() {
                                     self.nav = NavPage::BackupRescue;
@@ -2512,6 +2566,9 @@ impl AstraFlasherApp {
                 );
             }
 
+            if !running && !self.preview_ready(&snap) {
+                ui.label("正式刷写前，请先对当前镜像和设置运行零写入预演。");
+            }
             ui.add_space(18.0);
             ui.horizontal(|ui| {
                 if ui.add_enabled(!running, ghost_btn("上一步", p)).clicked() {
@@ -2534,7 +2591,7 @@ impl AstraFlasherApp {
                         .clicked()
                     {
                         self.ack = SafetyAck::default();
-                        self.modal = Some(PendingModal::ConfirmFlash);
+                        self.confirm_device(PendingModal::ConfirmFlash);
                     }
                 });
             });
@@ -3446,7 +3503,7 @@ impl AstraFlasherApp {
                 if ui.add_enabled(hw && !running, ghost_btn("USB 推送 Wi-Fi Agent", p)).clicked() {
                     if self.deploy_enable_preload {
                         self.ack = SafetyAck::default();
-                        self.modal = Some(PendingModal::ConfirmDeployPreload);
+                        self.confirm_device(PendingModal::ConfirmDeployPreload);
                     } else {
                         let root = self.work_root.clone();
                         let _ = self.runner.start("deploy_agent", "usb_jiritsu", false, move |sink| {
@@ -3462,7 +3519,7 @@ impl AstraFlasherApp {
                 }
                 if ui.add_enabled(hw && !running, ghost_btn("清理残留 Jiritsu 工作区", p)).clicked() {
                     self.ack = SafetyAck::default();
-                    self.modal = Some(PendingModal::ConfirmResetJiritsuWorkspace);
+                    self.confirm_device(PendingModal::ConfirmResetJiritsuWorkspace);
                 }
             });
             ui.add_space(4.0);
@@ -3490,7 +3547,7 @@ impl AstraFlasherApp {
                 }
                 if ui.add_enabled(hw && !running, primary_btn("恢复原厂 /usr", p)).clicked() {
                     self.ack = SafetyAck::default();
-                    self.modal = Some(PendingModal::ConfirmRestoreFactory);
+                    self.confirm_device(PendingModal::ConfirmRestoreFactory);
                 }
             });
             ui.add_space(6.0);
@@ -3507,7 +3564,7 @@ impl AstraFlasherApp {
                 }
                 if ui.add_enabled(hw && !running, danger_btn("独立修复 WBI1", p)).clicked() {
                     self.ack = SafetyAck::default();
-                    self.modal = Some(PendingModal::ConfirmRestoreWbi);
+                    self.confirm_device(PendingModal::ConfirmRestoreWbi);
                 }
             });
             ui.add_space(10.0);
@@ -3526,7 +3583,7 @@ impl AstraFlasherApp {
                         .clicked()
                     {
                         self.ack = SafetyAck::default();
-                        self.modal = Some(PendingModal::ConfirmClearWbi);
+                        self.confirm_device(PendingModal::ConfirmClearWbi);
                     }
                 });
             });
@@ -3824,12 +3881,20 @@ impl AstraFlasherApp {
             PendingModal::ConfirmResetJiritsuWorkspace => "清理残留 Jiritsu 临时工作区确认",
         };
 
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .min_width(440.0)
+        let needs_target = !matches!(modal, PendingModal::EnableHardware | PendingModal::ConfirmCancelWrite
+            | PendingModal::PostFlashClearWbiReminder { .. });
+        if needs_target && (self.app_mode != AppMode::Hardware || self.confirmed_target.is_none()
+            || self.runner.is_running() || self.probe_loading) {
+            self.modal = None;
+            self.ack = SafetyAck::default();
+            return;
+        }
+        let target = self.confirmed_target.clone().unwrap_or_default();
+        egui::Modal::new(egui::Id::new("operation_confirmation"))
             .show(ctx, |ui| {
+                ui.set_width(440.0_f32.min(ctx.screen_rect().width() - 40.0).max(180.0));
+                ui.heading(title);
+                if needs_target { ui.label(format!("目标设备：{target}")); }
                 match modal {
                     PendingModal::EnableHardware => {
                         ui.label("启用后将允许枚举本机 USB / 串口，并自动扫描局域网发现相机 IP。");
@@ -3869,8 +3934,7 @@ impl AstraFlasherApp {
                         kv_row(
                             ui,
                             "写后校验",
-                            if self.verify_after_write { "开启" } else { "关闭（风险）" },
-                            if self.verify_after_write { p.success } else { p.warn },
+                            "强制开启", p.success,
                             false,
                             p,
                         );
@@ -3927,7 +3991,7 @@ impl AstraFlasherApp {
                         } else if is_restore_factory {
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new("提示：原厂恢复已尝试发送重启指令；如相机已退出 Fastboot，可重新进入 Fastboot 后在「备份与救砖」执行清除。")
+                                RichText::new("原厂恢复已通过校验，仍停留在 Fastboot。请核对目标后再决定是否清除。")
                                     .size(12.0)
                                     .color(p.text_sub),
                             );
@@ -3938,13 +4002,13 @@ impl AstraFlasherApp {
                                 self.modal = None;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if is_fastboot && !is_restore_factory {
+                                if is_fastboot {
                                     if ui
                                         .add(primary_btn("立即清除 WBI1 前 512 字节（推荐）", p))
                                         .clicked()
                                     {
                                         self.ack = SafetyAck::default();
-                                        self.modal = Some(PendingModal::ConfirmClearWbi);
+                                        self.confirm_device(PendingModal::ConfirmClearWbi);
                                     }
                                 } else if ui
                                     .add(primary_btn("前往「备份与救砖」", p))
@@ -3974,7 +4038,7 @@ impl AstraFlasherApp {
                                     let path = PathBuf::from(self.factory_a15_path.trim());
                                     self.modal = None;
                                     if let Err(e) = self.runner.start("restore_factory", "fastboot", false, move |sink| {
-                                        FastbootTransport::new(root).restore_factory(&path, &sink)
+                                        FastbootTransport::bound(root, target).restore_factory(&path, &sink)
                                     }) {
                                         self.toast_error = Some(e);
                                     }
@@ -3983,6 +4047,15 @@ impl AstraFlasherApp {
                         });
                     }
                     PendingModal::ConfirmRestoreWbi => {
+                        ui.label(format!("备份文件：{}", self.factory_a5_path));
+                        let legacy = !PathBuf::from(self.factory_a5_path.trim())
+                            .with_file_name("backup_metadata.json").is_file();
+                        if legacy {
+                            ui.label("未找到备份清单。请输入备份时独立保存的完整 SHA-256。");
+                            ui.text_edit_singleline(&mut self.legacy_a5_digest);
+                        }
+                        let digest = self.legacy_a5_digest.trim().to_owned();
+                        let digest_ready = !legacy || (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
                         soft_notice(
                             ui,
                             "仅在确认 WBI1 引导头损坏且持有本台相机原厂 nflasha5 备份时使用，只写回 512 字节头并回读校验。",
@@ -3999,13 +4072,13 @@ impl AstraFlasherApp {
                                 self.modal = None;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let ready = validate_safety_ack(&self.ack, true).is_ok();
+                                let ready = digest_ready && validate_safety_ack(&self.ack, true).is_ok();
                                 if ui.add_enabled(ready, danger_btn("确认写回 WBI1", p)).clicked() {
                                     let root = self.work_root.clone();
                                     let path = PathBuf::from(self.factory_a5_path.trim());
                                     self.modal = None;
                                     if let Err(e) = self.runner.start("restore_wbi", "fastboot", false, move |sink| {
-                                        FastbootTransport::new(root).restore_wbi(&path, &sink)
+                                        FastbootTransport::bound(root, target).restore_wbi(&path, &digest, &sink)
                                     }) {
                                         self.toast_error = Some(e);
                                     }
@@ -4053,7 +4126,7 @@ impl AstraFlasherApp {
                                     let root = self.work_root.clone();
                                     self.modal = None;
                                     if let Err(e) = self.runner.start("clear_wbi", "fastboot", false, move |sink| {
-                                        FastbootTransport::new(root).clear_wbi_header(&sink)
+                                        FastbootTransport::bound(root, target).clear_wbi_header(&sink)
                                     }) {
                                         self.toast_error = Some(e);
                                     }
@@ -4097,7 +4170,7 @@ impl AstraFlasherApp {
                                     let root = self.work_root.clone();
                                     self.modal = None;
                                     let _ = self.runner.start("deploy_agent", "usb_jiritsu", false, move |sink| {
-                                        UsbJiritsuTransport::new(root).deploy_wifi_agent(true, &sink)
+                                        UsbJiritsuTransport::bound(root, target).deploy_wifi_agent(true, &sink)
                                     });
                                 }
                             });
@@ -4124,7 +4197,7 @@ impl AstraFlasherApp {
                                     let root = self.work_root.clone();
                                     self.modal = None;
                                     let _ = self.runner.start("workspace_reset", "usb_jiritsu", false, move |sink| {
-                                        UsbJiritsuTransport::new(root).inspect_or_reset_workspace(true, &sink)
+                                        UsbJiritsuTransport::bound(root, target).inspect_or_reset_workspace(true, &sink)
                                     });
                                 }
                             });
@@ -4185,7 +4258,7 @@ impl AstraFlasherApp {
                         ),
                         (
                             "3. 软件内置的不可绕过安全红线",
-                            "• 每次启动默认处于「离线安全模式」，不会主动探测 USB/串口或扫描局域网。\n• 常规刷写硬锁仅允许写入 nflasha15（/usr，严格 314,572,800 B，起始 LBA 0x16C000）。\n• 绝对禁止常规路径触碰 nflasha5（0x2C000 WBI1 引导头）、nflasha3（内核）、nflasha7（rootfs）与 /setting/BACKUP.BIN。\n• 差量/续传前自动回读校验跳过区间；写后默认开启回读校验。",
+                            "• 每次启动默认处于「离线安全模式」，不会主动探测 USB/串口或扫描局域网。\n• 常规刷写硬锁仅允许写入 nflasha15（/usr，严格 314,572,800 B，起始 LBA 0x16C000）。\n• 绝对禁止常规路径触碰 nflasha5（0x2C000 WBI1 引导头）、nflasha3（内核）、nflasha7（rootfs）与 /setting/BACKUP.BIN。\n• 差量/续传前自动回读校验跳过区间；正式刷写前强制预演，写后强制回读校验。",
                         ),
                         (
                             "4. 刷前强制准备事项",
@@ -4363,6 +4436,10 @@ impl AstraFlasherApp {
 impl eframe::App for AstraFlasherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_bg();
+        if ctx.input(|i| i.viewport().close_requested()) && self.runner.is_running() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.toast_error = Some("任务执行中，已阻止关闭窗口。请等待任务结束或先安全中止。".into());
+        }
         let p = apply_theme(ctx, self.theme);
 
         if self.startup_gate_open {
@@ -4387,8 +4464,10 @@ impl eframe::App for AstraFlasherApp {
             }
         }
 
-        self.tick_auto_wifi_scan();
-        self.handle_dropped_files(ctx);
+        if self.modal.is_none() && !self.runner.is_running() {
+            self.tick_auto_wifi_scan();
+            self.handle_dropped_files(ctx);
+        }
 
         if self.runner.is_running()
             || self.audit_loading

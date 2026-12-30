@@ -1,16 +1,20 @@
 //! 传输通道公共模块：断点持久化、跳过前回读校验、进度上报与区块热力降采样。
 
 pub mod fastboot;
+#[cfg(not(target_os = "android"))]
 pub mod usb_jiritsu;
 pub mod wifi;
 
 use crate::models::{human_size, BlockState, JobSnapshot, JobState};
 use crate::safety::SafetyViolationError;
+#[cfg(not(target_os = "android"))]
 use chrono::Local;
+#[cfg(target_os = "android")]
+use crate::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +23,12 @@ use std::time::{Duration, Instant};
 const MAX_LOG_LINES: usize = 600;
 const MAX_VIS_CELLS: usize = 300;
 const VERIFY_SKIP_CHUNK: usize = 256 * 1024;
+
+fn partition_filename_ok(name: &str) -> bool {
+    name.strip_prefix("nflasha").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.len() <= 8 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+    })
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -273,7 +283,7 @@ pub fn load_resume_offsets(
 /// 在差量写入或断点续传前，逐段回读目标设备上所有“计划跳过”的区间，
 /// 确认与目标镜像逐字节一致；若不一致立即拒绝写入（防止选错基准或旧断点失效导致分区损坏）。
 pub fn verify_skipped_ranges<F>(
-    image_path: &Path,
+    image: &[u8],
     image_size: u64,
     pending_ranges: &[(u64, u64)],
     mut read_device: F,
@@ -307,9 +317,7 @@ where
         skipped.len(),
         human_size(total_skip)
     ));
-    let mut file = File::open(image_path).map_err(|e| format!("打开镜像失败: {e}"))?;
     let mut checked = 0u64;
-    let mut local_buf = vec![0u8; VERIFY_SKIP_CHUNK];
 
     for (start, len) in skipped {
         let mut pos = 0u64;
@@ -317,13 +325,9 @@ where
             sink.check_cancel()?;
             let want = (VERIFY_SKIP_CHUNK as u64).min(len - pos) as usize;
             let abs_off = start + pos;
-            file.seek(SeekFrom::Start(abs_off))
-                .map_err(|e| format!("定位镜像失败: {e}"))?;
-            file.read_exact(&mut local_buf[..want])
-                .map_err(|e| format!("读取镜像失败: {e}"))?;
-
+            let local = &image[abs_off as usize..abs_off as usize + want];
             let remote = read_device(abs_off, want)?;
-            if remote.len() != want || remote[..] != local_buf[..want] {
+            if remote != local {
                 return Err(SafetyViolationError(format!(
                     "写前跳过区间核对失败 @ 0x{abs_off:08X}（设备当前内容与跳过数据不一致）。请检查是否选错差量基准，或先确认旧断点后再选择全量刷写"
                 ))
@@ -367,12 +371,50 @@ pub fn resolve_backup_target_dir(base_dir: &Path) -> io::Result<PathBuf> {
     }
 }
 
-pub fn read_slice_at(path: &Path, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; length];
-    file.read_exact(&mut buf)?;
-    Ok(buf)
+// Freeze the audited bytes once, before opening the device. Never reopen a mutable path mid-write.
+fn frozen_image(path: &Path, size: u64, digest: &str) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size as usize + 1).map_err(|_| "内存不足，无法固定镜像")?;
+    file.take(size + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 != size || crate::payloads::sha256_hex(&bytes) != digest {
+        return Err("镜像已变化，请重新体检和预演".into());
+    }
+    Ok(bytes)
+}
+
+fn check_plan(sink: &ProgressSink, dry: bool, expected: Option<&str>, plan: impl Serialize) -> Result<(), String> {
+    let id = crate::payloads::sha256_hex(&serde_json::to_vec(&plan).map_err(|e| e.to_string())?);
+    if dry {
+        sink.snapshot.lock().map_err(|_| "任务锁异常")?.preview_plan = Some(id);
+    } else if expected != Some(id.as_str()) {
+        return Err("缺少匹配的预演，镜像、基准、目标或断点已变化，请重新预演".into());
+    }
+    Ok(())
+}
+
+fn unique_device<T>(mut matches: impl Iterator<Item = T>) -> Result<Option<T>, String> {
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err("检测到多台候选设备，请仅连接目标相机".into());
+    }
+    Ok(first)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn usb_target(fastboot: bool) -> Result<Option<nusb::DeviceInfo>, String> {
+    unique_device(nusb::list_devices().map_err(|e| e.to_string())?.filter(|d| {
+        if fastboot {
+            d.vendor_id() == fastboot::FASTBOOT_VID && d.product_id() == fastboot::FASTBOOT_PID
+        } else {
+            d.vendor_id() == usb_jiritsu::SONY_VID && matches!(d.product_id(), usb_jiritsu::MSC_PID | usb_jiritsu::SVC_PID)
+        }
+    }))
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn usb_identity(d: &nusb::DeviceInfo) -> String {
+    format!("{:04X}:{:04X} · {:?} · {}", d.vendor_id(), d.product_id(), d.id(), d.serial_number().unwrap_or("无序列号"))
 }
 
 /// 从主机磁盘独立重读文件并计算 SHA-256（用于备份落盘后的二次完整性核验）。
@@ -452,6 +494,46 @@ pub(crate) fn block_on_timeout<F: std::future::Future>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_usb_target_is_rejected() {
+        assert_eq!(unique_device(std::iter::empty::<u8>()).unwrap(), None);
+        assert_eq!(unique_device([1].into_iter()).unwrap(), Some(1));
+        assert!(unique_device([1, 2].into_iter()).is_err());
+    }
+
+    #[test]
+    fn plan_requires_successful_match() {
+        let snap = Arc::new(Mutex::new(JobSnapshot::default()));
+        let sink = ProgressSink::new(snap.clone(), Arc::new(AtomicBool::new(false)));
+        let plan = ("wifi", "camera", vec![0, 10]);
+        assert!(check_plan(&sink, false, None, &plan).is_err());
+        check_plan(&sink, true, None, &plan).unwrap();
+        let id = snap.lock().unwrap().preview_plan.clone();
+        check_plan(&sink, false, id.as_deref(), &plan).unwrap();
+        assert!(check_plan(&sink, false, id.as_deref(), ("wifi", "camera", vec![10])).is_err());
+        assert!(check_plan(&sink, false, id.as_deref(), ("wifi", "other", vec![0, 10])).is_err());
+    }
+
+    #[test]
+    fn frozen_bytes_survive_source_replacement() {
+        let path = std::env::temp_dir().join(format!("astra_image_test_{}", std::process::id()));
+        fs::write(&path, b"original").unwrap();
+        let digest = crate::payloads::sha256_hex(b"original");
+        let image = frozen_image(&path, 8, &digest).unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        assert_eq!(image, b"original");
+        assert!(frozen_image(&path, 8, &digest).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn skipped_region_must_match_frozen_input() {
+        let sink = ProgressSink::new(Arc::new(Mutex::new(JobSnapshot::default())), Arc::new(AtomicBool::new(false)));
+        let image = b"abcdefgh";
+        assert!(verify_skipped_ranges(image, 8, &[(0,4)], |_,_| Ok(b"abcd".to_vec()), &sink).is_err());
+        assert_eq!(verify_skipped_ranges(image, 8, &[(0,4)], |_,_| Ok(b"efgh".to_vec()), &sink).unwrap(), 4);
+    }
 
     #[test]
     fn downsample_preserves_error_priority() {

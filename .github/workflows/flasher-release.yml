@@ -257,13 +257,7 @@ jobs:
           Categories=Utility;Development;
           EOF
 
-          cat > "$PKG_DIR/99-sony-zve10.rules" << 'EOF'
-          # Copy to /etc/udev/rules.d/99-sony-zve10.rules and run:
-          #   sudo udevadm control --reload-rules && sudo udevadm trigger
-          SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="4ee0", MODE="0666", GROUP="plugdev"
-          SUBSYSTEM=="usb", ATTR{idVendor}=="054c", MODE="0666", GROUP="plugdev"
-          SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", MODE="0666", GROUP="dialout"
-          EOF
+          cp 99-sony-zve10.rules "$PKG_DIR/"
 
           TAR_NAME="AstraFlasher-${{ needs.meta.outputs.channel_cap }}-linux-x86_64.tar.gz"
           tar -czf "dist/$TAR_NAME" -C dist astra-flasher-linux-x86_64

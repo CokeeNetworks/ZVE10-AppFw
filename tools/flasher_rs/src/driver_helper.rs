@@ -74,14 +74,7 @@ fn win32_shell_execute(verb: &str, file: &str, params: Option<&str>, dir: Option
 }
 
 #[allow(dead_code)]
-pub const LINUX_UDEV_RULES_CONTENT: &str = r#"# Sony ZV-E10 Astra Flasher — USB / Fastboot / Pico udev rules
-# Copy to /etc/udev/rules.d/99-sony-zve10.rules and run:
-#   sudo udevadm control --reload-rules && sudo udevadm trigger
-SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="0d95", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="0336", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{idProduct}=="4ee0", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", MODE="0666", TAG+="uaccess"
-"#;
+pub const LINUX_UDEV_RULES_CONTENT: &str = include_str!("../99-sony-zve10.rules");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriverStatusKind {
@@ -588,7 +581,23 @@ pub fn download_and_launch_driver_tool(
             ));
         }
 
-        let bytes = fs::read(&target).map_err(|e| format!("读取 Zadig 校验失败: {e}"))?;
+        // Keep the executable locked against modification through ShellExecute.
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut locked = fs::OpenOptions::new().read(true).share_mode(1).open(&target)
+            .map_err(|e| format!("无法锁定 Zadig: {e}"))?;
+        let mut bytes = Vec::new();
+        locked.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        let check = std::process::Command::new(system_powershell()?)
+            .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+                $ErrorActionPreference = 'Stop'
+                $s = Get-AuthenticodeSignature -LiteralPath $env:ASTRA_ZADIG
+                if ($s.Status -ne 'Valid') { exit 1 }
+                $s.SignerCertificate.GetNameInfo('SimpleName', $false)
+            "#])
+            .env("ASTRA_ZADIG", &target)
+            .creation_flags(CREATE_NO_WINDOW).output().map_err(|e| e.to_string())?;
+        require_zadig_signer(check.status.success(), &String::from_utf8_lossy(&check.stdout))?;
+        sink.check_cancel()?;
         let sha = sha256_hex(&bytes);
         sink.log(format!(
             "[Driver] Zadig {ZADIG_VERSION} ({} B) SHA-256={sha}",
@@ -659,6 +668,21 @@ pub fn download_and_launch_driver_tool(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn system_powershell() -> Result<PathBuf, String> {
+    let root = std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?;
+    Ok(PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+}
+
+// https://zadig.akeo.ie/ identifies the official signing publisher.
+#[cfg(any(target_os = "windows", test))]
+fn require_zadig_signer(valid: bool, publisher: &str) -> Result<(), String> {
+    if !valid || publisher.trim() != "Akeo Consulting" {
+        return Err("Zadig 签名无效或发布者不匹配，已拒绝启动。请重新下载官方版本。".into());
+    }
+    Ok(())
+}
+
 /// Windows 一键恢复 054C:0D95 原厂存储驱动（卸载自定义 WinUSB OEM 驱动并重新扫描恢复 USBSTOR）。
 #[allow(dead_code)]
 pub fn restore_stock_storage_driver(sink: &ProgressSink) -> Result<Vec<String>, String> {
@@ -671,38 +695,28 @@ pub fn restore_stock_storage_driver(sink: &ProgressSink) -> Result<Vec<String>, 
             "driver_restore",
             "正在请求管理员权限卸载 054C:0D95 自定义 WinUSB 驱动并恢复原厂 USBSTOR...",
         );
-        // 仅针对 VID_054C&PID_0D95 查询并卸载第三方 oem*.inf，再触发 pnputil /scan-devices 恢复 USBSTOR
-        let inner_ps = r#"
-$devs = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match 'USB\\VID_054C&PID_0D95' }
-$removed = @()
-foreach ($d in $devs) {
-    $infProp = Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue
-    $inf = if ($infProp) { [string]$infProp.Data } else { '' }
-    & pnputil.exe /remove-device $d.InstanceId | Out-Null
-    if ($inf -match '^oem\d+\.inf$') {
-        & pnputil.exe /delete-driver $inf /uninstall /force | Out-Null
-        $removed += $inf
-    }
-}
-& pnputil.exe /scan-devices | Out-Null
-"#;
-        let encoded = base64_utf16le(inner_ps);
+        let device = crate::transports::usb_target(false)?
+            .filter(|d| d.product_id() == MSC_PID)
+            .ok_or("请仅连接一台处于大容量存储模式的相机")?;
+        let id = device.instance_id().to_string_lossy().replace('\'', "''");
+        let script = format!("$expectedId = '{id}'\n{}", include_str!("restore_storage.ps1"));
+        let encoded = base64_utf16le(&script);
         let launcher = format!(
-            "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{encoded}' -Verb RunAs -Wait"
+            "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand','{encoded}' -Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
         );
-        let out = std::process::Command::new("powershell.exe")
+        let out = std::process::Command::new(system_powershell()?)
             .args(["-NoProfile", "-Command", &launcher])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("拉起管理员恢复驱动失败: {e}"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("恢复原厂驱动未完成（可能取消了 UAC 提权）: {err}"));
+            return Err(format!("未确认 USBSTOR 恢复成功（状态 {}）。请检查设备、共享驱动及系统授权: {err}", out.status));
         }
         sink.log("[Driver] 已执行 054C:0D95 原厂存储驱动恢复与设备重新扫描");
         Ok(vec![
             "已针对 054C:0D95 执行自定义 WinUSB 卸载并触发 Windows 重新扫描硬件".into(),
-            "请拔插相机 USB 线，相机即会恢复为原厂「大容量存储 (USBSTOR)」正常读取 SD 卡".into(),
+            "已复查设备在线且当前服务为 USBSTOR".into(),
             "如需再次使用本软件的 USB 开机模式，随时可点击「一键下载并启动 Zadig」重新切换为 WinUSB".into(),
         ])
     }
@@ -774,6 +788,16 @@ mod tests {
         assert!(LINUX_UDEV_RULES_CONTENT.contains("0336"));
         assert!(LINUX_UDEV_RULES_CONTENT.contains("18d1"));
         assert!(LINUX_UDEV_RULES_CONTENT.contains("4ee0"));
+        for rule in LINUX_UDEV_RULES_CONTENT.lines().filter(|line| line.starts_with("SUBSYSTEM")) {
+            assert!(rule.contains("idProduct") && !rule.contains("0666"));
+        }
+    }
+
+    #[test]
+    fn zadig_requires_valid_official_signature() {
+        assert!(require_zadig_signer(true, "Akeo Consulting\r\n").is_ok());
+        assert!(require_zadig_signer(false, "Akeo Consulting").is_err());
+        assert!(require_zadig_signer(true, "Other").is_err());
     }
 
     #[test]

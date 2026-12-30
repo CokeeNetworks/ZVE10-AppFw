@@ -428,26 +428,32 @@ fn mac_find_sony_msc_disks() -> Vec<String> {
             }
         }
     }
-    if out.is_empty() {
-        return Vec::new();
-    }
+    sony_disks(&out)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn sony_disks(out: &str) -> Vec<String> {
     let mut disks = std::collections::BTreeSet::new();
-    for blk in out.split("+-o ") {
-        if blk.contains("\"idVendor\" = 1356") && blk.contains("\"idProduct\" = 3477") {
-            for line in blk.lines() {
-                if let Some(idx) = line.find("\"BSD Name\"") {
-                    let rest = &line[idx..];
-                    if let Some(eq) = rest.find('=') {
-                        let val = rest[eq + 1..].trim().trim_matches('"');
-                        if let Some(stripped) = val.strip_prefix("disk") {
-                            let digits: String =
-                                stripped.chars().take_while(|c| c.is_ascii_digit()).collect();
-                            if !digits.is_empty() {
-                                disks.insert(format!("disk{digits}"));
-                            }
-                        }
-                    }
-                }
+    let mut current = 0;
+    let mut camera_depth = None;
+    let (mut vendor, mut product) = (false, false);
+    for line in out.lines() {
+        if let Some(level) = line.find("+-o ") {
+            if camera_depth.is_some_and(|root| level <= root) { camera_depth = None; }
+            current = level;
+            vendor = false;
+            product = false;
+            continue;
+        }
+        let Some((key, value)) = line.split_once(" = ") else { continue };
+        let value = value.trim().trim_matches('"');
+        if key.ends_with("\"idVendor\"") { vendor = value == "1356"; }
+        if key.ends_with("\"idProduct\"") { product = value == "3477"; }
+        if vendor && product { camera_depth = Some(current); }
+        if camera_depth.is_some() && key.ends_with("\"BSD Name\"") {
+            if let Some(id) = value.strip_prefix("disk") {
+                let digits: String = id.chars().take_while(char::is_ascii_digit).collect();
+                if !digits.is_empty() { disks.insert(format!("disk{digits}")); }
             }
         }
     }
@@ -455,7 +461,7 @@ fn mac_find_sony_msc_disks() -> Vec<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn mac_unmount_msc_disks() {
+fn mac_unmount_msc_disks() -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut prev = Vec::new();
     let mut stable = 0usize;
@@ -473,15 +479,25 @@ fn mac_unmount_msc_disks() {
                 stable = 0;
                 prev = cur;
             }
+        } else {
+            stable = 0;
+            prev.clear();
+            disks.clear();
         }
         std::thread::sleep(Duration::from_millis(400));
     }
-    for disk in disks {
-        // 严禁使用 eject，否则相机会退回回放界面；只允许 unmountDisk
-        let _ = std::process::Command::new("diskutil")
-            .args(["unmountDisk", &format!("/dev/{disk}")])
-            .output();
+    if stable < 2 || disks.len() != 1 {
+        return Err("无法唯一确认相机磁盘或磁盘状态不稳定，请检查 SD 卡与 USB 连接".into());
     }
+    for disk in disks {
+        let output = std::process::Command::new("/usr/sbin/diskutil")
+            .args(["unmountDisk", &format!("/dev/{disk}")])
+            .output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(format!("卸载 {disk} 失败: {}", String::from_utf8_lossy(&output.stderr)));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -532,17 +548,26 @@ struct SenserSession {
     cancel: Option<Arc<AtomicBool>>,
 }
 
+fn usb_port(info: &nusb::DeviceInfo) -> String {
+    #[cfg(target_os = "windows")]
+    { format!("{:?}/{}", info.parent_instance_id(), info.port_number()) }
+    #[cfg(target_os = "macos")]
+    { info.location_id().to_string() }
+    #[cfg(target_os = "linux")]
+    { info.sysfs_path().display().to_string() }
+}
+
 impl SenserSession {
     fn open_pid(
         pid: u16,
         cancel: Option<Arc<AtomicBool>>,
         allow_reset_retry: bool,
         mac_scsi_inquiry: bool,
+        port: &str,
     ) -> Result<Self, String> {
-        let info = nusb::list_devices()
-            .map_err(|e| format!("USB 枚举失败: {e}"))?
-            .find(|d| d.vendor_id() == SONY_VID && d.product_id() == pid)
-            .ok_or_else(|| format!("未找到 Sony 设备 054C:{pid:04X}"))?;
+        let info = super::usb_target(false)?
+            .filter(|d| d.product_id() == pid && usb_port(d) == port)
+            .ok_or_else(|| format!("未找到原端口的 Sony 设备 054C:{pid:04X}"))?;
 
         let role = if pid == SVC_PID {
             "服务模式 Senser"
@@ -589,9 +614,8 @@ impl SenserSession {
                 let _ = device.reset();
                 drop(device);
                 std::thread::sleep(Duration::from_millis(1800));
-                let info2 = nusb::list_devices()
-                    .map_err(|e| format!("USB 复位后重新枚举失败: {e}"))?
-                    .find(|d| d.vendor_id() == SONY_VID && d.product_id() == pid)
+                let info2 = super::usb_target(false)?
+                    .filter(|d| d.product_id() == pid && usb_port(d) == port)
                     .ok_or_else(|| {
                         format!("054C:{pid:04X} 复位后未恢复，请拔插数据线并重启相机")
                     })?;
@@ -831,8 +855,14 @@ impl SenserSession {
         Ok(())
     }
 
-    fn connect_service(timeout: Duration, cancel: Option<Arc<AtomicBool>>) -> Result<Self, String> {
-        if let Ok(svc) = Self::open_pid(SVC_PID, cancel.clone(), true, false) {
+    fn connect_service(timeout: Duration, cancel: Option<Arc<AtomicBool>>, expected: Option<&str>) -> Result<Self, String> {
+        let initial = super::usb_target(false)?;
+        if expected.is_some_and(|id| initial.as_ref().map(super::usb_identity).as_deref() != Some(id)) {
+            return Err("USB 设备已变化，请重新确认".into());
+        }
+        let port = initial.as_ref().map(usb_port).unwrap_or_default();
+        if initial.as_ref().is_some_and(|d| d.product_id() == SVC_PID) {
+            let svc = Self::open_pid(SVC_PID, cancel.clone(), true, false, &port)?;
             svc.authenticate()?;
             return Ok(svc);
         }
@@ -867,10 +897,10 @@ impl SenserSession {
 
         #[cfg(target_os = "macos")]
         {
-            mac_unmount_msc_disks();
+            mac_unmount_msc_disks()?;
         }
 
-        let msc = Self::open_pid(MSC_PID, cancel.clone(), true, true)?;
+        let msc = Self::open_pid(MSC_PID, cancel.clone(), true, true, &port)?;
         msc.authenticate()?;
         drop(msc);
 
@@ -892,7 +922,7 @@ impl SenserSession {
                     // macOS 切入 0336 后必须等待 2s 稳定再 claim
                     std::thread::sleep(Duration::from_secs(2));
                 }
-                let svc = Self::open_pid(SVC_PID, cancel.clone(), false, false)?;
+                let svc = Self::open_pid(SVC_PID, cancel.clone(), false, false, &port)?;
                 svc.authenticate()?;
                 return Ok(svc);
             }
@@ -1704,11 +1734,16 @@ done\n"
 pub struct UsbJiritsuTransport {
     #[allow(dead_code)]
     pub work_root: PathBuf,
+    target: Option<String>,
 }
 
 impl UsbJiritsuTransport {
     pub fn new(work_root: PathBuf) -> Self {
-        Self { work_root }
+        Self { work_root, target: None }
+    }
+
+    pub fn bound(work_root: PathBuf, target: String) -> Self {
+        Self { work_root, target: Some(target) }
     }
 
     pub fn probe(&self) -> DeviceProbeResult {
@@ -1719,7 +1754,7 @@ impl UsbJiritsuTransport {
             address: "usb:054C:0D95/0336".into(),
             ..Default::default()
         };
-        let mut session = match SenserSession::connect_service(Duration::from_secs(20), None) {
+        let mut session = match SenserSession::connect_service(Duration::from_secs(20), None, self.target.as_deref()) {
             Ok(s) => s,
             Err(e) => {
                 res.error = Some(e);
@@ -1769,7 +1804,7 @@ impl UsbJiritsuTransport {
     pub fn reset_astra_fuse(&self, sink: &ProgressSink) -> Result<Vec<String>, String> {
         sink.update_phase("reset_fuse", "正在通过 USB Senser 连接相机...");
         let mut session =
-            SenserSession::connect_service(Duration::from_secs(30), Some(sink.cancel_arc()))?;
+            SenserSession::connect_service(Duration::from_secs(30), Some(sink.cancel_arc()), self.target.as_deref())?;
 
         if session.filecontrol_works() {
             session.file_write("/setting/astra/fail_v2", b"0\n")?;
@@ -1821,7 +1856,7 @@ impl UsbJiritsuTransport {
             .map_err(|e| format!("创建备份目录失败: {e}"))?;
         sink.update_phase("backup", "正在建立 USB Senser 服务连接...");
         let mut session =
-            SenserSession::connect_service(Duration::from_secs(45), Some(sink.cancel_arc()))?;
+            SenserSession::connect_service(Duration::from_secs(45), Some(sink.cancel_arc()), self.target.as_deref())?;
 
         let mut parts = vec!["nflasha15", "nflasha2"];
         if include_wbi {
@@ -1887,13 +1922,13 @@ impl UsbJiritsuTransport {
                     }),
                 );
             }
-            let _ = atomic_write_json(
+            atomic_write_json(
                 &target_dir.join("backup_metadata.json"),
                 &serde_json::json!({
                     "transport": "usb_filecontrol",
                     "partitions": meta,
                 }),
-            );
+            ).map_err(|e| format!("备份已落盘，但保存校验清单失败: {e}"))?;
             return Ok(summary);
         }
 
@@ -1943,13 +1978,13 @@ impl UsbJiritsuTransport {
         run_res?;
         close_res?;
 
-        let _ = atomic_write_json(
+        atomic_write_json(
             &target_dir.join("backup_metadata.json"),
             &serde_json::json!({
                 "transport": "usb_jiritsu_203",
                 "partitions": meta,
             }),
-        );
+        ).map_err(|e| format!("备份已落盘，但保存校验清单失败: {e}"))?;
         summary.push("提醒: 2.03 临时加载器已自动清理，请关机、拔 USB 并取下电池约 5 秒完成冷启动".into());
         Ok(summary)
     }
@@ -1971,7 +2006,7 @@ impl UsbJiritsuTransport {
             .map_err(|e| format!("创建全分区备份目录 {} 失败: {e}", target_dir.display()))?;
         sink.update_phase("backup_all", "正在建立 USB Senser 服务连接...");
         let mut session =
-            SenserSession::connect_service(Duration::from_secs(45), Some(sink.cancel_arc()))?;
+            SenserSession::connect_service(Duration::from_secs(45), Some(sink.cancel_arc()), self.target.as_deref())?;
 
         let mut summary = vec![format!("全分区备份目录: {}", target_dir.display())];
         let mut meta = serde_json::Map::new();
@@ -2112,7 +2147,7 @@ impl UsbJiritsuTransport {
             target_dir.join("SHA256SUMS.txt"),
             sums_lines.join("\n") + "\n",
         );
-        let _ = atomic_write_json(
+        atomic_write_json(
             &target_dir.join("backup_metadata.json"),
             &serde_json::json!({
                 "transport": "usb_jiritsu",
@@ -2120,7 +2155,7 @@ impl UsbJiritsuTransport {
                 "total_partitions": ok_count,
                 "partitions": meta,
             }),
-        );
+        ).map_err(|e| format!("备份已落盘，但保存校验清单失败: {e}"))?;
         sink.set_percent("done", "USB 全分区备份完成", 100.0);
         Ok(summary)
     }
@@ -2133,7 +2168,7 @@ impl UsbJiritsuTransport {
         let local_sha = sha256_hex(WIFI_AGENT_SO);
         sink.update_phase("deploy", "正在连接 USB Senser 并推送内置 zve10_agent.so...");
         let mut session =
-            SenserSession::connect_service(Duration::from_secs(30), Some(sink.cancel_arc()))?;
+            SenserSession::connect_service(Duration::from_secs(30), Some(sink.cancel_arc()), self.target.as_deref())?;
 
         if session.filecontrol_works() {
             session.file_write(AGENT_REMOTE_PATH, WIFI_AGENT_SO)?;
@@ -2212,7 +2247,7 @@ impl UsbJiritsuTransport {
         verify_embedded_payloads()?;
         sink.update_phase("workspace", "正在连接 USB Senser 检查 /tmp/jiritsu 工作区...");
         let mut session =
-            SenserSession::connect_service(Duration::from_secs(30), Some(sink.cancel_arc()))?;
+            SenserSession::connect_service(Duration::from_secs(30), Some(sink.cancel_arc()), self.target.as_deref())?;
 
         let v1 = session.jiritsu_get_file("/version.txt", 64)?;
         let v2 = session.jiritsu_get_file("/version.txt", 64)?;
@@ -2323,6 +2358,21 @@ fn merge_preload_content(existing: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_disk_lookup_ignores_neighbor_disks() {
+        let fixture = r#"+-o Camera
+  "idVendor" = 1356
+  "idProduct" = 3477
+  +-o Media
+    "BSD Name" = "disk12s1"
++-o Other
+  +-o Media
+    "BSD Name" = "disk5"
+"#;
+        assert_eq!(sony_disks(fixture), ["disk12"]);
+        assert!(sony_disks(&fixture.replace("3477", "3333")).is_empty());
+    }
 
     fn to_hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

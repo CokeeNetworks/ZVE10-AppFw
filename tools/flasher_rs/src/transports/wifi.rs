@@ -24,7 +24,7 @@ use crate::safety::{
     ALLOWED_WIFI_DEVICE, EXPECTED_A15_SIZE, FLASH_PARTITION, SPARSE_BLK, WBI_HEADER_SIZE,
 };
 use crate::transports::{
-    atomic_write_json, load_resume_offsets, read_slice_at, resolve_backup_target_dir,
+    atomic_write_json, load_resume_offsets, frozen_image, resolve_backup_target_dir,
     verify_skipped_ranges, ProgressCheckpoint, ProgressSink,
 };
 use std::collections::BTreeSet;
@@ -42,7 +42,18 @@ pub const WIFI_VERSION_PATH: &str = "/version.txt";
 pub const MAX_REMOTE_READ: usize = 8 * 1024 * 1024;
 
 pub const RESET_FUSE_COMMAND: &str =
-    "echo 0 > /setting/astra/fail_v2; rm -rf /tmp/astra*; rm -rf /setting/astra/disable";
+    "echo 0 > /setting/astra/fail_v2 && rm -rf /tmp/astra* && rm -rf /setting/astra/disable && echo ASTRA_RESET_OK";
+
+fn checked_reset(client: &mut WifiAgentClient) -> Result<(), String> {
+    if client.run(RESET_FUSE_COMMAND)?.trim() != "ASTRA_RESET_OK" {
+        return Err("清熔断命令未确认成功，已停止".into());
+    }
+    client.sync()?;
+    if client.run(&format!("cat {WIFI_FAIL_V2_PATH}"))?.trim() != "0" {
+        return Err("清熔断回读失败，已停止".into());
+    }
+    Ok(())
+}
 
 const BOOT_LOG_PATHS: &[&str] = &[
     "/log/astra/boot.log",
@@ -514,7 +525,7 @@ pub struct WifiFlashParams {
     pub image_path: PathBuf,
     pub diff_from: Option<PathBuf>,
     pub chunk_kb: u32,
-    pub verify: bool,
+    pub preview_plan: Option<String>,
     pub dry_run: bool,
     pub reset_progress: bool,
     pub expected_sha256: String,
@@ -650,16 +661,8 @@ impl WifiFlashTransport {
         let mut client = WifiAgentClient::connect(ip, port, Duration::from_secs(15))?;
         sink.update_phase("reset_fuse", "正在清零 ASTRA fail_v2 熔断计数...");
         sink.log(format!("[*] 执行: {RESET_FUSE_COMMAND}"));
-        let _ = client.run(RESET_FUSE_COMMAND)?;
-        client.sync()?;
-        let val = client
-            .run(&format!("cat {WIFI_FAIL_V2_PATH} 2>/dev/null"))
-            .unwrap_or_default();
-        let cleaned = if val.trim().is_empty() {
-            "0"
-        } else {
-            val.trim()
-        };
+        checked_reset(&mut client)?;
+        let cleaned = "0";
         sink.log(format!("[+] fail_v2 -> {cleaned}"));
         Ok(vec![
             format!("通道: Wi-Fi ({ip}:{port})"),
@@ -682,9 +685,11 @@ impl WifiFlashTransport {
         let size = audit.size_bytes;
         assert_valid_image_size(size, chunk_bytes).map_err(|e| e.to_string())?;
 
+        let mut base_digest = None;
         let (offsets, mode_label) = if let Some(base_path) = &params.diff_from {
             let base_audit = require_image(base_path, &self.cache_dir(), "")
                 .map_err(|e| format!("差量基准镜像校验失败: {e}"))?;
+            base_digest = Some(base_audit.sha256.clone());
             let idxs = changed_chunk_indices(&bin_path, &base_audit.resolved_bin_path, chunk_bytes as usize)
                 .map_err(|e| format!("差量计算失败: {e}"))?;
             let offs: Vec<u64> = idxs.into_iter().map(|i| (i as u64) * chunk_bytes).collect();
@@ -722,6 +727,10 @@ impl WifiFlashTransport {
         let pending_bytes = (pending.len() as u64) * chunk_bytes;
         let est_sec = estimate_write_seconds("wifi", pending_bytes, pending.len());
 
+        super::check_plan(sink, params.dry_run, params.preview_plan.as_deref(), (
+            "wifi", &params.ip, params.port, params.auto_reset_fuse, &offsets, &pending, &audit.sha256, base_digest,
+            &params.image_path, &params.diff_from, chunk_bytes, params.reset_progress,
+        ))?;
         if params.dry_run {
             let vis: Vec<BlockState> = offsets
                 .iter()
@@ -769,6 +778,7 @@ impl WifiFlashTransport {
         }
         sink.check_cancel()?;
 
+        let image = frozen_image(&bin_path, size, &audit.sha256)?;
         let mut client = WifiAgentClient::connect(&params.ip, params.port, Duration::from_secs(25))?;
         if !client.ping()? {
             return Err("相机 Wi-Fi Agent 未响应 PING".into());
@@ -783,7 +793,7 @@ impl WifiFlashTransport {
 
         let pending_ranges: Vec<(u64, u64)> = pending.iter().map(|&o| (o, chunk_bytes)).collect();
         verify_skipped_ranges(
-            &bin_path,
+            &image,
             size,
             &pending_ranges,
             |pos, n| client.get_chunk(ALLOWED_WIFI_DEVICE, pos, n),
@@ -791,20 +801,15 @@ impl WifiFlashTransport {
         )?;
 
         if params.auto_reset_fuse && !pending.is_empty() {
-            let _ = client.run(RESET_FUSE_COMMAND);
-            let _ = client.sync();
-            sink.log("[*] 已在写前尝试清零 fail_v2 熔断计数");
+            checked_reset(&mut client)?;
+            sink.log("[*] 写前已清零并回读 fail_v2 熔断计数");
         }
 
         let mut states: Vec<BlockState> = offsets
             .iter()
             .map(|off| {
                 if completed.contains(off) {
-                    if params.verify {
-                        BlockState::Verified
-                    } else {
-                        BlockState::Written
-                    }
+                    BlockState::Verified
                 } else {
                     BlockState::Pending
                 }
@@ -829,15 +834,14 @@ impl WifiFlashTransport {
             if sink.is_cancelled() {
                 if written_bytes > 0 {
                     sink.log("[!] 收到中止请求，正在执行 SYNC 刷盘已写入数据，请勿断电...");
-                    let _ = client.sync();
+                    client.sync().map_err(|e| format!("中止时同步失败，请勿断电: {e}"))?;
                 }
                 return Err("CANCELLED: Wi-Fi 刷写已中止（已写入块保留在设备上，不会自动回滚）".into());
             }
 
             states[idx] = BlockState::Active;
-            let data = read_slice_at(&bin_path, offset, chunk_bytes as usize)
-                .map_err(|e| format!("读取镜像块 @ 0x{offset:08X} 失败: {e}"))?;
-            client.wr_chunk(ALLOWED_WIFI_DEVICE, offset, &data)?;
+            let data = &image[offset as usize..(offset + chunk_bytes) as usize];
+            client.wr_chunk(ALLOWED_WIFI_DEVICE, offset, data)?;
 
             written_bytes += chunk_bytes;
             done_units += 1;
@@ -860,7 +864,9 @@ impl WifiFlashTransport {
                     .map(|d| d.as_secs())
                     .unwrap_or(0),
             };
-            let _ = atomic_write_json(&progress_path, &cp);
+            if let Err(e) = atomic_write_json(&progress_path, &cp) {
+                sink.log(format!("[!] 断点保存失败，后续可能无法续传: {e}"));
+            }
 
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let speed = (written_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
@@ -892,12 +898,11 @@ impl WifiFlashTransport {
         sink.log("[+] SYNC 完成");
 
         let mut verified_count = 0usize;
-        if params.verify {
+        {
             sink.log(format!("[*] 开始写后逐块回读校验（{} 块）...", written_offsets.len()));
             for (v_idx, &(slot, offset)) in written_offsets.iter().enumerate() {
                 sink.check_cancel()?;
-                let expected = read_slice_at(&bin_path, offset, chunk_bytes as usize)
-                    .map_err(|e| format!("读取本地校验块失败: {e}"))?;
+                let expected = &image[offset as usize..(offset + chunk_bytes) as usize];
                 let actual = client.get_chunk(ALLOWED_WIFI_DEVICE, offset, chunk_bytes as usize)?;
                 if actual != expected {
                     states[slot] = BlockState::Error;
@@ -933,8 +938,6 @@ impl WifiFlashTransport {
             }
             let _ = fs::remove_file(&progress_path);
             sink.log("[+] 全部写入块回读校验一致，断点文件已清理");
-        } else {
-            sink.log("[!] 已按用户设置跳过写后回读校验");
         }
 
         let elapsed = started.elapsed().as_secs_f64();
@@ -954,11 +957,7 @@ impl WifiFlashTransport {
                 avg_speed,
                 format_duration(elapsed)
             ),
-            if params.verify {
-                format!("写后回读校验: 通过（{verified_count} 块逐字节一致）")
-            } else {
-                "写后回读校验: 已手动关闭（未校验）".into()
-            },
+            format!("写后回读校验: 通过（{verified_count} 块逐字节一致）"),
             "重要提醒: 刷机已完成！请务必通过 Fastboot 清除 WBI1（nflasha5）分区头前 512 字节（避免旧暖启动快照与新固件冲突），清除后再重启相机；可前往「备份与救砖 → 清除 WBI1 前 512 字节」操作。".into(),
         ])
     }
@@ -1040,14 +1039,14 @@ impl WifiFlashTransport {
             );
         }
 
-        let _ = atomic_write_json(
+        atomic_write_json(
             &target_dir.join("backup_metadata.json"),
             &serde_json::json!({
                 "transport": "wifi",
                 "address": format!("{ip}:{port}"),
                 "partitions": meta,
             }),
-        );
+        ).map_err(|e| format!("备份已落盘，但保存校验清单失败: {e}"))?;
         Ok(summary)
     }
 
@@ -1059,7 +1058,7 @@ impl WifiFlashTransport {
         output_base: &Path,
         sink: &ProgressSink,
     ) -> Result<Vec<String>, String> {
-        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let ts = super::Local::now().format("%Y%m%d_%H%M%S");
         let target_dir = output_base.join(format!("full_backup_wifi_{ts}"));
         fs::create_dir_all(&target_dir)
             .map_err(|e| format!("创建全分区备份目录 {} 失败: {e}", target_dir.display()))?;
@@ -1073,7 +1072,7 @@ impl WifiFlashTransport {
         let mut devs: Vec<String> = listing
             .lines()
             .map(str::trim)
-            .filter(|s| s.starts_with("/dev/nflasha") && *s != "/dev/nflasha")
+            .filter(|s| s.strip_prefix("/dev/").is_some_and(super::partition_filename_ok))
             .map(ToString::to_string)
             .collect();
         devs.sort_by(|a, b| {
@@ -1189,7 +1188,7 @@ impl WifiFlashTransport {
             target_dir.join("SHA256SUMS.txt"),
             sums_lines.join("\n") + "\n",
         );
-        let _ = atomic_write_json(
+        atomic_write_json(
             &target_dir.join("backup_metadata.json"),
             &serde_json::json!({
                 "transport": "wifi",
@@ -1199,7 +1198,7 @@ impl WifiFlashTransport {
                 "total_bytes": total_all_bytes,
                 "partitions": meta,
             }),
-        );
+        ).map_err(|e| format!("备份已落盘，但保存校验清单失败: {e}"))?;
         sink.set_percent("done", "Wi-Fi 全分区备份全部完成", 100.0);
         Ok(summary)
     }
@@ -1253,6 +1252,40 @@ mod tests {
     use crate::models::JobSnapshot;
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
+    #[test]
+    fn reset_requires_ack_sync_and_zero_readback() {
+        for (ack, sync, value, ok) in [
+            ("ASTRA_RESET_OK", "OK", "0", true),
+            ("", "OK", "0", false),
+            ("ASTRA_RESET_OK", "ERR", "0", false),
+            ("ASTRA_RESET_OK", "OK", "1", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                for reply in [ack, value] {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 { break; }
+                    if line.trim() == "SYNC" {
+                        writeln!(socket, "{sync}").unwrap();
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap() == 0 { break; }
+                    }
+                    let len: usize = line.trim().strip_prefix("RUN ").unwrap().parse().unwrap();
+                    let mut buf = vec![0; len];
+                    reader.read_exact(&mut buf).unwrap();
+                    write!(socket, "OUT {}\n{}", reply.len(), reply).unwrap();
+                }
+            });
+            let mut client = WifiAgentClient::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+            assert_eq!(checked_reset(&mut client).is_ok(), ok);
+            drop(client);
+            server.join().unwrap();
+        }
+    }
+
 
     fn spawn_mock_agent() -> (u16, Arc<Mutex<Vec<u8>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

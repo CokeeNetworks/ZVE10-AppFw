@@ -250,6 +250,8 @@ pub enum JobState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSnapshot {
+    #[serde(skip)]
+    pub preview_plan: Option<String>,
     pub job_id: String,
     pub kind: String,
     pub transport: String,
@@ -275,6 +277,7 @@ pub struct JobSnapshot {
 impl Default for JobSnapshot {
     fn default() -> Self {
         Self {
+            preview_plan: None,
             job_id: String::new(),
             kind: String::new(),
             transport: String::new(),

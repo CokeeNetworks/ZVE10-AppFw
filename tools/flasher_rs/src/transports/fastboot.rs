@@ -24,10 +24,11 @@ use crate::safety::{
     PARTITION_A15_START_LBA, SECTOR_SIZE, SPARSE_BLK, WBI_HEADER_SIZE, WBI_PARTITION,
 };
 use crate::transports::{
-    atomic_write_json, block_on_timeout, load_resume_offsets, read_slice_at,
+    atomic_write_json, block_on_timeout, load_resume_offsets, frozen_image,
     resolve_backup_target_dir, verify_file_sha256, verify_skipped_ranges, ProgressCheckpoint,
     ProgressSink,
 };
+#[cfg(not(target_os = "android"))]
 use nusb::transfer::RequestBuffer;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,6 +75,7 @@ const PICO_CMD_STATUS: u8 = 9;
 // 硬件枚举（仅硬件模式调用）
 // ---------------------------------------------------------------------------
 
+#[cfg(not(target_os = "android"))]
 pub fn list_serial_ports() -> Vec<SerialPortEntry> {
     let Ok(ports) = serialport::available_ports() else {
         return Vec::new();
@@ -116,6 +118,7 @@ pub fn list_serial_ports() -> Vec<SerialPortEntry> {
         .collect()
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn probe_fastboot_usb_present() -> (bool, String) {
     let Ok(devs) = nusb::list_devices() else {
         return (false, "无法枚举 USB 设备".into());
@@ -222,6 +225,7 @@ pub trait FastbootLink {
 }
 
 pub struct NusbFastbootClient {
+    #[cfg(not(target_os = "android"))]
     interface: nusb::Interface,
     ep_out: u8,
     ep_in: u8,
@@ -230,11 +234,37 @@ pub struct NusbFastbootClient {
     cancel: Option<Arc<AtomicBool>>,
 }
 
+#[cfg(target_os = "android")]
 impl NusbFastbootClient {
+    pub fn connect(_: Duration, allow_writer: bool, cancel: Option<Arc<AtomicBool>>, target: Option<&str>) -> Result<Self,String> {
+        let mut client = Self {
+            ep_in: 0, ep_out: 0, identity: target.ok_or("未绑定 USB 设备")?.into(),
+            max_download_size: DL_MAX, cancel,
+        };
+        client.verify_running_stage2(allow_writer)?;
+        let limit = client.getvar("max-download-size")?;
+        client.max_download_size = usize::from_str_radix(limit.trim().trim_start_matches("0x"), 16)
+            .map_err(|_| "Fastboot 无法确认传输上限")?.min(DL_MAX);
+        if client.max_download_size < 65536 { return Err("Fastboot 传输上限异常".into()); }
+        Ok(client)
+    }
+
+    fn bulk_out_timeout(&self, data: &[u8], timeout: Duration) -> Result<(),String> {
+        crate::otg::write(data, timeout, self.cancel.as_deref())
+    }
+
+    fn bulk_in_timeout(&self, len: usize, timeout: Duration) -> Result<Vec<u8>,String> {
+        crate::otg::read(len, timeout, self.cancel.as_deref())
+    }
+}
+
+impl NusbFastbootClient {
+    #[cfg(not(target_os = "android"))]
     pub fn connect(
         timeout: Duration,
         allow_writer: bool,
         cancel: Option<Arc<AtomicBool>>,
+        expected_device: Option<&str>,
     ) -> Result<Self, String> {
         verify_embedded_payloads()?;
         let deadline = Instant::now() + timeout;
@@ -245,10 +275,10 @@ impl NusbFastbootClient {
             {
                 return Err("CANCELLED: 等待 Fastboot 设备已中止".into());
             }
-            let found = nusb::list_devices()
-                .map_err(|e| format!("USB 枚举失败: {e}"))?
-                .find(|d| d.vendor_id() == FASTBOOT_VID && d.product_id() == FASTBOOT_PID);
-            if let Some(info) = found {
+            if let Some(info) = super::usb_target(true)? {
+                if expected_device.is_some_and(|id| id != super::usb_identity(&info)) {
+                    return Err("Fastboot 设备已变化，请重新确认".into());
+                }
                 break info;
             }
             if Instant::now() >= deadline {
@@ -323,6 +353,7 @@ impl NusbFastbootClient {
         Ok(client)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn bulk_out_timeout(&self, data: &[u8], timeout: Duration) -> Result<(), String> {
         let comp = block_on_timeout(
             self.interface.bulk_out(self.ep_out, data.to_vec()),
@@ -344,6 +375,7 @@ impl NusbFastbootClient {
         self.bulk_out_timeout(data, FASTBOOT_XFER_TIMEOUT)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn bulk_in_timeout(&self, max_len: usize, timeout: Duration) -> Result<Vec<u8>, String> {
         let comp = block_on_timeout(
             self.interface
@@ -633,6 +665,7 @@ pub fn build_pico_records(payload: &[u8]) -> Vec<Vec<u8>> {
     records
 }
 
+#[cfg(not(target_os = "android"))]
 fn pico_exchange(port: &mut dyn serialport::SerialPort, cmd: u8, data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() > 4096 {
         return Err(format!("Pico 数据包过大: {} B", data.len()));
@@ -677,6 +710,7 @@ fn pico_is_idle(raw: &[u8]) -> bool {
     raw.len() == 7 && raw[0] == 0 && raw[1] == 5 && raw[3] == 0 && raw[4] == 0 && raw[5] == 0 && raw[6] == 0
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn run_pico_inject(
     port_name: &str,
     duration_sec: u32,
@@ -781,19 +815,48 @@ pub struct FastbootFlashParams {
     pub image_path: PathBuf,
     pub diff_from: Option<PathBuf>,
     pub chunk_kb: u32,
-    pub verify: bool,
+    pub preview_plan: Option<String>,
     pub dry_run: bool,
     pub reset_progress: bool,
     pub expected_sha256: String,
 }
 
+fn validate_wbi_layout(parts: &BTreeMap<String, PartitionInfo>) -> Result<(), String> {
+    let p = parts.get(WBI_PARTITION).ok_or("缺少 nflasha5 分区")?;
+    if p.start_bytes != Some(FORBIDDEN_SECTOR_WBI * SECTOR_SIZE)
+        || p.start_lba != Some(FORBIDDEN_SECTOR_WBI)
+        || p.size_bytes != crate::image_audit::EXPECTED_A5_SIZE {
+        return Err("nflasha5 位置或大小异常，拒绝写入".into());
+    }
+    assert_partition_writable(WBI_PARTITION, p.start_lba, true).map_err(|e| e.to_string())
+}
+
+fn validate_wbi_backup(size: u64, head: &[u8]) -> Result<(), String> {
+    if size != crate::image_audit::EXPECTED_A5_SIZE || head.len() != WBI_HEADER_SIZE || !head.starts_with(b"WBI1") {
+        return Err("需要完整的 60 MiB 本机原厂 WBI1 备份".into());
+    }
+    Ok(())
+}
+
+fn needs_wbi_clear(head: &[u8]) -> Result<bool, String> {
+    if head.len() != WBI_HEADER_SIZE { return Err("WBI1 读取不完整".into()); }
+    if head.iter().all(|b| *b == 0) { return Ok(false); }
+    if !head.starts_with(b"WBI1") { return Err("未知分区头，拒绝清除".into()); }
+    Ok(true)
+}
+
 pub struct FastbootTransport {
     pub work_root: PathBuf,
+    target: Option<String>,
 }
 
 impl FastbootTransport {
     pub fn new(work_root: PathBuf) -> Self {
-        Self { work_root }
+        Self { work_root, target: None }
+    }
+
+    pub fn bound(work_root: PathBuf, target: String) -> Self {
+        Self { work_root, target: Some(target) }
     }
 
     fn cache_dir(&self) -> PathBuf {
@@ -904,7 +967,7 @@ impl FastbootTransport {
     }
 
     pub fn probe(&self) -> DeviceProbeResult {
-        match NusbFastbootClient::connect(Duration::from_secs(12), true, None) {
+        match NusbFastbootClient::connect(Duration::from_secs(12), true, None, self.target.as_deref()) {
             Ok(mut c) => self.probe_with_client(&mut c),
             Err(e) => DeviceProbeResult {
                 transport: "fastboot".into(),
@@ -936,9 +999,11 @@ impl FastbootTransport {
         let size = audit.size_bytes;
         assert_valid_image_size(size, chunk_bytes).map_err(|e| e.to_string())?;
 
+        let mut base_digest = None;
         let (ranges, mode_label) = if let Some(base_path) = &params.diff_from {
             let base_audit = require_image(base_path, &self.cache_dir(), "")
                 .map_err(|e| format!("差量基准镜像校验失败: {e}"))?;
+            base_digest = Some(base_audit.sha256.clone());
             let idxs = changed_chunk_indices(
                 &bin_path,
                 &base_audit.resolved_bin_path,
@@ -990,6 +1055,10 @@ impl FastbootTransport {
         let pending_bytes: u64 = pending.iter().map(|&(_, l)| l).sum();
         let est_sec = estimate_write_seconds("fastboot", pending_bytes, pending.len());
 
+        super::check_plan(sink, params.dry_run, params.preview_plan.as_deref(), (
+            "fastboot", &slices, &pending, &audit.sha256, base_digest,
+            &params.image_path, &params.diff_from, chunk_bytes, params.reset_progress,
+        ))?;
         if params.dry_run {
             let vis: Vec<BlockState> = slices
                 .iter()
@@ -1039,13 +1108,13 @@ impl FastbootTransport {
             return Err(SafetyViolationError("目标镜像与基准镜像完全一致，无需刷写".into()).to_string());
         }
         sink.check_cancel()?;
-
+        let image = frozen_image(&bin_path, size, &audit.sha256)?;
         let mut owned_client;
         let link: &mut dyn FastbootLink = match client.take() {
             Some(c) => c,
             None => {
                 owned_client =
-                    NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
+                    NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()), self.target.as_deref())?;
                 &mut owned_client
             }
         };
@@ -1065,7 +1134,7 @@ impl FastbootTransport {
         }
 
         verify_skipped_ranges(
-            &bin_path,
+            &image,
             size,
             &pending,
             |pos, n| link.fetch_exact(FLASH_PARTITION, pos, n),
@@ -1076,11 +1145,7 @@ impl FastbootTransport {
             .iter()
             .map(|(o, _)| {
                 if completed.contains(o) {
-                    if params.verify {
-                        BlockState::Verified
-                    } else {
-                        BlockState::Written
-                    }
+                    BlockState::Verified
                 } else {
                     BlockState::Pending
                 }
@@ -1104,9 +1169,8 @@ impl FastbootTransport {
             }
             sink.check_cancel()?;
             states[idx] = BlockState::Active;
-            let raw = read_slice_at(&bin_path, offset, len as usize)
-                .map_err(|e| format!("读取分片 @ 0x{offset:08X} 失败: {e}"))?;
-            let sparse = build_sparse_slice(size, offset, &raw)?;
+            let raw = &image[offset as usize..(offset + len) as usize];
+            let sparse = build_sparse_slice(size, offset, raw)?;
             link.download_and_flash(FLASH_PARTITION, &sparse)?;
 
             written_bytes += len;
@@ -1129,7 +1193,9 @@ impl FastbootTransport {
                     .map(|d| d.as_secs())
                     .unwrap_or(0),
             };
-            let _ = atomic_write_json(&progress_path, &cp);
+            if let Err(e) = atomic_write_json(&progress_path, &cp) {
+                sink.log(format!("[!] 断点保存失败，后续可能无法续传: {e}"));
+            }
 
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let speed = (written_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
@@ -1156,8 +1222,7 @@ impl FastbootTransport {
             );
         }
 
-        let mut verified_sha = None;
-        if params.verify {
+        {
             sink.log("[*] 开始全分区写后回读校验（fetch SHA-256）...");
             let mut hasher = Sha256::new();
             let mut pos = 0u64;
@@ -1193,13 +1258,11 @@ impl FastbootTransport {
                     audit.sha256
                 ));
             }
-            verified_sha = Some(digest);
+
             let _ = fs::remove_file(&progress_path);
             let all_ok = vec![BlockState::Verified; states.len()];
             sink.update_progress("verify", "全分区回读校验通过", total_units, total_units, size, size, 0.0, 0.0, Some(all_ok));
             sink.log("[+] 写后全分区 SHA-256 校验通过！");
-        } else {
-            sink.log("[!] 已按用户设置跳过写后校验");
         }
 
         let elapsed = started.elapsed().as_secs_f64();
@@ -1220,11 +1283,7 @@ impl FastbootTransport {
                 avg_speed,
                 format_duration(elapsed)
             ),
-            if let Some(v) = verified_sha {
-                format!("全分区回读校验: 通过 ({v})")
-            } else {
-                "写后回读校验: 已手动关闭（未校验）".into()
-            },
+            format!("全分区回读校验: 通过 ({})", audit.sha256),
             "重要提醒: 刷机已完成！请务必清除 WBI1（nflasha5）分区头前 512 字节（强制下次冷启动，避免旧暖启动快照与新固件冲突），然后再重启相机。".into(),
         ])
     }
@@ -1238,7 +1297,7 @@ impl FastbootTransport {
         let target_dir = resolve_backup_target_dir(output_base)
             .map_err(|e| format!("创建备份目录失败: {e}"))?;
         let mut client =
-            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
+            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()), self.target.as_deref())?;
         let parts = client.get_partitions()?;
 
         let mut want_parts = vec![FLASH_PARTITION];
@@ -1310,13 +1369,13 @@ impl FastbootTransport {
             );
         }
 
-        let _ = atomic_write_json(
+        atomic_write_json(
             &target_dir.join("backup_metadata.json"),
             &serde_json::json!({
                 "transport": "fastboot",
                 "partitions": meta,
             }),
-        );
+        ).map_err(|e| format!("备份已落盘，但保存校验清单失败: {e}"))?;
         Ok(summary)
     }
 
@@ -1326,19 +1385,19 @@ impl FastbootTransport {
         output_base: &Path,
         sink: &ProgressSink,
     ) -> Result<Vec<String>, String> {
-        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let ts = super::Local::now().format("%Y%m%d_%H%M%S");
         let target_dir = output_base.join(format!("full_backup_{ts}"));
         fs::create_dir_all(&target_dir)
             .map_err(|e| format!("创建全分区备份目录 {} 失败: {e}", target_dir.display()))?;
 
         let mut client =
-            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
+            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()), self.target.as_deref())?;
         let parts = client.get_partitions()?;
 
         // 过滤掉 0 字节或整盘别名，按分区名自然排序（nflasha1, nflasha2, ..., nflasha15, ..., nflashaB0）
         let mut ordered: Vec<(String, PartitionInfo)> = parts
             .into_iter()
-            .filter(|(name, info)| info.size_bytes > 0 && name != "nflasha")
+            .filter(|(name, info)| info.size_bytes > 0 && super::partition_filename_ok(name))
             .collect();
         ordered.sort_by(|(a, _), (b, _)| {
             let key = |s: &str| -> (u8, u32, String) {
@@ -1450,7 +1509,7 @@ impl FastbootTransport {
             target_dir.join("SHA256SUMS.txt"),
             sums_lines.join("\n") + "\n",
         );
-        let _ = atomic_write_json(
+        atomic_write_json(
             &target_dir.join("backup_metadata.json"),
             &serde_json::json!({
                 "transport": "fastboot",
@@ -1459,7 +1518,7 @@ impl FastbootTransport {
                 "total_bytes": total_all_bytes,
                 "partitions": meta,
             }),
-        );
+        ).map_err(|e| format!("备份已落盘，但保存校验清单失败: {e}"))?;
         sink.set_percent("done", "Fastboot 全分区备份全部完成", 100.0);
         Ok(summary)
     }
@@ -1478,41 +1537,57 @@ impl FastbootTransport {
             ))
             .to_string());
         }
-        let mut client =
-            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
-        let params = FastbootFlashParams {
+        let mut params = FastbootFlashParams {
             image_path: factory_image.to_path_buf(),
             diff_from: None,
             chunk_kb: 256,
-            verify: true,
-            dry_run: false,
+            preview_plan: None,
+            dry_run: true,
             reset_progress: true,
             expected_sha256: audit.sha256,
         };
-        let mut summary = self.flash_with_client(&params, Some(&mut client), sink)?;
-        let _ = client.reboot();
-        summary.push("已通过原厂恢复全分区校验并发送重启指令".into());
-        Ok(summary)
+        self.flash_with_client(&params, None, sink)?;
+        params.preview_plan = sink.snapshot.lock().map_err(|_| "任务锁异常")?.preview_plan.take();
+        params.dry_run = false;
+        sink.check_cancel()?;
+        self.flash_with_client(&params, None, sink)
     }
 
     /// 独立高风险 WBI1 引导头恢复：仅写回 512 字节 `WBI1` 头到 `nflasha5` 并立即回读校验。
-    pub fn restore_wbi(&self, factory_a5: &Path, sink: &ProgressSink) -> Result<Vec<String>, String> {
+    pub fn restore_wbi(&self, factory_a5: &Path, legacy_digest: &str, sink: &ProgressSink) -> Result<Vec<String>, String> {
         if !factory_a5.is_file() {
             return Err(format!("原厂 nflasha5 备份文件不存在: {}", factory_a5.display()));
         }
+        let mut file = File::open(factory_a5).map_err(|e| e.to_string())?;
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
         let mut head = vec![0u8; WBI_HEADER_SIZE];
-        File::open(factory_a5)
-            .and_then(|mut f| f.read_exact(&mut head))
-            .map_err(|e| format!("读取 nflasha5 头部失败: {e}"))?;
-        if &head[..4] != b"WBI1" {
-            return Err(SafetyViolationError("所选文件前 4 字节不是 WBI1，拒绝写入 nflasha5".into()).to_string());
+        file.read_exact(&mut head).map_err(|e| e.to_string())?;
+        validate_wbi_backup(size, &head)?;
+        let metadata = factory_a5.with_file_name("backup_metadata.json");
+        let mut hasher = Sha256::new();
+        hasher.update(&head);
+        let copied = std::io::copy(&mut file.take(size), &mut hasher).map_err(|e| e.to_string())?;
+        if copied + head.len() as u64 != size { return Err("备份长度变化".into()); }
+        let digest = format!("{:x}", hasher.finalize());
+        match fs::read(&metadata) {
+            Ok(bytes) => {
+                let manifest: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                if manifest["partitions"][WBI_PARTITION]["sha256"].as_str() != Some(&digest) {
+                    return Err("nflasha5 备份与同目录 backup_metadata.json 不一致".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !digest.eq_ignore_ascii_case(legacy_digest) {
+                    return Err("缺少备份清单，且旧备份摘要未通过核对，已停止".into());
+                }
+            }
+            Err(e) => return Err(format!("无法读取备份校验清单: {e}")),
         }
-        assert_partition_writable(WBI_PARTITION, Some(FORBIDDEN_SECTOR_WBI), true)
-            .map_err(|e| e.to_string())?;
 
         sink.check_cancel()?;
         let mut client =
-            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
+            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()), self.target.as_deref())?;
+        validate_wbi_layout(&client.get_partitions()?)?;
         sink.update_phase("restore_wbi", "正在写回 nflasha5 512 字节 WBI1 引导头...");
         client.download_and_flash(WBI_PARTITION, &head)?;
 
@@ -1522,7 +1597,7 @@ impl FastbootTransport {
             return Err("WBI1 写后回读校验不一致！请勿断电并检查连接后重试".into());
         }
         let sha = sha256_hex(&head);
-        let _ = client.reboot();
+        client.reboot().map_err(|e| format!("WBI1 已校验，但发送重启指令失败: {e}"))?;
         sink.log(format!("[+] WBI1 512 B 恢复并回读校验通过 (sha256={sha})"));
         Ok(vec![
             format!("源文件: {}", factory_a5.display()),
@@ -1534,12 +1609,11 @@ impl FastbootTransport {
     /// 独立高风险 WBI1 前 512 字节清零（禁用旧暖启动快照、强制下次走冷启动）：
     /// 仅限 Fastboot，需用户完成 3 项双重确认；写后立即回读验证 512 字节全为 0x00。
     pub fn clear_wbi_header(&self, sink: &ProgressSink) -> Result<Vec<String>, String> {
-        assert_partition_writable(WBI_PARTITION, Some(FORBIDDEN_SECTOR_WBI), true)
-            .map_err(|e| e.to_string())?;
         sink.check_cancel()?;
 
         let mut client =
-            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()))?;
+            NusbFastbootClient::connect(Duration::from_secs(30), true, Some(sink.cancel_arc()), self.target.as_deref())?;
+        validate_wbi_layout(&client.get_partitions()?)?;
         let before = client.fetch_exact(WBI_PARTITION, 0, WBI_HEADER_SIZE)?;
         let before_magic = String::from_utf8_lossy(&before[..4.min(before.len())]).to_string();
         let before_nonzero = before.iter().filter(|&&b| b != 0).count();
@@ -1547,6 +1621,9 @@ impl FastbootTransport {
             "[*] 清除前 nflasha5 前 512 B: magic={before_magic:?}, 非零 {before_nonzero}/512 B"
         ));
 
+        if !needs_wbi_clear(&before)? {
+            return Ok(vec!["WBI1 头部已经清零，未执行写入".into()]);
+        }
         sink.check_cancel()?;
         let zeros = vec![0u8; WBI_HEADER_SIZE];
         sink.update_phase("clear_wbi", "正在将 nflasha5 前 512 字节清零（清除 WBI1 暖启动头）...");
@@ -1569,7 +1646,7 @@ impl FastbootTransport {
     pub fn extract_fat_logs(&self, output_dir: &Path, sink: &ProgressSink) -> Result<Vec<String>, String> {
         fs::create_dir_all(output_dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
         let mut client =
-            NusbFastbootClient::connect(Duration::from_secs(20), true, Some(sink.cancel_arc()))?;
+            NusbFastbootClient::connect(Duration::from_secs(20), true, Some(sink.cancel_arc()), self.target.as_deref())?;
         let mut extracted = Vec::new();
         for (part, label) in [("nflasha11", "log"), ("nflasha2", "setting"), ("nflasha10", "tmp")] {
             sink.check_cancel()?;
@@ -1726,6 +1803,38 @@ fn extract_fat_partition_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wbi_guard_checks_device_geometry() {
+        let mut parts = BTreeMap::new();
+        assert!(validate_wbi_layout(&parts).is_err());
+        let mut p = PartitionInfo {
+            start_bytes: Some(FORBIDDEN_SECTOR_WBI * SECTOR_SIZE),
+            start_lba: Some(FORBIDDEN_SECTOR_WBI),
+            size_bytes: crate::image_audit::EXPECTED_A5_SIZE, dev: None,
+        };
+        parts.insert(WBI_PARTITION.into(), p.clone());
+        assert!(validate_wbi_layout(&parts).is_ok());
+        p.size_bytes -= 1;
+        parts.insert(WBI_PARTITION.into(), p.clone());
+        assert!(validate_wbi_layout(&parts).is_err());
+        p.size_bytes += 1;
+        p.start_bytes = None;
+        parts.insert(WBI_PARTITION.into(), p);
+        assert!(validate_wbi_layout(&parts).is_err());
+    }
+
+    #[test]
+    fn wbi_guard_rejects_truncated_or_unknown_input() {
+        let mut head = [0; WBI_HEADER_SIZE];
+        assert!(!needs_wbi_clear(&head).unwrap());
+        head[0] = 1;
+        assert!(needs_wbi_clear(&head).is_err());
+        head[..4].copy_from_slice(b"WBI1");
+        assert!(needs_wbi_clear(&head).unwrap());
+        assert!(validate_wbi_backup(512, &head).is_err());
+        assert!(validate_wbi_backup(crate::image_audit::EXPECTED_A5_SIZE, &head).is_ok());
+    }
 
     #[test]
     fn sparse_slice_encodes_skip_and_raw_chunks() {

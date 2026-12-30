@@ -31,7 +31,7 @@
 > [!TIP]
 > **Astra Flasher Cross-Platform Desktop Utility & Local Firmware Builder (Recommended)**
 > - **Native Windows / macOS / Linux Desktop App** ([tools/flasher_rs/](tools/flasher_rs/README.md) · [GitHub Releases](https://github.com/CokeeNetworks/ZVE10-AppFw/releases)): Pure Rust zero-dependency builds (Windows x64 `.exe`, macOS Universal `.app`, Linux x64 `.tar.gz`; no Python, zero proprietary Sony files), launches in Offline Safe Mode with a mandatory disclaimer & built-in guide; supports **cross-platform multi-NIC/ARP Wi-Fi camera IP discovery**, wired Fastboot (with built-in Pico UART injector), and USB normal-boot agent deployment; **one-click build environment self-check (`--env-check`)** & **local PC one-click firmware pull & build** (from GitHub URL or local folder / `.zip` / `.so`, featuring a built-in pure-Rust `ext2` injector that builds `e2fsck -fn`-clean 300 MiB images without WSL); factory backups, standalone WBI1 restore & **clear WBI1 first 512 bytes** (triple-confirmed + readback verified); and **one-click app + camera log export to `.zip`**.
-> - **Cross-Platform Local Web UI** ([Guide (Chinese)](docs/astra-flasher-guide.md)): Run `python -IB tools/flasher/app.py` from the repository root (Python 3.10+).
+> - [Android development build](tools/flasher_android/README.md) · Android 10+ ARM64. Offline previews, Wi-Fi and preconfigured Fastboot sessions. Not yet tested on hardware.
 > - **Unified Branching**: Both firmware and flasher live together on `dev` / `main`; pushing `flasher-v*` tags triggers GitHub Actions to publish Windows, macOS Universal, and Linux builds together.
 
 ---
@@ -143,8 +143,7 @@ ZVE10-AppFw/
 │   ├── diag/                 # Boot log analyzer (`analyze_boot_log.py`) & ARM/Thumb-2 offline RE probe (`re_probe.py`)
 │   ├── qemu/                 # QEMU (-M zve10) initramfs builder, soft-rasterizer, and Web touch console
 │   ├── flash/                # camtool (Jiritsu/MSC), toolkit_fastboot, WBI1-safe differential flasher & recovery
-│   ├── flasher_rs/           # Astra Flasher native desktop app (Rust single-file EXE: 3-channel flash, local no-WSL build, WBI1 tools & log zip)
-│   └── flasher/              # Astra Flasher cross-platform local Web UI (Python)
+│   └── flasher_rs/           # Astra Flasher native desktop app (Rust single-file EXE: 3-channel flash, local no-WSL build, WBI1 tools & log zip)
 ├── tests/                    # Python regression, config smoke & build/flash unit tests
 ├── manifests/                # Deterministic build manifests (prod_image_manifest.json, rename_plan.json, etc.)
 ├── docs/                     # Architecture diagrams, engineering axioms, extraction, QEMU & flashing guides
