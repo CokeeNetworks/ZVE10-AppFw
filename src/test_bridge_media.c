@@ -6865,6 +6865,29 @@ static void test_custom_menu_render_preview(void)
     printf("[PASS 92] 自定义菜单软件渲染 HOME/TPCAL/DONE/BATTERY 预览输出通过\n");
 }
 
+static void test_power_stats_estimate(void)
+{
+    g4pwr_stats_reset();
+    __atomic_store_n(&g4batt_upm_pct, 80, __ATOMIC_RELEASE);
+    g4pwr_stats_tick(1000000ULL);
+    TEST_ASSERT(g4pwr_stats_count() == 1u);
+    __atomic_store_n(&g4batt_upm_pct, 79, __ATOMIC_RELEASE);
+    g4pwr_stats_tick(2800000ULL); /* +1800s, 1% drop -> 2.0%/h */
+    TEST_ASSERT(g4pwr_stats_count() == 2u);
+    int32_t cur = -1, rate = 0, remain = -1;
+    uint32_t samples = 0u, span = 0u;
+    TEST_ASSERT(g4pwr_stats_summary(&cur, &samples, &span, &rate, &remain) == 1);
+    TEST_ASSERT(cur == 79 && samples == 2u && span == 1800u);
+    TEST_ASSERT(rate == 20 && remain == 2370);
+    /* 百分比不变且不足30秒：不追加样本 */
+    g4pwr_stats_tick(2805000ULL);
+    TEST_ASSERT(g4pwr_stats_count() == 2u);
+    /* 恢复为未知，避免影响其他测试 */
+    __atomic_store_n(&g4batt_upm_pct, -1, __ATOMIC_RELEASE);
+    g4pwr_stats_reset();
+    printf("[PASS 93] 电池耗电/续航估算 (1%%/30min -> 2.0%%/h, 剩余39h30m) 通过\n");
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -11087,8 +11110,9 @@ int main(void)
 
     test_custom_menu_tpcal_wizard();
     test_custom_menu_render_preview();
+    test_power_stats_estimate();
 
     munmap(fake_app, map_sz);
-    printf("=== 全部 92 项单元测试全部通过！===\n");
+    printf("=== 全部 93 项单元测试全部通过！===\n");
     return 0;
 }
