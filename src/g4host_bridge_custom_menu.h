@@ -311,6 +311,35 @@ static inline int g4custommenu_touch_down(uint32_t x, uint32_t y, uint64_t now_m
     return 0;
 }
 
+/* DG7 raw 16B 触控包 -> 640x480 UI 坐标（仅用于菜单按钮/结果页，校准采点仍由 DG7-TP 原状态机处理）。 */
+static inline void g4custommenu_raw_to_ui(uint32_t raw_x, uint32_t raw_y,
+                                          uint8_t dir0, uint8_t dir1,
+                                          uint32_t *out_x, uint32_t *out_y)
+{
+    uint32_t lx = (dir0 & 1u) ? raw_x : (255u - raw_x);
+    uint32_t ly = (dir1 & 1u) ? raw_y : (255u - raw_y);
+    if (out_x) *out_x = (lx * (G4CUSTOM_MENU_W - 1u) + 127u) / 255u;
+    if (out_y) *out_y = (ly * (G4CUSTOM_MENU_H - 1u) + 127u) / 255u;
+}
+
+/* 在 DG7-TP 原始包回调中调用；仅处理 HOME/DONE，TPCAL 采点仍交给原 DG7-TP。 */
+static inline int g4custommenu_raw_packet(const uint32_t *pkt, uint8_t dir0, uint8_t dir1,
+                                          uint64_t now_ms)
+{
+    if (!g_g4custom_menu.open || g_g4custom_menu.screen == G4CM_SCREEN_TPCAL) {
+        return 0;
+    }
+    if (pkt == NULL || pkt[0] != 0x01000000u) return 0;
+    if (pkt[2] != 0u) return 0; /* 只在抬手 state==0 触发一次点击 */
+    uint32_t xy = pkt[1];
+    if (xy == 0xffffffffu || (xy >> 16u) > 255u || (xy & 0xffffu) > 255u) return 0;
+    uint32_t raw_x = (xy >> 16u) & 0xffu;
+    uint32_t raw_y = xy & 0xffu;
+    uint32_t x = 0u, y = 0u;
+    g4custommenu_raw_to_ui(raw_x, raw_y, dir0, dir1, &x, &y);
+    return g4custommenu_touch_down(x, y, now_ms);
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -6724,6 +6724,13 @@ static void test_custom_menu_tpcal_wizard(void)
     g_g4custom_menu.open = 0;
     g4custommenu_reset_home();
 
+    /* raw 触控坐标映射（dir=3 不翻转）：0,0 -> 0,0；255,255 -> 639,479 */
+    uint32_t ux = 999u, uy = 999u;
+    g4custommenu_raw_to_ui(0u, 0u, 1u, 1u, &ux, &uy);
+    TEST_ASSERT(ux == 0u && uy == 0u);
+    g4custommenu_raw_to_ui(255u, 255u, 1u, 1u, &ux, &uy);
+    TEST_ASSERT(ux == G4CUSTOM_MENU_W - 1u && uy == G4CUSTOM_MENU_H - 1u);
+
     /* 打开 -> HOME -> 关闭按钮 */
     TEST_ASSERT(g4custommenu_open(1000ULL) == 1);
     TEST_ASSERT(g4custommenu_is_open() == 1);

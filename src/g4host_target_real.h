@@ -542,6 +542,9 @@ static void real_ob5_draw_framebuffer(void *ge)
     }
     g4sched_on_frame_drawn(done);
     uint64_t fb_now_ms = g5_msec_now();
+    if (g4custommenu_is_open()) {
+        g4custommenu_tick(fb_now_ms);
+    }
     g4cal_poll_frame_tick(done, fb_now_ms);
     g5_rec_beep_poll_tick(fb_now_ms);
 #ifndef ZVE10_USB_SANDBOX
@@ -776,6 +779,13 @@ static int __attribute__((used, noinline)) real_g5tp_vt4_hook_impl(
         if (sus_b == 0u && sw_b == 1u) {
             uint8_t dir0 = *(const volatile uint8_t *)((uintptr_t)self + 0x30u);
             uint8_t dir1 = *(const volatile uint8_t *)((uintptr_t)self + 0x31u);
+            if (g4custommenu_is_open() && g4custommenu_get_screen() != G4CM_SCREEN_TPCAL) {
+                uint64_t menu_now = g5_msec_now();
+                if (g4custommenu_raw_packet(pkt, dir0, dir1, menu_now)) {
+                    g4custommenu_tick(menu_now);
+                    return -1; /* 模态菜单消费该触摸，不下发给原生 UI */
+                }
+            }
             int was_armed = g4input_tp_cal_is_armed();
             int dirty = 0;
             int cal_ev = 0;
@@ -2238,4 +2248,3 @@ static void *real_heartbeat_thread(void *unused)
 
 #endif /* ZVE10_REAL_DEVICE && !ZVE10_USB_SANDBOX */
 #endif /* G4HOST_TARGET_REAL_PHASE_HEARTBEAT */
-
