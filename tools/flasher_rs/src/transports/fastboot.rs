@@ -237,11 +237,18 @@ pub struct NusbFastbootClient {
 #[cfg(target_os = "android")]
 impl NusbFastbootClient {
     pub fn connect(_: Duration, allow_writer: bool, cancel: Option<Arc<AtomicBool>>, target: Option<&str>) -> Result<Self,String> {
+        verify_embedded_payloads()?;
         let mut client = Self {
             ep_in: 0, ep_out: 0, identity: target.ok_or("未绑定 USB 设备")?.into(),
             max_download_size: DL_MAX, cancel,
         };
-        client.verify_running_stage2(allow_writer)?;
+        // 兼容已运行 stage2-flash 长会话与刚注入的 stage1（自动校验 ABI 指纹并接管升级至 stage2）
+        let (tag, body, _) = client.command("getvar:version-bootloader")?;
+        if tag == *b"OKAY" && body == STAGE2_IDENTITY.as_bytes() {
+            client.verify_running_stage2(allow_writer)?;
+        } else {
+            client.handoff_stage2(allow_writer)?;
+        }
         let limit = client.getvar("max-download-size")?;
         client.max_download_size = usize::from_str_radix(limit.trim().trim_start_matches("0x"), 16)
             .map_err(|_| "Fastboot 无法确认传输上限")?.min(DL_MAX);
@@ -665,8 +672,23 @@ pub fn build_pico_records(payload: &[u8]) -> Vec<Vec<u8>> {
     records
 }
 
+trait PicoIo {
+    fn write_all(&mut self, data: &[u8]) -> Result<(), String>;
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String>;
+}
+
 #[cfg(not(target_os = "android"))]
-fn pico_exchange(port: &mut dyn serialport::SerialPort, cmd: u8, data: &[u8]) -> Result<Vec<u8>, String> {
+impl PicoIo for dyn serialport::SerialPort + '_ {
+    fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+        std::io::Write::write_all(self, data).map_err(|e| format!("Pico 串口写入失败: {e}"))?;
+        std::io::Write::flush(self).map_err(|e| format!("Pico 串口 flush 失败: {e}"))
+    }
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        std::io::Read::read_exact(self, buf).map_err(|e| format!("Pico 串口读取超时: {e}"))
+    }
+}
+
+fn pico_exchange<P: PicoIo + ?Sized>(port: &mut P, cmd: u8, data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() > 4096 {
         return Err(format!("Pico 数据包过大: {} B", data.len()));
     }
@@ -674,10 +696,7 @@ fn pico_exchange(port: &mut dyn serialport::SerialPort, cmd: u8, data: &[u8]) ->
     pkt.push(cmd);
     pkt.extend_from_slice(&(data.len() as u16).to_le_bytes());
     pkt.extend_from_slice(data);
-    port.write_all(&pkt)
-        .map_err(|e| format!("Pico 串口写入失败: {e}"))?;
-    port.flush()
-        .map_err(|e| format!("Pico 串口 flush 失败: {e}"))?;
+    port.write_all(&pkt)?;
 
     let mut hdr = [0u8; 3];
     port.read_exact(&mut hdr)
@@ -710,39 +729,31 @@ fn pico_is_idle(raw: &[u8]) -> bool {
     raw.len() == 7 && raw[0] == 0 && raw[1] == 5 && raw[3] == 0 && raw[4] == 0 && raw[5] == 0 && raw[6] == 0
 }
 
-#[cfg(not(target_os = "android"))]
-pub fn run_pico_inject(
-    port_name: &str,
+fn run_pico_inject_with_io<P: PicoIo + ?Sized>(
+    port: &mut P,
+    port_label: &str,
     duration_sec: u32,
     no_reset: bool,
+    next_step_hint: &str,
     sink: &ProgressSink,
 ) -> Result<Vec<String>, String> {
     verify_embedded_payloads()?;
-    let port_trim = port_name.trim();
-    if port_trim.is_empty() {
-        return Err("必须指定 Pico 串口（例如 COM7）".into());
-    }
     let duration = duration_sec.clamp(5, 120) as f64;
     let records = build_pico_records(STAGE1_BIN);
     sink.log(format!(
-        "[Pico] 打开串口 {port_trim}，内置 stage1.bin ({} B，{} 条记录/轮)，注入窗口 {duration:.0}s",
+        "[Pico] 打开串口 {port_label}，内置 stage1.bin ({} B，{} 条记录/轮)，注入窗口 {duration:.0}s",
         STAGE1_BIN.len(),
         records.len()
     ));
 
-    let mut port = serialport::new(port_trim, 115_200)
-        .timeout(Duration::from_secs(2))
-        .open()
-        .map_err(|e| format!("打开 Pico 串口 {port_trim} 失败: {e}"))?;
-
-    let fw = pico_exchange(&mut *port, PICO_CMD_VERSION, &[])?;
+    let fw = pico_exchange(port, PICO_CMD_VERSION, &[])?;
     let fw_str = String::from_utf8_lossy(&fw).trim().to_string();
     if fw_str != PICO_DEFAULT_VERSION {
         return Err(format!(
             "Pico 固件不匹配：期望 {PICO_DEFAULT_VERSION:?}，实际 {fw_str:?}"
         ));
     }
-    let st = pico_exchange(&mut *port, PICO_CMD_STATUS, &[])?;
+    let st = pico_exchange(port, PICO_CMD_STATUS, &[])?;
     if !pico_is_idle(&st) {
         return Err(format!(
             "Pico 未处于空闲态（{st:?}），请断开相机 UART 后重新插拔 Pico"
@@ -755,10 +766,10 @@ pub fn run_pico_inject(
     let deadline = started + Duration::from_secs_f64(duration);
 
     let run_res: Result<(), String> = (|| {
-        pico_exchange(&mut *port, PICO_CMD_DRIVE, &[1])?;
+        pico_exchange(port, PICO_CMD_DRIVE, &[1])?;
         sink.log("[Pico] 已接管 UART（drive on）");
         if !no_reset {
-            pico_exchange(&mut *port, PICO_CMD_RESET, &[])?;
+            pico_exchange(port, PICO_CMD_RESET, &[])?;
             sink.log("[Pico] 已发送 GP27 复位脉冲");
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -768,7 +779,7 @@ pub fn run_pico_inject(
                 if sink.is_cancelled() {
                     return Err("CANCELLED: Pico 注入已取消（已释放回空闲态）".into());
                 }
-                pico_exchange(&mut *port, PICO_CMD_RECORD, rec)?;
+                pico_exchange(port, PICO_CMD_RECORD, rec)?;
                 records_sent += 1;
                 std::thread::sleep(Duration::from_millis(PICO_RECORD_GAP_MS));
             }
@@ -789,8 +800,8 @@ pub fn run_pico_inject(
     })();
 
     // 无论成功、失败还是取消，必须释放 Pico drive off
-    let release_ok = pico_exchange(&mut *port, PICO_CMD_DRIVE, &[0]).is_ok();
-    let after_idle = pico_exchange(&mut *port, PICO_CMD_STATUS, &[])
+    let release_ok = pico_exchange(port, PICO_CMD_DRIVE, &[0]).is_ok();
+    let after_idle = pico_exchange(port, PICO_CMD_STATUS, &[])
         .map(|s| pico_is_idle(&s))
         .unwrap_or(false);
     sink.log(format!(
@@ -799,11 +810,70 @@ pub fn run_pico_inject(
 
     run_res?;
     Ok(vec![
-        format!("Pico 串口: {port_trim} ({fw_str})"),
+        format!("Pico 串口: {port_label} ({fw_str})"),
         format!("发送统计: {records_sent} 条记录 / {passes} 轮（record_gap={PICO_RECORD_GAP_MS}ms, group_gap={PICO_GROUP_GAP_MS}ms）"),
         format!("退出释放状态: drive_off={release_ok}, idle={after_idle}"),
-        "下一步: 请在 30 秒内将相机 USB 线从 Pico 改插到电脑，再点击「连接并探测」进入 Fastboot".into(),
+        next_step_hint.into(),
     ])
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn run_pico_inject(
+    port_name: &str,
+    duration_sec: u32,
+    no_reset: bool,
+    sink: &ProgressSink,
+) -> Result<Vec<String>, String> {
+    let port_trim = port_name.trim();
+    if port_trim.is_empty() {
+        return Err("必须指定 Pico 串口（例如 COM7）".into());
+    }
+    let mut port = serialport::new(port_trim, 115_200)
+        .timeout(Duration::from_secs(2))
+        .open()
+        .map_err(|e| format!("打开 Pico 串口 {port_trim} 失败: {e}"))?;
+    run_pico_inject_with_io(
+        &mut *port,
+        port_trim,
+        duration_sec,
+        no_reset,
+        "下一步: 请在 30 秒内将相机 USB 线从 Pico 改插到电脑，再点击「连接并探测」进入 Fastboot",
+        sink,
+    )
+}
+
+#[cfg(target_os = "android")]
+pub fn run_pico_inject_android(
+    device_label: &str,
+    duration_sec: u32,
+    no_reset: bool,
+    sink: &ProgressSink,
+) -> Result<Vec<String>, String> {
+    struct AndroidCdc<W, R>(crate::otg::BufferedCdcStream<W, R>);
+    impl<W, R> PicoIo for AndroidCdc<W, R>
+    where
+        W: FnMut(&[u8], Duration, Option<&AtomicBool>) -> Result<(), String>,
+        R: FnMut(usize, Duration, Option<&AtomicBool>) -> Result<Vec<u8>, String>,
+    {
+        fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+            self.0.write_all(data)
+        }
+        fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+            self.0.read_exact(buf)
+        }
+    }
+    let mut io = AndroidCdc(crate::otg::open_android_cdc(
+        Duration::from_secs(2),
+        Some(sink.cancel_arc()),
+    ));
+    run_pico_inject_with_io(
+        &mut io,
+        device_label,
+        duration_sec,
+        no_reset,
+        "下一步: 请拔掉 Pico，在 30 秒内将相机直接通过 OTG 线连接手机，切到「Fastboot OTG」点击「连接并探测」（将自动接管升级至 stage2）",
+        sink,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,6 +1710,18 @@ impl FastbootTransport {
             "写入操作: 已向 nflasha5 偏移 0x0 写入 512 字节 0x00".into(),
             "写后回读校验: 512 字节全部为 0x00（下次开机将走冷启动，可用「独立修复 WBI1」随时恢复）".into(),
         ])
+    }
+
+    /// Fastboot 独立重启相机指令。
+    #[allow(dead_code)]
+    pub fn reboot_camera(&self, sink: &ProgressSink) -> Result<Vec<String>, String> {
+        sink.check_cancel()?;
+        sink.update_phase("reboot", "正在通过 Fastboot 发送重启指令...");
+        let mut client =
+            NusbFastbootClient::connect(Duration::from_secs(20), true, Some(sink.cancel_arc()), self.target.as_deref())?;
+        client.reboot()?;
+        sink.log("[+] 已发送 Fastboot 重启指令，请等待相机重新启动");
+        Ok(vec!["已向相机发送 Fastboot 重启指令，请等待机身重启完成".into()])
     }
 
     /// Fastboot 只读 FAT12/16 日志提取（`nflasha11`/`nflasha2`/`nflasha10`）。

@@ -268,9 +268,71 @@ jobs:
           name: dist-linux
           path: tools/flasher_rs/dist/AstraFlasher-${{ needs.meta.outputs.channel_cap }}-linux-x86_64.tar.gz
 
+  build-android:
+    name: Build Android ARM64 Preview (.apk)
+    needs: meta
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Rust stable (Android ARM64 + host test)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies (Android native)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/flasher_android/native
+
+      - name: Install Android SDK 36 & NDK 28.2.13676358
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358"
+
+      - name: Run Android native Rust unit tests
+        working-directory: tools/flasher_android
+        shell: bash
+        run: cargo test --locked --manifest-path native/Cargo.toml -- --nocapture
+
+      - name: Build Android JNI library (arm64-v8a) & Preview APK
+        working-directory: tools/flasher_android
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_NDK_HOME="$SDK_ROOT/ndk/28.2.13676358"
+          bash build-native.sh
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleDebug
+          mkdir -p dist
+          APK_NAME="AstraFlasher-${{ needs.meta.outputs.channel_cap }}-android-arm64-preview.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/$APK_NAME"
+          ls -lh "dist/$APK_NAME"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: tools/flasher_android/dist/AstraFlasher-${{ needs.meta.outputs.channel_cap }}-android-arm64-preview.apk
+
   publish-release:
     name: Bundle SHA256SUMS & Publish Release
-    needs: [meta, build-windows, build-macos, build-linux]
+    needs: [meta, build-windows, build-macos, build-linux, build-android]
     if: always() && needs.build-windows.result == 'success' && needs.build-linux.result == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -296,7 +358,7 @@ jobs:
           cat > RELEASE_NOTES.md << EOF
           ## ZV-E10 Astra Flasher ${TAG:-$CH} (${SUFFIX})
 
-          由 GitHub Actions 从本仓库公开源码全平台原生编译发布，覆盖 **Windows x64 / macOS Universal (Apple Silicon + Intel) / Linux x64**，零 Python、零外部 DLL、零索尼专有固件。
+          由 GitHub Actions 从本仓库公开源码全平台原生编译发布，覆盖 **Windows x64 / macOS Universal (Apple Silicon + Intel) / Linux x64 / Android ARM64 (开发测试预览版)**，零 Python、零外部 DLL、零索尼专有固件。
 
           > **零专有固件声明 & 安全须知**
           > 1. 本软件不包含、不下载、不分发任何索尼专有固件或闭源组件；用户须提供自行编译或本机提取的 \`nflasha15\` 镜像。
@@ -305,6 +367,7 @@ jobs:
           >    - **Windows**：核对下方 SHA-256 后，SmartScreen 点击「更多信息 → 仍要运行」。
           >    - **macOS**：解压后若提示未验证开发者，可执行 \`xattr -cr "Astra Flasher.app"\` 后打开。
           >    - **Linux**：压缩包内附 \`99-sony-zve10.rules\`，复制至 \`/etc/udev/rules.d/\` 并重载 udev 即可免 \`sudo\` 访问 USB/Fastboot/Pico。
+          >    - **Android（开发测试版）**：ARM64 调试签名 APK（Android 10+），与桌面版共享 Rust 体检/预演/安全红线核心，覆盖 Wi-Fi（自定义端口 + 局域网扫描）、Fastboot OTG（stage1 自动接管 + 16 KiB 分块续写）、USB 开机模式（2.02/2.03 备份与部署 Wi-Fi Agent）、Pico OTG 注入与离线纯 Rust \`.so\` 注入；首次真机使用建议先做离线体检与只读操作。
 
           ### 核心特性
           - **全平台原生支持**：Windows x64 单文件 \`.exe\`、macOS Universal（M 系列 + Intel）\`.app\`、Linux x64（X11/Wayland）。

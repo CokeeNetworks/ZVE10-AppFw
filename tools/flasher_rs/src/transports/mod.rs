@@ -1,7 +1,6 @@
 //! 传输通道公共模块：断点持久化、跳过前回读校验、进度上报与区块热力降采样。
 
 pub mod fastboot;
-#[cfg(not(target_os = "android"))]
 pub mod usb_jiritsu;
 pub mod wifi;
 
@@ -517,14 +516,18 @@ mod tests {
 
     #[test]
     fn frozen_bytes_survive_source_replacement() {
-        let path = std::env::temp_dir().join(format!("astra_image_test_{}", std::process::id()));
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+        let _ = fs::create_dir_all(&base);
+        let path = base.join(format!("astra_image_test_{}.tmp", std::process::id()));
         fs::write(&path, b"original").unwrap();
         let digest = crate::payloads::sha256_hex(b"original");
         let image = frozen_image(&path, 8, &digest).unwrap();
         fs::write(&path, b"replaced").unwrap();
         assert_eq!(image, b"original");
         assert!(frozen_image(&path, 8, &digest).is_err());
-        fs::remove_file(path).unwrap();
+        let _ = fs::remove_file(path);
     }
 
     #[test]

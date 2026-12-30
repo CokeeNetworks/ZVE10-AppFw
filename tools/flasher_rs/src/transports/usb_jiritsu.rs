@@ -22,6 +22,7 @@ use crate::transports::{
     atomic_write_json, block_on_timeout, resolve_backup_target_dir, verify_file_sha256,
     ProgressSink,
 };
+#[cfg(not(target_os = "android"))]
 use nusb::transfer::{ControlOut, ControlType, Recipient, RequestBuffer};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -349,6 +350,7 @@ fn sony_pid_label(pid: u16) -> String {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn probe_usb_presence() -> UsbPresence {
     let (fb_present, fb_desc) = crate::transports::fastboot::probe_fastboot_usb_present();
     let mut msc = false;
@@ -383,6 +385,7 @@ pub fn probe_usb_presence() -> UsbPresence {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UsbDeviceHealth {
     Ok,
@@ -390,6 +393,7 @@ enum UsbDeviceHealth {
     Hung,
 }
 
+#[cfg(not(target_os = "android"))]
 fn check_device_control_health(device: &nusb::Device) -> UsbDeviceHealth {
     match device.get_descriptor(0x01, 0, 0, Duration::from_secs(2)) {
         Ok(data) if data.len() >= 18 => UsbDeviceHealth::Ok,
@@ -539,6 +543,7 @@ fn mac_send_scsi_inquiry(
 // ---------------------------------------------------------------------------
 
 struct SenserSession {
+    #[cfg(not(target_os = "android"))]
     interface: nusb::Interface,
     pid: u16,
     ep_in: u8,
@@ -548,6 +553,7 @@ struct SenserSession {
     cancel: Option<Arc<AtomicBool>>,
 }
 
+#[cfg(not(target_os = "android"))]
 fn usb_port(info: &nusb::DeviceInfo) -> String {
     #[cfg(target_os = "windows")]
     { format!("{:?}/{}", info.parent_instance_id(), info.port_number()) }
@@ -558,6 +564,7 @@ fn usb_port(info: &nusb::DeviceInfo) -> String {
 }
 
 impl SenserSession {
+    #[cfg(not(target_os = "android"))]
     fn open_pid(
         pid: u16,
         cancel: Option<Arc<AtomicBool>>,
@@ -713,6 +720,7 @@ impl SenserSession {
 
     /// Sony Senser 启停控制请求必须使用 `bmRequestType = 0x43` (`CTRL_OUT | VENDOR | RECIPIENT_OTHER`)，
     /// 与 Sony-PMCA-RE `vendorRequestOut` 一致；误用 `Recipient::Device (0x40)` 会被相机忽略并导致 MSC 端点 STALL。
+    #[cfg(not(target_os = "android"))]
     fn vendor_out(&self, request: u8, value: u16, index: u16) -> Result<(), String> {
         let comp = block_on_timeout(
             self.interface.control_out(ControlOut {
@@ -729,6 +737,12 @@ impl SenserSession {
         comp.status.map_err(|e| format!("USB Vendor 控制传输失败: {e}"))
     }
 
+    #[cfg(target_os = "android")]
+    fn vendor_out(&self, request: u8, value: u16, index: u16) -> Result<(), String> {
+        crate::otg::control_out(0x43, request, value, index, &[], USB_CTRL_TIMEOUT, self.cancel.as_deref())
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn bulk_write(&self, data: &[u8], timeout: Duration) -> Result<(), String> {
         let comp = block_on_timeout(
             self.interface.bulk_out(self.ep_out, data.to_vec()),
@@ -746,6 +760,12 @@ impl SenserSession {
         Ok(())
     }
 
+    #[cfg(target_os = "android")]
+    fn bulk_write(&self, data: &[u8], timeout: Duration) -> Result<(), String> {
+        crate::otg::write(data, timeout, self.cancel.as_deref())
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn bulk_read(&self, len: usize, timeout: Duration) -> Result<Vec<u8>, String> {
         let comp = block_on_timeout(
             self.interface
@@ -755,6 +775,11 @@ impl SenserSession {
         )?;
         comp.status.map_err(|e| format!("USB 读取失败: {e}"))?;
         Ok(comp.data)
+    }
+
+    #[cfg(target_os = "android")]
+    fn bulk_read(&self, len: usize, timeout: Duration) -> Result<Vec<u8>, String> {
+        crate::otg::read(len, timeout, self.cancel.as_deref())
     }
 
     /// 读取 1..=len 字节，自动跳过 0 字节 ZLP 空包（对齐 `zv-e10-toolkit/linux/host/zve10_senser.py`）。
@@ -855,6 +880,46 @@ impl SenserSession {
         Ok(())
     }
 
+    #[cfg(target_os = "android")]
+    fn connect_service(timeout: Duration, cancel: Option<Arc<AtomicBool>>, _expected: Option<&str>) -> Result<Self, String> {
+        let pid = crate::otg::product_id()?;
+        if pid == SVC_PID {
+            let svc = Self {
+                pid: SVC_PID,
+                ep_in: 0,
+                ep_out: 0,
+                sequence: 1,
+                failed: false,
+                cancel,
+            };
+            svc.authenticate()?;
+            return Ok(svc);
+        }
+        if pid != MSC_PID {
+            return Err(format!(
+                "不支持的 Sony USB 模式 054C:{pid:04X}（请将相机 USB 连接设为「大容量存储」后重插 OTG 线）"
+            ));
+        }
+        let mut sess = Self {
+            pid: MSC_PID,
+            ep_in: 0,
+            ep_out: 0,
+            sequence: 1,
+            failed: false,
+            cancel,
+        };
+        sess.authenticate()?;
+        let new_pid = crate::otg::reopen_sony_svc(timeout)?;
+        if new_pid != SVC_PID {
+            return Err(format!("切换服务模式后设备 PID 异常: 0x{new_pid:04X}"));
+        }
+        sess.pid = SVC_PID;
+        sess.sequence = 1;
+        sess.authenticate()?;
+        Ok(sess)
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn connect_service(timeout: Duration, cancel: Option<Arc<AtomicBool>>, expected: Option<&str>) -> Result<Self, String> {
         let initial = super::usb_target(false)?;
         if expected.is_some_and(|id| initial.as_ref().map(super::usb_identity).as_deref() != Some(id)) {
@@ -2000,7 +2065,7 @@ impl UsbJiritsuTransport {
             "nflasha7", "nflasha10", "nflasha11", "nflasha12", "nflasha13", "nflasha15",
             "nflasha16", "nflasha17", "nflasha18", "nflasha23", "nflashaB0", "nflashaB1",
         ];
-        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let ts = super::Local::now().format("%Y%m%d_%H%M%S");
         let target_dir = output_base.join(format!("full_backup_usb_{ts}"));
         fs::create_dir_all(&target_dir)
             .map_err(|e| format!("创建全分区备份目录 {} 失败: {e}", target_dir.display()))?;
