@@ -92,6 +92,7 @@ static int g5_inject_g4_key(uint32_t g4_code, int is_press)
 
 #include "g4host_bridge_input.h"
 #include "g4host_bridge_custom_menu.h"
+#include "g4host_bridge_custom_menu_render.h"
 #include "g4host_bridge_optics.h"
 
 /* 测试可控硬件状态 */
@@ -6792,6 +6793,67 @@ static void test_custom_menu_tpcal_wizard(void)
     printf("[PASS 91] 自定义菜单触控校准向导状态机测试通过\n");
 }
 
+static void test_custom_menu_render_preview(void)
+{
+    const char *bin_p = "/tmp/test_custom_menu_render.bin";
+    const char *tmp_p = "/tmp/test_custom_menu_render.tmp";
+    unlink(bin_p);
+    unlink(tmp_p);
+    __atomic_store_n(&g4astra_safe_mode, 0, __ATOMIC_RELEASE);
+    g4input_tp_cal_reset_state_for_test(bin_p, tmp_p);
+    g_g4input_tp_cal_complete_seq = 0u;
+    g_g4custom_menu.open = 0;
+    g4custommenu_reset_home();
+    g_g4cm_render_has_sig = 0;
+    g_g4cm_texture_dirty = 1;
+
+    static const char *paths[3] = {
+        "/mnt/e/afwdump/cm_preview_home.ppm",
+        "/mnt/e/afwdump/cm_preview_tpcal.ppm",
+        "/mnt/e/afwdump/cm_preview_done.ppm"
+    };
+    const uint16_t *px = g4custommenu_render_pixels();
+
+    TEST_ASSERT(g4custommenu_open(1000ULL) == 1);
+    g4custommenu_render_update(1000ULL);
+    for (int k = 0; k < 3; ++k) {
+        if (k == 1) {
+            TEST_ASSERT(g4custommenu_start_tpcal(2000ULL) == 1);
+            g_g4input_tp_cal.corner_mask = 0x05u; /* 左上+右下已采 */
+            g4custommenu_render_update(2400ULL);
+        } else if (k == 2) {
+            g_g4input_tp_cal.armed = 0u;
+            g_g4input_tp_cal.corner_mask = 0u;
+            g_g4input_tp_cal.status = G4INPUT_TPCAL_SAVED;
+            g_g4input_tp_cal_complete_seq++;
+            g4custommenu_tick(3000ULL);
+            g4custommenu_render_update(3000ULL);
+        }
+        px = g4custommenu_render_pixels();
+        uint32_t nonzero = 0u;
+        for (uint32_t i = 0u; i < G4CM_W * G4CM_H; ++i) {
+            if (px[i] != 0u) nonzero++;
+        }
+        TEST_ASSERT(nonzero > 10000u);
+        FILE *f = fopen(paths[k], "wb");
+        TEST_ASSERT(f != NULL);
+        fprintf(f, "P6\n%u %u\n255\n", (unsigned)G4CM_W, (unsigned)G4CM_H);
+        for (uint32_t i = 0u; i < G4CM_W * G4CM_H; ++i) {
+            uint16_t v = px[i];
+            uint8_t rgb[3];
+            rgb[0] = (uint8_t)(((v >> 12) & 0xfu) * 17u);
+            rgb[1] = (uint8_t)(((v >> 8) & 0xfu) * 17u);
+            rgb[2] = (uint8_t)(((v >> 4) & 0xfu) * 17u);
+            fwrite(rgb, 1u, 3u, f);
+        }
+        fclose(f);
+    }
+    g4custommenu_close();
+    unlink(bin_p);
+    unlink(tmp_p);
+    printf("[PASS 92] 自定义菜单软件渲染 HOME/TPCAL/DONE 预览输出通过\n");
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -11013,8 +11075,9 @@ int main(void)
     printf("[PASS 90] 间隔拍摄/录像红框/B门定时器/全时DMF+回放对焦框/S-Log Gamma监看辅助全链路测试通过\n");
 
     test_custom_menu_tpcal_wizard();
+    test_custom_menu_render_preview();
 
     munmap(fake_app, map_sz);
-    printf("=== 全部 91 项单元测试全部通过！===\n");
+    printf("=== 全部 92 项单元测试全部通过！===\n");
     return 0;
 }
