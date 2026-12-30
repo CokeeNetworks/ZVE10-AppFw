@@ -26,7 +26,23 @@
 
 ## 固件版本更新记录（`dev`）
 
-### `[dev-latest]` `ec60027`（2026-12-30）— Creators' App BLE SMP 全链路配对、SD 自动建库、WBI/STR 冷热启动与四霍尔姿态修复、视频亮度解锁及 Issues `#10`–`#24` 收口
+### `[dev-latest]` `4b3863b` / `b5db6b9`（2026-12-30）— 回放退出死锁与 Gamma 显示辅助枚举错位偏色根治、B 门定时器/VPH 监看辅助及 Flasher 精简加固
+- **根治回放退出卡死及电池电量图标消失（DMM `0x64d` 4 槽池自锁死循环）**：
+  - 实机日志与反汇编证实：`appFw:dmm_alloc_core`（`0x02b74098`）硬编码 `timeout=-1`，而 `SeqQueueVgaCache` 进入回放后连续申请 5 块 `0x64d`；主池 `0x00000389`（Bank `0x13`，严格 4 槽）满后第 5 次申请被四代 `dmm.ko` 永久挂死在等待队列，导致退出回放（`curr[4]->next[2]`）时 `Queue 0` 自锁在已清空的 `0x0` 画面。
+  - 在 `g4host_bridge_dmm.h` 新增线程安全的 `0x64d` 活跃句柄追踪表，按同 Bank `0x13` 三池容量路由：`0x00000389`（4 槽）→ `0x00050b3f`（1 槽）→ `0x0000022d`（1 槽第二兜底），满 4 槽后绝不再触碰满主池，超 5 槽零 IPC 快速失败；在 `g4host_bridge_media.h` 挂钩 `appFw:dmm_free_core`（`0x02b73f78`）精确回收句柄并对无效句柄 `0xffff` 短路；在 `appFwBoot_g4host.c` `GOT[osal_snd_msg]`（`QID 0x0061003c`）加装线程作用域 `NO_WAIT` 双保险（将 `timeout=-1` 改写为 `0` 并置位 `flag |= 0x10`），确保池满 0ms 快速失败绝不阻塞。
+- **根治开机屏幕偏色（Gamma 显示辅助枚举错位导致关闭态误开 HLG 709）**：
+  - 反汇编 `appFw:0x02b27210` `tbb` 跳转表与 `0x034e3588` 枚举表证实：`set_gamma_disp_assist_leaf`（`0x02b15332`）入参为 `gamma_disp_assist_state`（`0=SLOG2, 1=SLOG3, 2=HLG2020, 3=HLG709, 4=INVALID/OFF`）。
+  - 在 `g4host_bridge_extras.h` 新增 `g4extras_map_appfw_gamma_assist_state()` 精确映射全部 5 档枚举，确保开机默认关闭态（`4`）零 VPH 写入保持 100% 原厂屏幕色彩；开启 S-Log2 / S-Log3 / HLG(BT.2020) / HLG(709) 时经 `g4host_bridge_lcd_cal.h` VPH Slot0 + 16 源模板实时渲染，关闭后无损还原。
+- **用户态 B 门定时器与五代拍摄/回放菜单持久化补全**：
+  - 挂钩 `set_bulb_timer_leaf`（`0x02b198ae`）/ `cancel_bulb_timer_leaf`（`0x02b198d2`），在帧循环与 1Hz 心跳线程实现用户态 B 门定时到期停止（`0x020f004a` 主停止事件 + `450ms` S2 脉冲兜底，关机/挂起自动撤防）。
+  - 补全间隔拍摄、录像中强调显示（红框）、回放显示对焦框、Gamma 显示辅助开关/类型、B 门定时器与全时 DMF 的 BKID 持久化，并解锁录像红框、回放对焦框与回放自定义键入口。
+- **Astra Flasher 桌面端加固与 Android 预览版入库（`b5db6b9`）**：
+  - 退役旧版 Python Web Flasher（`tools/flasher/` 及对应旧测试/文档），桌面端统一维护纯 Rust 版 `tools/flasher_rs/`；加固 Windows 驱动签验与恢复、Linux udev 规则复用、预演/回读/内存锁定安全提示；合入 Android ARM64 开发预览版源码（`tools/flasher_android/`，尚未通过真机验证）并同步四语 README。
+- **验证状态**：ARMv7 三目标生产构建（`--no-ipc-probe`）`0 warnings / 0 errors`（`e_flags=0x05000002`、无 `PT_TLS`、仅 `GLIBC_2.4`）；`pytest tests/` **72 passed, 4 skipped**；`test_bridge_media.c`（含 Test 21 DMM 三池/NO_WAIT 与 Test 90 Gamma 枚举映射）与 `test_warmboot_bridge.c` 通过 `ziglang cc -Wall -Wextra -Werror` 交叉编译校验；生产镜像 ext2 回读校验通过（原厂 `/bin/im.elf`、`/lib/libObj.so`、`/lib/appFw.so` 100% 未改动）。
+- **注意事项**：`dev` 分支为开发验证分支，`tools/flasher_android/` 仍属尚未真机验证的预览代码；刷入真机前请确保保留原厂 `nflasha15.bin` + `nflasha5.bin` 备份。
+- **查看提交**：[4b3863b](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/4b3863b) · [b5db6b9](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/b5db6b9) · **Release 说明**：[fw-dev-4b3863b](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-dev-4b3863b)
+
+### `ec60027`（2026-12-30）— Creators' App BLE SMP 全链路配对、SD 自动建库、WBI/STR 冷热启动与四霍尔姿态修复、视频亮度解锁及 Issues `#10`–`#24` 收口
 - **Creators' App 蓝牙连接与 BLE SMP 系统配对全链路打通**：校准 `BSA_BLE_SE_WRITE_EVT(17)` / `READ_EVT(18)` 枚举、`0x2b0` 配对转发缓冲及 `tBSA_BLE_SE_WRITE_MSG` 尾部偏移（`need_rsp=+0x26c`、`is_prep=+0x26d`，解决 `0xEE39` CCCD 写入无回执 18 秒超时断连）；将 `0xEE04` 注册为加密权限 `perm=0x22` 以触发手机发起 BLE SMP 配对与机身 `0x30000002` 配对确认弹窗；跟踪 `OPEN_EVT(20)`/`CLOSE_EVT(21)` `conn_id`，将五代 `ct=0x00030000` 配对状态通过 `BSA_BleSeSendInd` 从 `0xEE03` 推送手机，捕获 `ct=3, info=14` `pair_handle_judge_info`，并补齐 `ct=0x10005`（`info=3..20`）与 `ct=4`（`info=5/7`）兼容降级。
 - **SD 卡插入显示剩余可拍 0 张 / 0 分钟修复**：当既有 SD 卡尚无 `PRIVATE/DATABASE` 目录时，在 `g4media_c_fsys_open` 对带创建标志的合法盘符路径自动逐级补建缺失父目录（`A:/PRIVATE`、`A:/PRIVATE/DATABASE`，兼容 `/` 与 `\` 分隔符并排除原厂 MR `CAMPR` 探测路径），消除 `0x80000030 -> sidb_err[0x409]`。
 - **WBI / STR 冷热启动与物理关机全链路专项修复**：
