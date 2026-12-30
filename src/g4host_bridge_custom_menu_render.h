@@ -200,14 +200,17 @@ static void g4cm_render_tpcal(uint64_t now_ms)
     snprintf(buf, sizeof(buf), "进度 %u/4", (unsigned)progress);
     g4cm_draw_text((int32_t)(G4CM_W - 24u - (uint32_t)g4cm_text_width(buf, 0)), 20, buf, 0, G4CM_C_DIMTEXT);
 
-    static const int32_t cxs[4] = { 84, 556, 556, 84 };
-    static const int32_t cys[4] = { 122, 122, 358, 358 };
+    /* 必须落在 DG7-TP 的 inset_lim=56 (raw 0..255) 有效角落内：
+     * UI(72,62) -> raw 约(29,33)，整个半径34圆都在角内；
+     * 旧中心(84,122) 的 y 已超出角落，用户按圆环会被 DG7_TAP_IGNORE。 */
+    static const int32_t cxs[4] = { 72, 568, 568, 72 };
+    static const int32_t cys[4] = { 62, 62, 418, 418 };
     for (uint32_t i = 0u; i < 4u; ++i) {
         if (i == target) {
-            g4cm_fill_circle(cxs[i], cys[i], 42, G4CM_C_ACCENT_OP);
-            g4cm_fill_circle(cxs[i], cys[i], 30, G4CM_C_PANEL);
-            g4cm_fill_rect(cxs[i] - 20, cys[i] - 2, cxs[i] + 21, cys[i] + 3, G4CM_C_WHITE);
-            g4cm_fill_rect(cxs[i] - 2, cys[i] - 20, cxs[i] + 3, cys[i] + 21, G4CM_C_WHITE);
+            g4cm_fill_circle(cxs[i], cys[i], 34, G4CM_C_ACCENT_OP);
+            g4cm_fill_circle(cxs[i], cys[i], 24, G4CM_C_PANEL);
+            g4cm_fill_rect(cxs[i] - 16, cys[i] - 2, cxs[i] + 17, cys[i] + 3, G4CM_C_WHITE);
+            g4cm_fill_rect(cxs[i] - 2, cys[i] - 16, cxs[i] + 3, cys[i] + 17, G4CM_C_WHITE);
         } else {
             g4cm_ring_circle(cxs[i], cys[i], 16, 12, G4CM_C_DIMTEXT);
         }
