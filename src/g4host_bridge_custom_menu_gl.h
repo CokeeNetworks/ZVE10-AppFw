@@ -58,6 +58,7 @@ typedef struct {
     void (*clear)(uint32_t);
     void (*clear_color)(float, float, float, float);
     void (*blend_func)(g4cm_gl_enum_t, g4cm_gl_enum_t);
+    void (*blend_func_separate)(g4cm_gl_enum_t, g4cm_gl_enum_t, g4cm_gl_enum_t, g4cm_gl_enum_t);
     void (*enable)(g4cm_gl_enum_t);
     void (*disable)(g4cm_gl_enum_t);
     void (*viewport)(g4cm_gl_int_t, g4cm_gl_int_t, g4cm_gl_int_t, g4cm_gl_int_t);
@@ -109,6 +110,7 @@ static g4cm_gl_int_t g_g4cm_gl_u_tex = -1;
 static g4cm_gl_int_t g_g4cm_gl_u_inv_screen = -1;
 static int g_g4cm_gl_tex_uploaded = 0;
 static uint32_t g_g4cm_gl_draw_count = 0u;
+static int g_g4cm_gl_native_program = 0;
 
 static uint64_t g4cm_now_us(void)
 {
@@ -154,6 +156,7 @@ static void g4cm_gl_load_api(void)
     G4CM_GL_API_LOAD(clear, 0x16d400u);
     G4CM_GL_API_LOAD(clear_color, 0x16d360u);
     G4CM_GL_API_LOAD(blend_func, 0x16d750u);
+    G4CM_GL_API_LOAD(blend_func_separate, 0x16d6b0u);
     G4CM_GL_API_LOAD(enable, 0x16be90u);
     G4CM_GL_API_LOAD(disable, 0x16c100u);
     G4CM_GL_API_LOAD(viewport, 0x166ee0u);
@@ -274,6 +277,7 @@ static int g4cm_gl_init_resources(void)
           g_g4cm_gl_program, g_g4cm_gl_texture, g_g4cm_gl_a_pos, g_g4cm_gl_a_color,
           g_g4cm_gl_a_uv, g_g4cm_gl_a_m0, g_g4cm_gl_a_m1, g_g4cm_gl_u_inv_screen, g_g4cm_gl_u_tex);
     g_g4cm_gl_tex_uploaded = 0;
+    g_g4cm_gl_native_program = 0;
     return 1;
 }
 
@@ -293,7 +297,11 @@ static int g4cm_gl_init_from_current_program(g4cm_gl_uint_t prog)
     if (texloc < 0) texloc = g_g4cm_gl.get_uniform_location(prog, "tex_0");
     logf_("G4CM_GL: reuse native program=%u pos=%d color=%d uv=%d m0=%d m1=%d inv=%d tex=%d",
           prog, pos, color, uv, m0, m1, inv, texloc);
-    if (pos < 0 || uv < 0 || m0 < 0 || m1 < 0 || inv < 0) return 0;
+    if (pos < 0 || uv < 0 || m0 < 0 || m1 < 0) return 0;
+    /* 该驱动/封装下 getUniformLocation 返回异常大值，不能用于 glUniform*；原生 program 的
+     * invScreenSize 与 sampler 已由原生渲染器配置好，直接复用，不再改写 uniform。 */
+    if (inv < 0 || inv > 1024) inv = -1;
+    if (texloc < 0 || texloc > 1024) texloc = -1;
     g_g4cm_gl_program = prog;
     g_g4cm_gl_a_pos = pos;
     g_g4cm_gl_a_color = color;
@@ -305,6 +313,7 @@ static int g4cm_gl_init_from_current_program(g4cm_gl_uint_t prog)
     g_g4cm_gl.gen_textures(1, &g_g4cm_gl_texture);
     if (!g_g4cm_gl_texture) { logf_("G4CM_GL: gen_textures failed (native program reuse)"); return 0; }
     g_g4cm_gl_tex_uploaded = 0;
+    g_g4cm_gl_native_program = 1;
     logf_("G4CM_GL: reusing native sprite program OK tex=%u", g_g4cm_gl_texture);
     return 1;
 }
@@ -333,6 +342,16 @@ static void g4cm_gl_draw_overlay(void)
     g4cm_gl_int_t prev_prog = 0, prev_active = 0x84C0, prev_buf = 0;
     g4cm_gl_int_t prev_view[4] = {0,0,0,0};
     g4cm_gl_bool_t prev_blend = g_g4cm_gl.is_enabled(0x0BE2u);
+    g4cm_gl_bool_t prev_depth = g_g4cm_gl.is_enabled(0x0B71u);
+    g4cm_gl_bool_t prev_cull = g_g4cm_gl.is_enabled(0x0B44u);
+    g4cm_gl_bool_t prev_scissor = g_g4cm_gl.is_enabled(0x0C11u);
+    g4cm_gl_int_t prev_bsrc_rgb = 0, prev_bdst_rgb = 0, prev_bsrc_a = 0, prev_bdst_a = 0;
+    if (prev_blend) {
+        g_g4cm_gl.get_integerv(0x80C9u, &prev_bsrc_rgb); /* GL_BLEND_SRC_RGB */
+        g_g4cm_gl.get_integerv(0x80C8u, &prev_bdst_rgb); /* GL_BLEND_DST_RGB */
+        g_g4cm_gl.get_integerv(0x80CBu, &prev_bsrc_a);   /* GL_BLEND_SRC_ALPHA */
+        g_g4cm_gl.get_integerv(0x80CAu, &prev_bdst_a);   /* GL_BLEND_DST_ALPHA */
+    }
     g_g4cm_gl.get_integerv(0x8B8Du, &prev_prog);   /* GL_CURRENT_PROGRAM */
     g_g4cm_gl.get_integerv(0x84E0u, &prev_active); /* GL_ACTIVE_TEXTURE */
     g_g4cm_gl.get_integerv(0x0BA2u, prev_view);    /* GL_VIEWPORT */
@@ -342,7 +361,9 @@ static void g4cm_gl_draw_overlay(void)
     g_g4cm_gl.get_integerv(0x8069u, &prev_tex);    /* GL_TEXTURE_BINDING_2D */
 
     g_g4cm_gl.use_program(g_g4cm_gl_program);
-    g_g4cm_gl.uniform2f(g_g4cm_gl_u_inv_screen, 1.0f / (float)G4CM_W, 1.0f / (float)G4CM_H);
+    if (!g_g4cm_gl_native_program && g_g4cm_gl_u_inv_screen >= 0) {
+        g_g4cm_gl.uniform2f(g_g4cm_gl_u_inv_screen, 1.0f / (float)G4CM_W, 1.0f / (float)G4CM_H);
+    }
     g_g4cm_gl.bind_texture(0x0DE1u, g_g4cm_gl_texture);
     if (!g_g4cm_gl_tex_uploaded) {
         g_g4cm_gl.tex_parameteri(0x0DE1u, 0x2801u, 0x2600u); /* MIN_FILTER, NEAREST */
@@ -367,7 +388,7 @@ static void g4cm_gl_draw_overlay(void)
     g_g4cm_gl.disable(0x0C11u); /* GL_SCISSOR_TEST */
     g_g4cm_gl.enable(0x0BE2u);  /* GL_BLEND */
     g_g4cm_gl.blend_func(0x0302u, 0x0303u); /* SRC_ALPHA, ONE_MINUS_SRC_ALPHA */
-    if (g_g4cm_gl_u_tex >= 0) g_g4cm_gl.uniform1i(g_g4cm_gl_u_tex, 0);
+    if (!g_g4cm_gl_native_program && g_g4cm_gl_u_tex >= 0) g_g4cm_gl.uniform1i(g_g4cm_gl_u_tex, 0);
     g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_pos, 3, 0x1406u, 0, 60, &verts[0]);
     if (g_g4cm_gl_a_color >= 0) {
         g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_color, 4, 0x1406u, 0, 60, &verts[3]);
@@ -392,8 +413,16 @@ static void g4cm_gl_draw_overlay(void)
     g_g4cm_gl.viewport(prev_view[0], prev_view[1], prev_view[2], prev_view[3]);
     g_g4cm_gl.bind_texture(0x0DE1u, (g4cm_gl_uint_t)prev_tex);
     g_g4cm_gl.active_texture((g4cm_gl_enum_t)prev_active);
+    if (prev_blend && prev_bsrc_rgb && prev_bdst_rgb) {
+        g_g4cm_gl.blend_func_separate((g4cm_gl_enum_t)prev_bsrc_rgb, (g4cm_gl_enum_t)prev_bdst_rgb,
+                                      (g4cm_gl_enum_t)(prev_bsrc_a ? prev_bsrc_a : prev_bsrc_rgb),
+                                      (g4cm_gl_enum_t)(prev_bdst_a ? prev_bdst_a : prev_bdst_rgb));
+    }
     if (prev_blend) g_g4cm_gl.enable(0x0BE2u);
     else g_g4cm_gl.disable(0x0BE2u);
+    if (prev_depth) g_g4cm_gl.enable(0x0B71u); else g_g4cm_gl.disable(0x0B71u);
+    if (prev_cull) g_g4cm_gl.enable(0x0B44u); else g_g4cm_gl.disable(0x0B44u);
+    if (prev_scissor) g_g4cm_gl.enable(0x0C11u); else g_g4cm_gl.disable(0x0C11u);
 }
 
 static int g4cm_gl_slot3c(int a, int b, int c, int d)

@@ -546,14 +546,6 @@ static void real_ob5_draw_framebuffer(void *ge)
     g4custommenu_gl_try_install();
     if (g4custommenu_is_open()) {
         g4custommenu_tick(fb_now_ms);
-        /* 打开后给异步切屏 1.5s 宽限；若原生 MENU/回放等把当前屏切走，自动关闭自定义菜单，避免模态吞触摸。 */
-        if (fb_now_ms >= g4custommenu_get_open_ms() &&
-            (fb_now_ms - g4custommenu_get_open_ms()) > 1500u &&
-            g4ui60_get_cur_scr() != 0x2ecu) {
-            g4custommenu_close();
-            logf_("G4CM_MENU: auto-closed (native screen=0x%x left shooting)",
-                  (unsigned)g4ui60_get_cur_scr());
-        }
     }
     g4cal_poll_frame_tick(done, fb_now_ms);
     g5_rec_beep_poll_tick(fb_now_ms);
