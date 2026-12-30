@@ -26,7 +26,23 @@
 
 ## 固件版本更新记录（`dev`）
 
-### `[dev-latest]` `8832054`（2026-12-29）— 7 项真机实测回归修复（HDMI 出画、视频亮度与跟踪取消、翻转屏/合盖策略、触控校准、UI 60Hz 与 Creators' App）
+### `[dev-latest]` `ec60027`（2026-12-30）— Creators' App BLE SMP 全链路配对、SD 自动建库、WBI/STR 冷热启动与四霍尔姿态修复、视频亮度解锁及 Issues `#10`–`#24` 收口
+- **Creators' App 蓝牙连接与 BLE SMP 系统配对全链路打通**：校准 `BSA_BLE_SE_WRITE_EVT(17)` / `READ_EVT(18)` 枚举、`0x2b0` 配对转发缓冲及 `tBSA_BLE_SE_WRITE_MSG` 尾部偏移（`need_rsp=+0x26c`、`is_prep=+0x26d`，解决 `0xEE39` CCCD 写入无回执 18 秒超时断连）；将 `0xEE04` 注册为加密权限 `perm=0x22` 以触发手机发起 BLE SMP 配对与机身 `0x30000002` 配对确认弹窗；跟踪 `OPEN_EVT(20)`/`CLOSE_EVT(21)` `conn_id`，将五代 `ct=0x00030000` 配对状态通过 `BSA_BleSeSendInd` 从 `0xEE03` 推送手机，捕获 `ct=3, info=14` `pair_handle_judge_info`，并补齐 `ct=0x10005`（`info=3..20`）与 `ct=4`（`info=5/7`）兼容降级。
+- **SD 卡插入显示剩余可拍 0 张 / 0 分钟修复**：当既有 SD 卡尚无 `PRIVATE/DATABASE` 目录时，在 `g4media_c_fsys_open` 对带创建标志的合法盘符路径自动逐级补建缺失父目录（`A:/PRIVATE`、`A:/PRIVATE/DATABASE`，兼容 `/` 与 `\` 分隔符并排除原厂 MR `CAMPR` 探测路径），消除 `0x80000030 -> sidb_err[0x409]`。
+- **WBI / STR 冷热启动与物理关机全链路专项修复**：
+  - **消除「系统出错」（`0x2bf`）阻断关机与异常退化为冷启动（`im_factor=0x90`）**：真机物理拨片关机派发 `0x0002 st=1` 及进入 `scr_power_off`（`0x2bc`）瞬间立即置位 `poweroff_quiesce`；在 `g4wls_ble_compat_error` 兼容 `bsa_server` 已退出时的幂等关停返回码 `err=2`（`ct=1`、`ct=3/info=7`、`ct=0x10005/info=1,3`）；屏蔽 `INFRA_NOTIFY_BLUETOOTH_ERROR` 弹窗、规范化 `set_off_factor`（`0x31`/`0x15 -> 0x0e`）、补齐 `action 0x2121` 运行态合盖不关机补丁，并在 `pcm::open_screen` 拦截 `cur=0x2bc -> next=0x2bf` 抢占。
+  - **冷/热启动翻转屏四霍尔 3-bit 真值表校准（Issue `#22`）**：过滤冷启动 `GetEventStatus` 未初始化哨兵 `prev_status=0x7ffffffe` 与 `GetPhyKeyStatus` 未命中残留（预填 `0xffffffff` 校验键码回写），对齐贴合机背 `State 1`（`7103=1, 70ff=1`）基线；`WBI_WAKE` 禁止回退读取已被 `infra_input_rfR` 清零的 `GetEventStatus`；对齐 `0x70ff = (0x7104<<2)|(0x7102<<1)|0x7103` 真值表，仅 `0x7104==1` 判为扣合朝内 `closed=1`，`0x7105=1` 拉开屏幕即时解除 `closed`。
+  - **1Hz 帧无关 `InfraTp` 触控自愈与唤醒后 SD LUT 重扫**：将 `InfraTp` `ev_sw==0` / `mode` 自愈、唤醒 +2s 触控通道复核（`WBI_BG_2S`）、悬空 S1 释放与 `0x01d2` 关机兜底迁入 `real_heartbeat_thread` 1Hz 常驻循环，根除唤醒 +300ms 切屏重置后静态画面（`0 FPS`）导致的永久触控死锁；`WBI_WAKE` 自动复位 `g_real_pf2_lut_scanned` 并在挂载完成后补扫 `PrFILE2` LUT。
+- **视频 / 4K / HFR / S&Q 屏幕亮度完全解锁 & 首次对焦提示音零延迟**：挂钩 `exclusion_model_accesor` 虚表完整保留视频模式下 `0x0680` 亮度模式（手动 / 晴朗天气）与 `0x0740` 手动 `±2` 全档；将四代不支持的 `0x0058003f cmd=0x0103`（`ADF_OUTPIN_MUTE`）自冷启动及每次 WBI 唤醒起 `0ms` 即时桩返回，消除首次 `S1` 合焦音约 3 秒阻塞延迟。
+- **触控四角校准分轴补偿与边缘 `0..639` 单击全覆盖（Issues `#13`, `#16`）**：点击开始校准即切 `SetResourceTpMode(0)` 并拦截取景页误触对焦（`MENU`/`PLAY`/`FN` 自动取消），采满 4 角自动联动开启并持久化「全屏触控」；X 轴放宽至 `<=17`（左右最边缘单击直达 `0..639 px` 及回放页右上角退出按钮）、Y 轴钳位 `<=14`（保护视频顶部取消跟踪热区），启动自动治愈旧 `dg2tp.bin`，并将 `touch_corner_bypass` 与 `UI 60Hz` 解耦。
+- **GitHub Issues `#10`–`#24` 剩余项收口**：
+  - **ISO 100 原生标记与模式切换全量区间（Issues `#11`, `#21`）**：新增 `0x01f4b3fc`（`normal_iso_range_min`）16B thunk 钩子（`PP=Off` 时 `125->100`，消除 `ISO 100` 扩展横线），修复拍照↔视频切换时的 `G4OPTICS_ISO_SKIP`（保留 `iso_block[14]==iso_block[15]` 半写保护）。
+  - **输入回调 32 槽扩容与快门热路径零延迟（Issues `#14`, `#15`, `#17`, `#23`）**：`InfraInput::SetCallback` 槽位由 `8` 扩容至 `32` 并支持暖启动复用；`g5_appfw_in_dispatch` 先零延迟调用 `orig(ch, ev_ptr)` 再输出按键追踪日志。
+  - **无硬件支持菜单项全入口隐藏（Issue `#19`）**：全链路隐藏 ND 滤镜（`0x016e`）与 ZV-1M2 专属麦克风指向性（`0x011a`/`0x011b`）主菜单、Fn 选择器、视频默认 Fn 第 7 槽（`Not Set`）及自定义键选择器（`0x02deb890`）。
+- **验证状态**：ARMv7 三目标生产构建 `0 warnings / 0 errors`；宿主 Linux C 单元测试（`test_bridge_media` **89/89**、`test_warmboot_bridge` **10/10**，`-Wall -Wextra -Werror`）全部通过；生产镜像通过 `image_audit`（`ready_to_flash=True, errors=[]`）与 `e2fsck -fn` 零错误校验。
+- **查看提交**：[ec60027](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/ec60027) · **Release 说明**：[fw-dev-ec60027](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-dev-ec60027)
+
+### `8832054`（2026-12-29）— 7 项真机实测回归修复（HDMI 出画、视频亮度与跟踪取消、翻转屏/合盖策略、触控校准、UI 60Hz 与 Creators' App）
 - **HDMI 全视频模式（4K & HD）无画面修复**：移除四代 `libInfraHdmi` QFHD 不支持的 `0x1f`（AUTO）帧率，自动清洗残留 `0x1f` 回合法默认帧率，并在 4K 24p 视频模式下开启 `+0x1c` 电视 24Hz 连接位以原生输出四代合法 `0x0b`（24p），恢复 4K 与 HD 全规格外接监视器正常出画。
 - **视频模式屏幕亮度锁定解除**：拦截 `sequence_set_monitor_brightness`（`+0x02ad0a12` / `+0x02ad6774`）与 `set_lcd_brightness_ipc`（`+0x02b256ec`），同步清零 `+0x104`（手动亮度中止位）、`+0x10c`（视频热功耗降亮与 UPM `PWM=37` 锁定位）及 `+0x110`（4K/HFR 上限位）。
 - **翻转屏方向同步与合盖仅息屏不关机**：修正 16 字节 `GetPhyKeyStatus` 读取结构与 `get_input_status` 误覆盖合法 `0` 低电平的问题，对齐 ZV-E10 真机双霍尔真值表（`0x7103` 正反、`0x7102` 贴机背，排除 `0x7100` 机顶模式键）并在 `+3.8s` 探针首拍、主循环与 WBI 唤醒点同步物理电平，消除 `rm_present` 二次 180° 翻转；修补 `appFw+0x01cff80c` 使屏幕朝内合盖仅关闭 LCD/背光并屏蔽触控，绝不触发自动关机，根除合盖开机导致暖启动退化为冷启动的问题。
@@ -125,5 +141,5 @@
   - `a56e7ff`：合并 `2a2920a`（`ZVLOOK01` 致谢）与文档完善。
   - `8b6a354`：同步全部已通过真机实测的更新（双拨轮 `WHEEL2`/`WHEEL3` 与相册翻页修复、5GHz 原生直通、BLE GATT 基础注入、LIRO 多滤镜包切换与休眠防盲拍）。
   - `193cc9d`：合并 `dev 9af8041` 与 `testing 1ec764c` 核心固件修复并同步 4 语言 README。
-- **与 `dev` 的差异**：`dev` 相对 `main` 已新增全屏触控死区修复（`1d3f132`）、相册滑屏双池 DMM 修复（`73c3f78`）、USB MSC `/dev/mmca` / 录像提示音 / PrFILE2 12 目录 / 四点触摸校准（`beefa2c`）、11 项回归修复（`6d9e43f`）、最新 7 项真机回归修复（`8832054`）以及 Astra Flasher 跨平台桌面工具（`tools/flasher_rs/`）；待真机综合复测完毕后将统一合入 `main` 并发布正式稳定版。
+- **与 `dev` 的差异**：`dev` 相对 `main` 已新增全屏触控死区修复（`1d3f132`）、相册滑屏双池 DMM 修复（`73c3f78`）、USB MSC `/dev/mmca` / 录像提示音 / PrFILE2 12 目录 / 四点触摸校准（`beefa2c`）、11 项回归修复（`6d9e43f`）、7 项真机回归修复（`8832054`）、BLE SMP 全链路配对 / SD 自动建库 / WBI 冷热启动与四霍尔姿态校准 / Issues `#10`–`#24` 全量收口（`ec60027`）以及 Astra Flasher 跨平台桌面工具（`tools/flasher_rs/`）；待真机综合复测完毕后将统一合入 `main` 并发布正式稳定版。
 - **查看提交**：[a56e7ff](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/a56e7ff) · [6335472](https://github.com/CokeeNetworks/ZVE10-AppFw/commit/6335472) · **Release 说明**：[fw-main-a56e7ff](https://github.com/CokeeNetworks/ZVE10-AppFw/releases/tag/fw-main-a56e7ff)
