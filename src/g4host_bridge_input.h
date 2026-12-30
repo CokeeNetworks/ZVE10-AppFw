@@ -811,6 +811,8 @@ static g4input_tp_cal_state_t g_g4input_tp_cal = {
     0u, 0u, 0u, 0u, 0u, 0ULL, 0u, {0u, 0u, 0u, 0u}, {0u, 0u, 0u, 0u},
     "/setting/astra/dg2tp.bin", "/setting/astra/dg2tp.tmp"
 };
+/* 单调递增的四角校准成功完成序号，供自定义菜单浮层区分“成功采满”与取消/超时。 */
+static volatile uint32_t g_g4input_tp_cal_complete_seq = 0u;
 
 static inline void g4input_tp_cal_set_paths(const char *bin_path, const char *tmp_path)
 {
@@ -1006,6 +1008,31 @@ static inline int g4input_tp_cal_is_armed(void)
     return __atomic_load_n(&g_g4input_tp_cal.armed, __ATOMIC_ACQUIRE);
 }
 
+static inline uint32_t g4input_tp_cal_get_complete_seq(void)
+{
+    return __atomic_load_n(&g_g4input_tp_cal_complete_seq, __ATOMIC_ACQUIRE);
+}
+
+static inline uint8_t g4input_tp_cal_get_corner_mask(void)
+{
+    g4input_tp_cal_load_once();
+    if (__atomic_load_n(&g_g4input_tp_cal.armed, __ATOMIC_ACQUIRE) == 0) {
+        return 0u;
+    }
+    return (uint8_t)(g_g4input_tp_cal.corner_mask & 0x0fu);
+}
+
+static inline uint8_t g4input_tp_cal_get_missing_mask(void)
+{
+    return (uint8_t)((~g4input_tp_cal_get_corner_mask()) & 0x0fu);
+}
+
+static inline int g4input_tp_cal_get_status(void)
+{
+    g4input_tp_cal_load_once();
+    return __atomic_load_n(&g_g4input_tp_cal.status, __ATOMIC_ACQUIRE);
+}
+
 static inline uint32_t g4input_tp_cal_get_packed(void)
 {
     g4input_tp_cal_load_once();
@@ -1130,6 +1157,7 @@ static inline int g4input_tp_cal_process_pkt_ex(
                                     __atomic_store_n(&g_g4input_tp_cal.status,
                                                      saved ? G4INPUT_TPCAL_SAVED : G4INPUT_TPCAL_TEMP,
                                                      __ATOMIC_RELEASE);
+                                    __sync_add_and_fetch(&g_g4input_tp_cal_complete_seq, 1u);
                                     if (out_cal_event) *out_cal_event = 2;
                                     logf_("DG7_CAL raw=(%u,%u,%u,%u) eff=(%u,%u,%u,%u) saved=%d",
                                           raw_l, raw_r, raw_t, raw_b,

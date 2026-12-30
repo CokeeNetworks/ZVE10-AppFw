@@ -91,6 +91,7 @@ static int g5_inject_g4_key(uint32_t g4_code, int is_press)
 }
 
 #include "g4host_bridge_input.h"
+#include "g4host_bridge_custom_menu.h"
 #include "g4host_bridge_optics.h"
 
 /* 测试可控硬件状态 */
@@ -6711,6 +6712,74 @@ static int mock_ble_sync_err4_87(uint32_t qid, void *msg)
     return 0;
 }
 
+static void test_custom_menu_tpcal_wizard(void)
+{
+    const char *bin_p = "/tmp/test_custom_menu_dg2tp.bin";
+    const char *tmp_p = "/tmp/test_custom_menu_dg2tp.tmp";
+    unlink(bin_p);
+    unlink(tmp_p);
+    __atomic_store_n(&g4astra_safe_mode, 0, __ATOMIC_RELEASE);
+    g4input_tp_cal_reset_state_for_test(bin_p, tmp_p);
+    g_g4input_tp_cal_complete_seq = 0u;
+    g_g4custom_menu.open = 0;
+    g4custommenu_reset_home();
+
+    /* 打开 -> HOME -> 关闭按钮 */
+    TEST_ASSERT(g4custommenu_open(1000ULL) == 1);
+    TEST_ASSERT(g4custommenu_is_open() == 1);
+    TEST_ASSERT(g4custommenu_get_screen() == G4CM_SCREEN_HOME);
+    TEST_ASSERT(g4custommenu_touch_down(590u, 30u, 1000ULL) == 1);
+    TEST_ASSERT(g4custommenu_is_open() == 0);
+
+    /* 重新打开 -> 点第一项 -> TPCAL 运行，初始目标左上 */
+    TEST_ASSERT(g4custommenu_open(2000ULL) == 1);
+    TEST_ASSERT(g4custommenu_touch_down(100u, 150u, 2000ULL) == 1);
+    TEST_ASSERT(g4custommenu_is_open() == 1);
+    TEST_ASSERT(g4custommenu_get_screen() == G4CM_SCREEN_TPCAL);
+    TEST_ASSERT(g4input_tp_cal_is_armed() == 1);
+    TEST_ASSERT(g4custommenu_tpcal_progress() == 0u);
+    TEST_ASSERT(g4custommenu_tpcal_target_corner() == 0u);
+    TEST_ASSERT(strcmp(g4custommenu_tpcal_prompt(2100ULL), "左上") == 0);
+
+    /* 采到左上后，目标变右上 */
+    g_g4input_tp_cal.corner_mask = 0x01u;
+    g4custommenu_tick(2200ULL);
+    TEST_ASSERT(g4custommenu_tpcal_progress() == 1u);
+    TEST_ASSERT(g4custommenu_tpcal_target_corner() == 1u);
+    TEST_ASSERT(strcmp(g4custommenu_tpcal_prompt(2200ULL), "右上") == 0);
+
+    /* 模拟 DG7-TP 成功采满四角：armed 清零、status=SAVED、完成序号+1 */
+    g_g4input_tp_cal.armed = 0u;
+    g_g4input_tp_cal.corner_mask = 0u;
+    g_g4input_tp_cal.status = G4INPUT_TPCAL_SAVED;
+    g_g4input_tp_cal_complete_seq++;
+    g4custommenu_tick(5000ULL);
+    TEST_ASSERT(g4custommenu_get_screen() == G4CM_SCREEN_DONE);
+    TEST_ASSERT(g4custommenu_get_tpcal_result() == G4CM_TPCAL_OK);
+    TEST_ASSERT(g4custommenu_tpcal_saved() == 1);
+    TEST_ASSERT(strcmp(g4custommenu_tpcal_prompt(5000ULL), "校准完成，已保存") == 0);
+    TEST_ASSERT(g4custommenu_touch_down(100u, 100u, 5100ULL) == 1);
+    TEST_ASSERT(g4custommenu_is_open() == 0);
+
+    /* 超时：45s 到期自动失败，点击结果页重试重新进入 TPCAL */
+    TEST_ASSERT(g4custommenu_open(10000ULL) == 1);
+    TEST_ASSERT(g4custommenu_start_tpcal(10000ULL) == 1);
+    g4custommenu_tick(10000ULL + G4CUSTOM_MENU_TPCAL_MS);
+    TEST_ASSERT(g4input_tp_cal_is_armed() == 0);
+    TEST_ASSERT(g4custommenu_get_screen() == G4CM_SCREEN_DONE);
+    TEST_ASSERT(g4custommenu_get_tpcal_result() == G4CM_TPCAL_FAILED);
+    TEST_ASSERT(strcmp(g4custommenu_tpcal_prompt(56000ULL), "校准未完成，请重试") == 0);
+    TEST_ASSERT(g4custommenu_touch_down(100u, 100u, 56010ULL) == 1);
+    TEST_ASSERT(g4custommenu_get_screen() == G4CM_SCREEN_TPCAL);
+    TEST_ASSERT(g4input_tp_cal_is_armed() == 1);
+    g4custommenu_close();
+    TEST_ASSERT(g4input_tp_cal_is_armed() == 0);
+    TEST_ASSERT(g4custommenu_is_open() == 0);
+    unlink(bin_p);
+    unlink(tmp_p);
+    printf("[PASS 91] 自定义菜单触控校准向导状态机测试通过\n");
+}
+
 int main(void)
 {
     printf("=== 开始运行 g4host_bridge_media.h & g4host_bridge_usb.h (v31 修复版) 单元测试 ===\n");
@@ -10931,7 +11000,9 @@ int main(void)
     }
     printf("[PASS 90] 间隔拍摄/录像红框/B门定时器/全时DMF+回放对焦框/S-Log Gamma监看辅助全链路测试通过\n");
 
+    test_custom_menu_tpcal_wizard();
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 90 项单元测试全部通过！===\n");
+    printf("=== 全部 91 项单元测试全部通过！===\n");
     return 0;
 }

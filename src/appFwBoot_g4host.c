@@ -1089,6 +1089,7 @@ static uintptr_t get_module_base_maps(const char *name)
 #include "g4host_bridge_usb.h"
 #include "g4host_bridge_isp.h"
 #include "g4host_bridge_input.h"
+#include "g4host_bridge_custom_menu.h"
 #include "g4host_bridge_backup.h"
 #include "g4host_bridge_menu.h"
 #include "g4host_bridge_net.h"
