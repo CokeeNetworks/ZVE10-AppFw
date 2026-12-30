@@ -1888,7 +1888,7 @@ static void g5_cokee_set_tp_cal_action(int start)
 {
     if (start) {
         uint64_t now_ms = g5_msec_now();
-        if (g4media_is_drive_mounted_in_g4((uint8_t)'A') && g4custommenu_open(now_ms)) {
+        if ((g4astra_sd_is_mounted_raw() || g4astra_sd_dev_present_raw()) && g4custommenu_open(now_ms)) {
             g4ui60_set_touch_fullscreen(1);
 #ifdef ZVE10_REAL_DEVICE
             g5_real_sync_tp_mode_for_fullscreen(1, "custom_menu_start");
@@ -1897,7 +1897,7 @@ static void g5_cokee_set_tp_cal_action(int start)
             logf_("G4CM_MENU: opened from Cokee item (screen=HOME)");
             return;
         }
-        if (!g4media_is_drive_mounted_in_g4((uint8_t)'A')) {
+        if (!(g4astra_sd_is_mounted_raw() || g4astra_sd_dev_present_raw())) {
             logf_("G4CM_SAFE: SD card not mounted; custom menu skipped, using native DG7 calibration fallback");
         }
         /* safe mode / 菜单不可用时保持原厂 DG7 直接校准回退 */

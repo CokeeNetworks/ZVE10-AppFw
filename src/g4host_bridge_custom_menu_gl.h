@@ -33,6 +33,7 @@ typedef struct {
     void (*compile_shader)(g4cm_gl_uint_t);
     void (*get_shaderiv)(g4cm_gl_uint_t, g4cm_gl_enum_t, g4cm_gl_int_t *);
     void (*get_shader_info_log)(g4cm_gl_uint_t, g4cm_gl_size_t, g4cm_gl_size_t *, char *);
+    void (*get_shader_source)(g4cm_gl_uint_t, g4cm_gl_size_t, g4cm_gl_size_t *, char *);
     g4cm_gl_uint_t (*create_program)(void);
     void (*attach_shader)(g4cm_gl_uint_t, g4cm_gl_uint_t);
     void (*link_program)(g4cm_gl_uint_t);
@@ -105,6 +106,7 @@ static void g4cm_gl_load_api(void)
     G4CM_GL_API_LOAD(compile_shader, 0x16d0c0u);
     G4CM_GL_API_LOAD(get_shaderiv, 0x16a410u);
     G4CM_GL_API_LOAD(get_shader_info_log, 0x16a320u);
+    G4CM_GL_API_LOAD(get_shader_source, 0x16a190u);
     G4CM_GL_API_LOAD(create_program, 0x16cbb0u);
     G4CM_GL_API_LOAD(attach_shader, 0x16dda0u);
     G4CM_GL_API_LOAD(link_program, 0x1692e0u);
@@ -135,15 +137,23 @@ static void g4cm_gl_load_api(void)
 static int g4cm_gl_init_resources(void)
 {
     static const char vs_src[] =
+        "#version 100\n"
+        "precision highp float;\n"
         "attribute vec2 aPos;\n"
         "attribute vec2 aTex;\n"
-        "varying vec2 vTex;\n"
-        "void main(){ gl_Position=vec4(aPos,0.0,1.0); vTex=aTex; }\n";
+        "varying mediump vec2 vTex;\n"
+        "void main(void) {\n"
+        "  vTex = aTex;\n"
+        "  gl_Position = vec4(aPos, 0.0, 1.0);\n"
+        "}\n";
     static const char fs_src[] =
+        "#version 100\n"
         "precision mediump float;\n"
-        "varying vec2 vTex;\n"
+        "varying mediump vec2 vTex;\n"
         "uniform sampler2D uTex;\n"
-        "void main(){ gl_FragColor=texture2D(uTex,vTex); }\n";
+        "void main(void) {\n"
+        "  gl_FragColor = texture2D(uTex, vTex);\n"
+        "}\n";
     const char *vsrc = vs_src;
     const char *fsrc = fs_src;
     g4cm_gl_uint_t vs, fs, prog;
@@ -162,6 +172,12 @@ static int g4cm_gl_init_resources(void)
     if (!vs || !fs) { logf_("G4CM_GL: create_shader failed vs=%u fs=%u", vs, fs); return 0; }
     g_g4cm_gl.shader_source(vs, 1, &vsrc, NULL);
     g_g4cm_gl.shader_source(fs, 1, &fsrc, NULL);
+    {
+        char rbuf[256]; g4cm_gl_size_t rlen = 0;
+        memset(rbuf, 0, sizeof(rbuf));
+        g_g4cm_gl.get_shader_source(vs, sizeof(rbuf) - 1u, &rlen, rbuf);
+        logf_("G4CM_GL: shader_source readback len=%u src=%s", (unsigned)rlen, rbuf);
+    }
     logf_("G4CM_GL: shader_source done err=0x%x", g_g4cm_gl.get_error());
     g_g4cm_gl.compile_shader(vs);
     g_g4cm_gl.compile_shader(fs);
@@ -319,7 +335,7 @@ static void g4custommenu_gl_try_install(void)
 {
     if (g_g4cm_gl_installed || g_g4cm_gl_pending_base == 0u) return;
     if (!g_g4cm_gl_sd_checked) {
-        if (!g4media_is_drive_mounted_in_g4((uint8_t)'A')) {
+        if (!(g4astra_sd_is_mounted_raw() || g4astra_sd_dev_present_raw())) {
             if (g_g4cm_gl_sd_wait_frames < 300u) {
                 g_g4cm_gl_sd_wait_frames++;
                 return;
