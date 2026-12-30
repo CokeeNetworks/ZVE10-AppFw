@@ -87,6 +87,13 @@ static inline void g4backup_set_nvram_overlay_cbs(
 #define G4BACKUP_BKID_MENU_FRONT_E_SHUTTER_MODE 0x02cf00f8u /* BKID_APP_extern_menu_front_e_shutter_mode */
 #define G4BACKUP_BKID_VALID_DISP_HISTOGRAM    0x02cf0cb0u /* BKID_VALID_DISP_FUNC_HISTOGRAM: 0=VALID, 1=INVALID (1 B) */
 #define G4BACKUP_BKID_HDMI_INFO_DISPLAY       0x02cf049au /* BKID_APP_setting_hdmi_info_display: 0=OFF(Clean), 1=ON (1 B) */
+#define G4BACKUP_BKID_INTERVAL_REC            0x02cf02c3u /* BKID_APP_setting_interval_rec: 0=ON, 1=OFF (1 B) */
+#define G4BACKUP_BKID_EMPHASIS_DUR_REC        0x02cf031eu /* BKID_APP_setting_emphasis_dur_rec: 0=ON, 1=OFF (1 B) */
+#define G4BACKUP_BKID_DISPLAY_AF_AREA         0x02cf03ccu /* BKID_APP_setting_display_af_area: 0=OFF, 1=ON (1 B) */
+#define G4BACKUP_BKID_GAMMA_DISP_ASSIST       0x02cf0480u /* BKID_APP_setting_gamma_disp_assist_display: 0=ON, 1=OFF (1 B) */
+#define G4BACKUP_BKID_GAMMA_DISP_ASSIST_TYPE  0x02cf0481u /* BKID_APP_setting_gamma_disp_assist_type: 0..4 (1 B) */
+#define G4BACKUP_BKID_BULB_TIMER              0x02cf102du /* BKID_APP_setting_bulb_timer: 0=ON, 1=OFF (1 B) */
+#define G4BACKUP_BKID_FULL_TIME_DMF           0x02cf102fu /* BKID_APP_setting_full_time_dmf: 0=ON, 1=OFF (1 B) */
 #define G4BACKUP_BKID_IEM_INSTALL_INVALID     0x02cf0b71u /* BKID_APP_is_invalid_display_iem_installation: 1=HIDE_NAG */
 #define G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID 0x02cf0b8au /* BKID_APP_is_invalid_display_iem_installation_for_send_to_smartphone: 1=HIDE_NAG */
 #define G4BACKUP_BKID_MYMENU_G1_SLOT0        0x02cf0c85u /* BKID_APP_mymenu_group1_setting_list0 (4B item_id) */
@@ -464,7 +471,11 @@ static inline int g4backup_native_byte(uint32_t id)
     /* General, still and movie ISO max/min. Even IDs are separate MR keys. */
     if (id >= 0x02cf0b61u && id <= 0x02cf0b6bu && (id & 1u)) return 1;
     return id == G4BACKUP_BKID_WIFI_BAND || id == G4BACKUP_BKID_MENU_SHUTTER_TYPE ||
-           id == G4BACKUP_BKID_MENU_FRONT_E_SHUTTER_MODE || id == G4BACKUP_BKID_MENU_SILENT_SHUTTER_MODE;
+           id == G4BACKUP_BKID_MENU_FRONT_E_SHUTTER_MODE || id == G4BACKUP_BKID_MENU_SILENT_SHUTTER_MODE ||
+           id == G4BACKUP_BKID_INTERVAL_REC || id == G4BACKUP_BKID_EMPHASIS_DUR_REC ||
+           id == G4BACKUP_BKID_DISPLAY_AF_AREA || id == G4BACKUP_BKID_GAMMA_DISP_ASSIST ||
+           id == G4BACKUP_BKID_GAMMA_DISP_ASSIST_TYPE || id == G4BACKUP_BKID_BULB_TIMER ||
+           id == G4BACKUP_BKID_FULL_TIME_DMF;
 }
 
 static inline void g4backup_schema_record_locked(uint32_t id, uint32_t size)
@@ -531,6 +542,8 @@ static int g4backup_enable_hide_iem_nag_default = 1;
 static int g4backup_enable_cokee_mymenu_default = 1;
 static int g4backup_enable_cokee_mymenu_slots_default = 0; /* Tab0 Cokee 融合已接管；旧 group1 虚拟页会多出冗余自定义菜单 */
 static int g4backup_enable_oobe_fresh_default = 0;
+static int g4backup_enable_emph_rec_default = 1;
+static int g4backup_enable_disp_af_area_default = 1;
 
 static inline void g4backup_put_le32(uint8_t out_val[4], uint32_t v)
 {
@@ -563,6 +576,18 @@ static inline int g4backup_get_virtual_default_locked(uint32_t id, uint8_t out_v
     }
     if (g4backup_enable_hdmi_clean_default != 0 && id == G4BACKUP_BKID_HDMI_INFO_DISPLAY) {
         if (out_val) { memset(out_val, 0, 4u); out_val[0] = 0u; }
+        if (out_sz)  *out_sz = 1u;
+        return 1;
+    }
+    if (g4backup_enable_emph_rec_default != 0 && id == G4BACKUP_BKID_EMPHASIS_DUR_REC) {
+        /* 录像中强调显示 (红框) 默认开启 (0=ON)，用户在菜单设为关 (1) 后落盘优先 */
+        if (out_val) { memset(out_val, 0, 4u); out_val[0] = 0u; }
+        if (out_sz)  *out_sz = 1u;
+        return 1;
+    }
+    if (g4backup_enable_disp_af_area_default != 0 && id == G4BACKUP_BKID_DISPLAY_AF_AREA) {
+        /* 回放显示对焦框默认开启 (1=ON)，用户在回放菜单设为关 (0) 后落盘优先 */
+        if (out_val) { memset(out_val, 0, 4u); out_val[0] = 1u; }
         if (out_sz)  *out_sz = 1u;
         return 1;
     }
@@ -692,6 +717,20 @@ static inline void g4backup_set_oobe_fresh_default(int enable)
 {
     pthread_mutex_lock(&g4backup_lock);
     g4backup_enable_oobe_fresh_default = enable ? 1 : 0;
+    pthread_mutex_unlock(&g4backup_lock);
+}
+
+static inline void g4backup_set_emph_rec_default(int enable)
+{
+    pthread_mutex_lock(&g4backup_lock);
+    g4backup_enable_emph_rec_default = enable ? 1 : 0;
+    pthread_mutex_unlock(&g4backup_lock);
+}
+
+static inline void g4backup_set_disp_af_area_default(int enable)
+{
+    pthread_mutex_lock(&g4backup_lock);
+    g4backup_enable_disp_af_area_default = enable ? 1 : 0;
     pthread_mutex_unlock(&g4backup_lock);
 }
 
@@ -952,6 +991,8 @@ static inline void g4backup_reset_all_state_for_test(void)
     g4backup_enable_cokee_mymenu_default = 1;
     g4backup_enable_cokee_mymenu_slots_default = 0;
     g4backup_enable_oobe_fresh_default = 0;
+    g4backup_enable_emph_rec_default = 1;
+    g4backup_enable_disp_af_area_default = 1;
     g4backup_debounce_ms = 500u;
     g4backup_max_defer_ms = 2000u;
     g4backup_first_dirty_mono_ms = 0u;
@@ -1596,6 +1637,8 @@ static int g4backup_hook_nread_multi(const uint32_t *ids, void *const *bufs, con
                         const char *vname = "release_wo_lens";
                         if (it->id == G4BACKUP_BKID_VALID_DISP_HISTOGRAM) vname = "disp_histogram";
                         else if (it->id == G4BACKUP_BKID_HDMI_INFO_DISPLAY) vname = "hdmi_clean_output";
+                        else if (it->id == G4BACKUP_BKID_EMPHASIS_DUR_REC) vname = "emphasis_dur_rec";
+                        else if (it->id == G4BACKUP_BKID_DISPLAY_AF_AREA) vname = "display_af_area";
                         else if (it->id == G4BACKUP_BKID_IEM_INSTALL_INVALID ||
                                  it->id == G4BACKUP_BKID_IEM_INSTALL_PHONE_INVALID) vname = "hide_iem_nag";
                         else if (it->id == G4BACKUP_BKID_DATE_TIME_SET_STATUS) vname = "oobe_date_time_not_set";

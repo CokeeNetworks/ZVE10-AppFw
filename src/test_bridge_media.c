@@ -464,13 +464,17 @@ static void *mock_codec_dmm_alloc(uint32_t unit_type, uint32_t a1, uint32_t cmd,
 
 static int      g_mock_appfw_dmm_389_used   = 0;
 static int      g_mock_appfw_dmm_50b3f_used = 0;
+static int      g_mock_appfw_dmm_22d_used   = 0;
+static int      g_mock_appfw_dmm_389_calls  = 0;
+static int      g_mock_appfw_dmm_free_calls = 0;
 static uint32_t g_mock_appfw_dmm_last_ut    = 0u;
+static uint32_t g_mock_appfw_dmm_last_flag  = 0u;
 static uint32_t g_mock_appfw_dmm_size_ut    = 0u;
 
 static int mock_appfw_dmm_alloc_core(uint32_t unit_type, uint32_t flag, void *out_unit)
 {
-    (void)flag;
     g_mock_appfw_dmm_last_ut = unit_type;
+    g_mock_appfw_dmm_last_flag = flag;
     if (out_unit) {
         uint8_t *uo = (uint8_t *)out_unit;
         g4media_wr32(uo + 0u, unit_type);
@@ -479,15 +483,19 @@ static int mock_appfw_dmm_alloc_core(uint32_t unit_type, uint32_t flag, void *ou
         g4media_wr32(uo + 12u, 0u);
         g4media_wr32(uo + 16u, 0u);
     }
-    if (unit_type == 0x00000389u && g_mock_appfw_dmm_389_used < 4) {
-        int slot = ++g_mock_appfw_dmm_389_used;
-        if (out_unit) {
-            uint8_t *uo = (uint8_t *)out_unit;
-            g4media_wr32(uo + 4u, (uint32_t)(0x3890u + (uint32_t)slot));
-            g4media_wr32(uo + 8u, 0x40000000u + (uint32_t)slot * 0x00400000u);
-            g4media_wr32(uo + 12u, 0x003fc000u);
+    if (unit_type == 0x00000389u) {
+        g_mock_appfw_dmm_389_calls++;
+        if (g_mock_appfw_dmm_389_used < 4) {
+            int slot = ++g_mock_appfw_dmm_389_used;
+            if (out_unit) {
+                uint8_t *uo = (uint8_t *)out_unit;
+                g4media_wr32(uo + 4u, (uint32_t)(0x3890u + (uint32_t)slot));
+                g4media_wr32(uo + 8u, 0x40000000u + (uint32_t)slot * 0x00400000u);
+                g4media_wr32(uo + 12u, 0x003fc000u);
+            }
+            return 0;
         }
-        return 0;
+        return -1023;
     }
     if (unit_type == 0x00050b3fu && g_mock_appfw_dmm_50b3f_used < 1) {
         ++g_mock_appfw_dmm_50b3f_used;
@@ -495,6 +503,16 @@ static int mock_appfw_dmm_alloc_core(uint32_t unit_type, uint32_t flag, void *ou
             uint8_t *uo = (uint8_t *)out_unit;
             g4media_wr32(uo + 4u, 0x5b3fu);
             g4media_wr32(uo + 8u, 0x41000000u);
+            g4media_wr32(uo + 12u, 0x003fc000u);
+        }
+        return 0;
+    }
+    if (unit_type == 0x0000022du && g_mock_appfw_dmm_22d_used < 1) {
+        ++g_mock_appfw_dmm_22d_used;
+        if (out_unit) {
+            uint8_t *uo = (uint8_t *)out_unit;
+            g4media_wr32(uo + 4u, 0x22d1u);
+            g4media_wr32(uo + 8u, 0x41400000u);
             g4media_wr32(uo + 12u, 0x003fc000u);
         }
         return 0;
@@ -509,6 +527,21 @@ static int mock_appfw_dmm_alloc_core(uint32_t unit_type, uint32_t flag, void *ou
         return 0;
     }
     return -1023;
+}
+
+static int mock_appfw_dmm_free_core(uint32_t unit_handle, uint32_t mode)
+{
+    (void)mode;
+    g_mock_appfw_dmm_free_calls++;
+    uint16_t h = (uint16_t)(unit_handle & 0xffffu);
+    if (h >= 0x3891u && h <= 0x3894u && g_mock_appfw_dmm_389_used > 0) {
+        g_mock_appfw_dmm_389_used--;
+    } else if (h == 0x5b3fu && g_mock_appfw_dmm_50b3f_used > 0) {
+        g_mock_appfw_dmm_50b3f_used--;
+    } else if (h == 0x22d1u && g_mock_appfw_dmm_22d_used > 0) {
+        g_mock_appfw_dmm_22d_used--;
+    }
+    return 0;
 }
 
 static void mock_appfw_dmm_get_unit_size(const uint32_t *in_unit_type_ptr, uint32_t *out_pair)
@@ -4030,7 +4063,7 @@ static int test_net_mac_provider(void *gcm_this, char out_mac[18])
 static void test_cokee_menu_stage2_and_creators_net(void)
 {
     /* (a) 菜单阶段 2/3：不再因 silent_vis=0 空转；按 silent_vis -> cl_st_vis -> cl_item_vis -> 1 同步解锁快门/闪光/FL2/FL3，并补丁 shutter_type mode_mask */
-    size_t vis_sz = 0x0743c498u + 0x1000u; /* exposure mode read by ISO menu */
+    size_t vis_sz = 0x07450000u; /* exposure mode + 0x0147/0x01fc inhibit bytes */
     uint8_t *fake_app_vis = (uint8_t *)mmap(NULL, vis_sz, PROT_READ | PROT_WRITE,
                                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     TEST_ASSERT(fake_app_vis != MAP_FAILED);
@@ -7806,40 +7839,109 @@ int main(void)
     }
     printf("[PASS 20] Track 1 五代 Backup KV Overlay 持久化、部分叠写与 NVRAM 隔离通过\n");
 
-    /* 21. Track 2: appFw 回放滑屏缓存 DMM unit_type=0x64d -> 0x00000389 (4 槽) + 0x00050b3f (1 槽) 双池重映射与指针签名校验 */
+    /* 21. Track 2: appFw 回放滑屏缓存 DMM unit_type=0x64d 三池防死锁路由 (0x389[4] + 0x50b3f[1] + 0x22d[1])、
+     *     dmm_free_core 槽位回收与 NO_WAIT 消息改写校验 (根治第 5 槽 timeout=-1 阻塞锁死回放退出) */
     TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x0000064du) == 0x00000389u);
     TEST_ASSERT(g4media_remap_appfw_dmm_fallback_unit_type(0x0000064du) == 0x00050b3fu);
+    TEST_ASSERT(g4media_remap_appfw_dmm_fallback2_unit_type(0x0000064du) == 0x0000022du);
     TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x000e0b00u) == 0x000e0b00u);
     TEST_ASSERT(g4media_remap_appfw_dmm_fallback_unit_type(0x000e0b00u) == 0u);
+    TEST_ASSERT(g4media_remap_appfw_dmm_fallback2_unit_type(0x000e0b00u) == 0u);
     TEST_ASSERT(g4media_remap_appfw_dmm_unit_type(0x00000243u) == 0x00000243u);
     {
         g_mock_appfw_dmm_389_used = 0;
         g_mock_appfw_dmm_50b3f_used = 0;
+        g_mock_appfw_dmm_22d_used = 0;
+        g_mock_appfw_dmm_389_calls = 0;
+        g_mock_appfw_dmm_free_calls = 0;
         g_mock_appfw_dmm_last_ut = 0u;
+        g_mock_appfw_dmm_last_flag = 0u;
         g_mock_appfw_dmm_size_ut = 0u;
+        g4media_appfw_dmm_reset_tracking_for_test();
         g4media_orig_appfw_dmm_alloc_core = mock_appfw_dmm_alloc_core;
+        g4media_orig_appfw_dmm_free_core = mock_appfw_dmm_free_core;
         g4media_orig_appfw_dmm_get_unit_size = mock_appfw_dmm_get_unit_size;
         g4media_set_appfw_dmm_remap_enabled(1);
 
         uint8_t uo[20];
-        /* 前 4 槽走主池 0x00000389 */
+        uint32_t handles[5] = { 0u };
+        /* 前 4 槽走主池 0x00000389，并附带 flag|=0x10 (NO_WAIT 快速失败位) */
         for (int i = 0; i < 4; i++) {
             memset(uo, 0, sizeof(uo));
             TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 1u, uo) == 0);
             TEST_ASSERT(g4media_rd32(uo + 0u) == 0x00000389u);
             TEST_ASSERT(g4media_rd32(uo + 4u) == (uint32_t)(0x3891u + (uint32_t)i));
             TEST_ASSERT(g4media_rd32(uo + 12u) == 0x003fc000u);
+            TEST_ASSERT((g_mock_appfw_dmm_last_flag & 0x10u) != 0u);
+            handles[i] = g4media_rd32(uo + 4u);
         }
-        /* 第 5 槽自动回退同 Bank 单槽池 0x00050b3f */
+        /* 第 5 槽绝不再次打满 0x00000389 (防止 dmm.ko timeout=-1 永久挂死)，直接路由至 0x00050b3f */
         memset(uo, 0, sizeof(uo));
         TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 1u, uo) == 0);
+        TEST_ASSERT(g_mock_appfw_dmm_389_calls == 4);
         TEST_ASSERT(g4media_rd32(uo + 0u) == 0x00050b3fu);
         TEST_ASSERT(g4media_rd32(uo + 4u) == 0x5b3fu);
         TEST_ASSERT(g4media_rd32(uo + 12u) == 0x003fc000u);
-        /* 第 6 槽两池均满，如实返回失败与哨兵句柄 0xFFFF */
+        handles[4] = g4media_rd32(uo + 4u);
+        /* 第 6 槽达到 5 槽上限，直接快速返回失败与哨兵句柄 0xFFFF 且不再发 IPC */
         memset(uo, 0, sizeof(uo));
         TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 1u, uo) == -1023);
+        TEST_ASSERT(g_mock_appfw_dmm_389_calls == 4);
         TEST_ASSERT(g4media_rd32(uo + 4u) == 0xffffu);
+
+        /* 退出回放经 appFw:dmm_free_core 释放 5 槽 + 0xFFFF 哨兵短路，归还全部容量 */
+        TEST_ASSERT(g4media_hook_appfw_dmm_free_core(0xffffu, 2u) == 0);
+        TEST_ASSERT(g_mock_appfw_dmm_free_calls == 0);
+        for (int i = 0; i < 5; i++) {
+            TEST_ASSERT(g4media_hook_appfw_dmm_free_core(handles[i], 2u) == 0);
+        }
+        TEST_ASSERT(g_mock_appfw_dmm_free_calls == 5);
+        TEST_ASSERT(g_mock_appfw_dmm_389_used == 0 && g_mock_appfw_dmm_50b3f_used == 0);
+
+        /* 第二轮进回放：若 0x00050b3f 被四代其他子系统临时占用，第 5 槽无缝回退至 0x0000022d */
+        g_mock_appfw_dmm_50b3f_used = 1;
+        for (int i = 0; i < 4; i++) {
+            memset(uo, 0, sizeof(uo));
+            TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 1u, uo) == 0);
+            TEST_ASSERT(g4media_rd32(uo + 0u) == 0x00000389u);
+            handles[i] = g4media_rd32(uo + 4u);
+        }
+        memset(uo, 0, sizeof(uo));
+        TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x0000064du, 1u, uo) == 0);
+        TEST_ASSERT(g4media_rd32(uo + 0u) == 0x0000022du);
+        TEST_ASSERT(g4media_rd32(uo + 4u) == 0x22d1u);
+        handles[4] = g4media_rd32(uo + 4u);
+        for (int i = 0; i < 5; i++) {
+            TEST_ASSERT(g4media_hook_appfw_dmm_free_core(handles[i], 2u) == 0);
+        }
+        TEST_ASSERT(g_mock_appfw_dmm_22d_used == 0);
+        g_mock_appfw_dmm_50b3f_used = 0;
+
+        /* NO_WAIT 消息改写守卫：仅对作用域内当前线程的 0x0061003c cmd=1 生效 */
+        {
+            uint8_t dmm_msg[0x18u];
+            memset(dmm_msg, 0, sizeof(dmm_msg));
+            g4media_wr16(dmm_msg + 0x00u, 1u);          /* DMM_CMD_ALLOC */
+            g4media_wr32(dmm_msg + 0x04u, 0x00000389u);
+            g4media_wr32(dmm_msg + 0x0cu, 0xffffffffu); /* timeout = -1 */
+            g4media_wr16(dmm_msg + 0x16u, 1u);          /* flag = 1 */
+            /* 作用域外不得改写 */
+            TEST_ASSERT(g4media_patch_appfw_dmm_alloc_msg_nowait(0x0061003cu, dmm_msg, 1234L) == 0);
+            TEST_ASSERT(g4media_rd32(dmm_msg + 0x0cu) == 0xffffffffu);
+            /* 进入作用域后，其他线程/其他 QID/非 cmd=1 仍不改写 */
+            int nw = g4media_appfw_dmm_nowait_enter(1234L);
+            TEST_ASSERT(nw >= 0);
+            TEST_ASSERT(g4media_patch_appfw_dmm_alloc_msg_nowait(0x0061003cu, dmm_msg, 5678L) == 0);
+            TEST_ASSERT(g4media_patch_appfw_dmm_alloc_msg_nowait(0x0059000eu, dmm_msg, 1234L) == 0);
+            g4media_wr16(dmm_msg + 0x00u, 4u); /* FREE */
+            TEST_ASSERT(g4media_patch_appfw_dmm_alloc_msg_nowait(0x0061003cu, dmm_msg, 1234L) == 0);
+            g4media_wr16(dmm_msg + 0x00u, 1u); /* ALLOC */
+            TEST_ASSERT(g4media_patch_appfw_dmm_alloc_msg_nowait(0x0061003cu, dmm_msg, 1234L) == 1);
+            TEST_ASSERT(g4media_rd32(dmm_msg + 0x0cu) == 0u);
+            TEST_ASSERT(g4media_rd16(dmm_msg + 0x16u) == 0x11u);
+            g4media_appfw_dmm_nowait_leave(nw);
+        }
+
         /* 非 0x64d 透传不变 */
         memset(uo, 0, sizeof(uo));
         TEST_ASSERT(g4media_hook_appfw_dmm_alloc_core(0x000e0b00u, 1u, uo) == 0);
@@ -7860,10 +7962,12 @@ int main(void)
         TEST_ASSERT(g_mock_appfw_dmm_size_ut == 0x0000064du && out_pair[1] == 1u);
 
         g4media_set_appfw_dmm_remap_enabled(1);
+        g4media_appfw_dmm_reset_tracking_for_test();
         g4media_orig_appfw_dmm_alloc_core = NULL;
+        g4media_orig_appfw_dmm_free_core = NULL;
         g4media_orig_appfw_dmm_get_unit_size = NULL;
     }
-    printf("[PASS 21] Track 2 appFw DMM 0x64d -> 0x00000389 + 0x00050b3f 双池重映射与指针签名校验通过\n");
+    printf("[PASS 21] Track 2 appFw DMM 0x64d 三池防死锁路由 (0x389+0x50b3f+0x22d)、free 回收与 NO_WAIT 守卫通过\n");
 
     /* 22. DMM 透传验证（不再抢先重映射 codec unit_type，避免回放 munmap EINVAL）+ 纯映射表 & AvbbcApi BgmOpen/BgmStart 翻译 */
     {
@@ -10634,7 +10738,200 @@ int main(void)
     }
     printf("[PASS 89] WBI/STR 冷热启动霍尔保真与蓝牙关机防 0x2bf 抢占单元测试通过\n");
 
+    /* =========================================================================
+     * [PASS 90] 五项新功能全链路单元测试:
+     *   1) 间隔拍摄/延时摄影 (0x00f9..0x00fe, 0x0100, 0x0102 解锁，0x00ff/0x0101 重复旧项保持隐藏，不支持的五代直出 0x0062/0x00d1 不误开)；
+     *   2) 录像红框提示 (0x0147 解锁 + 0x074489cc 解灰 + BKID 0x02cf031e 虚拟默认 0=开、KV 覆写优先)；
+     *   3) B 门定时器 (0x015d..0x015f 解锁 + 0x02b198ae/0x02b198d2 钩子与状态机到期投递 0x020f004a、450ms S2 兜底、手动取消防双发)；
+     *   4) 全时 DMF (0x01a3) + 回放显示对焦框 (0x01fc 解锁 + 0x074369e8 解灰 + 0x02dea308 回放自定键解锁 + BKID 0x02cf03cc 虚拟默认 1=开)；
+     *   5) S-Log/HLG Gamma 监看辅助 (0x02b15332 钩子 -> VPH PanelOut Slot0 + 16 源模板 LUT/3x3 宽色域矩阵实时切换、严格单调、白点中性无偏色、0x02de7728 回放自定键解锁与关闭原厂恢复)。
+     * ========================================================================= */
+    {
+        /* 1) 菜单可见性目标表核验 */
+        TEST_ASSERT(g4menu_hw_target_vis(0u, 0x00f9u) == 1 &&
+                    g4menu_hw_target_vis(0x00f9u, 0x00fau) == 1 &&
+                    g4menu_hw_target_vis(0x00f9u, 0x00fbu) == 1 &&
+                    g4menu_hw_target_vis(0x00f9u, 0x00fcu) == 1 &&
+                    g4menu_hw_target_vis(0x00f9u, 0x00fdu) == 1 &&
+                    g4menu_hw_target_vis(0x00f9u, 0x00feu) == 1 &&
+                    g4menu_hw_target_vis(0x00f9u, 0x0100u) == 1 &&
+                    g4menu_hw_target_vis(0x00f9u, 0x0102u) == 1 &&
+                    g4menu_hw_target_vis(0x00f9u, 0x00ffu) == -1 &&
+                    g4menu_hw_target_vis(0x00f9u, 0x0101u) == -1 &&
+                    g4menu_hw_target_vis(0u, 0x0062u) != 1 &&
+                    g4menu_hw_target_vis(0u, 0x00d1u) != 1);
+        TEST_ASSERT(g4menu_hw_target_vis(0u, 0x0147u) == 1 &&
+                    g4menu_hw_target_vis(0u, 0x015du) == 1 &&
+                    g4menu_hw_target_vis(0x015du, 0x015eu) == 1 &&
+                    g4menu_hw_target_vis(0x015du, 0x015fu) == 1 &&
+                    g4menu_hw_target_vis(0u, 0x01a3u) == 1 &&
+                    g4menu_hw_target_vis(0u, 0x01fcu) == 1);
+
+        /* 2) 回放自定键表补丁 (0x0386 Gamma辅助 / 0x01fc 显示对焦框) 与运行态禁能字节清理 */
+        uintptr_t app90 = (uintptr_t)fake_app;
+        uint8_t *ck_gamma = (uint8_t *)(app90 + G4MENU_APPFW_OFF_PB_CKEY_GAMMA_ASSIST);
+        uint8_t *ck_af    = (uint8_t *)(app90 + G4MENU_APPFW_OFF_PB_CKEY_DISP_AF_AREA);
+        memset(ck_gamma, 0, 16u);
+        memset(ck_af, 0, 16u);
+        uint32_t fid_386 = 0x0386u, fid_1fc = 0x01fcu;
+        memcpy(ck_gamma, &fid_386, 4u);
+        memcpy(ck_af, &fid_1fc, 4u);
+        ck_gamma[0x06u] = 1u; ck_gamma[0x09u] = 1u; ck_gamma[0x0cu] = 0u;
+        ck_af[0x06u]    = 1u; ck_af[0x09u]    = 1u; ck_af[0x0cu]    = 0u;
+        memset((void *)(app90 + G4MENU_APPFW_OFF_EMPHASIS_REC_VIS_BYTE), 1, 3u);
+        memset((void *)(app90 + G4MENU_APPFW_OFF_DISP_AF_AREA_VIS_BYTE), 1, 3u);
+        g4menu_sync_emount_shutter_visibility(app90, 1);
+        TEST_ASSERT(ck_gamma[0x0cu] == 1u && ck_af[0x0cu] == 1u);
+        for (unsigned bi = 0u; bi < 3u; ++bi) {
+            TEST_ASSERT(*(const uint8_t *)(app90 + G4MENU_APPFW_OFF_EMPHASIS_REC_VIS_BYTE + bi) == 0u &&
+                        *(const uint8_t *)(app90 + G4MENU_APPFW_OFF_DISP_AF_AREA_VIS_BYTE + bi) == 0u);
+        }
+
+        /* 3) Backup 1 字节宽度与录像红框/回放对焦框虚拟默认值 */
+        g4backup_reset_all_state_for_test();
+        g4backup_set_store_path("/tmp/test_g5_backup_pass90_nonexistent.kv");
+        (void)unlink("/tmp/test_g5_backup_pass90_nonexistent.kv");
+        TEST_ASSERT(g4backup_native_byte(G4BACKUP_BKID_INTERVAL_REC) == 1 &&
+                    g4backup_native_byte(G4BACKUP_BKID_EMPHASIS_DUR_REC) == 1 &&
+                    g4backup_native_byte(G4BACKUP_BKID_DISPLAY_AF_AREA) == 1 &&
+                    g4backup_native_byte(G4BACKUP_BKID_GAMMA_DISP_ASSIST) == 1 &&
+                    g4backup_native_byte(G4BACKUP_BKID_GAMMA_DISP_ASSIST_TYPE) == 1 &&
+                    g4backup_native_byte(G4BACKUP_BKID_BULB_TIMER) == 1 &&
+                    g4backup_native_byte(G4BACKUP_BKID_FULL_TIME_DMF) == 1);
+        uint8_t vbuf90[4] = { 9u, 9u, 9u, 9u };
+        uint16_t vsz90 = 0u;
+        pthread_mutex_lock(&g4backup_lock);
+        (void)g4backup_load_locked();
+        TEST_ASSERT(g4backup_get_virtual_default_locked(G4BACKUP_BKID_EMPHASIS_DUR_REC, vbuf90, &vsz90) == 1 &&
+                    vsz90 == 1u && vbuf90[0] == 0u); /* 0 = 开 */
+        TEST_ASSERT(g4backup_get_virtual_default_locked(G4BACKUP_BKID_DISPLAY_AF_AREA, vbuf90, &vsz90) == 1 &&
+                    vsz90 == 1u && vbuf90[0] == 1u); /* 1 = 开 */
+        uint8_t user_off_emph = 1u, user_off_af = 0u;
+        TEST_ASSERT(g4backup_kv_upsert_locked(0u, G4BACKUP_BKID_EMPHASIS_DUR_REC, 1u, &user_off_emph) == 0 &&
+                    g4backup_kv_upsert_locked(0u, G4BACKUP_BKID_DISPLAY_AF_AREA, 1u, &user_off_af) == 0);
+        TEST_ASSERT(g4backup_get_virtual_default_locked(G4BACKUP_BKID_EMPHASIS_DUR_REC, vbuf90, &vsz90) == 0 &&
+                    g4backup_get_virtual_default_locked(G4BACKUP_BKID_DISPLAY_AF_AREA, vbuf90, &vsz90) == 0);
+        pthread_mutex_unlock(&g4backup_lock);
+        uint8_t eff_v = 0xffu;
+        int from_kv = 0;
+        TEST_ASSERT(g4backup_read_effective_bkid_u8(G4BACKUP_BKID_EMPHASIS_DUR_REC, &eff_v, &from_kv, 0u) == 0 &&
+                    from_kv == 1 && eff_v == 1u);
+        TEST_ASSERT(g4backup_read_effective_bkid_u8(G4BACKUP_BKID_DISPLAY_AF_AREA, &eff_v, &from_kv, 1u) == 0 &&
+                    from_kv == 1 && eff_v == 0u);
+        g4backup_reset_all_state_for_test();
+
+        /* 4) B 门定时器状态机与 0x02b198ae / 0x02b198d2 钩子验证 */
+        g4bulb_reset_for_test();
+        uint32_t bulb_in[3] = { 0u, 0u, 15u }; /* cam=0, setting_bulb_timer=0(开), dur=15s */
+        uint32_t bulb_err = 99u;
+        g4extras_hook_set_bulb_timer(bulb_in, &bulb_err);
+        TEST_ASSERT(bulb_err == 0u && g4bulb_is_exposing() == 0);
+        TEST_ASSERT(g4bulb_poll_tick(2u, 0u, 15u, 1000ULL) == G4BULB_ACT_NONE && g4bulb_is_exposing() == 1);
+        TEST_ASSERT(g4bulb_poll_tick(2u, 0u, 15u, 15999ULL) == G4BULB_ACT_NONE);
+        TEST_ASSERT(g4bulb_poll_tick(2u, 0u, 15u, 16000ULL) == G4BULB_ACT_SEND_STOP_EVT);
+        TEST_ASSERT(g4bulb_poll_tick(2u, 0u, 15u, 16200ULL) == G4BULB_ACT_NONE);
+        TEST_ASSERT(g4bulb_poll_tick(2u, 0u, 15u, 16450ULL) == G4BULB_ACT_FALLBACK_S2);
+        TEST_ASSERT(g4bulb_poll_tick(2u, 0u, 15u, 16900ULL) == G4BULB_ACT_NONE);
+        TEST_ASSERT(g4bulb_poll_tick(0u, 0u, 15u, 17000ULL) == G4BULB_ACT_NONE && g4bulb_is_exposing() == 0);
+
+        /* 手动提前按快门取消 (0x02b198d2) 后绝不二次触发停曝；菜单关闭 (val=1) 亦不触发 */
+        TEST_ASSERT(g4bulb_poll_tick(2u, 0u, 10u, 20000ULL) == G4BULB_ACT_NONE);
+        bulb_err = 77u;
+        g4extras_hook_cancel_bulb_timer(bulb_in, &bulb_err);
+        TEST_ASSERT(bulb_err == 0u);
+        TEST_ASSERT(g4bulb_poll_tick(2u, 0u, 10u, 30000ULL) == G4BULB_ACT_NONE &&
+                    g4bulb_poll_tick(2u, 0u, 10u, 31000ULL) == G4BULB_ACT_NONE);
+        TEST_ASSERT(g4bulb_poll_tick(0u, 0u, 10u, 31100ULL) == G4BULB_ACT_NONE);
+        TEST_ASSERT(g4bulb_poll_tick(2u, 1u, 10u, 40000ULL) == G4BULB_ACT_NONE &&
+                    g4bulb_poll_tick(2u, 1u, 10u, 55000ULL) == G4BULB_ACT_NONE);
+        g4bulb_disarm_active();
+        TEST_ASSERT(g4bulb_is_exposing() == 0);
+        g4bulb_reset_for_test();
+
+        /* 5) S-Log2 / S-Log3 / HLG Gamma 监看辅助 VPH 硬件 LUT + 色域矩阵验证 */
+        test_p3_vph_mem_t *vm90 = (test_p3_vph_mem_t *)calloc(1u, sizeof(*vm90));
+        TEST_ASSERT(vm90 != NULL);
+        test_p3_seed_identity_hw(&vm90->slot0);
+        test_p3_seed_identity_hw(&vm90->src0);
+        vm90->sel = 0u;
+        g4cal_prm_t zero_p = { 0, 0, 0, 0, 0 };
+        g4cal_hw_t hw_off;
+        g4cal_build_hw_ex(&vm90->slot0, zero_p, G4CAL_GAMMA_ASSIST_OFF, &hw_off);
+        TEST_ASSERT(memcmp(&hw_off, &vm90->slot0, sizeof(hw_off)) == 0);
+
+        for (uint32_t m = G4CAL_GAMMA_ASSIST_SLOG2; m <= G4CAL_GAMMA_ASSIST_HLG_709; ++m) {
+            g4cal_hw_t hw_m;
+            g4cal_build_hw_ex(&vm90->slot0, zero_p, m, &hw_m);
+            for (uint32_t ch = 0u; ch < 3u; ++ch) {
+                TEST_ASSERT(hw_m.lut_ch[ch][0] == 0u && hw_m.lut_ch[ch][32] == 2047u);
+                for (uint32_t i = 1u; i < 33u; ++i) {
+                    TEST_ASSERT(hw_m.lut_ch[ch][i] >= hw_m.lut_ch[ch][i - 1u] &&
+                                hw_m.lut_ch[ch][i] <= 2047u);
+                }
+            }
+            /* 验证每行中性灰和约为 512 (1.0)，确保白点与中性灰绝不偏色 */
+            for (int r = 0; r < 3; ++r) {
+                int32_t row_sum = 0;
+                for (int c = 0; c < 3; ++c) {
+                    uint16_t raw = hw_m.mtx_a[c * 3 + r] & 0x7FFu;
+                    int32_t sv = (raw & 0x400u) ? ((int32_t)raw - 2048) : (int32_t)raw;
+                    row_sum += sv;
+                }
+                TEST_ASSERT(row_sum >= 510 && row_sum <= 514);
+            }
+            if (m == G4CAL_GAMMA_ASSIST_SLOG3) {
+                /* S-Log3: 3.125% IRE 压黑去灰雾 (=0)，18% 灰 (i=13, CV~420) 还原至 ~41% IRE (~837)，90% 白 (i=20) ~85% IRE */
+                TEST_ASSERT(hw_m.lut_ch[0][1] == 0u &&
+                            hw_m.lut_ch[0][13] >= 800u && hw_m.lut_ch[0][13] <= 880u &&
+                            hw_m.lut_ch[0][20] >= 1680u && hw_m.lut_ch[0][20] <= 1820u &&
+                            hw_m.mtx_a[0] > 650u);
+            } else if (m == G4CAL_GAMMA_ASSIST_HLG_709) {
+                TEST_ASSERT(hw_m.mtx_a[0] == 512u && hw_m.mtx_a[4] == 512u && hw_m.mtx_a[8] == 512u);
+            }
+        }
+
+        /* 验证 appFw.so gamma_disp_assist_state (0=SLOG2, 1=SLOG3, 2=HLG2020, 3=HLG709, 4=INVALID/OFF) 精确映射 */
+        TEST_ASSERT(g4extras_map_appfw_gamma_assist_state(0u) == G4CAL_GAMMA_ASSIST_SLOG2);
+        TEST_ASSERT(g4extras_map_appfw_gamma_assist_state(1u) == G4CAL_GAMMA_ASSIST_SLOG3);
+        TEST_ASSERT(g4extras_map_appfw_gamma_assist_state(2u) == G4CAL_GAMMA_ASSIST_HLG_2020);
+        TEST_ASSERT(g4extras_map_appfw_gamma_assist_state(3u) == G4CAL_GAMMA_ASSIST_HLG_709);
+        TEST_ASSERT(g4extras_map_appfw_gamma_assist_state(4u) == G4CAL_GAMMA_ASSIST_OFF);
+        TEST_ASSERT(g4extras_map_appfw_gamma_assist_state(99u) == G4CAL_GAMMA_ASSIST_OFF);
+
+        /* 验证 0x02b15332 钩子实时驱动 VPH Slot0 + 16 源模板并与用户屏幕校色叠加、开机 INVALID(4) 零写入、关闭时无损还原 */
+        g4cal_reset_for_test();
+        g4cal_phys_ops_t cops90 = { test_p3_vph_read, test_p3_vph_write };
+        g4cal_set_phys_ops(&cops90, vm90);
+        /* 开机默认关闭态: appFw.so 传入 GAMMA_DISP_ASSIST_STATE_INVALID(4)，严禁误开启 HLG709 或写脏 VPH */
+        uint32_t gmode_in = 4u, gerr = 77u;
+        vm90->dirty_flag = 0u;
+        g4extras_hook_set_gamma_disp_assist(&gmode_in, &gerr);
+        TEST_ASSERT(gerr == 0u && g4cal_get_gamma_assist_mode() == G4CAL_GAMMA_ASSIST_OFF &&
+                    vm90->dirty_flag == 0u && vm90->slot0.mtx_a[0] == 512u);
+        /* 切换到 S-Log3: appFw.so 枚举值 1 -> G4CAL_GAMMA_ASSIST_SLOG3 */
+        gmode_in = 1u;
+        gerr = 99u;
+        g4extras_hook_set_gamma_disp_assist(&gmode_in, &gerr);
+        TEST_ASSERT(gerr == 0u && g4cal_get_gamma_assist_mode() == G4CAL_GAMMA_ASSIST_SLOG3);
+        TEST_ASSERT(vm90->dirty_slot == 0u && vm90->dirty_flag == 1u &&
+                    vm90->slot0.lut_ch[0][1] == 0u && vm90->slot0.mtx_a[0] > 650u &&
+                    vm90->src0.mtx_a[0] == vm90->slot0.mtx_a[0]);
+        /* 64 帧自愈亦对纯 Gamma Assist 激活态生效 */
+        test_p3_seed_identity_hw(&vm90->slot0);
+        g4cal_poll_frame_tick(64u, 3000ULL);
+        TEST_ASSERT(vm90->slot0.mtx_a[0] > 650u);
+        /* 切回 INVALID(4=OFF) 后完整恢复出厂单位矩阵与线性 LUT */
+        gmode_in = 4u;
+        gerr = 88u;
+        g4extras_hook_set_gamma_disp_assist(&gmode_in, &gerr);
+        TEST_ASSERT(gerr == 0u && g4cal_get_gamma_assist_mode() == G4CAL_GAMMA_ASSIST_OFF &&
+                    vm90->slot0.mtx_a[0] == 512u && vm90->slot0.lut_ch[0][1] > 50u);
+        g4cal_reset_for_test();
+        free(vm90);
+    }
+    printf("[PASS 90] 间隔拍摄/录像红框/B门定时器/全时DMF+回放对焦框/S-Log Gamma监看辅助全链路测试通过\n");
+
     munmap(fake_app, map_sz);
-    printf("=== 全部 89 项单元测试全部通过！===\n");
+    printf("=== 全部 90 项单元测试全部通过！===\n");
     return 0;
 }

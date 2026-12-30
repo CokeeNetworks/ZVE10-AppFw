@@ -2034,6 +2034,9 @@ static int g5_probe_appfw_osal_snd_msg(uint32_t qid, void *msg)
     if (g4wls_try_handle_osal_snd_msg(qid, msg)) {
         return 0;
     }
+    if (qid == 0x0061003cu && msg != NULL) {
+        (void)g4media_patch_appfw_dmm_alloc_msg_nowait(qid, msg, (long)syscall(SYS_gettid));
+    }
     uint32_t msz = 0u;
     int sync_look_pp_after = 0;
     const char *sync_look_reason = NULL;
@@ -5669,6 +5672,7 @@ static int g5_hook_im_write_power_state(int is_warm)
     uint64_t t_enter_ms = g5_msec_now();
     int rc = g_orig_im_write_power_state ? g_orig_im_write_power_state(is_warm) : -1;
     uint64_t dt_ms = g5_msec_now() - t_enter_ms;
+    g4bulb_disarm_active();
     g4pwr_arm_ee_rebuild();
     g4wls_set_poweroff_quiesce(0);
     g5_reset_poweroff_watchdog_state();

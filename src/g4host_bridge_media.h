@@ -3625,10 +3625,14 @@ static inline void g4media_install_c_fsys_got_hooks(uintptr_t app_base, uintptr_
         }
         if (g4media_custom_got_hook_cb == NULL && g4media_appfw_dmm_remap_enabled) {
             static const uint8_t sig_appfw_dmm_alloc_core[8]    = {0x2du, 0xe9u, 0xf0u, 0x4fu, 0x87u, 0xb0u, 0x02u, 0xafu};
+            static const uint8_t sig_appfw_dmm_free_core[8]     = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x86u, 0xb0u, 0x02u, 0xafu};
             static const uint8_t sig_appfw_dmm_get_unit_size[8] = {0x2du, 0xe9u, 0xf0u, 0x41u, 0x86u, 0xb0u, 0x02u, 0xafu};
             g4media_orig_appfw_dmm_alloc_core = (g4media_appfw_dmm_alloc_core_fn_t)g4media_install_tramp8(
                 app_base + 0x02b74098u, sig_appfw_dmm_alloc_core,
                 (void *)g4media_hook_appfw_dmm_alloc_core, "appFw:dmm_alloc_core");
+            g4media_orig_appfw_dmm_free_core = (g4media_appfw_dmm_free_core_fn_t)g4media_install_tramp8(
+                app_base + 0x02b73f78u, sig_appfw_dmm_free_core,
+                (void *)g4media_hook_appfw_dmm_free_core, "appFw:dmm_free_core");
             g4media_orig_appfw_dmm_get_unit_size = (g4media_appfw_dmm_get_unit_size_fn_t)g4media_install_tramp8(
                 app_base + 0x02b747b0u, sig_appfw_dmm_get_unit_size,
                 (void *)g4media_hook_appfw_dmm_get_unit_size, "appFw:dmm_get_unit_size");

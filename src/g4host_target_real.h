@@ -517,6 +517,7 @@ static void g5_trigger_poweroff_bridge(uint32_t prev_st, const char *reason);
 
 #ifndef ZVE10_USB_SANDBOX
 static void g5_real_poll_s1_and_power_switch(uint32_t frame_done);
+static void g5_real_poll_bulb_timer_tick(uint64_t now_ms);
 static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_events, int allow_ev_status_fallback);
 #endif
 
@@ -544,6 +545,7 @@ static void real_ob5_draw_framebuffer(void *ge)
     g4cal_poll_frame_tick(done, fb_now_ms);
     g5_rec_beep_poll_tick(fb_now_ms);
 #ifndef ZVE10_USB_SANDBOX
+    g5_real_poll_bulb_timer_tick(fb_now_ms);
     if (done >= 3u && g_real_handoff_stage && strcmp(g_real_handoff_stage, "g5_main_loop") == 0) {
         if (__atomic_exchange_n(&g_poweroff_pending_before_main, 0, __ATOMIC_ACQ_REL) != 0) {
             g5_trigger_poweroff_bridge(0u, "deferred_boot_01d2");
@@ -1083,6 +1085,31 @@ static void g5_real_resync_panel_hall_from_ob5(const char *tag, int inject_event
           tag ? tag : "?", valid_cnt,
           (int)cur_vals[4], (int)cur_vals[0], (int)cur_vals[1], (int)cur_vals[2], (int)cur_vals[3],
           is_selfie, is_closed, g_real_osd_rot.baseline_rot, do_inject);
+}
+
+static void g5_real_poll_bulb_timer_tick(uint64_t now_ms)
+{
+    if (!g_appfw_base || g4astra_is_safe_mode()) {
+        return;
+    }
+    uint32_t bulb_st = *(const volatile uint32_t *)(g_appfw_base + G4EXTRAS_APPFW_OFF_BULB_SHOOTING_STATE);
+    if (bulb_st == 0u && !g4bulb_is_exposing()) {
+        return;
+    }
+    uint32_t bulb_en = *(const volatile uint32_t *)(g_appfw_base + G4EXTRAS_APPFW_OFF_SETTING_BULB_TIMER);
+    uint32_t exp_sec = (bulb_st != 0u) ? g4bulb_read_model_exp_sec(g_appfw_base) : 0u;
+    int act = g4bulb_poll_tick(bulb_st, bulb_en, exp_sec, now_ms);
+    if (act == G4BULB_ACT_SEND_STOP_EVT) {
+        int rc = g5_send_internal_event(G4EXTRAS_EVT_BULB_S2_STOP);
+        logf_("G4BULB_STOP_PRIMARY: B门定时到期，投递 0x%08x 停止曝光 -> rc=%d",
+              (unsigned)G4EXTRAS_EVT_BULB_S2_STOP, rc);
+    } else if (act == G4BULB_ACT_FALLBACK_S2) {
+        int r1 = g5_inject_raw_infra_event(0x00a7u, 1, 0u);
+        int r2 = g5_inject_raw_infra_event(0x00a7u, 0, 1u);
+        int r3 = g5_inject_raw_infra_event(0x01f1u, 0, 1u);
+        logf_("G4BULB_STOP_FALLBACK: 主停止事件超时，补发 S2 脉冲+S1 释放 -> rc=(%d,%d,%d)",
+              r1, r2, r3);
+    }
 }
 
 static void g5_real_poll_s1_and_power_switch(uint32_t frame_done)
@@ -2058,6 +2085,7 @@ static void g5_real_bg_tp_and_power_tick(uint32_t *io_last_wake_epoch, uint32_t 
     if (!g_real_handoff_stage || strcmp(g_real_handoff_stage, "g5_main_loop") != 0) {
         return;
     }
+    g5_real_poll_bulb_timer_tick(now_ms);
     uint32_t cur_epoch = __atomic_load_n(&g_wbi_suspend_epoch, __ATOMIC_ACQUIRE);
     if (io_last_wake_epoch && io_wake_settle_ticks) {
         if (cur_epoch != *io_last_wake_epoch) {

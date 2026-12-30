@@ -102,6 +102,10 @@ static void logf_(const char *fmt, ...);
 #define G4MENU_APPFW_OFF_CL_ST_VIS_BYTE           0x074363cdu /* 创意外观 opt[0] ST cb5c (0x074363c4 + 0x09) */
 #define G4MENU_APPFW_OFF_CL_FL2_VIS_BYTE          0x074363dbu /* 创意外观 opt[14] FL2/Box5 cb5c (0x074363c4 + 0x17) */
 #define G4MENU_APPFW_OFF_CL_FL3_VIS_BYTE          0x074363dcu /* 创意外观 opt[15] FL3/Box6 cb5c (0x074363c4 + 0x18) */
+#define G4MENU_APPFW_OFF_EMPHASIS_REC_VIS_BYTE    0x074489ccu /* 0x0147 录像中强调显示 (struct 0x074489c4+8, 2 选项) */
+#define G4MENU_APPFW_OFF_DISP_AF_AREA_VIS_BYTE    0x074369e8u /* 0x01fc 回放显示对焦区域 (struct 0x074369e0+8, 2 选项) */
+#define G4MENU_APPFW_OFF_PB_CKEY_GAMMA_ASSIST     0x02de7728u /* 0x0386 Gamma显示辅助 回放自定键表项 (+0x0c 为 slot2) */
+#define G4MENU_APPFW_OFF_PB_CKEY_DISP_AF_AREA     0x02dea308u /* 0x01fc 显示对焦区域 回放自定键表项 (+0x0c 为 slot2) */
 
 /* appFw.so 阶段 3 菜单克隆原厂表与函数偏移 (来自 ZV-1M2 appFw.so 直接核对) */
 #define G4MENU_DESC_WORDS                         30u /* 0x78 bytes */
@@ -1607,6 +1611,37 @@ static inline int g4menu_hide_nd_fn_entries(uintptr_t app_base)
     return changed;
 }
 
+/* 解锁回放模式自定义按键绑定表 (Model 2 ZV-1M2 回放槽位在 +0x0c):
+ *   - 0x0386 Gamma显示辅助 (0x02de7728)
+ *   - 0x01fc 显示对焦区域  (0x02dea308) */
+static inline int g4menu_patch_playback_custom_key_entries(uintptr_t app_base)
+{
+    if (!app_base) {
+        return 0;
+    }
+    static const struct {
+        uint32_t off;
+        uint32_t exp_fid;
+    } k_pb_ckey[2] = {
+        { G4MENU_APPFW_OFF_PB_CKEY_GAMMA_ASSIST, 0x00000386u },
+        { G4MENU_APPFW_OFF_PB_CKEY_DISP_AF_AREA, 0x000001fcu },
+    };
+    int changed = 0;
+    for (unsigned i = 0u; i < 2u; ++i) {
+        uint8_t *ent = (uint8_t *)(app_base + k_pb_ckey[i].off);
+        uint32_t fid = 0u;
+        memcpy(&fid, ent, sizeof(fid));
+        if (fid != k_pb_ckey[i].exp_fid || ent[0x06u] != 1u) {
+            continue;
+        }
+        if (ent[0x0cu] == 0u && g4menu_minss_unprot((uintptr_t)(ent + 0x0cu), 1u)) {
+            ent[0x0cu] = 1u;
+            ++changed;
+        }
+    }
+    return changed;
+}
+
 static inline int g4menu_patch_emount_and_flash_model_masks(uintptr_t app_base)
 {
     if (app_base == 0u) {
@@ -1825,15 +1860,18 @@ static inline int g4menu_hw_target_vis(uint32_t parent_sub, uint32_t id)
     case 0x008bu: case 0x008fu: case 0x0090u: case 0x0091u: case 0x0092u: case 0x0093u:
     case 0x00a7u: case 0x00a8u: case 0x00a9u: case 0x00aau: case 0x00abu:
     case 0x00d6u: case 0x00d9u: case 0x00dau: case 0x00dbu: case 0x00dcu:
+    case 0x00f9u: case 0x00fau: case 0x00fbu: case 0x00fcu: case 0x00fdu: case 0x00feu:
     case 0x0100u: case 0x0102u: case 0x010du: case 0x010eu: case 0x010fu:
     case 0x0110u: case 0x0114u: case 0x0115u:
     case 0x0118u: case 0x011cu: case 0x011du: case 0x0124u: case 0x0125u:
     case 0x0132u: case 0x0133u: case 0x0134u: case 0x0135u: case 0x0137u: case 0x0138u:
     case 0x0139u: case 0x013au: case 0x013cu: case 0x013du:
+    case 0x0147u:
+    case 0x015du: case 0x015eu: case 0x015fu:
     case 0x0163u: case 0x0171u: case 0x017au: case 0x017bu:
     case 0x017fu: case 0x0183u: case 0x0184u: case 0x0185u: case 0x0186u:
-    case 0x019cu: case 0x019du: case 0x019fu: case 0x01a1u: case 0x01a2u: case 0x01b4u: case 0x01c7u:
-    case 0x01ffu: case 0x0205u:
+    case 0x019cu: case 0x019du: case 0x019fu: case 0x01a1u: case 0x01a2u: case 0x01a3u: case 0x01b4u: case 0x01c7u:
+    case 0x01fcu: case 0x01ffu: case 0x0205u:
     case 0x0246u: case 0x0247u: case 0x0238u: case 0x0249u: case 0x024au:
     case 0x023eu: case 0x023fu: case 0x0240u:
     case 0x0283u: case 0x0284u: case 0x0285u:
@@ -2605,12 +2643,14 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
         return;
     }
 
-    uint8_t prev_sh = 0u, prev_ef = 0u, prev_rw = 0u, prev_af = 0u;
+    uint8_t prev_sh = 0u, prev_ef = 0u, prev_rw = 0u, prev_af = 0u, prev_er = 0u, prev_da = 0u;
     int changed = 0;
     changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_SHUTTER_TYPE_VIS_BYTE, 3, &prev_sh);
     changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_EFCS_VIS_BYTE, 2, &prev_ef);
     changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_RWL_VIS_BYTE, 2, &prev_rw);
     changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_ANTI_FLICKER_VIS_BYTE, 2, &prev_af);
+    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_EMPHASIS_REC_VIS_BYTE, 2, &prev_er);
+    changed |= g4menu_unlock_vis_entry(app_base, G4MENU_APPFW_OFF_DISP_AF_AREA_VIS_BYTE, 2, &prev_da);
 
     if (changed != 0) {
         uint32_t cnt = __atomic_add_fetch(&g4menu_emount_vis_logs, 1u, __ATOMIC_RELAXED);
@@ -2636,6 +2676,7 @@ static inline void g4menu_sync_emount_shutter_visibility(uintptr_t app_base, int
             logf_("G4_MENU_ND: hidden flags=%d", nd_changes);
     }
     (void)g4menu_patch_emount_and_flash_model_masks(app_base);
+    (void)g4menu_patch_playback_custom_key_entries(app_base);
     (void)g4menu_patch_slow_shutter_ui_mask(app_base);
     (void)g4menu_patch_iso_ui_masks(app_base);
     (void)g4menu_install_minss_0164(app_base);

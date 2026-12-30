@@ -35,6 +35,15 @@ enum {
     G4CAL_PRESET_COUNT  = 6
 };
 
+enum {
+    G4CAL_GAMMA_ASSIST_OFF      = 0,
+    G4CAL_GAMMA_ASSIST_SLOG2    = 1, /* S-Log2 -> 709(800%) */
+    G4CAL_GAMMA_ASSIST_SLOG3    = 2, /* S-Log3 -> 709(800%) */
+    G4CAL_GAMMA_ASSIST_HLG_2020 = 3, /* HLG(BT.2020) */
+    G4CAL_GAMMA_ASSIST_HLG_709  = 4, /* HLG(709) */
+    G4CAL_GAMMA_ASSIST_COUNT    = 5
+};
+
 #define G4CAL_PA_SLOT0_MTX   0x044BE732u
 #define G4CAL_PA_SLOT0_LUT   0x044C0EECu
 #define G4CAL_PA_DIRTY_FLAG  0x0441BB68u
@@ -88,6 +97,7 @@ static g4cal_phys_ops_t  g4cal_custom_ops   = { NULL, NULL };
 static void             *g4cal_custom_ud    = NULL;
 static volatile uint32_t g4cal_preset_idx   = G4CAL_PRESET_OFF;
 static volatile int32_t  g4cal_temp_adj     = 0;
+static volatile uint32_t g4cal_gamma_assist_mode = G4CAL_GAMMA_ASSIST_OFF;
 static volatile int32_t  g4cal_last_rc      = 0;
 static volatile uint32_t g4cal_settle_pend  = 0u;
 static volatile uint64_t g4cal_settle_due   = 0ULL;
@@ -110,6 +120,11 @@ static inline int32_t g4cal_clamp_temp(int32_t v)
 static inline uint32_t g4cal_clamp_preset(uint32_t idx)
 {
     return (idx < G4CAL_PRESET_COUNT) ? idx : G4CAL_PRESET_OFF;
+}
+
+static inline uint32_t g4cal_clamp_gamma_assist(uint32_t mode)
+{
+    return (mode < G4CAL_GAMMA_ASSIST_COUNT) ? mode : G4CAL_GAMMA_ASSIST_OFF;
 }
 
 static inline int32_t g4cal_round(double v)
@@ -149,24 +164,108 @@ static inline double g4cal_pow(double base, double ex)
     return g4cal_exp(ex * (2.0 * s + (double)e * ln2));
 }
 
-static inline void g4cal_build_hw(const g4cal_hw_t *base, g4cal_prm_t p, g4cal_hw_t *out)
+static inline double g4cal_rec709_oetf(double l709)
+{
+    if (l709 <= 0.0) return 0.0;
+    if (l709 >= 1.0) return 1.0;
+    if (l709 < 0.018) return 4.5 * l709;
+    double v = 1.099 * g4cal_pow(l709, 0.45) - 0.099;
+    return (v < 0.0) ? 0.0 : ((v > 1.0) ? 1.0 : v);
+}
+
+/* C1 连续软拐点映射: [0, 0.45] 保持 1:1 线性曝光 (18% 灰 -> 41% IRE)，
+ * (0.45, max_l] 平滑滚降至 1.0 (S-Log 90% 白 -> 84.1% IRE, 800% 峰值 -> 100% IRE) */
+static inline double g4cal_soft_knee_709(double l_scene, double max_l)
+{
+    const double knee = 0.45;
+    if (l_scene <= 0.0) return 0.0;
+    if (l_scene <= knee) return l_scene;
+    if (l_scene >= max_l) return 1.0;
+    double d_max = max_l - knee;
+    double a = (1.0 / (1.0 - knee)) - (1.0 / d_max);
+    double d = l_scene - knee;
+    double y = knee + d / (1.0 + a * d);
+    return (y > 1.0) ? 1.0 : y;
+}
+
+static inline double g4cal_gamma_assist_curve(uint32_t mode, double u)
+{
+    if (u <= 0.0) return 0.0;
+    if (u >= 1.0) return 1.0;
+    if (mode == G4CAL_GAMMA_ASSIST_SLOG2) {
+        /* Sony S-Log2 White Paper (u 为限幅 YUV->RGB 后的 IRE 域 0..1: 0% 黑=3.0% IRE, 100% IRE=627.8% 反射率) */
+        double l = 0.0;
+        if (u >= 0.030001222851889303) {
+            l = (g4cal_pow(10.0, (u - 0.646596) / 0.432699) - 0.037584) / 1.0385;
+        } else {
+            l = (u - 0.030001222851889303) / (3.53881278538813 * 1.0385);
+        }
+        return g4cal_rec709_oetf(g4cal_soft_knee_709(l, 6.278));
+    }
+    if (mode == G4CAL_GAMMA_ASSIST_SLOG3) {
+        /* Sony S-Log3 Technical Summary: 10-bit CV = 64 + 876*u (黑=95, 18%灰=420, 90%白=598, 800%=866) */
+        double c10 = 64.0 + u * 876.0;
+        double l = 0.0;
+        if (c10 >= 171.2102946929) {
+            l = g4cal_pow(10.0, (c10 - 420.0) / 261.5) * 0.19 - 0.01;
+        } else {
+            l = (c10 - 95.0) * 0.01125 / (171.2102946929 - 95.0);
+        }
+        return g4cal_rec709_oetf(g4cal_soft_knee_709(l, 8.0));
+    }
+    if (mode == G4CAL_GAMMA_ASSIST_HLG_2020 || mode == G4CAL_GAMMA_ASSIST_HLG_709) {
+        /* ITU-R BT.2100 / BT.2408 HLG 逆 OETF (38% IRE = 18% 灰, 75% IRE = SDR 参考白) */
+        const double a = 0.17883277;
+        const double b = 0.28466892;
+        const double c = 0.55991073;
+        double e = (u <= 0.5) ? (u * u / 3.0) : ((g4cal_exp((u - c) / a) + b) / 12.0);
+        return g4cal_rec709_oetf(g4cal_soft_knee_709(e * 3.75, 3.75));
+    }
+    return u;
+}
+
+static inline double g4cal_interp_base_lut(const uint16_t lut[33], double v)
+{
+    if (v <= 0.0) return (double)(lut[0] & 2047u) / 2047.0;
+    if (v >= 1.0) return (double)(lut[32] & 2047u) / 2047.0;
+    double pos = v * 32.0;
+    uint32_t k0 = (pos >= 32.0) ? 32u : (uint32_t)pos;
+    uint32_t k1 = (k0 < 32u) ? (k0 + 1u) : 32u;
+    double frac = pos - (double)k0;
+    double b0 = (double)(lut[k0] & 2047u);
+    double b1 = (double)(lut[k1] & 2047u);
+    double x = (b0 + (b1 - b0) * frac) / 2047.0;
+    return (x < 0.0) ? 0.0 : ((x > 1.0) ? 1.0 : x);
+}
+
+static inline void g4cal_build_hw_ex(
+    const g4cal_hw_t *base, g4cal_prm_t p, uint32_t assist_mode, g4cal_hw_t *out)
 {
     if (!base || !out) {
         return;
     }
-    if (!p.temp && !p.tint && !p.sat && !p.contrast && !p.gamma) {
+    uint32_t am = g4cal_clamp_gamma_assist(assist_mode);
+    int has_prm = (p.temp != 0 || p.tint != 0 || p.sat != 0 || p.contrast != 0 || p.gamma != 0);
+    if (!has_prm && am == G4CAL_GAMMA_ASSIST_OFF) {
         *out = *base;
         return;
     }
-    double g_exp = g4cal_pow(2.0, -(double)p.gamma * 0.015);
+    double g_exp = (p.gamma != 0) ? g4cal_pow(2.0, -(double)p.gamma * 0.015) : 1.0;
     double ck = (double)p.contrast * 0.035;
     for (uint32_t ch = 0u; ch < 3u; ++ch) {
         uint16_t prev_q = 0u;
         for (uint32_t i = 0u; i < 33u; ++i) {
-            double x = (double)(base->lut_ch[ch][i] & 2047u) / 2047.0;
-            if (x < 0.0) x = 0.0;
-            else if (x > 1.0) x = 1.0;
-            double y = g4cal_pow(x, g_exp);
+            double x;
+            if (am == G4CAL_GAMMA_ASSIST_OFF) {
+                x = (double)(base->lut_ch[ch][i] & 2047u) / 2047.0;
+                if (x < 0.0) x = 0.0;
+                else if (x > 1.0) x = 1.0;
+            } else {
+                double u = (double)i / 32.0;
+                double v = g4cal_gamma_assist_curve(am, u);
+                x = g4cal_interp_base_lut(base->lut_ch[ch], v);
+            }
+            double y = (p.gamma != 0) ? g4cal_pow(x, g_exp) : x;
             if (ck > 0.0) {
                 y += ck * 4.0 * y * (1.0 - y) * (y - 0.5);
             } else if (ck < 0.0) {
@@ -193,10 +292,19 @@ static inline void g4cal_build_hw(const g4cal_hw_t *base, g4cal_prm_t p, g4cal_h
     double sat = 1.0 + (double)p.sat * 0.025;
     const double lw[3] = { 0.299, 0.587, 0.114 };
     const double gn[3] = { wr, wg, wb };
-    double ur[3][3], or_m[3][3];
+    double ur[3][3], gm[3][3], ug[3][3], or_m[3][3];
+    /* 宽色域 -> Rec.709 监看矩阵 (每行严格归一 row_sum=1.0000，确保中性灰白点零偏色且适配 S1.9 [-2.0,+1.998] 硬件位宽) */
+    static const double k_gamut_mtx[G4CAL_GAMMA_ASSIST_COUNT][3][3] = {
+        { {  1.00,  0.00,  0.00 }, {  0.00,  1.00,  0.00 }, {  0.00,  0.00,  1.00 } }, /* OFF */
+        { {  1.38, -0.31, -0.07 }, { -0.12,  1.25, -0.13 }, { -0.03, -0.27,  1.30 } }, /* S-Gamut -> 709 */
+        { {  1.34, -0.28, -0.06 }, { -0.10,  1.23, -0.13 }, { -0.03, -0.22,  1.25 } }, /* S-Gamut3.Cine -> 709 */
+        { {  1.36, -0.30, -0.06 }, { -0.08,  1.16, -0.08 }, { -0.01, -0.07,  1.08 } }, /* BT.2020 -> 709 */
+        { {  1.00,  0.00,  0.00 }, {  0.00,  1.00,  0.00 }, {  0.00,  0.00,  1.00 } }, /* HLG(709) */
+    };
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
             ur[r][c] = gn[r] * ((1.0 - sat) * lw[c] + (r == c ? sat : 0.0));
+            gm[r][c] = k_gamut_mtx[am][r][c];
             uint16_t raw = base->mtx_a[c * 3 + r] & 0x7FFu;
             int32_t sv = (raw & 0x400u) ? ((int32_t)raw - 2048) : (int32_t)raw;
             or_m[r][c] = (double)sv / 512.0;
@@ -204,13 +312,23 @@ static inline void g4cal_build_hw(const g4cal_hw_t *base, g4cal_prm_t p, g4cal_h
     }
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
-            double acc = ur[r][0] * or_m[0][c] + ur[r][1] * or_m[1][c] + ur[r][2] * or_m[2][c];
+            ug[r][c] = ur[r][0] * gm[0][c] + ur[r][1] * gm[1][c] + ur[r][2] * gm[2][c];
+        }
+    }
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            double acc = ug[r][0] * or_m[0][c] + ug[r][1] * or_m[1][c] + ug[r][2] * or_m[2][c];
             int32_t q = g4cal_round(acc * 512.0);
             if (q < -1024) q = -1024;
             else if (q > 1023) q = 1023;
             out->mtx_a[c * 3 + r] = (uint16_t)((uint32_t)q & 0x7FFu);
         }
     }
+}
+
+static inline void g4cal_build_hw(const g4cal_hw_t *base, g4cal_prm_t p, g4cal_hw_t *out)
+{
+    g4cal_build_hw_ex(base, p, G4CAL_GAMMA_ASSIST_OFF, out);
 }
 
 static inline void g4cal_set_phys_ops(const g4cal_phys_ops_t *ops, void *ud)
@@ -230,6 +348,7 @@ static inline void g4cal_reset_for_test(void)
     g4cal_set_phys_ops(NULL, NULL);
     __atomic_store_n(&g4cal_preset_idx, G4CAL_PRESET_OFF, __ATOMIC_RELEASE);
     __atomic_store_n(&g4cal_temp_adj, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g4cal_gamma_assist_mode, G4CAL_GAMMA_ASSIST_OFF, __ATOMIC_RELEASE);
     __atomic_store_n(&g4cal_last_rc, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g4cal_settle_pend, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g4cal_settle_due, 0ULL, __ATOMIC_RELEASE);
@@ -249,6 +368,16 @@ static inline void g4cal_set_config(uint32_t preset, int32_t temp_adj)
 {
     __atomic_store_n(&g4cal_preset_idx, g4cal_clamp_preset(preset), __ATOMIC_RELEASE);
     __atomic_store_n(&g4cal_temp_adj,   g4cal_clamp_temp(temp_adj), __ATOMIC_RELEASE);
+}
+
+static inline void g4cal_set_gamma_assist_mode(uint32_t mode)
+{
+    __atomic_store_n(&g4cal_gamma_assist_mode, g4cal_clamp_gamma_assist(mode), __ATOMIC_RELEASE);
+}
+
+static inline uint32_t g4cal_get_gamma_assist_mode(void)
+{
+    return g4cal_clamp_gamma_assist(__atomic_load_n(&g4cal_gamma_assist_mode, __ATOMIC_ACQUIRE));
 }
 
 /* WBI 唤醒后清掉 16 个 VPH 源槽缓存标志并预约首帧立即全量回写，防止 RT-OS 复位源表后校准失效 */
@@ -336,9 +465,10 @@ static inline int g4cal_ensure_factory(void)
 
 static inline int g4cal_apply_now(uint64_t now_ms)
 {
-    uint32_t idx   = g4cal_clamp_preset(__atomic_load_n(&g4cal_preset_idx, __ATOMIC_ACQUIRE));
-    int32_t  t_adj = g4cal_clamp_temp(__atomic_load_n(&g4cal_temp_adj, __ATOMIC_ACQUIRE));
-    int active = (idx != G4CAL_PRESET_OFF || t_adj != 0) ? 1 : 0;
+    uint32_t idx    = g4cal_clamp_preset(__atomic_load_n(&g4cal_preset_idx, __ATOMIC_ACQUIRE));
+    int32_t  t_adj  = g4cal_clamp_temp(__atomic_load_n(&g4cal_temp_adj, __ATOMIC_ACQUIRE));
+    uint32_t assist = g4cal_get_gamma_assist_mode();
+    int active = (idx != G4CAL_PRESET_OFF || t_adj != 0 || assist != G4CAL_GAMMA_ASSIST_OFF) ? 1 : 0;
     if (!active && !g4cal_was_active) {
         return 0;
     }
@@ -355,7 +485,7 @@ static inline int g4cal_apply_now(uint64_t now_ms)
     uint32_t sel = 16u;
     (void)g4cal_phys_rw(G4CAL_PA_ACTIVE_SEL, &sel, 4u, 0);
     const g4cal_hw_t *base = (sel < 16u && g4cal_src_ok[sel]) ? &g4cal_src_orig[sel] : &g4cal_slot0_orig;
-    if (active) g4cal_build_hw(base, p, &g4cal_slot0_exp);
+    if (active) g4cal_build_hw_ex(base, p, assist, &g4cal_slot0_exp);
     else        g4cal_slot0_exp = *base;
 
     rc = g4cal_trigger_slot0(&g4cal_slot0_exp);
@@ -364,7 +494,7 @@ static inline int g4cal_apply_now(uint64_t now_ms)
     for (uint32_t i = 0u; i < 16u; ++i) {
         if (!g4cal_src_ok[i]) continue;
         g4cal_hw_t pay;
-        if (active) g4cal_build_hw(&g4cal_src_orig[i], p, &pay);
+        if (active) g4cal_build_hw_ex(&g4cal_src_orig[i], p, assist, &pay);
         else        pay = g4cal_src_orig[i];
         if (g4cal_was_active && __atomic_load_n(&g4cal_src_patched, __ATOMIC_ACQUIRE) == active &&
             memcmp(&g4cal_src_exp[i], &pay, sizeof(pay)) == 0) {
@@ -384,8 +514,8 @@ static inline int g4cal_apply_now(uint64_t now_ms)
         __atomic_store_n(&g4cal_settle_pend, 1u, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&g4cal_last_rc, rc, __ATOMIC_RELEASE);
-    logf_("G4CAL_APPLY: preset=%u temp_adj=%d active=%d sel=%u srcs=%u rc=%d",
-          idx, (int)t_adj, active, sel, ok_src, rc);
+    logf_("G4CAL_APPLY: preset=%u temp_adj=%d assist=%u active=%d sel=%u srcs=%u rc=%d",
+          idx, (int)t_adj, assist, active, sel, ok_src, rc);
     return rc;
 }
 
@@ -416,6 +546,7 @@ static inline void g4cal_poll_frame_tick(uint32_t done_cnt, uint64_t now_ms)
     if (__atomic_exchange_n(&g4cal_resume_pend, 0u, __ATOMIC_ACQ_REL) != 0u) {
         if (__atomic_load_n(&g4cal_preset_idx, __ATOMIC_ACQUIRE) != G4CAL_PRESET_OFF ||
             __atomic_load_n(&g4cal_temp_adj, __ATOMIC_ACQUIRE) != 0 ||
+            g4cal_get_gamma_assist_mode() != G4CAL_GAMMA_ASSIST_OFF ||
             g4cal_was_active) {
             (void)g4cal_apply_now(now_ms);
         }
@@ -425,7 +556,8 @@ static inline void g4cal_poll_frame_tick(uint32_t done_cnt, uint64_t now_ms)
         return;
     }
     if (__atomic_load_n(&g4cal_preset_idx, __ATOMIC_ACQUIRE) == G4CAL_PRESET_OFF &&
-        __atomic_load_n(&g4cal_temp_adj, __ATOMIC_ACQUIRE) == 0) {
+        __atomic_load_n(&g4cal_temp_adj, __ATOMIC_ACQUIRE) == 0 &&
+        g4cal_get_gamma_assist_mode() == G4CAL_GAMMA_ASSIST_OFF) {
         if (g4cal_was_active) {
             (void)g4cal_apply_now(now_ms);
         }
