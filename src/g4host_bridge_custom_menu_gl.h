@@ -1,0 +1,284 @@
+#ifndef G4HOST_BRIDGE_CUSTOM_MENU_GL_H
+#define G4HOST_BRIDGE_CUSTOM_MENU_GL_H
+
+/* Astra 内置自定义菜单的 GLES 叠加后端（无外挂 so）。
+ * - 只在 libOb5 渲染器虚表槽 +0x3c（drawFramebuffer 提交前）包一层；
+ * - 菜单关闭时仅执行一次 open 判断后调用原槽，零 GL/零内存写；
+ * - 菜单打开时把 640x480 RGBA4444 软件缓冲上传为纹理并画一个全屏 quad；
+ * - 仅在软件缓冲变化时上传纹理，静态页面每帧只有 1 次 quad 绘制。 */
+
+#include <stdint.h>
+#include <stddef.h>
+#include <sys/mman.h>
+#include "g4host_bridge_custom_menu.h"
+#include "g4host_bridge_custom_menu_render.h"
+
+typedef uint32_t g4cm_gl_enum_t;
+typedef uint32_t g4cm_gl_uint_t;
+typedef int32_t  g4cm_gl_int_t;
+typedef int32_t  g4cm_gl_size_t;
+typedef uint8_t  g4cm_gl_bool_t;
+
+typedef struct {
+    uint32_t (*get_error)(void);
+    void (*get_integerv)(g4cm_gl_enum_t, g4cm_gl_int_t *);
+    g4cm_gl_bool_t (*is_enabled)(g4cm_gl_enum_t);
+    void (*active_texture)(g4cm_gl_enum_t);
+    void (*use_program)(g4cm_gl_uint_t);
+    g4cm_gl_uint_t (*create_shader)(g4cm_gl_enum_t);
+    void (*shader_source)(g4cm_gl_uint_t, g4cm_gl_size_t, const char *const *, const g4cm_gl_int_t *);
+    void (*compile_shader)(g4cm_gl_uint_t);
+    void (*get_shaderiv)(g4cm_gl_uint_t, g4cm_gl_enum_t, g4cm_gl_int_t *);
+    g4cm_gl_uint_t (*create_program)(void);
+    void (*attach_shader)(g4cm_gl_uint_t, g4cm_gl_uint_t);
+    void (*link_program)(g4cm_gl_uint_t);
+    void (*get_programiv)(g4cm_gl_uint_t, g4cm_gl_enum_t, g4cm_gl_int_t *);
+    g4cm_gl_int_t (*get_attrib_location)(g4cm_gl_uint_t, const char *);
+    g4cm_gl_int_t (*get_uniform_location)(g4cm_gl_uint_t, const char *);
+    void (*vertex_attrib_pointer)(g4cm_gl_uint_t, g4cm_gl_int_t, g4cm_gl_enum_t, g4cm_gl_bool_t, g4cm_gl_size_t, const void *);
+    void (*enable_vertex_attrib_array)(g4cm_gl_uint_t);
+    void (*gen_textures)(g4cm_gl_size_t, g4cm_gl_uint_t *);
+    void (*bind_texture)(g4cm_gl_enum_t, g4cm_gl_uint_t);
+    void (*tex_parameteri)(g4cm_gl_enum_t, g4cm_gl_enum_t, g4cm_gl_int_t);
+    void (*tex_image_2d)(g4cm_gl_enum_t, g4cm_gl_int_t, g4cm_gl_int_t, g4cm_gl_int_t, g4cm_gl_int_t,
+                         g4cm_gl_int_t, g4cm_gl_enum_t, g4cm_gl_enum_t, const void *);
+    void (*tex_sub_image_2d)(g4cm_gl_enum_t, g4cm_gl_int_t, g4cm_gl_int_t, g4cm_gl_int_t,
+                             g4cm_gl_int_t, g4cm_gl_int_t, g4cm_gl_enum_t, g4cm_gl_enum_t, const void *);
+    void (*bind_buffer)(g4cm_gl_enum_t, g4cm_gl_uint_t);
+    void (*clear)(uint32_t);
+    void (*clear_color)(float, float, float, float);
+    void (*blend_func)(g4cm_gl_enum_t, g4cm_gl_enum_t);
+    void (*enable)(g4cm_gl_enum_t);
+    void (*disable)(g4cm_gl_enum_t);
+    void (*viewport)(g4cm_gl_int_t, g4cm_gl_int_t, g4cm_gl_int_t, g4cm_gl_int_t);
+    void (*scissor)(g4cm_gl_int_t, g4cm_gl_int_t, g4cm_gl_int_t, g4cm_gl_int_t);
+    void (*draw_arrays)(g4cm_gl_enum_t, g4cm_gl_int_t, g4cm_gl_int_t);
+    void (*flush)(void);
+    void (*finish)(void);
+} g4cm_gl_api_t;
+
+static g4cm_gl_api_t g_g4cm_gl;
+static uintptr_t g_g4cm_gl_ob5_base = 0u;
+static int (*g_g4cm_gl_orig_slot3c)(int, int, int, int) = NULL;
+static int g_g4cm_gl_installed = 0;
+static int g_g4cm_gl_ready = 0;
+static int g_g4cm_gl_failed = 0;
+static int g_g4cm_gl_logged_first = 0;
+static g4cm_gl_uint_t g_g4cm_gl_program = 0u;
+static g4cm_gl_uint_t g_g4cm_gl_texture = 0u;
+static g4cm_gl_int_t g_g4cm_gl_a_pos = -1;
+static g4cm_gl_int_t g_g4cm_gl_a_tex = -1;
+static g4cm_gl_int_t g_g4cm_gl_u_tex = -1;
+static int g_g4cm_gl_tex_uploaded = 0;
+
+#define G4CM_GL_API_LOAD(field, off) g_g4cm_gl.field = (void *)(g_g4cm_gl_ob5_base + (uintptr_t)(off) | 1u)
+
+static void g4cm_gl_load_api(void)
+{
+    G4CM_GL_API_LOAD(get_error, 0x16ac90u);
+    G4CM_GL_API_LOAD(get_integerv, 0x16a7d0u);
+    G4CM_GL_API_LOAD(is_enabled, 0x169880u);
+    G4CM_GL_API_LOAD(active_texture, 0x16deb0u);
+    G4CM_GL_API_LOAD(use_program, 0x167590u);
+    G4CM_GL_API_LOAD(create_shader, 0x16cab0u);
+    G4CM_GL_API_LOAD(shader_source, 0x168c80u);
+    G4CM_GL_API_LOAD(compile_shader, 0x16d0c0u);
+    G4CM_GL_API_LOAD(get_shaderiv, 0x16a410u);
+    G4CM_GL_API_LOAD(create_program, 0x16cbb0u);
+    G4CM_GL_API_LOAD(attach_shader, 0x16dda0u);
+    G4CM_GL_API_LOAD(link_program, 0x1692e0u);
+    G4CM_GL_API_LOAD(get_programiv, 0x16a6e0u);
+    G4CM_GL_API_LOAD(get_attrib_location, 0x16afa0u);
+    G4CM_GL_API_LOAD(get_uniform_location, 0x169ca0u);
+    G4CM_GL_API_LOAD(vertex_attrib_pointer, 0x166f80u);
+    G4CM_GL_API_LOAD(enable_vertex_attrib_array, 0x16be00u);
+    G4CM_GL_API_LOAD(gen_textures, 0x16b3b0u);
+    G4CM_GL_API_LOAD(bind_texture, 0x16d9a0u);
+    G4CM_GL_API_LOAD(tex_parameteri, 0x1684b0u);
+    G4CM_GL_API_LOAD(tex_image_2d, 0x168780u);
+    G4CM_GL_API_LOAD(tex_sub_image_2d, 0x1682f0u);
+    G4CM_GL_API_LOAD(bind_buffer, 0x16dc20u);
+    G4CM_GL_API_LOAD(clear, 0x16d400u);
+    G4CM_GL_API_LOAD(clear_color, 0x16d360u);
+    G4CM_GL_API_LOAD(blend_func, 0x16d750u);
+    G4CM_GL_API_LOAD(enable, 0x16be90u);
+    G4CM_GL_API_LOAD(disable, 0x16c100u);
+    G4CM_GL_API_LOAD(viewport, 0x166ee0u);
+    G4CM_GL_API_LOAD(scissor, 0x168e70u);
+    G4CM_GL_API_LOAD(draw_arrays, 0x16bfc0u);
+    G4CM_GL_API_LOAD(flush, 0x16baa0u);
+    G4CM_GL_API_LOAD(finish, 0x16bc50u);
+}
+
+static int g4cm_gl_init_resources(void)
+{
+    static const char vs_src[] =
+        "attribute vec2 aPos;\n"
+        "attribute vec2 aTex;\n"
+        "varying vec2 vTex;\n"
+        "void main(){ gl_Position=vec4(aPos,0.0,1.0); vTex=aTex; }\n";
+    static const char fs_src[] =
+        "precision mediump float;\n"
+        "varying vec2 vTex;\n"
+        "uniform sampler2D uTex;\n"
+        "void main(){ gl_FragColor=texture2D(uTex,vTex); }\n";
+    const char *vsrc = vs_src;
+    const char *fsrc = fs_src;
+    g4cm_gl_uint_t vs, fs, prog;
+    g4cm_gl_int_t ok = 0;
+
+    vs = g_g4cm_gl.create_shader(0x8B31u); /* GL_VERTEX_SHADER */
+    fs = g_g4cm_gl.create_shader(0x8B30u); /* GL_FRAGMENT_SHADER */
+    if (!vs || !fs) { logf_("G4CM_GL: create_shader failed vs=%u fs=%u", vs, fs); return 0; }
+    g_g4cm_gl.shader_source(vs, 1, &vsrc, NULL);
+    g_g4cm_gl.shader_source(fs, 1, &fsrc, NULL);
+    g_g4cm_gl.compile_shader(vs);
+    g_g4cm_gl.compile_shader(fs);
+    ok = 0; g_g4cm_gl.get_shaderiv(vs, 0x8B81u, &ok); /* GL_COMPILE_STATUS */
+    if (!ok) { logf_("G4CM_GL: vertex shader compile failed"); return 0; }
+    ok = 0; g_g4cm_gl.get_shaderiv(fs, 0x8B81u, &ok);
+    if (!ok) { logf_("G4CM_GL: fragment shader compile failed"); return 0; }
+    prog = g_g4cm_gl.create_program();
+    if (!prog) { logf_("G4CM_GL: create_program failed"); return 0; }
+    g_g4cm_gl.attach_shader(prog, vs);
+    g_g4cm_gl.attach_shader(prog, fs);
+    g_g4cm_gl.link_program(prog);
+    ok = 0; g_g4cm_gl.get_programiv(prog, 0x8B82u, &ok); /* GL_LINK_STATUS */
+    if (!ok) { logf_("G4CM_GL: program link failed"); return 0; }
+    g_g4cm_gl_program = prog;
+    g_g4cm_gl_a_pos = g_g4cm_gl.get_attrib_location(prog, "aPos");
+    g_g4cm_gl_a_tex = g_g4cm_gl.get_attrib_location(prog, "aTex");
+    g_g4cm_gl_u_tex = g_g4cm_gl.get_uniform_location(prog, "uTex");
+    if (g_g4cm_gl_a_pos < 0 || g_g4cm_gl_a_tex < 0) {
+        logf_("G4CM_GL: attrib lookup failed aPos=%d aTex=%d", g_g4cm_gl_a_pos, g_g4cm_gl_a_tex);
+        return 0;
+    }
+    g_g4cm_gl.gen_textures(1, &g_g4cm_gl_texture);
+    if (!g_g4cm_gl_texture) { logf_("G4CM_GL: gen_textures failed"); return 0; }
+    logf_("G4CM_GL: initialized prog=%u tex=%u aPos=%d aTex=%d uTex=%d",
+          g_g4cm_gl_program, g_g4cm_gl_texture, g_g4cm_gl_a_pos, g_g4cm_gl_a_tex, g_g4cm_gl_u_tex);
+    g_g4cm_gl_tex_uploaded = 0;
+    return 1;
+}
+
+static void g4cm_gl_draw_overlay(void)
+{
+    static const float verts[16] = {
+        -1.0f, -1.0f, 0.0f, 1.0f,
+         1.0f, -1.0f, 1.0f, 1.0f,
+        -1.0f,  1.0f, 0.0f, 0.0f,
+         1.0f,  1.0f, 1.0f, 0.0f
+    };
+    if (g_g4cm_gl_failed) return;
+    if (!g_g4cm_gl_ready) {
+        g4cm_gl_load_api();
+        if (!g4cm_gl_init_resources()) { g_g4cm_gl_failed = 1; return; }
+        g_g4cm_gl_ready = 1;
+    }
+    g4cm_gl_int_t prev_prog = 0, prev_active = 0x84C0, prev_buf = 0;
+    g4cm_gl_int_t prev_view[4] = {0,0,0,0};
+    g4cm_gl_bool_t prev_blend = g_g4cm_gl.is_enabled(0x0BE2u);
+    g_g4cm_gl.get_integerv(0x8B8Du, &prev_prog);   /* GL_CURRENT_PROGRAM */
+    g_g4cm_gl.get_integerv(0x84E0u, &prev_active); /* GL_ACTIVE_TEXTURE */
+    g_g4cm_gl.get_integerv(0x0BA2u, prev_view);    /* GL_VIEWPORT */
+    g_g4cm_gl.get_integerv(0x8894u, &prev_buf);    /* GL_ARRAY_BUFFER_BINDING */
+    g_g4cm_gl.active_texture(0x84C0u);             /* GL_TEXTURE0 */
+    g4cm_gl_int_t prev_tex = 0;
+    g_g4cm_gl.get_integerv(0x8069u, &prev_tex);    /* GL_TEXTURE_BINDING_2D */
+
+    g_g4cm_gl.use_program(g_g4cm_gl_program);
+    g_g4cm_gl.bind_texture(0x0DE1u, g_g4cm_gl_texture);
+    if (!g_g4cm_gl_tex_uploaded) {
+        g_g4cm_gl.tex_parameteri(0x0DE1u, 0x2801u, 0x2600u); /* MIN_FILTER, NEAREST */
+        g_g4cm_gl.tex_parameteri(0x0DE1u, 0x2800u, 0x2600u); /* MAG_FILTER, NEAREST */
+        g_g4cm_gl.tex_parameteri(0x0DE1u, 0x2802u, 0x812Fu); /* WRAP_S, CLAMP_TO_EDGE */
+        g_g4cm_gl.tex_parameteri(0x0DE1u, 0x2803u, 0x812Fu); /* WRAP_T, CLAMP_TO_EDGE */
+        g_g4cm_gl.tex_image_2d(0x0DE1u, 0, 0x1908u, (g4cm_gl_int_t)G4CM_W, (g4cm_gl_int_t)G4CM_H, 0,
+                               0x1908u, 0x8033u, g4custommenu_render_pixels());
+        g_g4cm_gl_tex_uploaded = 1;
+        g4custommenu_render_texture_clean();
+        logf_("G4CM_GL: texture uploaded %ux%u RGBA4444", (unsigned)G4CM_W, (unsigned)G4CM_H);
+    } else if (g4custommenu_render_texture_dirty()) {
+        g_g4cm_gl.tex_sub_image_2d(0x0DE1u, 0, 0, 0, (g4cm_gl_int_t)G4CM_W, (g4cm_gl_int_t)G4CM_H,
+                                   0x1908u, 0x8033u, g4custommenu_render_pixels());
+        g4custommenu_render_texture_clean();
+    }
+
+    g_g4cm_gl.bind_buffer(0x8892u, 0u); /* GL_ARRAY_BUFFER=0 -> client arrays */
+    g_g4cm_gl.viewport(0, 0, (g4cm_gl_int_t)G4CM_W, (g4cm_gl_int_t)G4CM_H);
+    g_g4cm_gl.disable(0x0B71u); /* GL_DEPTH_TEST */
+    g_g4cm_gl.disable(0x0B44u); /* GL_CULL_FACE */
+    g_g4cm_gl.disable(0x0C11u); /* GL_SCISSOR_TEST */
+    g_g4cm_gl.enable(0x0BE2u);  /* GL_BLEND */
+    g_g4cm_gl.blend_func(0x0302u, 0x0303u); /* SRC_ALPHA, ONE_MINUS_SRC_ALPHA */
+    if (g_g4cm_gl_u_tex >= 0) {
+        /* 只画一个纹理，sampler 默认0；无需 glUniform1i（texture unit 0） */
+    }
+    g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_pos, 2, 0x1406u, 0, 16, &verts[0]);
+    g_g4cm_gl.vertex_attrib_pointer((g4cm_gl_uint_t)g_g4cm_gl_a_tex, 2, 0x1406u, 0, 16, &verts[2]);
+    g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_pos);
+    g_g4cm_gl.enable_vertex_attrib_array((g4cm_gl_uint_t)g_g4cm_gl_a_tex);
+    g_g4cm_gl.draw_arrays(0x0005u, 0, 4); /* GL_TRIANGLE_STRIP */
+    if (!g_g4cm_gl_logged_first) {
+        g_g4cm_gl_logged_first = 1;
+        logf_("G4CM_GL: first overlay quad drawn; glGetError=0x%x", g_g4cm_gl.get_error());
+    }
+
+    /* 恢复原程序/纹理/缓冲/viewport/活动纹理/混合开关，减少对原渲染器后续提交的影响 */
+    g_g4cm_gl.bind_buffer(0x8892u, (g4cm_gl_uint_t)prev_buf);
+    g_g4cm_gl.use_program((g4cm_gl_uint_t)prev_prog);
+    g_g4cm_gl.viewport(prev_view[0], prev_view[1], prev_view[2], prev_view[3]);
+    g_g4cm_gl.bind_texture(0x0DE1u, (g4cm_gl_uint_t)prev_tex);
+    g_g4cm_gl.active_texture((g4cm_gl_enum_t)prev_active);
+    if (prev_blend) g_g4cm_gl.enable(0x0BE2u);
+    else g_g4cm_gl.disable(0x0BE2u);
+}
+
+static int g4cm_gl_slot3c(int a, int b, int c, int d)
+{
+    if (__atomic_load_n(&g_g4cm_gl_installed, __ATOMIC_ACQUIRE) != 0) {
+        if (g4custommenu_is_open()) {
+            uint64_t now = g5_msec_now();
+            g4custommenu_tick(now);
+            g4custommenu_render_update(now);
+            g4cm_gl_draw_overlay();
+        }
+    }
+    if (g_g4cm_gl_orig_slot3c != NULL) {
+        return g_g4cm_gl_orig_slot3c(a, b, c, d);
+    }
+    return 0;
+}
+
+static void g4custommenu_gl_install(uintptr_t ob5_base)
+{
+    if (g_g4cm_gl_installed || ob5_base == 0u) return;
+    uintptr_t table_ptr_addr = ob5_base + 0x3c82d0u;
+    uintptr_t table = *(volatile uintptr_t *)table_ptr_addr;
+    if (table < 0x10000u || table >= 0xf0000000u) {
+        logf_("G4CM_GL: invalid renderer table pointer 0x%lx at 0x%lx; overlay disabled",
+              (unsigned long)table, (unsigned long)table_ptr_addr);
+        return;
+    }
+    uintptr_t *slot = (uintptr_t *)(table + 0x3cu);
+    uintptr_t old_fn = *slot;
+    if (old_fn < ob5_base || old_fn >= ob5_base + 0x3c8000u) {
+        logf_("G4CM_GL: slot3c old=0x%lx not in libOb5 range; overlay disabled",
+              (unsigned long)old_fn);
+        return;
+    }
+    uintptr_t page = ((uintptr_t)slot) & ~(uintptr_t)4095u;
+    if (mprotect((void *)page, 4096u, PROT_READ | PROT_WRITE) != 0) {
+        logf_("G4CM_GL: mprotect RW failed errno=%d", errno);
+        return;
+    }
+    g_g4cm_gl_ob5_base = ob5_base;
+    g_g4cm_gl_orig_slot3c = (int (*)(int, int, int, int))old_fn;
+    *slot = (uintptr_t)&g4cm_gl_slot3c;
+    __builtin___clear_cache((char *)slot, (char *)slot + 4);
+    (void)mprotect((void *)page, 4096u, PROT_READ);
+    __atomic_store_n(&g_g4cm_gl_installed, 1, __ATOMIC_RELEASE);
+    logf_("G4CM_GL: installed slot3c overlay wrapper (old=0x%lx new=%p)", (unsigned long)old_fn, (void *)&g4cm_gl_slot3c);
+}
+
+#endif /* G4HOST_BRIDGE_CUSTOM_MENU_GL_H */

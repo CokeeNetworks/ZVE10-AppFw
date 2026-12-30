@@ -1090,6 +1090,7 @@ static uintptr_t get_module_base_maps(const char *name)
 #include "g4host_bridge_isp.h"
 #include "g4host_bridge_input.h"
 #include "g4host_bridge_custom_menu.h"
+#include "g4host_bridge_custom_menu_gl.h"
 #include "g4host_bridge_backup.h"
 #include "g4host_bridge_menu.h"
 #include "g4host_bridge_net.h"
@@ -1886,6 +1887,17 @@ static void g5_cokee_on_tp_cal_finished(int completed)
 static void g5_cokee_set_tp_cal_action(int start)
 {
     if (start) {
+        uint64_t now_ms = g5_msec_now();
+        if (g4custommenu_open(now_ms)) {
+            g4ui60_set_touch_fullscreen(1);
+#ifdef ZVE10_REAL_DEVICE
+            g5_real_sync_tp_mode_for_fullscreen(1, "custom_menu_start");
+#endif
+            g5_request_screen_switch(2, "custom_menu_start");
+            logf_("G4CM_MENU: opened from Cokee item (screen=HOME)");
+            return;
+        }
+        /* safe mode / 菜单不可用时保持原厂 DG7 直接校准回退 */
         g4input_tp_cal_arm(g5_msec_now());
         g4ui60_set_touch_fullscreen(1);
 #ifdef ZVE10_REAL_DEVICE
@@ -1894,6 +1906,10 @@ static void g5_cokee_set_tp_cal_action(int start)
 #endif
         g5_request_screen_switch(2, "tp_cal_start");
     } else {
+        if (g4custommenu_is_open()) {
+            g4custommenu_close();
+            logf_("G4CM_MENU: closed from Cokee cancel");
+        }
         g4input_tp_cal_cancel();
         g5_cokee_on_tp_cal_finished(0);
     }
@@ -4039,6 +4055,7 @@ static void *astra_thread(void *unused)
             if (fsys_base) hook_got_slot(fsys_base, 0x0008d02cu, (void *)hook_pthread_create_tracker, "libFsys5.so GOT[pthread_create]");
         install_real_ob5_observers(ob5_base, hMwf);
         g4glprobe_install(ob5_base);
+        g4custommenu_gl_install(ob5_base);
 #ifndef ZVE10_USB_SANDBOX
             g5_start_real_input_services(ob5_base);
 #endif
